@@ -15571,10 +15571,10 @@ index d6f86b31..53b94d82 100644
  
  static void glDebugCallback(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar* message, const void* context) {
 diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
-index b81e2e14..7eed1e01 100644
+index b81e2e1..f14f746 100644
 --- a/QuartzCore/CAMetalLayer.mm
 +++ b/QuartzCore/CAMetalLayer.mm
-@@ -25,7 +25,79 @@
+@@ -25,7 +25,119 @@
  #import <QuartzCore/CALayerContext.h>
  #import <Metal/stubs.h>
  
@@ -15584,12 +15584,52 @@ index b81e2e14..7eed1e01 100644
 +
  #include <algorithm>
 +#include <cstdio>
++#include <cstdlib>
++#include <fcntl.h>
 +#include <unistd.h>
 +#include <map>
 +#include <mutex>
 +#include <string>
 +#include <vector>
 +#import <dispatch/dispatch.h>
++
++/* darling-lol: present admission. On real hardware a presented drawable only reaches the
++ * display at the next refresh, and that cadence is what throttles a Metal app's frame loop:
++ * Chromium derives its BeginFrame pacing from present completion. Here a present completes
++ * immediately, so a client without a vsync source free-runs (measured ~400 presents/s and
++ * half a core in the Riot Client's compositor thread). After a present, later present blocks
++ * for this layer wait for the next software display tick before rendering; bursts coalesce
++ * into the pending tick. RCLOL_REFRESH_HZ sets the tick (the launcher detects the display
++ * rate, 60 Hz period otherwise), and the League game process is exempt entirely, like in
++ * CVDisplayLink's gate: its own loop must not be capped. */
++static uint64_t rclolMetalPresentIntervalNS(void)
++{
++	static int resolved; /* 0 unknown, 1 exempt, 2 paced */
++	static uint64_t interval;
++	if (!resolved) {
++		char buffer[512];
++		long length = 0;
++		int fd = open("/proc/self/cmdline", O_RDONLY);
++		if (fd >= 0) {
++			length = read(fd, buffer, sizeof(buffer) - 1);
++			close(fd);
++		}
++		if (length > 0) {
++			buffer[length < (long) sizeof(buffer) - 1 ? length : (long) sizeof(buffer) - 1] = 0;
++			/* buffer's first string is argv[0]; strstr stops at its NUL. */
++			if (strstr(buffer, "/Game/LeagueOfLegends.app/Contents/MacOS/"))
++				resolved = 1;
++		}
++		if (resolved != 1) {
++			const char *hz = getenv("RCLOL_REFRESH_HZ");
++			long rate = hz ? strtol(hz, NULL, 10) : 0;
++			interval = (rate > 0 && rate <= 1000) ?
++				1000000000ull / (uint64_t) rate : (1000000000ull / 60ull);
++			resolved = 2;
++		}
++	}
++	return resolved == 2 ? interval : 0;
++}
 +
 +// Diagnostics are off unless /tmp/metal-debug-trace exists when the process starts.
 +static bool darlingMetalDebug()
@@ -15654,7 +15694,7 @@ index b81e2e14..7eed1e01 100644
  
  #import "CALayerInternal.h"
  
-@@ -205,6 +277,69 @@ static void reportGLErrors(void) {
+@@ -205,6 +317,69 @@ static void reportGLErrors(void) {
  
  @end
  
@@ -15724,7 +15764,7 @@ index b81e2e14..7eed1e01 100644
  @implementation CAMetalLayerInternal
  
  #if DARLING_METAL_ENABLED
-@@ -363,23 +498,64 @@ static void reportGLErrors(void) {
+@@ -363,23 +538,64 @@ static void reportGLErrors(void) {
  - (id<CAMetalDrawable>)nextDrawable
  {
  	std::shared_ptr<CAMetalDrawableActual> drawable = nullptr;
@@ -15792,7 +15832,7 @@ index b81e2e14..7eed1e01 100644
  		[_drawableCondition unlock];
  		return nil;
  	}
-@@ -400,6 +576,8 @@ static void reportGLErrors(void) {
+@@ -400,6 +616,8 @@ static void reportGLErrors(void) {
  	}
  
  	_usableDrawablesBitmap &= ~(1u << drawableID);
@@ -15801,7 +15841,7 @@ index b81e2e14..7eed1e01 100644
  
  	drawable = _drawables[drawableID];
  
-@@ -408,25 +586,79 @@ static void reportGLErrors(void) {
+@@ -408,25 +626,98 @@ static void reportGLErrors(void) {
  	return [[[CAMetalDrawableInternal alloc] initWithLayer: self drawable: drawable] autorelease];
  }
  
@@ -15844,10 +15884,25 @@ index b81e2e14..7eed1e01 100644
 -	[self display];
 +    // Present only after the Vulkan/GL synchronization has been prepared, on
 +    // the window thread. display alone does not drive the layer compositor.
-+    dispatch_async(dispatch_get_main_queue(), ^{
++    // darling-lol: admission. The first present after an idle period runs
++    // immediately (no added latency); presents arriving before its display tick
++    // coalesce into that tick, so a producer without a vsync source renders at
++    // most once per tick. The block clears the tick once it is due.
++    const uint64_t admissionNS = rclolMetalPresentIntervalNS();
++    uint64_t waitNS = 0;
++    if (admissionNS > 0) {
++        const uint64_t nowNS = (uint64_t) presentIntervalNow();
++        if (_nextPresentDeadlineNS > nowNS)
++            waitNS = _nextPresentDeadlineNS - nowNS; /* coalesce into the pending tick */
++        else
++            _nextPresentDeadlineNS = nowNS + admissionNS; /* present now, arm the next tick */
++    }
++    void (^presentBlock)(void) = ^{
 +        [self->_drawableCondition lock];
 +        [self retireSwappedPresentation];
 +        BOOL served = ticket <= self->_retiredPresentation;
++        if (self->_nextPresentDeadlineNS && (uint64_t) presentIntervalNow() >= self->_nextPresentDeadlineNS)
++            self->_nextPresentDeadlineNS = 0; /* the tick is served; a new present starts a fresh one */
 +        [self->_drawableCondition unlock];
 +        if (served) return;
 +
@@ -15861,7 +15916,11 @@ index b81e2e14..7eed1e01 100644
 +        [self->_context flushForQueuedPresentation];
 +        if (intervalSample) intervalSample->flushDone.store(presentIntervalNow(), std::memory_order_release);
 +        darlingMetalTiming("mainBlockFlush", CACurrentMediaTime() - renderDone);
-+    });
++    };
++    if (waitNS > 0)
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) waitNS), dispatch_get_main_queue(), presentBlock);
++    else
++        dispatch_async(dispatch_get_main_queue(), presentBlock);
 +    [_drawableCondition unlock];
 +    return YES;
  }
@@ -15885,16 +15944,17 @@ index b81e2e14..7eed1e01 100644
  	[_drawableCondition unlock];
  }
  
-@@ -445,6 +677,8 @@ static void reportGLErrors(void) {
+@@ -445,6 +736,9 @@ static void reportGLErrors(void) {
  		drawable->didDrop();
  	}
  	_queuedDrawableCount = 0;
 +    _retiredPresentation = _issuedPresentation;
 +    _preparedFrame = 0;
++    _nextPresentDeadlineNS = 0;
  
  	// clear the drawable array (and disown them so they don't try to queue with us anymore)
  	for (auto& drawable: _drawables) {
-@@ -455,9 +689,21 @@ static void reportGLErrors(void) {
+@@ -455,9 +749,21 @@ static void reportGLErrors(void) {
  	}
  	_usableDrawablesBitmap = 0;
  
@@ -15917,7 +15977,7 @@ index b81e2e14..7eed1e01 100644
  		return;
  	}
  
-@@ -493,6 +739,11 @@ static void reportGLErrors(void) {
+@@ -493,6 +799,11 @@ static void reportGLErrors(void) {
  	[_drawableCondition unlock];
  
  	@synchronized(self) {
@@ -15929,7 +15989,7 @@ index b81e2e14..7eed1e01 100644
  		// resize the render texture
  		if (_tex != 0) {
  			reportGLErrors();
-@@ -506,6 +757,10 @@ static void reportGLErrors(void) {
+@@ -506,6 +817,10 @@ static void reportGLErrors(void) {
  			glTextureParameteri(_tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
  			glTextureParameteri(_tex, GL_TEXTURE_WRAP_S, GL_REPEAT);
  			glTextureParameteri(_tex, GL_TEXTURE_WRAP_T, GL_REPEAT);
@@ -15940,7 +16000,7 @@ index b81e2e14..7eed1e01 100644
  			reportGLErrors();
  		}
  	}
-@@ -514,13 +769,27 @@ static void reportGLErrors(void) {
+@@ -514,13 +829,27 @@ static void reportGLErrors(void) {
  }
  
  - (void)prepareRender
@@ -15968,7 +16028,7 @@ index b81e2e14..7eed1e01 100644
  		std::copy(_queuedDrawables.begin() + 1, _queuedDrawables.end(), _queuedDrawables.begin());
  	}
  	[_drawableCondition unlock];
-@@ -528,27 +797,84 @@ static void reportGLErrors(void) {
+@@ -528,27 +857,84 @@ static void reportGLErrors(void) {
  	if (drawable) {
  		// wait for the drawable to be fully rendered before copying it to the render texture
  		// (this is a GPU-side wait)
@@ -16002,8 +16062,7 @@ index b81e2e14..7eed1e01 100644
 +				}
 +				darlingMetalTrace("source-stats", (long) lit, (long) (total / (width * height)));
 +			}
- 		}
--		_lastPresentedDrawable = drawable;
++		}
 +		// Diagnostic: every 150th presented frame, log pixel statistics of what is about to be shown
 +		// and save a few of them as /tmp/metal-frame-<n>.ppm.
 +		static unsigned long frameCounter = 0;
@@ -16034,7 +16093,8 @@ index b81e2e14..7eed1e01 100644
 +					fclose(out);
 +				}
 +			}
-+		}
+ 		}
+-		_lastPresentedDrawable = drawable;
 +
 +		// CARenderer samples drawable->texture()->glTexture() directly once rotated below.
 +        // A presented handler may synchronously render this layer again. Select
@@ -16065,7 +16125,7 @@ index b81e2e14..7eed1e01 100644
  }
  
  //
-@@ -575,6 +901,11 @@ static void reportGLErrors(void) {
+@@ -575,6 +961,11 @@ static void reportGLErrors(void) {
  {
  	[super _setContext: context];
  
@@ -16077,7 +16137,7 @@ index b81e2e14..7eed1e01 100644
  	if (_tex == 0) {
  		// create our textures now using the context's CGLContext
  		CGLContextObj prev = CGLGetCurrentContext();
-@@ -589,10 +920,15 @@ static void reportGLErrors(void) {
+@@ -589,10 +980,15 @@ static void reportGLErrors(void) {
  		glTextureParameteri(_tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
  		glTextureParameteri(_tex, GL_TEXTURE_WRAP_S, GL_REPEAT);
  		glTextureParameteri(_tex, GL_TEXTURE_WRAP_T, GL_REPEAT);
@@ -19937,16 +19997,19 @@ index 757dd8c9..ad98c3dc 100644
  
  public:
 diff --git a/QuartzCore/CAMetalLayerInternal.h b/QuartzCore/CAMetalLayerInternal.h
-index 48693da0..2e3c5a4d 100644
+index 48693da..536e06d 100644
 --- a/QuartzCore/CAMetalLayerInternal.h
 +++ b/QuartzCore/CAMetalLayerInternal.h
-@@ -48,10 +48,15 @@ class CAMetalDrawableActual;
+@@ -48,10 +48,18 @@ class CAMetalDrawableActual;
  	std::shared_ptr<CAMetalDrawableActual> _lastPresentedDrawable;
  
  	GLuint _tex;
 +    // Protected by _drawableCondition. Tickets increase across pool recreations.
 +    uint64_t _issuedPresentation, _retiredPresentation;
 +    uint64_t _preparedPresentation, _preparedFrame;
++    // darling-lol: present admission. 0 = no present scheduled for a display
++    // tick; the value is the tick's deadline (steady-clock nanoseconds).
++    uint64_t _nextPresentDeadlineNS;
  }
  
  - (void)queuePresent: (NSUInteger)drawableID;
