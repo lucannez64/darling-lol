@@ -35,7 +35,9 @@
         "src/startup/mldr/include/dc_image_snapshot.h",
         "src/startup/mldr/include/dc_macho_slice.h",
         "src/CoreAudio/CoreAudio/AudioHardwareBlocks.mm",
-        "src/frameworks/CoreServices/src/LaunchServices/launchservicesd/lsregister.m"
+        "src/frameworks/CoreServices/src/LaunchServices/launchservicesd/lsregister.m",
+        "src/frameworks/VideoToolbox/src/VTH264Core.c",
+        "src/frameworks/VideoToolbox/src/VTH264Core.h"
       ]
     },
     {

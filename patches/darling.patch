@@ -15358,3 +15358,330 @@ index 00000000..e04f28b2
 +		return status;
 +	}
 +}
+diff --git a/src/frameworks/VideoToolbox/src/VTH264Core.c b/src/frameworks/VideoToolbox/src/VTH264Core.c
+new file mode 100644
+index 00000000..28b0ba7d
+--- /dev/null
++++ b/src/frameworks/VideoToolbox/src/VTH264Core.c
+@@ -0,0 +1,261 @@
++/* darling-lol: H.264 decode core for the VideoToolbox framework (see
++ * VTH264Core.h). Compiled against the host FFmpeg headers both here and in the
++ * host regression check; the wrap_elf step maps the same host libraries into
++ * the guest, so the struct layouts always match. */
++
++#include "VTH264Core.h"
++
++#include <libavcodec/avcodec.h>
++#include <libavutil/buffer.h>
++#include <libavutil/frame.h>
++#include <libavutil/hwcontext.h>
++#include <libavutil/pixdesc.h>
++#include <libavutil/pixfmt.h>
++
++#include <stdlib.h>
++#include <string.h>
++
++struct rclol_vt_decoder {
++    AVCodecContext *ctx;
++    AVCodecParserContext *parser; /* splits the byte stream into access units */
++    AVBufferRef *hw_device; /* our own reference; NULL in software mode */
++    int hw_mode;
++    int yuvj_fmt;          /* AV_PIX_FMT_YUVJ420P: same layout as YUV420P */
++    AVFrame *sw_frame;    /* reusable VAAPI transfer target */
++    uint8_t *nv12_uv;     /* YUV420P fallback: interleaved UV scratch */
++    size_t nv12_uv_size;
++};
++
++/* libavcodec offers the hardware format during open when hw_device_ctx is
++ * attached; accept VAAPI, otherwise the first planar software format. */
++static enum AVPixelFormat rclol_vt_get_format(AVCodecContext *ctx,
++                                             const enum AVPixelFormat *pix_fmts)
++{
++    struct rclol_vt_decoder *dec = ctx->opaque;
++    if (dec->hw_mode) {
++        for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p)
++            if (*p == AV_PIX_FMT_VAAPI)
++                return *p;
++    }
++    for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p)
++        if (*p == AV_PIX_FMT_YUV420P || *p == AV_PIX_FMT_NV12 || *p == AV_PIX_FMT_YUVJ420P)
++            return *p;
++    return pix_fmts[0];
++}
++
++enum rclol_vt_status rclol_vt_decoder_create(struct rclol_vt_decoder **out,
++                                            int *hardware_used)
++{
++    struct rclol_vt_decoder *dec;
++    const AVCodec *codec;
++    const char *disable_hw = getenv("RCLOL_VT_DISABLE_HW");
++    const char *device = getenv("RCLOL_VA_DEVICE");
++
++    dec = calloc(1, sizeof(*dec));
++    if (!dec)
++        return RCLOL_VT_ERR_CREATE;
++
++    codec = avcodec_find_decoder(AV_CODEC_ID_H264);
++    if (!codec) {
++        free(dec);
++        return RCLOL_VT_ERR_CREATE;
++    }
++    dec->ctx = avcodec_alloc_context3(codec);
++    if (!dec->ctx) {
++        free(dec);
++        return RCLOL_VT_ERR_CREATE;
++    }
++
++    if (!disable_hw || !disable_hw[0] || disable_hw[0] == '0') {
++        int type = av_hwdevice_find_type_by_name("vaapi");
++        if (type >= 0 &&
++            av_hwdevice_ctx_create(&dec->hw_device, type,
++                                   (device && device[0]) ? device : NULL, NULL, 0) == 0)
++            dec->hw_mode = 1;
++        else
++            dec->hw_device = NULL; /* av_hwdevice_ctx_create owns its output on failure too */
++    }
++    /* Full-range sources decode as the legacy YUVJ420P layout in libavcodec. */
++    dec->yuvj_fmt = av_get_pix_fmt("yuvj420p");
++    if (dec->hw_mode) {
++        /* The context takes its own reference; ours is released in destroy. */
++        dec->ctx->hw_device_ctx = av_buffer_ref(dec->hw_device);
++        if (!dec->ctx->hw_device_ctx) {
++            av_buffer_unref(&dec->hw_device);
++            dec->hw_mode = 0;
++        }
++    }
++    dec->ctx->opaque = dec;
++    dec->ctx->get_format = rclol_vt_get_format;
++
++    if (avcodec_open2(dec->ctx, codec, NULL) < 0) {
++        avcodec_free_context(&dec->ctx);
++        if (dec->hw_device)
++            av_buffer_unref(&dec->hw_device);
++        free(dec);
++        return RCLOL_VT_ERR_CREATE;
++    }
++
++    dec->sw_frame = av_frame_alloc();
++    if (!dec->sw_frame) {
++        rclol_vt_decoder_destroy(dec);
++        return RCLOL_VT_ERR_CREATE;
++    }
++    dec->parser = av_parser_init(AV_CODEC_ID_H264);
++    if (!dec->parser) {
++        rclol_vt_decoder_destroy(dec);
++        return RCLOL_VT_ERR_CREATE;
++    }
++    if (hardware_used)
++        *hardware_used = dec->hw_mode;
++    *out = dec;
++    return RCLOL_VT_OK;
++}
++
++void rclol_vt_decoder_destroy(struct rclol_vt_decoder *decoder)
++{
++    if (!decoder)
++        return;
++    if (decoder->parser)
++        av_parser_close(decoder->parser);
++    if (decoder->sw_frame)
++        av_frame_free(&decoder->sw_frame);
++    if (decoder->ctx)
++        avcodec_free_context(&decoder->ctx); /* drops its hw_device_ctx reference */
++    if (decoder->hw_device)
++        av_buffer_unref(&decoder->hw_device);
++    free(decoder->nv12_uv);
++    free(decoder);
++}
++
++static int rclol_vt_deliver_frame(struct rclol_vt_decoder *dec, const AVFrame *frame,
++                                  rclol_vt_frame_callback callback, void *ctx);
++
++/* Delivers every frame the decoder currently offers, without blocking. */
++static int rclol_vt_drain_available(struct rclol_vt_decoder *dec,
++                                     rclol_vt_frame_callback callback, void *ctx)
++{
++    int delivered = 0;
++    for (;;) {
++        AVFrame *frame = av_frame_alloc();
++        if (!frame)
++            return delivered;
++        int ret = avcodec_receive_frame(dec->ctx, frame);
++        if (ret < 0) {
++            av_frame_free(&frame);
++            /* EAGAIN: more input needed; EOF at end of stream. */
++            return delivered;
++        }
++        delivered += rclol_vt_deliver_frame(dec, frame, callback, ctx);
++        av_frame_free(&frame);
++    }
++}
++
++static int rclol_vt_deliver_frame(struct rclol_vt_decoder *dec, const AVFrame *frame,
++                                  rclol_vt_frame_callback callback, void *ctx)
++{
++    if (dec->hw_mode && frame->format == AV_PIX_FMT_VAAPI) {
++        if (av_hwframe_transfer_data(dec->sw_frame, frame, 0) < 0)
++            return 0;
++        if (dec->sw_frame->format == AV_PIX_FMT_NV12 &&
++            dec->sw_frame->data[0] && dec->sw_frame->data[1]) {
++            /* The source frame keeps the access unit's pts; the transfer
++             * target does not always copy it. */
++            callback(ctx, frame->pts, dec->sw_frame->width, dec->sw_frame->height,
++                     dec->sw_frame->data[0], dec->sw_frame->linesize[0],
++                     dec->sw_frame->data[1], dec->sw_frame->linesize[1], 1);
++            av_frame_unref(dec->sw_frame);
++            return 1;
++        }
++        av_frame_unref(dec->sw_frame);
++        return 0;
++    }
++
++    if (frame->format == AV_PIX_FMT_NV12 && frame->data[0] && frame->data[1]) {
++        callback(ctx, frame->pts, frame->width, frame->height,
++                 frame->data[0], frame->linesize[0],
++                 frame->data[1], frame->linesize[1], 0);
++        return 1;
++    }
++
++    if ((frame->format == AV_PIX_FMT_YUV420P || frame->format == dec->yuvj_fmt) &&
++        frame->data[0] && frame->data[1] && frame->data[2]) {
++        const int width = frame->width, height = frame->height;
++        const int chroma_width = (width + 1) / 2;
++        const int chroma_height = (height + 1) / 2;
++        const size_t uv_size = (size_t) chroma_width * chroma_height * 2;
++        if (dec->nv12_uv_size < uv_size) {
++            uint8_t *grown = realloc(dec->nv12_uv, uv_size);
++            if (!grown)
++                return 0;
++            dec->nv12_uv = grown;
++            dec->nv12_uv_size = uv_size;
++        }
++        for (int row = 0; row < chroma_height; ++row) {
++            const uint8_t *u = frame->data[1] + (size_t) row * frame->linesize[1];
++            const uint8_t *v = frame->data[2] + (size_t) row * frame->linesize[2];
++            uint8_t *dst = dec->nv12_uv + (size_t) row * chroma_width * 2;
++            for (int col = 0; col < chroma_width; ++col) {
++                dst[col * 2] = u[col];
++                dst[col * 2 + 1] = v[col];
++            }
++        }
++        callback(ctx, frame->pts, width, height,
++                 frame->data[0], frame->linesize[0],
++                 dec->nv12_uv, chroma_width * 2, 0);
++        return 1;
++    }
++    return 0;
++}
++
++int rclol_vt_decoder_decode(struct rclol_vt_decoder *decoder,
++                            const void *data, size_t size, int64_t pts,
++                            rclol_vt_frame_callback callback, void *ctx)
++{
++    const uint8_t *in = data;
++    size_t remaining = size;
++    int64_t next_pts = pts;
++    int delivered = 0;
++
++    /* A submission may hold several access units; the parser splits them and
++     * hands complete ones to the decoder, delivering frames as they appear.
++     * The submitted pts labels the first access unit, later ones increment it. */
++    while (remaining > 0) {
++        uint8_t *au_data = NULL;
++        int au_size = 0;
++        int consumed = av_parser_parse2(decoder->parser, decoder->ctx,
++                                        &au_data, &au_size,
++                                        in, (int) remaining,
++                                        (int32_t) next_pts, (int32_t) next_pts, 0);
++        if (consumed < 0)
++            return delivered > 0 ? delivered : RCLOL_VT_ERR_SUBMIT;
++        if (consumed == 0 && au_size == 0)
++            break; /* the parser wants more input */
++        in += consumed;
++        remaining -= (size_t) consumed;
++        if (au_size <= 0)
++            continue;
++
++        AVPacket *pkt = av_packet_alloc();
++        if (!pkt)
++            return delivered > 0 ? delivered : RCLOL_VT_ERR_SUBMIT;
++        /* Non-owning data: libavcodec copies or references it as needed. */
++        pkt->data = au_data;
++        pkt->size = au_size;
++        pkt->pts = next_pts;
++        pkt->dts = next_pts;
++        int ret = avcodec_send_packet(decoder->ctx, pkt);
++        if (ret == AVERROR(EAGAIN)) {
++            /* The decoder wants its output drained before accepting more. */
++            delivered += rclol_vt_drain_available(decoder, callback, ctx);
++            ret = avcodec_send_packet(decoder->ctx, pkt);
++        }
++        av_packet_free(&pkt);
++        if (ret < 0)
++            return delivered > 0 ? delivered : RCLOL_VT_ERR_SUBMIT;
++        ++next_pts;
++    }
++
++    delivered += rclol_vt_drain_available(decoder, callback, ctx);
++    return delivered;
++}
+diff --git a/src/frameworks/VideoToolbox/src/VTH264Core.h b/src/frameworks/VideoToolbox/src/VTH264Core.h
+new file mode 100644
+index 00000000..895861c2
+--- /dev/null
++++ b/src/frameworks/VideoToolbox/src/VTH264Core.h
+@@ -0,0 +1,54 @@
++#ifndef VT_H264_CORE_H
++#define VT_H264_CORE_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* darling-lol: H.264 decode core for the VideoToolbox framework, backed by the
++ * host's FFmpeg (wrap_elf(avcodec/libavutil), the AudioToolbox pattern) with
++ * VAAPI hardware decode when the host driver offers it and a software fallback
++ * otherwise. The same file compiles on the host for the regression check
++ * (tools/build-riot-vt-h264-check.py), linked against the same libraries the
++ * wrap_elf step maps into the guest, so the decode logic is identical in both
++ * builds.
++ *
++ * Input: complete H.264 access units in Annex B byte-stream form (in-band
++ * SPS/PPS). Output: NV12 (8-bit Y plane + interleaved 2x2-subsampled UV).
++ * Single-threaded: every call must come from one thread; the caller owns the
++ * scheduling (the framework drives it from its decode call). */
++
++struct rclol_vt_decoder;
++
++enum rclol_vt_status {
++    RCLOL_VT_OK = 0,
++    RCLOL_VT_ERR_CREATE = -1,   /* decoder could not be opened */
++    RCLOL_VT_ERR_SUBMIT = -2,   /* libavcodec rejected the access unit */
++    RCLOL_VT_ERR_DECODE = -3,   /* error while draining frames */
++};
++
++/* The callback runs with the frame's planes valid only during the call.
++ * hardware is 1 for VAAPI decode, 0 for software. */
++typedef void (*rclol_vt_frame_callback)(void *ctx, int64_t pts, int width, int height,
++                                        const uint8_t *y, int y_stride,
++                                        const uint8_t *uv, int uv_stride,
++                                        int hardware);
++
++/* Creates a decoder. Prefers VAAPI (the render node from RCLOL_VA_DEVICE or
++ * the driver default); RCLOL_VT_DISABLE_HW=1 forces software. hardware_used
++ * reports which path was taken (nullable). */
++enum rclol_vt_status rclol_vt_decoder_create(struct rclol_vt_decoder **out,
++                                            int *hardware_used);
++
++void rclol_vt_decoder_destroy(struct rclol_vt_decoder *decoder);
++
++#endif /* VT_H264_CORE_H */
++
++/* One-shot decode of one submission (which may hold several access units):
++ * parses the byte stream, feeds every access unit to the decoder and delivers
++ * each decoded frame through the callback as soon as the decoder offers it.
++ * Returns the number of frames delivered (>= 0) or a negative
++ * rclol_vt_status. This is the call the VideoToolbox session makes per
++ * sample buffer. */
++int rclol_vt_decoder_decode(struct rclol_vt_decoder *decoder,
++                            const void *data, size_t size, int64_t pts,
++                            rclol_vt_frame_callback callback, void *ctx);
