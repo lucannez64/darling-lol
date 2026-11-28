@@ -14974,10 +14974,10 @@ index 3e1f4fb52..d33431b3a 100644
 +	return -10810; /* kLSUnknownErr */
 +}
 diff --git a/src/frameworks/CoreVideo/src/stubs.c b/src/frameworks/CoreVideo/src/stubs.c
-index f82aadb0..5f565668 100644
+index f82aadb0..a55e0f89 100644
 --- a/src/frameworks/CoreVideo/src/stubs.c
 +++ b/src/frameworks/CoreVideo/src/stubs.c
-@@ -1,66 +1,36 @@
+@@ -1,66 +1,44 @@
  #include <stdio.h>
 +#include <stdbool.h>
 +#include <stddef.h>
@@ -15005,29 +15005,24 @@ index f82aadb0..5f565668 100644
 -	printf("STUB: %s\n", __PRETTY_FUNCTION__);
 -	return NULL;
 -}
--
++/* The CVPixelBuffer planar protocol and pool live in src/CVPixelBuffer.c;
++ * only the buffer-attachment and IOSurface-wrapping stubs remain here. */
+ 
 -void* CVPixelBufferGetBytesPerRowOfPlane(void)
 -{
 -	printf("STUB: %s\n", __PRETTY_FUNCTION__);
 -	return NULL;
 -}
--
--void* CVPixelBufferGetHeight(void)
--{
--	printf("STUB: %s\n", __PRETTY_FUNCTION__);
--	return NULL;
--}
-+/* The CVPixelBuffer planar protocol and pool live in src/CVPixelBuffer.c;
-+ * only the buffer-attachment and IOSurface-wrapping stubs remain here. */
++struct rclol_cgrect { double x, y, width, height; };
  
--void* CVPixelBufferGetIOSurface(void)
+-void* CVPixelBufferGetHeight(void)
 +void* CVBufferRelease(void)
  {
  	printf("STUB: %s\n", __PRETTY_FUNCTION__);
  	return NULL;
  }
  
--void* CVPixelBufferGetPlaneCount(void)
+-void* CVPixelBufferGetIOSurface(void)
 +const void* CVBufferCopyAttachment(const void* buffer, const void* key, uint32_t* attachmentMode)
  {
 -	printf("STUB: %s\n", __PRETTY_FUNCTION__);
@@ -15036,7 +15031,7 @@ index f82aadb0..5f565668 100644
  	return NULL;
  }
  
--void* CVPixelBufferGetWidth(void)
+-void* CVPixelBufferGetPlaneCount(void)
 +bool CVBufferHasAttachment(const void* buffer, const void* key)
  {
 -	printf("STUB: %s\n", __PRETTY_FUNCTION__);
@@ -15044,11 +15039,20 @@ index f82aadb0..5f565668 100644
 +	return false;
  }
  
--void* CVPixelBufferLockBaseAddress(void)
+-void* CVPixelBufferGetWidth(void)
 +void CVBufferSetAttachment(const void* buffer, const void* key, const void* value, uint32_t attachmentMode)
  {
 -	printf("STUB: %s\n", __PRETTY_FUNCTION__);
 -	return NULL;
+ }
+ 
+-void* CVPixelBufferLockBaseAddress(void)
++struct rclol_cgrect CVImageBufferGetCleanRect(const void* imageBuffer)
+ {
+-	printf("STUB: %s\n", __PRETTY_FUNCTION__);
+-	return NULL;
++	struct rclol_cgrect rect = { 0, 0, 0, 0 };
++	return rect;
  }
  
 -void* CVPixelBufferUnlockBaseAddress(void)
