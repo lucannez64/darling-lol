@@ -47,7 +47,14 @@ class CGWindowListIsolationTests(unittest.TestCase):
         self.assertIn('XInternAtom(_display, "_NET_CLIENT_LIST_STACKING", True)', cgs)
         self.assertIn('parseDarlingWindowOwner((const unsigned long*)ownerData, length, expectedTag, &pid)', cgs)
         self.assertIn('if (kill(pid, 0) != 0 && errno != EPERM)', cgs)
+        self.assertIn('XTranslateCoordinates(display, window, root, 0, 0, &rootX, &rootY, &childReturn)', cgs)
+        self.assertIn('encoding: NSISOLatin1StringEncoding', cgs)
         self.assertIn('windowListContains(stacking, stackingCount, window)', cgs)
+        # Unmanaged override-redirect popups are emitted before managed stacking windows.
+        self.assertLess(
+            cgs.index('if (XQueryTree(_display, root,'),
+            cgs.index('for (long i = (long) stackingCount - 1; i >= 0; i--)'),
+        )
         # Host windows only carry _NET_WM_PID; copyWindowDescriptions must not fall back to it.
         self.assertNotIn('XInternAtom(_display, "_NET_WM_PID"', cgs)
 

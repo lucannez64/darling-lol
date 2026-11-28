@@ -11547,7 +11547,7 @@ index 5437acb..07f7eb4 100644
  +(BOOL) isAvailable;
  
 diff --git a/CoreGraphics/X11.backend/CGSConnectionX11.m b/CoreGraphics/X11.backend/CGSConnectionX11.m
-index 7af8bd93e..bdd8f6300 100644
+index 7af8bd93e..557ea8a4d 100644
 --- a/CoreGraphics/X11.backend/CGSConnectionX11.m
 +++ b/CoreGraphics/X11.backend/CGSConnectionX11.m
 @@ -18,13 +18,21 @@
@@ -11586,7 +11586,7 @@ index 7af8bd93e..bdd8f6300 100644
  	_display = XOpenDisplay(NULL);
  	if (!_display)
  		_display = XOpenDisplay(":0");
-@@ -122,6 +137,203 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type, CFDataRef a
+@@ -122,6 +137,214 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type, CFDataRef a
  	[super dealloc];
  }
  
@@ -11647,7 +11647,7 @@ index 7af8bd93e..bdd8f6300 100644
 +	return NO;
 +}
 +
-+static NSDictionary* describeDarlingWindow(Display* display, Window window,
++static NSDictionary* describeDarlingWindow(Display* display, Window root, Window window,
 +		Atom ownerAtom, Atom netWmName, Atom utf8String, unsigned long expectedTag)
 +{
 +	XWindowAttributes attributes;
@@ -11674,6 +11674,13 @@ index 7af8bd93e..bdd8f6300 100644
 +	if (kill(pid, 0) != 0 && errno != EPERM)
 +		return nil;
 +
++	// Translate to root coordinates so reparented windows under WM frames do not report
++	// frame-relative offsets.
++	int rootX = attributes.x;
++	int rootY = attributes.y;
++	Window childReturn = None;
++	XTranslateCoordinates(display, window, root, 0, 0, &rootX, &rootY, &childReturn);
++
 +	NSMutableDictionary* description = [NSMutableDictionary dictionary];
 +	description[(NSString*) kCGWindowNumber] = @((long) window);
 +	description[(NSString*) kCGWindowOwnerPID] = @((long) pid);
@@ -11681,7 +11688,7 @@ index 7af8bd93e..bdd8f6300 100644
 +	description[(NSString*) kCGWindowAlpha] = @1.0;
 +	description[(NSString*) kCGWindowIsOnscreen] = @(attributes.map_state == IsViewable);
 +	description[(NSString*) kCGWindowBounds] = @{
-+		@"X": @(attributes.x), @"Y": @(attributes.y),
++		@"X": @(rootX), @"Y": @(rootY),
 +		@"Width": @(attributes.width), @"Height": @(attributes.height),
 +	};
 +
@@ -11715,7 +11722,10 @@ index 7af8bd93e..bdd8f6300 100644
 +		char* legacyName = NULL;
 +		if (XFetchName(display, window, &legacyName) && legacyName)
 +		{
-+			description[(NSString*) kCGWindowName] = [NSString stringWithUTF8String: legacyName];
++			NSString* title = [[NSString alloc] initWithCString: legacyName encoding: NSISOLatin1StringEncoding];
++			if (title)
++				description[(NSString*) kCGWindowName] = title;
++			[title release];
 +			XFree(legacyName);
 +		}
 +	}
@@ -11739,8 +11749,9 @@ index 7af8bd93e..bdd8f6300 100644
 +	unsigned long expectedTag = darlingContainerTag();
 +
 +	// Reparenting window managers place managed client windows inside WM frames rather
-+	// than directly under root, so read _NET_CLIENT_LIST_STACKING first (bottom to top)
-+	// and then include any unmanaged direct root children (override-redirect popups/menus).
++	// than directly under root, so read _NET_CLIENT_LIST_STACKING for managed windows
++	// and XQueryTree(root) for unmanaged override-redirect windows (menus/popups).
++	// Unmanaged popups sit above managed windows, so emit them first (front to back).
 +	unsigned long stackingCount = 0;
 +	int stackingFormat = 0;
 +	Window* stacking = NULL;
@@ -11758,14 +11769,6 @@ index 7af8bd93e..bdd8f6300 100644
 +		}
 +	}
 +
-+	for (long i = (long) stackingCount - 1; i >= 0; i--)
-+	{
-+		NSDictionary* description = describeDarlingWindow(_display, stacking[i],
-+			ownerAtom, netWmName, utf8String, expectedTag);
-+		if (description)
-+			[result addObject: description];
-+	}
-+
 +	if (XQueryTree(_display, root, &rootReturn, &parentReturn, &children, &treeCount))
 +	{
 +		for (int i = (int) treeCount - 1; i >= 0; i--)
@@ -11773,11 +11776,19 @@ index 7af8bd93e..bdd8f6300 100644
 +			Window window = children[i];
 +			if (stacking && windowListContains(stacking, stackingCount, window))
 +				continue;
-+			NSDictionary* description = describeDarlingWindow(_display, window,
++			NSDictionary* description = describeDarlingWindow(_display, root, window,
 +				ownerAtom, netWmName, utf8String, expectedTag);
 +			if (description)
 +				[result addObject: description];
 +		}
++	}
++
++	for (long i = (long) stackingCount - 1; i >= 0; i--)
++	{
++		NSDictionary* description = describeDarlingWindow(_display, root, stacking[i],
++			ownerAtom, netWmName, utf8String, expectedTag);
++		if (description)
++			[result addObject: description];
 +	}
 +
 +	if (stacking)
