@@ -15635,10 +15635,10 @@ index 00000000..e04f28b2
 +}
 diff --git a/src/frameworks/VideoToolbox/src/VTH264Core.c b/src/frameworks/VideoToolbox/src/VTH264Core.c
 new file mode 100644
-index 00000000..28b0ba7d
+index 00000000..f8e34ec6
 --- /dev/null
 +++ b/src/frameworks/VideoToolbox/src/VTH264Core.c
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,279 @@
 +/* darling-lol: H.264 decode core for the VideoToolbox framework (see
 + * VTH264Core.h). Compiled against the host FFmpeg headers both here and in the
 + * host regression check; the wrap_elf step maps the same host libraries into
@@ -15709,12 +15709,30 @@ index 00000000..28b0ba7d
 +
 +    if (!disable_hw || !disable_hw[0] || disable_hw[0] == '0') {
 +        int type = av_hwdevice_find_type_by_name("vaapi");
-+        if (type >= 0 &&
-+            av_hwdevice_ctx_create(&dec->hw_device, type,
-+                                   (device && device[0]) ? device : NULL, NULL, 0) == 0)
-+            dec->hw_mode = 1;
-+        else
-+            dec->hw_device = NULL; /* av_hwdevice_ctx_create owns its output on failure too */
++        if (type >= 0) {
++            /* An explicit RCLOL_VA_DEVICE wins and is the only try; the driver
++             * default can name an unusable node (an iGPU whose VAAPI driver
++             * rejects the codec), so without one we try the default and then
++             * every render node, wherever the working card sits. */
++            if (av_hwdevice_ctx_create(&dec->hw_device, type,
++                                       (device && device[0]) ? device : NULL, NULL, 0) != 0 &&
++                (!device || !device[0])) {
++                static const char *const nodes[] = {
++                    "/dev/dri/renderD129", "/dev/dri/renderD128",
++                    "/dev/dri/renderD130", "/dev/dri/renderD131",
++                };
++                dec->hw_device = NULL;
++                for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); ++i) {
++                    if (av_hwdevice_ctx_create(&dec->hw_device, type, nodes[i], NULL, 0) == 0)
++                        break;
++                    dec->hw_device = NULL;
++                }
++            }
++            if (dec->hw_device)
++                dec->hw_mode = 1;
++        } else {
++            dec->hw_device = NULL;
++        }
 +    }
 +    /* Full-range sources decode as the legacy YUVJ420P layout in libavcodec. */
 +    dec->yuvj_fmt = av_get_pix_fmt("yuvj420p");
