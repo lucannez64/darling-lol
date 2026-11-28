@@ -7113,7 +7113,7 @@ index deca16b87..d75d5e22d 100644
  
  set_property(TARGET OpenGL APPEND_STRING PROPERTY LINK_FLAGS
 diff --git a/src/frameworks/OpenGL/OpenGL.c b/src/frameworks/OpenGL/OpenGL.c
-index ffd7fe05..7dd45b17 100644
+index ffd7fe054..82183da2f 100644
 --- a/src/frameworks/OpenGL/OpenGL.c
 +++ b/src/frameworks/OpenGL/OpenGL.c
 @@ -2,11 +2,22 @@
@@ -7863,7 +7863,7 @@ index ffd7fe05..7dd45b17 100644
  
      free(context);
  }
-@@ -384,8 +865,351 @@ CGLError CGLUnlockContext(CGLContextObj context) {
+@@ -384,8 +865,371 @@ CGLError CGLUnlockContext(CGLContextObj context) {
  }
  
  CGLError CGLFlushDrawable(CGLContextObj context) {
@@ -8018,7 +8018,18 @@ index ffd7fe05..7dd45b17 100644
 +    pthread_mutex_unlock(&ioSurfaceBindingMutex);
 +    if(!binding.context)return 0;
 +    CGLContextObj ctx=binding.context;
-+    if(CGLGetCurrentContext()!=ctx){CGLReleaseContext(ctx);return 0;}
++    /* darling-lol: the CALayer commit that publishes this surface runs on whatever
++     * thread Chromium commits from, which is not necessarily the thread ANGLE
++     * rendered with. The direct present needs our context current for the fence and
++     * GL calls below, exactly as CGLReadbackIOSurface does when it serves this same
++     * surface on a foreign thread: make it current temporarily and restore it at
++     * every exit. A failure below still returns 0 and the caller keeps its readback
++     * path, so this only widens when the direct present engages. */
++    CGLContextObj rclolPreviousContext = CGLGetCurrentContext();
++    if (rclolPreviousContext != ctx && CGLSetCurrentContext(ctx) != kCGLNoError) {
++        CGLReleaseContext(ctx);
++        return 0;
++    }
 +    if(!ctx->native_present_target){
 +        char path[128];snprintf(path,sizeof(path),"/dev/shm/darling-ca-gpu-target-%u-%zu-%zu",getuid(),width,height);
 +        int fd=(int)__lolsys_syscall((long)path,2,0,0,0,0,2);if(getenv("RCLOL_GPU_DIRECT_TRACE"))fprintf(stderr,"GPU_DIRECT target_open=%d uid=%u size=%zux%zu\n",fd,getuid(),width,height);if(fd>=0){
@@ -8039,12 +8050,14 @@ index ffd7fe05..7dd45b17 100644
 +     * use readback without stopping the active window's async presenter. */
 +    if(target && targetMagic==DARLING_NATIVE_PRESENT_MAGIC &&
 +       targetWindow && (targetWidth!=width || targetHeight!=height)) {
++        if (rclolPreviousContext != ctx) CGLSetCurrentContext(rclolPreviousContext);
 +        CGLReleaseContext(ctx);return 0;
 +    }
 +    if(!target || targetMagic!=DARLING_NATIVE_PRESENT_MAGIC ||
 +       !targetWindow){
 +        stopAsyncPresent(ctx);
 +        if(target){__lolsys_syscall((long)target,sizeof(DarlingNativePresentTarget),0,0,0,0,11);ctx->native_present_target=NULL;ctx->native_present_window=0;ctx->native_present_failed_window=0;ctx->native_present_retry_ns=0;}
++        if (rclolPreviousContext != ctx) CGLSetCurrentContext(rclolPreviousContext);
 +        CGLReleaseContext(ctx);return 0;
 +    }
 +    if(ctx->native_present_window!=targetWindow){
@@ -8093,11 +8106,15 @@ index ffd7fe05..7dd45b17 100644
 +        }
 +        if(getenv("RCLOL_GPU_DIRECT_TRACE"))fprintf(stderr,"GPU_DIRECT surface_created=%d shared_context=%d visual=%u target=%u\n",ctx->native_present_surface!=EGL_NO_SURFACE,ctx->native_present_context!=EGL_NO_CONTEXT,targetVisual,targetWindow);
 +    }
-+    if(ctx->native_present_surface==EGL_NO_SURFACE || ctx->native_present_context==EGL_NO_CONTEXT){CGLReleaseContext(ctx);return 0;}
++    if(ctx->native_present_surface==EGL_NO_SURFACE || ctx->native_present_context==EGL_NO_CONTEXT){
++        if (rclolPreviousContext != ctx) CGLSetCurrentContext(rclolPreviousContext);
++        CGLReleaseContext(ctx);return 0;}
 +    uint32_t ready=__atomic_load_n(&target->ready,__ATOMIC_ACQUIRE);
 +    if(!ready){__atomic_store_n(&target->ready,1,__ATOMIC_RELEASE);
 +        for(unsigned n=0;n<40 && __atomic_load_n(&target->ready,__ATOMIC_ACQUIRE)==1;++n)usleep(500);
-+        if(__atomic_load_n(&target->ready,__ATOMIC_ACQUIRE)!=2){__atomic_store_n(&target->ready,0,__ATOMIC_RELEASE);CGLReleaseContext(ctx);return 0;}
++        if(__atomic_load_n(&target->ready,__ATOMIC_ACQUIRE)!=2){__atomic_store_n(&target->ready,0,__ATOMIC_RELEASE);
++            if (rclolPreviousContext != ctx) CGLSetCurrentContext(rclolPreviousContext);
++            CGLReleaseContext(ctx);return 0;}
 +    }
 +    /* Bound the producer independently of async display cadence when testing
 +     * unthrottled begin frames. Keep waits on the owning GPU thread and use
@@ -8116,7 +8133,9 @@ index ffd7fe05..7dd45b17 100644
 +            ctx->native_next_present_ns=deadline+paceNS;
 +        }
 +    }
-+    if(getenv("RCLOL_GPU_DIRECT_ASYNC")){int queued=enqueueAsyncPresent(ctx,binding.texture,binding.target,width,height);if(!queued){stopAsyncPresent(ctx);__atomic_store_n(&target->ready,0,__ATOMIC_RELEASE);}CGLReleaseContext(ctx);return queued;}
++    if(getenv("RCLOL_GPU_DIRECT_ASYNC")){int queued=enqueueAsyncPresent(ctx,binding.texture,binding.target,width,height);if(!queued){stopAsyncPresent(ctx);__atomic_store_n(&target->ready,0,__ATOMIC_RELEASE);}
++        if (rclolPreviousContext != ctx) CGLSetCurrentContext(rclolPreviousContext);
++        CGLReleaseContext(ctx);return queued;}
 +    GLsync completion=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);glFlush();
 +    int ok=0;GLsync presented=NULL;
 +    if(completion && p_eglMakeCurrent(ctx->egl_display,ctx->native_present_surface,ctx->native_present_surface,ctx->native_present_context)){
@@ -8153,6 +8172,7 @@ index ffd7fe05..7dd45b17 100644
 +    if(completion)glDeleteSync(completion);
 +    __atomic_store_n(&target->ready,ok?3:0,__ATOMIC_RELEASE);
 +    if(ok){__atomic_add_fetch(&target->sequence,1,__ATOMIC_RELEASE);target->presenter=(uint32_t)getpid();}
++    if (rclolPreviousContext != ctx) CGLSetCurrentContext(rclolPreviousContext);
 +    CGLReleaseContext(ctx);return ok;
 +}
 +
@@ -8217,7 +8237,7 @@ index ffd7fe05..7dd45b17 100644
  }
  
  CGLError CGLSetParameter(CGLContextObj context, CGLContextParameter parameter, const GLint *value) {
-@@ -395,9 +1219,16 @@ CGLError CGLSetParameter(CGLContextObj context, CGLContextParameter parameter, c
+@@ -395,9 +1239,16 @@ CGLError CGLSetParameter(CGLContextObj context, CGLContextParameter parameter, c
      if (parameter == kCGLCPSwapInterval)
      {
          GLint v = *value;
@@ -8236,7 +8256,7 @@ index ffd7fe05..7dd45b17 100644
          return success ? kCGLNoError : kCGLBadValue;
      }
      fprintf(stderr, "CGLSetParameter unimplemented for parameter %d\n", parameter);
-@@ -417,14 +1248,19 @@ CGLError CGLGetParameter(CGLContextObj context, CGLContextParameter parameter, G
+@@ -417,14 +1268,19 @@ CGLError CGLGetParameter(CGLContextObj context, CGLContextParameter parameter, G
      return kCGLNoError;
  }
  
