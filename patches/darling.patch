@@ -4316,10 +4316,10 @@ index 299caa5b1..bdff6028c 100644
  
  __END_DECLS
 diff --git a/src/frameworks/CoreVideo/src/CVDisplayLink.mm b/src/frameworks/CoreVideo/src/CVDisplayLink.mm
-index 3e9cba226..a50629bad 100644
+index 3e9cba22..80958f30 100644
 --- a/src/frameworks/CoreVideo/src/CVDisplayLink.mm
 +++ b/src/frameworks/CoreVideo/src/CVDisplayLink.mm
-@@ -1,38 +1,941 @@
+@@ -1,38 +1,970 @@
  #include <CoreVideo/CVDisplayLink.h>
 +#include <stdint.h>
 +#include <string.h>
@@ -5182,6 +5182,35 @@ index 3e9cba226..a50629bad 100644
 +    }
 +}
 +
++/* darling-lol: the League game process ignores a session-wide RCLOL_REFRESH_HZ
++ * override. The clients' UI compositing and video decode are display-link
++ * driven, so pacing them is a pure win (76% CPU measured on the Riot Client at
++ * 30 Hz); the game's own present loop must keep its native cadence. This
++ * mirrors the kernel shim's __darling_is_league_game() (libsystem_kernel,
++ * hidden visibility, not linkable from a framework): argv[0] only, read once
++ * per process. */
++static int rclolIsLeagueGame(void)
++{
++    static volatile int cached; /* 0 unknown, 1 yes, -1 no */
++    int value = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
++    if (value == 0) {
++        char buf[512];
++        static const char mark[] = "/Game/LeagueOfLegends.app/Contents/MacOS/";
++        long n = 0;
++        long fd = __lolsys_syscall((long)"/proc/self/cmdline",0,0,0,0,0,2);
++        if (fd >= 0) {
++            n = __lolsys_syscall(fd,(long)buf,sizeof(buf)-1,0,0,0,0);
++            __lolsys_syscall(fd,0,0,0,0,0,3);
++            if (n < 0) n = 0;
++        }
++        buf[n >= (long)sizeof(buf)-1 ? (long)sizeof(buf)-1 : n] = 0;
++        /* buf's first string is argv[0]; strstr stops at its NUL. */
++        value = (n > 0 && strstr(buf, mark)) ? 1 : -1;
++        __atomic_store_n(&cached, value, __ATOMIC_RELEASE);
++    }
++    return value == 1;
++}
++
 +/* Keep callbacks off Darling's dispatch trampoline: Chromium can leave its
 + * emulated workqueue with less than a page of usable stack. */
 +static void *displayClockThread(void *) {
@@ -5189,7 +5218,7 @@ index 3e9cba226..a50629bad 100644
 +    if (__lolsys_syscall(1,(long)&deadline,0,0,0,0,228)<0) return NULL;
 +    static uint64_t cvIntervalNS = 0;
 +    if (!cvIntervalNS) {
-+        const char *hz = getenv("RCLOL_REFRESH_HZ");
++        const char *hz = rclolIsLeagueGame() ? NULL : getenv("RCLOL_REFRESH_HZ");
 +        int rate = hz ? atoi(hz) : 0;
 +        cvIntervalNS = (rate > 0 && rate <= 1000) ? 1000000000ull / (uint64_t)rate : (1000000000ull / 60ull);
 +    }
@@ -5269,7 +5298,7 @@ index 3e9cba226..a50629bad 100644
  	*displayLinkOut = (CVDisplayLinkRef) self;
  	return kCVReturnSuccess;
  }
-@@ -41,35 +944,102 @@ CVReturn CVDisplayLinkStart(CVDisplayLinkRef displayLink)
+@@ -41,35 +973,102 @@ CVReturn CVDisplayLinkStart(CVDisplayLinkRef displayLink)
  {
  	if (!displayLink)
  		return kCVReturnInvalidArgument;
@@ -5383,7 +5412,7 @@ index 3e9cba226..a50629bad 100644
  	return kCVReturnSuccess;
  }
  
-@@ -91,7 +1061,7 @@ CVReturn CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext(CVDisplayLinkRef disp
+@@ -91,7 +1090,7 @@ CVReturn CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext(CVDisplayLinkRef disp
  			CGDirectDisplayID displayID = [window.screen cgDirectDisplayID];
  			NSMutableDictionary* self = (NSMutableDictionary*) displayLink;
  
@@ -5392,7 +5421,7 @@ index 3e9cba226..a50629bad 100644
  					forKey: kDirectDisplayArray];
  			return kCVReturnSuccess;
  		}
-@@ -117,14 +1087,34 @@ CVReturn CVDisplayLinkCreateWithCGDisplay(
+@@ -117,14 +1116,34 @@ CVReturn CVDisplayLinkCreateWithCGDisplay(
      CGDirectDisplayID displayID,
      CV_RETURNS_RETAINED_PARAMETER CVDisplayLinkRef CV_NULLABLE * CV_NONNULL displayLinkOut )
  {
@@ -5430,7 +5459,7 @@ index 3e9cba226..a50629bad 100644
  	return kCVReturnSuccess;
  }
  
-@@ -150,3 +1140,24 @@ CVTime CVDisplayLinkGetNominalOutputVideoRefreshPeriod( CVDisplayLinkRef CV_NONN
+@@ -150,3 +1169,24 @@ CVTime CVDisplayLinkGetNominalOutputVideoRefreshPeriod( CVDisplayLinkRef CV_NONN
  	CGDisplayModeRelease(mode);
  	return time;
  }
@@ -10581,20 +10610,49 @@ new file mode 100644
 +}
 diff --git a/src/frameworks/OpenGL/CGLAsyncPresent.inc b/src/frameworks/OpenGL/CGLAsyncPresent.inc
 new file mode 100644
-index 000000000..e5363c06a
+index 00000000..c46b4b33
 --- /dev/null
 +++ b/src/frameworks/OpenGL/CGLAsyncPresent.inc
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,233 @@
 +/* Bounded GPU-only staging: the producer never waits for display cadence.
 + * Three textures cover the currently displayed, pending, and writing frames.
 + * GPU fences order both the completed producer copy and subsequent reuse. */
 +
++#include <string.h>
++
++/* darling-lol: the League game process ignores a session-wide RCLOL_REFRESH_HZ
++ * override; the clients' UI compositing and video decode are display driven,
++ * the game's present loop is not. Mirrors the kernel shim's
++ * __darling_is_league_game() (hidden visibility, not linkable from a
++ * framework): argv[0] only, read once per process. */
++static int rclolIsLeagueGame(void){
++    static volatile int cached; /* 0 unknown, 1 yes, -1 no */
++    int value=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
++    if(value==0){
++        char buf[512];
++        static const char mark[]="/Game/LeagueOfLegends.app/Contents/MacOS/";
++        long n=0;
++        long fd=__lolsys_syscall((long)"/proc/self/cmdline",0,0,0,0,0,2);
++        if(fd>=0){
++            n=__lolsys_syscall(fd,(long)buf,sizeof(buf)-1,0,0,0,0);
++            __lolsys_syscall(fd,0,0,0,0,0,3);
++            if(n<0)n=0;
++        }
++        buf[n>=(long)sizeof(buf)-1?(long)sizeof(buf)-1:n]=0;
++        /* buf's first string is argv[0]; strstr stops at its NUL. */
++        value=(n>0&&strstr(buf,mark))?1:-1;
++        __atomic_store_n(&cached,value,__ATOMIC_RELEASE);
++    }
++    return value==1;
++}
++
 +/* darling-lol: software refresh period for the paced paths, from RCLOL_REFRESH_HZ
-+ * (1-1000 Hz). Unset or out of range keeps the previous 60 Hz period. */
++ * (1-1000 Hz). Unset or out of range keeps the previous 60 Hz period. The
++ * League game process always keeps the previous 60 Hz period. */
 +static uint64_t nativeRefreshIntervalNS(void){
 +    static uint64_t interval;
 +    if(!interval){
-+        const char *hz=getenv("RCLOL_REFRESH_HZ");
++        const char *hz=rclolIsLeagueGame()?NULL:getenv("RCLOL_REFRESH_HZ");
 +        long rate=hz?strtol(hz,NULL,10):0;
 +        interval=(rate>0&&rate<=1000)?1000000000ull/(uint64_t)rate:16666667ull;
 +    }
