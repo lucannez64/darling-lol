@@ -8,7 +8,7 @@
       "revision": "60ba801decee7a00782f74f6be4c8ffb013f79ff",
       "repository": "https://github.com/darlinghq/darling.git",
       "patch": "patches/darling.patch",
-      "modified_files": 121,
+      "modified_files": 127,
       "new_files": [
         "src/CoreAudio/CoreAudio/AudioConverterShim.c",
         "src/CoreAudio/AudioTrace.h",
@@ -37,7 +37,12 @@
         "src/CoreAudio/CoreAudio/AudioHardwareBlocks.mm",
         "src/frameworks/CoreServices/src/LaunchServices/launchservicesd/lsregister.m",
         "src/frameworks/VideoToolbox/src/VTH264Core.c",
-        "src/frameworks/VideoToolbox/src/VTH264Core.h"
+        "src/frameworks/VideoToolbox/src/VTH264Core.h",
+        "src/frameworks/CoreVideo/src/CVPixelBuffer.c",
+        "src/frameworks/CoreMedia/include/CoreMedia/RclolMedia.h",
+        "src/frameworks/CoreMedia/src/RclolMedia.c",
+        "src/frameworks/VideoToolbox/include/VideoToolbox/VTDecompressionSession.h",
+        "src/frameworks/VideoToolbox/src/VTDecompression.c"
       ]
     },
     {

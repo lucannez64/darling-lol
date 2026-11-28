@@ -3820,7 +3820,7 @@ index 0b927c40e..d186494e7 100644
  {
      return [NSMethodSignature signatureWithObjCTypes: "v@:"];
 diff --git a/src/frameworks/CoreMedia/src/CoreMedia.c b/src/frameworks/CoreMedia/src/CoreMedia.c
-index 3d76e8103..a1d5c9afa 100644
+index 3d76e810..03648f2f 100644
 --- a/src/frameworks/CoreMedia/src/CoreMedia.c
 +++ b/src/frameworks/CoreMedia/src/CoreMedia.c
 @@ -26,6 +26,32 @@
@@ -3856,7 +3856,191 @@ index 3d76e8103..a1d5c9afa 100644
  static int verbose = 0;
  
  __attribute__((constructor))
-@@ -8082,3 +8108,6 @@ void* fig_post_a_symptom_guts(void) {
+@@ -288,20 +314,12 @@ void* CMBlockBufferAppendMemoryBlock(void) {
+     return NULL;
+ }
+ 
+-void* CMBlockBufferAssureBlockMemory(void) {
+-    if (verbose) puts("STUB: CMBlockBufferAssureBlockMemory called");
+-    return NULL;
+-}
+ 
+ void* CMBlockBufferCopyDataBytes(void) {
+     if (verbose) puts("STUB: CMBlockBufferCopyDataBytes called");
+     return NULL;
+ }
+ 
+-void* CMBlockBufferCreateContiguous(void) {
+-    if (verbose) puts("STUB: CMBlockBufferCreateContiguous called");
+-    return NULL;
+-}
+ 
+ void* CMBlockBufferCreateEmpty(void) {
+     if (verbose) puts("STUB: CMBlockBufferCreateEmpty called");
+@@ -313,25 +331,13 @@ void* CMBlockBufferCreateWithBufferReference(void) {
+     return NULL;
+ }
+ 
+-void* CMBlockBufferCreateWithMemoryBlock(void) {
+-    if (verbose) puts("STUB: CMBlockBufferCreateWithMemoryBlock called");
+-    return NULL;
+-}
+ 
+ void* CMBlockBufferFillDataBytes(void) {
+     if (verbose) puts("STUB: CMBlockBufferFillDataBytes called");
+     return NULL;
+ }
+ 
+-void* CMBlockBufferGetDataLength(void) {
+-    if (verbose) puts("STUB: CMBlockBufferGetDataLength called");
+-    return NULL;
+-}
+ 
+-void* CMBlockBufferGetDataPointer(void) {
+-    if (verbose) puts("STUB: CMBlockBufferGetDataPointer called");
+-    return NULL;
+-}
+ 
+ void* CMBlockBufferGetTypeID(void) {
+     if (verbose) puts("STUB: CMBlockBufferGetTypeID called");
+@@ -343,15 +349,7 @@ void* CMBlockBufferIsEmpty(void) {
+     return NULL;
+ }
+ 
+-void* CMBlockBufferIsRangeContiguous(void) {
+-    if (verbose) puts("STUB: CMBlockBufferIsRangeContiguous called");
+-    return NULL;
+-}
+ 
+-void* CMBlockBufferReplaceDataBytes(void) {
+-    if (verbose) puts("STUB: CMBlockBufferReplaceDataBytes called");
+-    return NULL;
+-}
+ 
+ void* CMBufferQueueCallForEachBuffer(void) {
+     if (verbose) puts("STUB: CMBufferQueueCallForEachBuffer called");
+@@ -903,10 +901,6 @@ void* CMSampleBufferCopySampleBufferForRange(void) {
+     return NULL;
+ }
+ 
+-void* CMSampleBufferCreate(void) {
+-    if (verbose) puts("STUB: CMSampleBufferCreate called");
+-    return NULL;
+-}
+ 
+ void* CMSampleBufferCreateCopy(void) {
+     if (verbose) puts("STUB: CMSampleBufferCreateCopy called");
+@@ -953,35 +947,19 @@ void* CMSampleBufferGetAudioStreamPacketDescriptionsPtr(void) {
+     return NULL;
+ }
+ 
+-void* CMSampleBufferGetDataBuffer(void) {
+-    if (verbose) puts("STUB: CMSampleBufferGetDataBuffer called");
+-    return NULL;
+-}
+ 
+ void* CMSampleBufferGetDecodeTimeStamp(void) {
+     if (verbose) puts("STUB: CMSampleBufferGetDecodeTimeStamp called");
+     return NULL;
+ }
+ 
+-void* CMSampleBufferGetDuration(void) {
+-    if (verbose) puts("STUB: CMSampleBufferGetDuration called");
+-    return NULL;
+-}
+ 
+-void* CMSampleBufferGetFormatDescription(void) {
+-    if (verbose) puts("STUB: CMSampleBufferGetFormatDescription called");
+-    return NULL;
+-}
+ 
+ void* CMSampleBufferGetImageBuffer(void) {
+     if (verbose) puts("STUB: CMSampleBufferGetImageBuffer called");
+     return NULL;
+ }
+ 
+-void* CMSampleBufferGetNumSamples(void) {
+-    if (verbose) puts("STUB: CMSampleBufferGetNumSamples called");
+-    return NULL;
+-}
+ 
+ void* CMSampleBufferGetOutputDecodeTimeStamp(void) {
+     if (verbose) puts("STUB: CMSampleBufferGetOutputDecodeTimeStamp called");
+@@ -1003,15 +981,7 @@ void* CMSampleBufferGetOutputSampleTimingInfoArray(void) {
+     return NULL;
+ }
+ 
+-void* CMSampleBufferGetPresentationTimeStamp(void) {
+-    if (verbose) puts("STUB: CMSampleBufferGetPresentationTimeStamp called");
+-    return NULL;
+-}
+ 
+-void* CMSampleBufferGetSampleAttachmentsArray(void) {
+-    if (verbose) puts("STUB: CMSampleBufferGetSampleAttachmentsArray called");
+-    return NULL;
+-}
+ 
+ void* CMSampleBufferGetSampleSize(void) {
+     if (verbose) puts("STUB: CMSampleBufferGetSampleSize called");
+@@ -1053,20 +1023,12 @@ void* CMSampleBufferInvalidate(void) {
+     return NULL;
+ }
+ 
+-void* CMSampleBufferIsValid(void) {
+-    if (verbose) puts("STUB: CMSampleBufferIsValid called");
+-    return NULL;
+-}
+ 
+ void* CMSampleBufferMakeDataReady(void) {
+     if (verbose) puts("STUB: CMSampleBufferMakeDataReady called");
+     return NULL;
+ }
+ 
+-void* CMSampleBufferSetDataBuffer(void) {
+-    if (verbose) puts("STUB: CMSampleBufferSetDataBuffer called");
+-    return NULL;
+-}
+ 
+ void* CMSampleBufferSetDataBufferFromAudioBufferList(void) {
+     if (verbose) puts("STUB: CMSampleBufferSetDataBufferFromAudioBufferList called");
+@@ -1708,10 +1670,6 @@ void* CMVideoFormatDescriptionCopyAsBigEndianImageDescriptionBlockBuffer(void) {
+     return NULL;
+ }
+ 
+-void* CMVideoFormatDescriptionCreate(void) {
+-    if (verbose) puts("STUB: CMVideoFormatDescriptionCreate called");
+-    return NULL;
+-}
+ 
+ void* CMVideoFormatDescriptionCreateForImageBuffer(void) {
+     if (verbose) puts("STUB: CMVideoFormatDescriptionCreateForImageBuffer called");
+@@ -1728,25 +1686,13 @@ void* CMVideoFormatDescriptionCreateFromBigEndianImageDescriptionData(void) {
+     return NULL;
+ }
+ 
+-void* CMVideoFormatDescriptionCreateFromH264ParameterSets(void) {
+-    if (verbose) puts("STUB: CMVideoFormatDescriptionCreateFromH264ParameterSets called");
+-    return NULL;
+-}
+ 
+ void* CMVideoFormatDescriptionCreateFromHEVCParameterSets(void) {
+     if (verbose) puts("STUB: CMVideoFormatDescriptionCreateFromHEVCParameterSets called");
+     return NULL;
+ }
+ 
+-void* CMVideoFormatDescriptionGetCleanAperture(void) {
+-    if (verbose) puts("STUB: CMVideoFormatDescriptionGetCleanAperture called");
+-    return NULL;
+-}
+ 
+-void* CMVideoFormatDescriptionGetDimensions(void) {
+-    if (verbose) puts("STUB: CMVideoFormatDescriptionGetDimensions called");
+-    return NULL;
+-}
+ 
+ void* CMVideoFormatDescriptionGetExtensionKeysCommonWithImageBuffers(void) {
+     if (verbose) puts("STUB: CMVideoFormatDescriptionGetExtensionKeysCommonWithImageBuffers called");
+@@ -8082,3 +8028,6 @@ void* fig_post_a_symptom_guts(void) {
      if (verbose) puts("STUB: fig_post_a_symptom_guts called");
      return NULL;
  }
@@ -4304,17 +4488,34 @@ index 937ba8312..45ab80e75 100644
  
  #endif // _COREVIDEO_CVIMAGEBUFFER_H_
 diff --git a/src/frameworks/CoreVideo/include/CoreVideo/CVPixelBufferPool.h b/src/frameworks/CoreVideo/include/CoreVideo/CVPixelBufferPool.h
-index 299caa5b1..bdff6028c 100644
+index 299caa5b..54483ca9 100644
 --- a/src/frameworks/CoreVideo/include/CoreVideo/CVPixelBufferPool.h
 +++ b/src/frameworks/CoreVideo/include/CoreVideo/CVPixelBufferPool.h
-@@ -26,6 +26,7 @@
+@@ -26,8 +26,24 @@
  __BEGIN_DECLS
  
  extern const CFStringRef kCVPixelBufferPoolMaximumBufferAgeKey;
 +extern const CFStringRef kCVPixelBufferPoolAllocationThresholdKey;
  extern const CFStringRef kCVPixelBufferPoolMinimumBufferCountKey;
  
++/* darling-lol: the pool the VideoToolbox decode session owns. Buffers are
++ * allocated on demand from the pool's pixel-buffer attributes. */
++CVReturn CVPixelBufferPoolCreate(CFAllocatorRef allocator,
++                                 CFDictionaryRef poolAttributes,
++                                 CFDictionaryRef pixelBufferAttributes,
++                                 CVPixelBufferPoolRef *poolOut);
++CVPixelBufferPoolRef CVPixelBufferPoolRetain(CVPixelBufferPoolRef pool);
++void CVPixelBufferPoolRelease(CVPixelBufferPoolRef pool);
++CVReturn CVPixelBufferPoolCreatePixelBuffer(CVPixelBufferPoolRef pool,
++                                           CVPixelBufferRef *pixelBufferOut);
++CVReturn CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(CVPixelBufferPoolRef pool,
++                                                             CFDictionaryRef auxAttributes,
++                                                             CVPixelBufferRef *pixelBufferOut);
++CVReturn CVPixelBufferPoolFlush(CVPixelBufferPoolRef pool);
++
  __END_DECLS
+ 
+ #endif
 diff --git a/src/frameworks/CoreVideo/src/CVDisplayLink.mm b/src/frameworks/CoreVideo/src/CVDisplayLink.mm
 index 3e9cba22..80958f30 100644
 --- a/src/frameworks/CoreVideo/src/CVDisplayLink.mm
@@ -14773,111 +14974,91 @@ index 3e1f4fb52..d33431b3a 100644
 +	return -10810; /* kLSUnknownErr */
 +}
 diff --git a/src/frameworks/CoreVideo/src/stubs.c b/src/frameworks/CoreVideo/src/stubs.c
-index f82aadb08..a9e61c2f7 100644
+index f82aadb0..5f565668 100644
 --- a/src/frameworks/CoreVideo/src/stubs.c
 +++ b/src/frameworks/CoreVideo/src/stubs.c
-@@ -64,3 +64,101 @@ void* CVPixelBufferUnlockBaseAddress(void)
+@@ -1,66 +1,36 @@
+ #include <stdio.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
+ 
+-void* CVBufferRelease(void)
+-{
+-	printf("STUB: %s\n", __PRETTY_FUNCTION__);
+-	return NULL;
+-}
+-
+-void* CVPixelBufferCreateWithPlanarBytes(void)
+-{
+-	printf("STUB: %s\n", __PRETTY_FUNCTION__);
+-	return NULL;
+-}
+-void* CVPixelBufferGetBaseAddress(void)
+-{
+-	printf("STUB: %s\n", __PRETTY_FUNCTION__);
+-	return NULL;
+-}
+-
+-void* CVPixelBufferGetBaseAddressOfPlane(void)
+-{
+-	printf("STUB: %s\n", __PRETTY_FUNCTION__);
+-	return NULL;
+-}
+-
+-void* CVPixelBufferGetBytesPerRowOfPlane(void)
+-{
+-	printf("STUB: %s\n", __PRETTY_FUNCTION__);
+-	return NULL;
+-}
+-
+-void* CVPixelBufferGetHeight(void)
+-{
+-	printf("STUB: %s\n", __PRETTY_FUNCTION__);
+-	return NULL;
+-}
++/* The CVPixelBuffer planar protocol and pool live in src/CVPixelBuffer.c;
++ * only the buffer-attachment and IOSurface-wrapping stubs remain here. */
+ 
+-void* CVPixelBufferGetIOSurface(void)
++void* CVBufferRelease(void)
+ {
  	printf("STUB: %s\n", __PRETTY_FUNCTION__);
  	return NULL;
  }
-+
-+/* darling-lol: pixel buffer calls linked by the current Riot Client. Darling
-+ * creates no pixel buffers or pools, so creation reports kCVReturnUnsupported and
-+ * the accessors describe an empty buffer. */
-+#include <stdint.h>
-+#include <stdbool.h>
-+
-+#define RCLOL_CV_UNSUPPORTED (-6663)
-+
-+struct rclol_cgrect { double x, y, width, height; };
-+
+ 
+-void* CVPixelBufferGetPlaneCount(void)
 +const void* CVBufferCopyAttachment(const void* buffer, const void* key, uint32_t* attachmentMode)
-+{
+ {
+-	printf("STUB: %s\n", __PRETTY_FUNCTION__);
 +	if (attachmentMode != NULL)
 +		*attachmentMode = 0;
-+	return NULL;
-+}
-+
+ 	return NULL;
+ }
+ 
+-void* CVPixelBufferGetWidth(void)
 +bool CVBufferHasAttachment(const void* buffer, const void* key)
-+{
+ {
+-	printf("STUB: %s\n", __PRETTY_FUNCTION__);
+-	return NULL;
 +	return false;
-+}
-+
+ }
+ 
+-void* CVPixelBufferLockBaseAddress(void)
 +void CVBufferSetAttachment(const void* buffer, const void* key, const void* value, uint32_t attachmentMode)
-+{
-+}
-+
-+struct rclol_cgrect CVImageBufferGetCleanRect(const void* imageBuffer)
-+{
-+	struct rclol_cgrect rect = { 0, 0, 0, 0 };
-+	return rect;
-+}
-+
+ {
+-	printf("STUB: %s\n", __PRETTY_FUNCTION__);
+-	return NULL;
+ }
+ 
+-void* CVPixelBufferUnlockBaseAddress(void)
 +int32_t CVPixelBufferCreateWithIOSurface(const void* allocator, const void* surface,
-+		const void* pixelBufferAttributes, void** pixelBufferOut)
-+{
-+	if (pixelBufferOut != NULL)
-+		*pixelBufferOut = NULL;
-+	return RCLOL_CV_UNSUPPORTED;
-+}
-+
-+size_t CVPixelBufferGetBytesPerRow(const void* pixelBuffer)
-+{
-+	return 0;
-+}
-+
-+size_t CVPixelBufferGetDataSize(const void* pixelBuffer)
-+{
-+	return 0;
-+}
-+
-+size_t CVPixelBufferGetHeightOfPlane(const void* pixelBuffer, size_t planeIndex)
-+{
-+	return 0;
-+}
-+
-+uint32_t CVPixelBufferGetPixelFormatType(const void* pixelBuffer)
-+{
-+	return 0;
-+}
-+
-+/* No object ever has this type, so a CFGetTypeID comparison never matches. */
-+unsigned long CVPixelBufferGetTypeID(void)
-+{
-+	return 0;
-+}
-+
-+bool CVPixelBufferIsPlanar(const void* pixelBuffer)
-+{
-+	return false;
-+}
-+
-+int32_t CVPixelBufferPoolCreate(const void* allocator, const void* poolAttributes,
-+		const void* pixelBufferAttributes, void** poolOut)
-+{
-+	if (poolOut != NULL)
-+		*poolOut = NULL;
-+	return RCLOL_CV_UNSUPPORTED;
-+}
-+
-+int32_t CVPixelBufferPoolCreatePixelBuffer(const void* allocator, const void* pool, void** pixelBufferOut)
-+{
-+	if (pixelBufferOut != NULL)
-+		*pixelBufferOut = NULL;
-+	return RCLOL_CV_UNSUPPORTED;
-+}
-+
-+int32_t CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(const void* allocator, const void* pool,
-+		const void* auxAttributes, void** pixelBufferOut)
-+{
-+	if (pixelBufferOut != NULL)
-+		*pixelBufferOut = NULL;
-+	return RCLOL_CV_UNSUPPORTED;
-+}
-+
-+void CVPixelBufferPoolFlush(const void* pool, uint64_t options)
-+{
-+}
++                                         void** pixelBufferOut)
+ {
+ 	printf("STUB: %s\n", __PRETTY_FUNCTION__);
+-	return NULL;
++	return -6660;
+ }
 diff --git a/src/frameworks/GameController/src/GameController.m b/src/frameworks/GameController/src/GameController.m
 index 7920f73c0..2b7f46824 100644
 --- a/src/frameworks/GameController/src/GameController.m
@@ -14959,10 +15140,84 @@ index 70f527e87..d049335e4 100644
 +/* darling-lol: linked by the current Riot Client. */
 +NSString * const UNNotificationAttachmentOptionsTypeHintKey = @"UNNotificationAttachmentOptionsTypeHintKey";
 diff --git a/src/frameworks/VideoToolbox/src/VideoToolbox.m b/src/frameworks/VideoToolbox/src/VideoToolbox.m
-index 70570c907..9f7822e96 100644
+index 70570c90..dd880be9 100644
 --- a/src/frameworks/VideoToolbox/src/VideoToolbox.m
 +++ b/src/frameworks/VideoToolbox/src/VideoToolbox.m
-@@ -1533,3 +1533,9 @@ void* VTXPCMessageSetVideoFormatDescription(void)
+@@ -31,6 +31,7 @@ const CFStringRef kVTCompressionPropertyKey_ProfileLevel = CFSTR("ProfileLevel")
+ const CFStringRef kVTCompressionPropertyKey_RealTime = CFSTR("RealTime");
+ const CFStringRef kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder = CFSTR("UsingHardwareAcceleratedVideoEncoder");
+ const CFStringRef kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder = CFSTR("UsingHardwareAcceleratedVideoDecoder");
++const CFStringRef kVTDecompressionPropertyKey_RealTime = CFSTR("RealTime");
+ const CFStringRef kVTEncodeFrameOptionKey_ForceKeyFrame = CFSTR("ForceKeyFrame");
+ const CFStringRef kVTProfileLevel_H264_Baseline_AutoLevel = CFSTR("AutoLevel");
+ const CFStringRef kVTProfileLevel_H264_Main_AutoLevel = CFSTR("AutoLevel");
+@@ -346,11 +347,6 @@ void* VTDecompressionSessionCopyBlackPixelBuffer(void)
+     return NULL;
+ }
+ 
+-void* VTDecompressionSessionCopyProperty(void)
+-{
+-    if (verbose) puts("STUB: VTDecompressionSessionCopyProperty called");
+-    return NULL;
+-}
+ 
+ void* VTDecompressionSessionCopySerializableProperties(void)
+ {
+@@ -364,29 +360,9 @@ void* VTDecompressionSessionCopySupportedPropertyDictionary(void)
+     return NULL;
+ }
+ 
+-void* VTDecompressionSessionCreate(void)
+-{
+-    if (verbose) puts("STUB: VTDecompressionSessionCreate called");
+-    return NULL;
+-}
+ 
+-void* VTDecompressionSessionCreateWithOptions(void)
+-{
+-    if (verbose) puts("STUB: VTDecompressionSessionCreateWithOptions called");
+-    return NULL;
+-}
+ 
+-void* VTDecompressionSessionDecodeFrame(void)
+-{
+-    if (verbose) puts("STUB: VTDecompressionSessionDecodeFrame called");
+-    return NULL;
+-}
+ 
+-void* VTDecompressionSessionDecodeFrameWithOutputHandler(void)
+-{
+-    if (verbose) puts("STUB: VTDecompressionSessionDecodeFrameWithOutputHandler called");
+-    return NULL;
+-}
+ 
+ void* VTDecompressionSessionFinishDelayedFrames(void)
+ {
+@@ -412,11 +388,6 @@ void* VTDecompressionSessionGetTypeID(void)
+     return NULL;
+ }
+ 
+-void* VTDecompressionSessionInvalidate(void)
+-{
+-    if (verbose) puts("STUB: VTDecompressionSessionInvalidate called");
+-    return NULL;
+-}
+ 
+ void* VTDecompressionSessionSetProperties(void)
+ {
+@@ -430,11 +401,6 @@ void* VTDecompressionSessionSetProperty(void)
+     return NULL;
+ }
+ 
+-void* VTDecompressionSessionWaitForAsynchronousFrames(void)
+-{
+-    if (verbose) puts("STUB: VTDecompressionSessionWaitForAsynchronousFrames called");
+-    return NULL;
+-}
+ 
+ void* VTDistributedCompressionGetSegmentRanges(void)
+ {
+@@ -1533,3 +1499,9 @@ void* VTXPCMessageSetVideoFormatDescription(void)
      if (verbose) puts("STUB: VTXPCMessageSetVideoFormatDescription called");
      return NULL;
  }
@@ -15705,3 +15960,1699 @@ index 00000000..895861c2
 +int rclol_vt_decoder_decode(struct rclol_vt_decoder *decoder,
 +                            const void *data, size_t size, int64_t pts,
 +                            rclol_vt_frame_callback callback, void *ctx);
+diff --git a/src/frameworks/CoreVideo/CMakeLists.txt b/src/frameworks/CoreVideo/CMakeLists.txt
+index 04827eb3..ee4a51e6 100644
+--- a/src/frameworks/CoreVideo/CMakeLists.txt
++++ b/src/frameworks/CoreVideo/CMakeLists.txt
+@@ -22,6 +22,7 @@ add_framework(CoreVideo
+     SOURCES
+ 	    src/constants.c
+ 	    src/stubs.c
++        src/CVPixelBuffer.c
+         src/CVDisplayLink.mm
+ 
+     DEPENDENCIES
+diff --git a/src/frameworks/CoreVideo/include/CoreVideo/CVPixelBuffer.h b/src/frameworks/CoreVideo/include/CoreVideo/CVPixelBuffer.h
+index 620a0a79..ab9f3eae 100644
+--- a/src/frameworks/CoreVideo/include/CoreVideo/CVPixelBuffer.h
++++ b/src/frameworks/CoreVideo/include/CoreVideo/CVPixelBuffer.h
+@@ -86,9 +86,48 @@ extern const CFStringRef kCVPixelBufferWidthKey;
+ 
+ typedef CVImageBufferRef CVPixelBufferRef;
+ typedef void (*CVPixelBufferReleaseBytesCallback)(void *releaseRefCon, const void *baseAddress);
++typedef void (*CVPixelBufferPlanarByteReleaseCallback)(void *releaseRefCon, void *dataPtr);
++typedef struct CVPixelBufferPoolRec *CVPixelBufferPoolRef;
+ 
+ // TODO: This header file is incomplete
+-CVReturn CVPixelBufferCreateWithBytes(CFAllocatorRef allocator, size_t width, size_t height, OSType pixelFormatType, void *baseAddress, size_t bytesPerRow, CVPixelBufferReleaseBytesCallback releaseCallback, void *releaseRefCon, CFDictionaryRef pixelBufferAttributes, CVPixelBufferRef  _Nullable *pixelBufferOut);
++CVReturn CVPixelBufferCreateWithBytes(CFAllocatorRef allocator, size_t width, size_t height, OSType pixelFormatType, void *baseAddress, size_t bytesPerRow, CVPixelBufferReleaseBytesCallback releaseCallback, void *releaseRefCon, CFDictionaryRef pixelBufferAttributes, CVPixelBufferRef  *pixelBufferOut);
++
++/* darling-lol: the planar protocol the VideoToolbox decode session serves. */
++CVReturn CVPixelBufferCreateWithPlanarBytes(CFAllocatorRef allocator,
++                                            size_t width, size_t height,
++                                            OSType pixelFormatType,
++                                            void *dataPtr, size_t dataSize,
++                                            size_t numberOfPlanes,
++                                            void *planeBaseAddress[],
++                                            size_t planeWidth[],
++                                            size_t planeHeight[],
++                                            size_t planeBytesPerRow[],
++                                            CVPixelBufferPlanarByteReleaseCallback releaseCallback,
++                                            void *releaseRefCon,
++                                            CVPixelBufferRef *pixelBufferOut);
++CVReturn CVPixelBufferCreatePlanar(CFAllocatorRef allocator,
++                                   size_t width, size_t height,
++                                   OSType pixelFormatType,
++                                   CVPixelBufferRef *pixelBufferOut);
++CVPixelBufferRef CVPixelBufferRetain(CVPixelBufferRef buffer);
++void CVPixelBufferRelease(CVPixelBufferRef buffer);
++CVReturn CVPixelBufferLockBaseAddress(CVPixelBufferRef buffer, CVOptionFlags flags);
++CVReturn CVPixelBufferUnlockBaseAddress(CVPixelBufferRef buffer, CVOptionFlags flags);
++void *CVPixelBufferGetBaseAddress(CVPixelBufferRef buffer);
++void *CVPixelBufferGetBaseAddressOfPlane(CVPixelBufferRef buffer, size_t planeIndex);
++size_t CVPixelBufferGetBytesPerRow(CVPixelBufferRef buffer);
++size_t CVPixelBufferGetBytesPerRowOfPlane(CVPixelBufferRef buffer, size_t planeIndex);
++size_t CVPixelBufferGetWidth(CVPixelBufferRef buffer);
++size_t CVPixelBufferGetHeight(CVPixelBufferRef buffer);
++size_t CVPixelBufferGetWidthOfPlane(CVPixelBufferRef buffer, size_t planeIndex);
++size_t CVPixelBufferGetHeightOfPlane(CVPixelBufferRef buffer, size_t planeIndex);
++size_t CVPixelBufferGetDataSize(CVPixelBufferRef buffer);
++size_t CVPixelBufferGetPlaneCount(CVPixelBufferRef buffer);
++OSType CVPixelBufferGetPixelFormatType(CVPixelBufferRef buffer);
++Boolean CVPixelBufferIsPlanar(CVPixelBufferRef buffer);
++CFTypeID CVPixelBufferGetTypeID(void);
++typedef struct __IOSurface *IOSurfaceRef;
++IOSurfaceRef CVPixelBufferGetIOSurface(CVPixelBufferRef buffer);
+ 
+ __END_DECLS
+ 
+diff --git a/src/frameworks/CoreVideo/src/CVPixelBuffer.c b/src/frameworks/CoreVideo/src/CVPixelBuffer.c
+new file mode 100644
+index 00000000..2e13301a
+--- /dev/null
++++ b/src/frameworks/CoreVideo/src/CVPixelBuffer.c
+@@ -0,0 +1,352 @@
++/* darling-lol: real CVPixelBuffer. The VideoToolbox H.264 session creates its
++ * decoded output frames through this file (see VideoToolbox/src/VTH264Core.c);
++ * Chromium's video stack reads them with the planar accessors and uploads the
++ * NV12 planes when CVPixelBufferGetIOSurface reports none. Backing is a single
++ * allocation owned by the buffer (or caller memory with a release callback),
++ * with one lock counter for the base-address protocol. */
++
++#include <CoreFoundation/CFBase.h>
++#include <CoreFoundation/CFDictionary.h>
++#include <CoreFoundation/CFNumber.h>
++#include <CoreFoundation/CFString.h>
++#include <CoreVideo/CVPixelBuffer.h>
++
++#include <CoreVideo/CVPixelBufferPool.h>
++#include <stdlib.h>
++#include <string.h>
++
++struct CVPixelBufferPlane {
++    void *baseAddress;
++    size_t width, height, bytesPerRow, dataSize;
++};
++
++struct CVPixelBufferRec {
++    uint32_t retainCount;
++    OSType pixelFormat;
++    size_t width, height, dataSize;
++    size_t planeCount;
++    struct CVPixelBufferPlane planes[8];
++    void *data;                 /* owned allocation or the caller's dataPtr */
++    int ownsData;
++    CVPixelBufferPlanarByteReleaseCallback releaseCallback;
++    void *releaseRefCon;
++    unsigned lockCount;
++};
++
++struct CVPixelBufferPoolRec {
++    uint32_t retainCount;
++    CFDictionaryRef pixelBufferAttributes; /* retained; may be NULL */
++};
++
++static const OSType rclolPlanarTwoPlaneFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
++
++/* Create a planar buffer whose planes live in one allocation. */
++CVReturn CVPixelBufferCreateWithPlanarBytes(CFAllocatorRef allocator,
++                                           size_t width, size_t height,
++                                           OSType pixelFormatType,
++                                           void *dataPtr, size_t dataSize,
++                                           size_t numberOfPlanes,
++                                           void *planeBaseAddress[],
++                                           size_t planeWidth[],
++                                           size_t planeHeight[],
++                                           size_t planeBytesPerRow[],
++                                           CVPixelBufferPlanarByteReleaseCallback releaseCallback,
++                                           void *releaseRefCon,
++                                           CVPixelBufferRef *pixelBufferOut)
++{
++    (void) allocator;
++    if (!pixelBufferOut || width == 0 || height == 0 || numberOfPlanes == 0 || numberOfPlanes > 8)
++        return kCVReturnInvalidArgument;
++    for (size_t plane = 0; plane < numberOfPlanes; ++plane) {
++        if (!planeWidth[plane] || !planeHeight[plane] || !planeBytesPerRow[plane])
++            return kCVReturnInvalidArgument;
++    }
++    struct CVPixelBufferRec *buffer = calloc(1, sizeof(*buffer));
++    if (!buffer)
++        return kCVReturnAllocationFailed;
++    buffer->retainCount = 1;
++    buffer->pixelFormat = pixelFormatType;
++    buffer->width = width;
++    buffer->height = height;
++    buffer->dataSize = dataSize;
++    buffer->planeCount = numberOfPlanes;
++    buffer->data = dataPtr;
++    buffer->ownsData = 0;
++    buffer->releaseCallback = releaseCallback;
++    buffer->releaseRefCon = releaseRefCon;
++    for (size_t plane = 0; plane < numberOfPlanes; ++plane) {
++        buffer->planes[plane].baseAddress = planeBaseAddress[plane];
++        buffer->planes[plane].width = planeWidth[plane];
++        buffer->planes[plane].height = planeHeight[plane];
++        buffer->planes[plane].bytesPerRow = planeBytesPerRow[plane];
++    }
++    *pixelBufferOut = (CVPixelBufferRef) buffer;
++    return kCVReturnSuccess;
++}
++
++/* Allocate an NV12 (or other planar) buffer; the planes share one malloc. */
++CVReturn CVPixelBufferCreatePlanar(CFAllocatorRef allocator,
++                                   size_t width, size_t height,
++                                   OSType pixelFormatType,
++                                   CVPixelBufferRef *pixelBufferOut)
++{
++    if (!pixelBufferOut || width == 0 || height == 0)
++        return kCVReturnInvalidArgument;
++    const int isNV12 = pixelFormatType == rclolPlanarTwoPlaneFormat;
++    const size_t planes = isNV12 ? 2 : 1;
++    const size_t chromaWidth = (width + 1) / 2;
++    const size_t chromaHeight = (height + 1) / 2;
++    size_t bytesPerRow[2] = { width, 0 };
++    size_t planeHeight[2] = { height, 0 };
++    if (isNV12) {
++        bytesPerRow[1] = chromaWidth * 2;
++        planeHeight[1] = chromaHeight;
++    } else {
++        /* Monochrome keeps a single plane. */
++        pixelFormatType = kCVPixelFormatType_1Monochrome;
++    }
++    size_t offset = 0;
++    for (size_t plane = 0; plane < planes; ++plane)
++        offset += bytesPerRow[plane] * planeHeight[plane];
++    void *data = malloc(offset);
++    if (!data)
++        return kCVReturnAllocationFailed;
++    void *base[2] = { data, (char *) data + bytesPerRow[0] * planeHeight[0] };
++    size_t widths[2] = { width, isNV12 ? chromaWidth : 0 };
++    CVReturn result = CVPixelBufferCreateWithPlanarBytes(allocator, width, height,
++                                                          pixelFormatType, data, offset,
++                                                          planes, base, widths, planeHeight,
++                                                          bytesPerRow, NULL, NULL, pixelBufferOut);
++    if (result != kCVReturnSuccess) {
++        free(data);
++        return result;
++    }
++    struct CVPixelBufferRec *buffer = (struct CVPixelBufferRec *) *pixelBufferOut;
++    buffer->ownsData = 1;
++    return kCVReturnSuccess;
++}
++
++CVPixelBufferRef CVPixelBufferRetain(CVPixelBufferRef buffer)
++{
++    if (buffer)
++        ((struct CVPixelBufferRec *) buffer)->retainCount += 1;
++    return buffer;
++}
++
++void CVPixelBufferRelease(CVPixelBufferRef buffer)
++{
++    if (!buffer)
++        return;
++    struct CVPixelBufferRec *rec = (struct CVPixelBufferRec *) buffer;
++    if (--rec->retainCount != 0)
++        return;
++    if (rec->releaseCallback)
++        rec->releaseCallback(rec->releaseRefCon, rec->data);
++    else if (rec->ownsData)
++        free(rec->data);
++    free(rec);
++}
++
++CVReturn CVPixelBufferLockBaseAddress(CVPixelBufferRef buffer, CVOptionFlags flags)
++{
++    (void) flags;
++    if (!buffer)
++        return kCVReturnInvalidArgument;
++    ((struct CVPixelBufferRec *) buffer)->lockCount += 1;
++    return kCVReturnSuccess;
++}
++
++CVReturn CVPixelBufferUnlockBaseAddress(CVPixelBufferRef buffer, CVOptionFlags flags)
++{
++    (void) flags;
++    if (!buffer)
++        return kCVReturnInvalidArgument;
++    struct CVPixelBufferRec *rec = (struct CVPixelBufferRec *) buffer;
++    if (rec->lockCount == 0)
++        return kCVReturnInvalidArgument;
++    rec->lockCount -= 1;
++    return kCVReturnSuccess;
++}
++
++void *CVPixelBufferGetBaseAddress(CVPixelBufferRef buffer)
++{
++    return buffer ? ((struct CVPixelBufferRec *) buffer)->planes[0].baseAddress : NULL;
++}
++
++void *CVPixelBufferGetBaseAddressOfPlane(CVPixelBufferRef buffer, size_t planeIndex)
++{
++    if (!buffer)
++        return NULL;
++    struct CVPixelBufferRec *rec = (struct CVPixelBufferRec *) buffer;
++    if (planeIndex >= rec->planeCount)
++        return NULL;
++    return rec->planes[planeIndex].baseAddress;
++}
++
++size_t CVPixelBufferGetBytesPerRow(CVPixelBufferRef buffer)
++{
++    return buffer ? ((struct CVPixelBufferRec *) buffer)->planes[0].bytesPerRow : 0;
++}
++
++size_t CVPixelBufferGetBytesPerRowOfPlane(CVPixelBufferRef buffer, size_t planeIndex)
++{
++    if (!buffer)
++        return 0;
++    struct CVPixelBufferRec *rec = (struct CVPixelBufferRec *) buffer;
++    if (planeIndex >= rec->planeCount)
++        return 0;
++    return rec->planes[planeIndex].bytesPerRow;
++}
++
++size_t CVPixelBufferGetWidth(CVPixelBufferRef buffer)
++{
++    return buffer ? ((struct CVPixelBufferRec *) buffer)->width : 0;
++}
++
++size_t CVPixelBufferGetHeight(CVPixelBufferRef buffer)
++{
++    return buffer ? ((struct CVPixelBufferRec *) buffer)->height : 0;
++}
++
++size_t CVPixelBufferGetWidthOfPlane(CVPixelBufferRef buffer, size_t planeIndex)
++{
++    if (!buffer)
++        return 0;
++    struct CVPixelBufferRec *rec = (struct CVPixelBufferRec *) buffer;
++    if (planeIndex >= rec->planeCount)
++        return 0;
++    return rec->planes[planeIndex].width;
++}
++
++size_t CVPixelBufferGetHeightOfPlane(CVPixelBufferRef buffer, size_t planeIndex)
++{
++    if (!buffer)
++        return 0;
++    struct CVPixelBufferRec *rec = (struct CVPixelBufferRec *) buffer;
++    if (planeIndex >= rec->planeCount)
++        return 0;
++    return rec->planes[planeIndex].height;
++}
++
++size_t CVPixelBufferGetDataSize(CVPixelBufferRef buffer)
++{
++    return buffer ? ((struct CVPixelBufferRec *) buffer)->dataSize : 0;
++}
++
++size_t CVPixelBufferGetPlaneCount(CVPixelBufferRef buffer)
++{
++    return buffer ? ((struct CVPixelBufferRec *) buffer)->planeCount : 0;
++}
++
++OSType CVPixelBufferGetPixelFormatType(CVPixelBufferRef buffer)
++{
++    return buffer ? ((struct CVPixelBufferRec *) buffer)->pixelFormat : 0;
++}
++
++Boolean CVPixelBufferIsPlanar(CVPixelBufferRef buffer)
++{
++    return buffer && ((struct CVPixelBufferRec *) buffer)->planeCount > 1;
++}
++
++CFTypeID CVPixelBufferGetTypeID(void)
++{
++    /* A stable pseudo-identifier; Chromium only uses this to print diagnostics. */
++    return 'CVpB';
++}
++
++IOSurfaceRef CVPixelBufferGetIOSurface(CVPixelBufferRef buffer)
++{
++    /* Decoded frames live in plain memory; Chromium uploads the NV12 planes
++     * through the base-address protocol instead. */
++    (void) buffer;
++    return NULL;
++}
++
++/* ---- Pool: the VideoToolbox session owns one; attributes are honored for
++ * format and dimensions, which is all Chromium asks of the output pool. ---- */
++
++static void rclolPoolReadGeometry(CVPixelBufferPoolRef pool, size_t *width, size_t *height, OSType *format)
++{
++    *width = 0;
++    *height = 0;
++    *format = rclolPlanarTwoPlaneFormat;
++    if (!pool)
++        return;
++    CFDictionaryRef attributes = ((struct CVPixelBufferPoolRec *) pool)->pixelBufferAttributes;
++    if (!attributes)
++        return;
++    const void *value = CFDictionaryGetValue(attributes, kCVPixelBufferWidthKey);
++    if (value)
++        CFNumberGetValue(value, kCFNumberSInt64Type, (int64_t *) width);
++    value = CFDictionaryGetValue(attributes, kCVPixelBufferHeightKey);
++    if (value)
++        CFNumberGetValue(value, kCFNumberSInt64Type, (int64_t *) height);
++    value = CFDictionaryGetValue(attributes, kCVPixelBufferPixelFormatTypeKey);
++    if (value)
++        CFNumberGetValue(value, kCFNumberSInt64Type, (int64_t *) format);
++}
++
++CVReturn CVPixelBufferPoolCreate(CFAllocatorRef allocator,
++                                CFDictionaryRef poolAttributes,
++                                CFDictionaryRef pixelBufferAttributes,
++                                CVPixelBufferPoolRef *poolOut)
++{
++    (void) poolAttributes;
++    if (!poolOut)
++        return kCVReturnInvalidArgument;
++    struct CVPixelBufferPoolRec *pool = calloc(1, sizeof(*pool));
++    if (!pool)
++        return kCVReturnAllocationFailed;
++    pool->retainCount = 1;
++    if (pixelBufferAttributes)
++        pool->pixelBufferAttributes = CFRetain(pixelBufferAttributes);
++    (void) allocator;
++    *poolOut = pool;
++    return kCVReturnSuccess;
++}
++
++CVPixelBufferPoolRef CVPixelBufferPoolRetain(CVPixelBufferPoolRef pool)
++{
++    if (pool)
++        ((struct CVPixelBufferPoolRec *) pool)->retainCount += 1;
++    return pool;
++}
++
++void CVPixelBufferPoolRelease(CVPixelBufferPoolRef pool)
++{
++    if (!pool)
++        return;
++    struct CVPixelBufferPoolRec *rec = (struct CVPixelBufferPoolRec *) pool;
++    if (--rec->retainCount != 0)
++        return;
++    if (rec->pixelBufferAttributes)
++        CFRelease(rec->pixelBufferAttributes);
++    free(rec);
++}
++
++CVReturn CVPixelBufferPoolCreatePixelBuffer(CVPixelBufferPoolRef pool,
++                                            CVPixelBufferRef *pixelBufferOut)
++{
++    return CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(pool, NULL, pixelBufferOut);
++}
++
++CVReturn CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(CVPixelBufferPoolRef pool,
++                                                             CFDictionaryRef auxAttributes,
++                                                             CVPixelBufferRef *pixelBufferOut)
++{
++    (void) auxAttributes;
++    if (!pool || !pixelBufferOut)
++        return kCVReturnInvalidArgument;
++    size_t width, height;
++    OSType format;
++    rclolPoolReadGeometry(pool, &width, &height, &format);
++    if (width == 0 || height == 0)
++        return kCVReturnInvalidArgument; /* the session always configures the pool first */
++    return CVPixelBufferCreatePlanar(NULL, width, height, format, pixelBufferOut);
++}
++
++CVReturn CVPixelBufferPoolFlush(CVPixelBufferPoolRef pool)
++{
++    (void) pool; /* buffers are freed on release; nothing is cached */
++    return kCVReturnSuccess;
++}
+diff --git a/src/frameworks/CoreMedia/CMakeLists.txt b/src/frameworks/CoreMedia/CMakeLists.txt
+index 6dd241d3..05ed6e80 100644
+--- a/src/frameworks/CoreMedia/CMakeLists.txt
++++ b/src/frameworks/CoreMedia/CMakeLists.txt
+@@ -21,6 +21,7 @@ add_framework(CoreMedia
+         src/CoreMedia.c
+         src/CMTime.c
+         src/CMSampleBuffer.c
++        src/RclolMedia.c
+ 
+     DEPENDENCIES
+         system
+diff --git a/src/frameworks/CoreMedia/include/CoreMedia/CoreMedia.h b/src/frameworks/CoreMedia/include/CoreMedia/CoreMedia.h
+index 8ad9c404..73aad6d8 100644
+--- a/src/frameworks/CoreMedia/include/CoreMedia/CoreMedia.h
++++ b/src/frameworks/CoreMedia/include/CoreMedia/CoreMedia.h
+@@ -75,19 +75,12 @@ void* CMBaseProtocolCopyDebugDescription(void);
+ void* CMBlockBufferAccessDataBytes(void);
+ void* CMBlockBufferAppendBufferReference(void);
+ void* CMBlockBufferAppendMemoryBlock(void);
+-void* CMBlockBufferAssureBlockMemory(void);
+ void* CMBlockBufferCopyDataBytes(void);
+-void* CMBlockBufferCreateContiguous(void);
+ void* CMBlockBufferCreateEmpty(void);
+ void* CMBlockBufferCreateWithBufferReference(void);
+-void* CMBlockBufferCreateWithMemoryBlock(void);
+ void* CMBlockBufferFillDataBytes(void);
+-void* CMBlockBufferGetDataLength(void);
+-void* CMBlockBufferGetDataPointer(void);
+ void* CMBlockBufferGetTypeID(void);
+ void* CMBlockBufferIsEmpty(void);
+-void* CMBlockBufferIsRangeContiguous(void);
+-void* CMBlockBufferReplaceDataBytes(void);
+ void* CMBufferQueueCallForEachBuffer(void);
+ void* CMBufferQueueContainsEndOfData(void);
+ void* CMBufferQueueCreate(void);
+@@ -198,7 +191,6 @@ void* CMSampleBufferCallBlockForEachSample(void);
+ void* CMSampleBufferCallForEachSample(void);
+ void* CMSampleBufferCopyPCMDataIntoAudioBufferList(void);
+ void* CMSampleBufferCopySampleBufferForRange(void);
+-void* CMSampleBufferCreate(void);
+ void* CMSampleBufferCreateCopy(void);
+ void* CMSampleBufferCreateCopyWithNewTiming(void);
+ void* CMSampleBufferCreateForImageBuffer(void);
+@@ -208,18 +200,12 @@ void* CMSampleBufferDataIsReady(void);
+ void* CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(void);
+ void* CMSampleBufferGetAudioStreamPacketDescriptions(void);
+ void* CMSampleBufferGetAudioStreamPacketDescriptionsPtr(void);
+-void* CMSampleBufferGetDataBuffer(void);
+ void* CMSampleBufferGetDecodeTimeStamp(void);
+-void* CMSampleBufferGetDuration(void);
+-void* CMSampleBufferGetFormatDescription(void);
+ void* CMSampleBufferGetImageBuffer(void);
+-void* CMSampleBufferGetNumSamples(void);
+ void* CMSampleBufferGetOutputDecodeTimeStamp(void);
+ void* CMSampleBufferGetOutputDuration(void);
+ void* CMSampleBufferGetOutputPresentationTimeStamp(void);
+ void* CMSampleBufferGetOutputSampleTimingInfoArray(void);
+-void* CMSampleBufferGetPresentationTimeStamp(void);
+-void* CMSampleBufferGetSampleAttachmentsArray(void);
+ void* CMSampleBufferGetSampleSize(void);
+ void* CMSampleBufferGetSampleSizeArray(void);
+ void* CMSampleBufferGetSampleTimingInfo(void);
+@@ -228,9 +214,7 @@ void* CMSampleBufferGetTotalSampleSize(void);
+ void* CMSampleBufferGetTypeID(void);
+ void* CMSampleBufferHasDataFailed(void);
+ void* CMSampleBufferInvalidate(void);
+-void* CMSampleBufferIsValid(void);
+ void* CMSampleBufferMakeDataReady(void);
+-void* CMSampleBufferSetDataBuffer(void);
+ void* CMSampleBufferSetDataBufferFromAudioBufferList(void);
+ void* CMSampleBufferSetDataFailed(void);
+ void* CMSampleBufferSetDataReady(void);
+@@ -359,14 +343,10 @@ void* CMTimebaseSetTimerDispatchSourceToFireImmediately(void);
+ void* CMTimebaseSetTimerNextFireTime(void);
+ void* CMTimebaseSetTimerToFireImmediately(void);
+ void* CMVideoFormatDescriptionCopyAsBigEndianImageDescriptionBlockBuffer(void);
+-void* CMVideoFormatDescriptionCreate(void);
+ void* CMVideoFormatDescriptionCreateForImageBuffer(void);
+ void* CMVideoFormatDescriptionCreateFromBigEndianImageDescriptionBlockBuffer(void);
+ void* CMVideoFormatDescriptionCreateFromBigEndianImageDescriptionData(void);
+-void* CMVideoFormatDescriptionCreateFromH264ParameterSets(void);
+ void* CMVideoFormatDescriptionCreateFromHEVCParameterSets(void);
+-void* CMVideoFormatDescriptionGetCleanAperture(void);
+-void* CMVideoFormatDescriptionGetDimensions(void);
+ void* CMVideoFormatDescriptionGetExtensionKeysCommonWithImageBuffers(void);
+ void* CMVideoFormatDescriptionGetH264ParameterSetAtIndex(void);
+ void* CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(void);
+@@ -1635,4 +1615,7 @@ void* fig_note_initialize_timestamps(void);
+ void* fig_note_initialize_work(void);
+ void* fig_post_a_symptom_guts(void);
+ 
++/* darling-lol: the real decode-path objects. */
++#include <CoreMedia/RclolMedia.h>
++
+ #endif
+diff --git a/src/frameworks/CoreMedia/include/CoreMedia/RclolMedia.h b/src/frameworks/CoreMedia/include/CoreMedia/RclolMedia.h
+new file mode 100644
+index 00000000..973489bc
+--- /dev/null
++++ b/src/frameworks/CoreMedia/include/CoreMedia/RclolMedia.h
+@@ -0,0 +1,149 @@
++#ifndef RCMEDIA_H
++#define RCMEDIA_H
++
++/* darling-lol: the CoreMedia objects of the hardware video decode path,
++ * implemented in src/RclolMedia.c. Types and signatures match the macOS
++ * headers; everything else in CoreMedia keeps the stub declarations. */
++
++#include <sys/cdefs.h>
++#include <stddef.h>
++#include <CoreFoundation/CFArray.h>
++#include <CoreFoundation/CFBase.h>
++#include <CoreFoundation/CFDictionary.h>
++#include <CoreMedia/CMTime.h>
++
++__BEGIN_DECLS
++
++typedef uint32_t OSType;
++typedef uint32_t FourCharCode;
++typedef struct CMFormatDescriptionRec *CMFormatDescriptionRef;
++typedef struct CMBlockBufferRec *CMBlockBufferRef;
++typedef struct CMSampleBufferRec *CMSampleBufferRef;
++
++typedef struct {
++    int32_t width;
++    int32_t height;
++} CMVideoDimensions;
++
++enum {
++    kCMMediaType_Video = 'vide',
++};
++
++enum {
++    kCMFormatDescriptionError_InvalidParameter = -12712,
++    kCMFormatDescriptionError_AllocationFailed = -12715,
++};
++
++enum {
++    kCMBlockBufferAlwaysCopyDataFlag = 1 << 0,
++    kCMBlockBufferBadPointerParameterErr = -6658,
++    kCMBlockBufferBadLengthParameterErr = -6659,
++    kCMBlockBufferBadBlockBufferErr = -6661,
++    kCMBlockBufferStructureMismatchErr = -6662,
++};
++
++enum {
++    kCMSampleBufferError_AllocationFailed = -12730,
++    kCMSampleBufferError_RequiredParameterMissing = -12735,
++};
++
++typedef OSStatus (*CMSampleBufferMakeDataReadyCallback)(void *makeDataReadyRefcon,
++                                                        CMSampleBufferRef buffer);
++
++typedef struct {
++    CMTime presentationTimeStamp;
++    CMTime decodeTimeStamp;
++    CMTime duration;
++} CMSampleTimingInfo;
++
++/* Format descriptions. */
++OSStatus CMVideoFormatDescriptionCreateFromH264ParameterSets(CFAllocatorRef allocator,
++                                                             size_t parameterSetCount,
++                                                             const uint8_t *parameterSets[],
++                                                             const size_t parameterSetSizes[],
++                                                             int32_t nalUnitStartCodeLength,
++                                                             CFDictionaryRef extensions,
++                                                             CMFormatDescriptionRef *formatDescriptionOut);
++CMFormatDescriptionRef CMVideoFormatDescriptionCreate(CFAllocatorRef allocator,
++                                                      uint32_t mediaType,
++                                                      FourCharCode mediaSubtype,
++                                                      CMVideoDimensions dimensions,
++                                                      CFDictionaryRef extensions,
++                                                      CMFormatDescriptionRef *formatDescriptionOut);
++CMFormatDescriptionRef CMFormatDescriptionRetain(CMFormatDescriptionRef desc);
++void CMFormatDescriptionRelease(CMFormatDescriptionRef desc);
++void CMVideoFormatDescriptionGetDimensions(CMFormatDescriptionRef desc,
++                                            CMVideoDimensions *dimensionsOut);
++CMVideoDimensions CMVideoFormatDescriptionGetCleanAperture(CMFormatDescriptionRef desc,
++                                                           Boolean originIsAtTopLeft);
++FourCharCode CMVideoFormatDescriptionGetCodecType(CMFormatDescriptionRef desc);
++/* darling-lol extension: the VideoToolbox session seeds the decoder with the
++ * stored parameter sets. */
++size_t RclolFormatDescriptionGetParameterSets(CMFormatDescriptionRef desc,
++                                              const uint8_t *setsOut[],
++                                              size_t sizesOut[],
++                                              size_t max);
++
++/* Block buffers: one contiguous block, wrapped or copied. */
++CMBlockBufferRef CMBlockBufferCreateWithMemoryBlock(CFAllocatorRef allocator,
++                                                    void *memoryBlock,
++                                                    size_t blockLength,
++                                                    CFAllocatorRef blockAllocator,
++                                                    void *customBlockSource,
++                                                    size_t offsetToData,
++                                                    size_t dataLength,
++                                                    uint32_t flags,
++                                                    CMBlockBufferRef *blockBufferOut);
++CMBlockBufferRef CMBlockBufferCreateContiguous(CFAllocatorRef allocator,
++                                               CMBlockBufferRef sourceBuffer,
++                                               CFAllocatorRef blockAllocator,
++                                               void *customBlockSource,
++                                               size_t offsetToData,
++                                               size_t dataLength,
++                                               uint32_t flags,
++                                               CMBlockBufferRef *blockBufferOut);
++CMBlockBufferRef CMBlockBufferRetain(CMBlockBufferRef buffer);
++void CMBlockBufferRelease(CMBlockBufferRef buffer);
++OSStatus CMBlockBufferGetDataLength(CMBlockBufferRef buffer);
++OSStatus CMBlockBufferGetDataPointer(CMBlockBufferRef buffer,
++                                     size_t offset,
++                                     size_t *lengthAtOffsetOut,
++                                     size_t *totalLengthOut,
++                                     void **dataPointerOut);
++Boolean CMBlockBufferIsRangeContiguous(CMBlockBufferRef buffer,
++                                       size_t offset,
++                                       size_t length);
++OSStatus CMBlockBufferReplaceDataBytes(void *sourceBytes,
++                                       CMBlockBufferRef destinationBuffer,
++                                       size_t offsetIntoDestination,
++                                       size_t dataLength);
++OSStatus CMBlockBufferAssureBlockMemory(CMBlockBufferRef buffer);
++
++/* Sample buffers: one sample per compressed frame. */
++OSStatus CMSampleBufferCreate(CFAllocatorRef allocator,
++                              CMBlockBufferRef dataBuffer,
++                              Boolean dataReady,
++                              CMSampleBufferMakeDataReadyCallback makeDataReadyCallback,
++                              void *makeDataReadyRefcon,
++                              CMFormatDescriptionRef formatDescription,
++                              size_t numSamples,
++                              size_t numSampleTimingEntries,
++                              const CMSampleTimingInfo *sampleTimingArray,
++                              size_t numSampleSizeEntries,
++                              const size_t *sampleSizeArray,
++                              CMSampleBufferRef *sampleBufferOut);
++CMSampleBufferRef CMSampleBufferRetain(CMSampleBufferRef sample);
++void CMSampleBufferRelease(CMSampleBufferRef sample);
++CMFormatDescriptionRef CMSampleBufferGetFormatDescription(CMSampleBufferRef sample);
++CMBlockBufferRef CMSampleBufferGetDataBuffer(CMSampleBufferRef sample);
++CMTime CMSampleBufferGetPresentationTimeStamp(CMSampleBufferRef sample);
++CMTime CMSampleBufferGetDuration(CMSampleBufferRef sample);
++size_t CMSampleBufferGetNumSamples(CMSampleBufferRef sample);
++Boolean CMSampleBufferIsValid(CMSampleBufferRef sample);
++OSStatus CMSampleBufferSetDataBuffer(CMSampleBufferRef sample, CMBlockBufferRef dataBuffer);
++CFArrayRef CMSampleBufferGetSampleAttachmentsArray(CMSampleBufferRef sample,
++                                                   Boolean createIfNecessary);
++
++__END_DECLS
++
++#endif /* RCMEDIA_H */
+diff --git a/src/frameworks/CoreMedia/src/RclolMedia.c b/src/frameworks/CoreMedia/src/RclolMedia.c
+new file mode 100644
+index 00000000..4e2237e4
+--- /dev/null
++++ b/src/frameworks/CoreMedia/src/RclolMedia.c
+@@ -0,0 +1,568 @@
++/* darling-lol: the CoreMedia objects of the hardware video decode path. The
++ * VideoToolbox H.264 session (VideoToolbox/src/VTDecompression.c) consumes the
++ * format descriptions, block buffers and sample buffers Chromium creates here;
++ * everything else in CoreMedia keeps its stub behaviour. Memory is wrapped,
++ * not copied (Chromium's demuxer owns the compressed bytes for the duration of
++ * the decode call), and the H.264 parameter sets are parsed for the dimensions
++ * Chromium reads while configuring its pipeline. */
++
++#include <CoreFoundation/CFArray.h>
++#include <CoreFoundation/CFBase.h>
++#include <CoreFoundation/CFDictionary.h>
++#include <CoreMedia/CMTime.h>
++#include <CoreMedia/RclolMedia.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* ---- format description: the codec fourcc, the parameter sets and the
++ * dimensions parsed out of the SPS. ---- */
++
++enum { RCMEDIA_MAX_PARAMETER_SETS = 8 };
++
++struct CMFormatDescriptionRec {
++    uint32_t retainCount;
++    OSType mediaType;              /* 'vide' */
++    OSType codecType;             /* 'avc1' / 'hvc1' */
++    CMVideoDimensions dimensions; /* from the SPS */
++    size_t parameterSetCount;
++    uint8_t *parameterSets[RCMEDIA_MAX_PARAMETER_SETS];
++    size_t parameterSetSizes[RCMEDIA_MAX_PARAMETER_SETS];
++};
++
++CMFormatDescriptionRef CMFormatDescriptionRetain(CMFormatDescriptionRef desc)
++{
++    if (desc)
++        ((struct CMFormatDescriptionRec *) desc)->retainCount += 1;
++    return desc;
++}
++
++void CMFormatDescriptionRelease(CMFormatDescriptionRef desc)
++{
++    if (!desc)
++        return;
++    struct CMFormatDescriptionRec *rec = (struct CMFormatDescriptionRec *) desc;
++    if (--rec->retainCount != 0)
++        return;
++    for (size_t i = 0; i < rec->parameterSetCount; ++i)
++        free(rec->parameterSets[i]);
++    free(rec);
++}
++
++/* Minimal SPS reader: enough bit work to obtain the coded dimensions. */
++struct RclolBits {
++    const uint8_t *data;
++    size_t size;
++    size_t bit;
++};
++
++static int rclolBit(struct RclolBits *bits)
++{
++    if ((bits->bit >> 3) >= bits->size)
++        return -1;
++    int value = (bits->data[bits->bit >> 3] >> (7 - (bits->bit & 7))) & 1;
++    bits->bit += 1;
++    return value;
++}
++
++static int64_t rclolBits32(struct RclolBits *bits, unsigned count)
++{
++    int64_t value = 0;
++    for (unsigned i = 0; i < count; ++i) {
++        int bit = rclolBit(bits);
++        if (bit < 0)
++            return -1;
++        value = (value << 1) | bit;
++    }
++    return value;
++}
++
++static int64_t rclolExpGolomb(struct RclolBits *bits)
++{
++    unsigned zeros = 0;
++    for (;;) {
++        int bit = rclolBit(bits);
++        if (bit < 0)
++            return -1;
++        if (bit)
++            break;
++        if (++zeros > 32)
++            return -1;
++    }
++    int64_t value = 0;
++    if (zeros > 0) {
++        value = rclolBits32(bits, zeros);
++        if (value < 0)
++            return -1;
++    }
++    return (1ll << zeros) - 1 + value;
++}
++
++/* Parses the SPS body (after the NAL header byte). Returns 0 on success. */
++static int rclolParseSpsDimensions(const uint8_t *sps, size_t size,
++                                   CMVideoDimensions *dimensions)
++{
++    struct RclolBits bits = { sps, size, 0 };
++    int64_t profile = rclolBits32(&bits, 8);
++    int64_t constraints = rclolBits32(&bits, 8);
++    int64_t level = rclolBits32(&bits, 8);
++    int64_t spsId = rclolExpGolomb(&bits);
++    (void) constraints;
++    (void) level;
++    if (profile < 0 || spsId < 0)
++        return -1;
++    int64_t chromaFormat = 1;
++    if (profile == 100 || profile == 110 || profile == 122 || profile == 244 ||
++        profile == 44 || profile == 83 || profile == 86 || profile == 118 ||
++        profile == 128 || profile == 138 || profile == 139 || profile == 134 ||
++        profile == 135) {
++        chromaFormat = rclolExpGolomb(&bits);
++        if (chromaFormat == 3) {
++            if (rclolBit(&bits) < 0)
++                return -1; /* separate_colour_plane_flag */
++        }
++        if (rclolExpGolomb(&bits) < 0) /* bit_depth_luma_minus8 */
++            return -1;
++        if (rclolExpGolomb(&bits) < 0) /* bit_depth_chroma_minus8 */
++            return -1;
++        if (rclolBit(&bits) < 0) /* qpprime_y_zero_transform_bypass */
++            return -1;
++        if (rclolBit(&bits) > 0) { /* seq_scaling_matrix_present */
++            return -1; /* not produced by the encoders we must serve */
++        }
++    }
++    if (chromaFormat < 0)
++        return -1;
++    if (rclolExpGolomb(&bits) < 0) /* log2_max_frame_num_minus4 */
++        return -1;
++    int64_t picOrderCntType = rclolExpGolomb(&bits);
++    if (picOrderCntType < 0)
++        return -1;
++    if (picOrderCntType == 0) {
++        if (rclolExpGolomb(&bits) < 0) /* log2_max_pic_order_cnt_lsb_minus4 */
++            return -1;
++    } else if (picOrderCntType == 1) {
++        if (rclolBit(&bits) < 0) /* delta_pic_order_always_zero */
++            return -1;
++        if (rclolExpGolomb(&bits) < 0) /* offset_for_non_ref_pic */
++            return -1;
++        if (rclolExpGolomb(&bits) < 0) /* offset_for_top_to_bottom */
++            return -1;
++    }
++    if (rclolExpGolomb(&bits) < 0) /* max_num_ref_frames */
++        return -1;
++    if (rclolBit(&bits) < 0) /* gaps_in_frame_num_value_allowed */
++        return -1;
++    int64_t widthMbs = rclolExpGolomb(&bits);
++    int64_t heightMapUnits = rclolExpGolomb(&bits);
++    if (widthMbs < 0 || heightMapUnits < 0)
++        return -1;
++    int64_t frameMbsOnly = rclolBit(&bits);
++    if (frameMbsOnly < 0)
++        return -1;
++    if (!frameMbsOnly && rclolBit(&bits) < 0) /* mb_adaptive_frame_field */
++        return -1;
++    if (rclolBit(&bits) < 0) /* direct_8x8_inference */
++        return -1;
++    int64_t cropLeft = 0, cropRight = 0, cropTop = 0, cropBottom = 0;
++    if (rclolBit(&bits) > 0) { /* frame_cropping */
++        cropLeft = rclolExpGolomb(&bits);
++        cropRight = rclolExpGolomb(&bits);
++        cropTop = rclolExpGolomb(&bits);
++        cropBottom = rclolExpGolomb(&bits);
++        if (cropLeft < 0 || cropRight < 0 || cropTop < 0 || cropBottom < 0)
++            return -1;
++    }
++    /* Crop units: 2 for 4:2:0/4:2:2 with frame mbs, 1 for 4:4:4. */
++    const int cropUnitX = chromaFormat == 0 ? 2 : (chromaFormat == 3 ? 1 : 2);
++    const int cropUnitY = (chromaFormat == 0 ? 2 : (chromaFormat == 3 ? 1 : 2)) * (frameMbsOnly ? 1 : 2);
++    int64_t width = (widthMbs + 1) * 16 - (cropLeft + cropRight) * cropUnitX;
++    int64_t height = ((2 - frameMbsOnly) * (heightMapUnits + 1) * 16) -
++                     (cropTop + cropBottom) * cropUnitY;
++    if (width <= 0 || height <= 0 || width > 16384 || height > 16384)
++        return -1;
++    dimensions->width = (int32_t) width;
++    dimensions->height = (int32_t) height;
++    return 0;
++}
++
++OSStatus CMVideoFormatDescriptionCreateFromH264ParameterSets(CFAllocatorRef allocator,
++                                                             size_t parameterSetCount,
++                                                             const uint8_t *parameterSets[],
++                                                             const size_t parameterSetSizes[],
++                                                             int32_t nalUnitStartCodeLength,
++                                                             CFDictionaryRef extensions,
++                                                             CMFormatDescriptionRef *formatDescriptionOut)
++{
++    (void) allocator;
++    (void) nalUnitStartCodeLength;
++    (void) extensions;
++    if (!formatDescriptionOut || parameterSetCount == 0 ||
++        parameterSetCount > RCMEDIA_MAX_PARAMETER_SETS)
++        return kCMFormatDescriptionError_InvalidParameter;
++    struct CMFormatDescriptionRec *desc = calloc(1, sizeof(*desc));
++    if (!desc)
++        return kCMFormatDescriptionError_AllocationFailed;
++    desc->retainCount = 1;
++    desc->mediaType = 'vide';
++    desc->codecType = 'avc1';
++    for (size_t i = 0; i < parameterSetCount; ++i) {
++        if (!parameterSets[i] || parameterSetSizes[i] == 0) {
++            CMFormatDescriptionRelease(desc);
++            return kCMFormatDescriptionError_InvalidParameter;
++        }
++        desc->parameterSets[i] = malloc(parameterSetSizes[i]);
++        if (!desc->parameterSets[i]) {
++            CMFormatDescriptionRelease(desc);
++            return kCMFormatDescriptionError_AllocationFailed;
++        }
++        memcpy(desc->parameterSets[i], parameterSets[i], parameterSetSizes[i]);
++        desc->parameterSetSizes[i] = parameterSetSizes[i];
++        /* NAL type 7 carries the dimensions. */
++        if (parameterSetSizes[i] > 3 && (parameterSets[i][0] & 0x1F) == 7 &&
++            desc->dimensions.width == 0)
++            rclolParseSpsDimensions(parameterSets[i] + 1, parameterSetSizes[i] - 1,
++                                     &desc->dimensions);
++        desc->parameterSetCount = i + 1;
++    }
++    if (desc->dimensions.width == 0 || desc->dimensions.height == 0) {
++        CMFormatDescriptionRelease(desc);
++        return kCMFormatDescriptionError_InvalidParameter;
++    }
++    *formatDescriptionOut = desc;
++    return 0;
++}
++
++CMFormatDescriptionRef CMVideoFormatDescriptionCreate(CFAllocatorRef allocator,
++                                                      uint32_t mediaType,
++                                                      FourCharCode mediaSubtype,
++                                                      CMVideoDimensions dimensions,
++                                                      CFDictionaryRef extensions,
++                                                      CMFormatDescriptionRef *formatDescriptionOut)
++{
++    (void) allocator;
++    (void) extensions;
++    if (!formatDescriptionOut || mediaType != kCMMediaType_Video)
++        return NULL;
++    struct CMFormatDescriptionRec *desc = calloc(1, sizeof(*desc));
++    if (!desc)
++        return NULL;
++    desc->retainCount = 1;
++    desc->mediaType = 'vide';
++    desc->codecType = mediaSubtype;
++    desc->dimensions = dimensions;
++    *formatDescriptionOut = desc;
++    return desc;
++}
++
++/* The session needs the parameter sets back to seed the decoder. */
++size_t RclolFormatDescriptionGetParameterSets(CMFormatDescriptionRef desc,
++                                              const uint8_t *setsOut[],
++                                              size_t sizesOut[],
++                                              size_t max)
++{
++    struct CMFormatDescriptionRec *rec = (struct CMFormatDescriptionRec *) desc;
++    if (!rec)
++        return 0;
++    size_t count = rec->parameterSetCount < max ? rec->parameterSetCount : max;
++    for (size_t i = 0; i < count; ++i) {
++        setsOut[i] = rec->parameterSets[i];
++        sizesOut[i] = rec->parameterSetSizes[i];
++    }
++    return count;
++}
++
++FourCharCode CMVideoFormatDescriptionGetCodecType(CMFormatDescriptionRef desc)
++{
++    return desc ? ((struct CMFormatDescriptionRec *) desc)->codecType : 0;
++}
++
++void CMVideoFormatDescriptionGetDimensions(CMFormatDescriptionRef desc,
++                                          CMVideoDimensions *dimensionsOut)
++{
++    if (!dimensionsOut)
++        return;
++    if (desc)
++        *dimensionsOut = ((struct CMFormatDescriptionRec *) desc)->dimensions;
++    else
++        dimensionsOut->width = dimensionsOut->height = 0;
++}
++
++CMVideoDimensions CMVideoFormatDescriptionGetCleanAperture(CMFormatDescriptionRef desc,
++                                                           Boolean originIsAtTopLeft)
++{
++    (void) originIsAtTopLeft;
++    CMVideoDimensions dims = { 0, 0 };
++    if (desc)
++        dims = ((struct CMFormatDescriptionRec *) desc)->dimensions;
++    return dims;
++}
++
++/* ---- block buffer: one contiguous memory block, wrapped or copied. ---- */
++
++struct CMBlockBufferRec {
++    uint32_t retainCount;
++    void *data;
++    size_t length;
++    int ownsData;
++};
++
++CMBlockBufferRef CMBlockBufferCreateWithMemoryBlock(CFAllocatorRef allocator,
++                                                    void *memoryBlock,
++                                                    size_t blockLength,
++                                                    CFAllocatorRef blockAllocator,
++                                                    void *customBlockSource,
++                                                    size_t offsetToData,
++                                                    size_t dataLength,
++                                                    uint32_t flags,
++                                                    CMBlockBufferRef *blockBufferOut)
++{
++    (void) allocator;
++    (void) blockAllocator;
++    (void) customBlockSource;
++    if (!blockBufferOut)
++        return NULL;
++    if (offsetToData > blockLength)
++        return NULL;
++    if (dataLength == 0)
++        dataLength = blockLength - offsetToData;
++    if (dataLength == 0 || offsetToData + dataLength > blockLength)
++        return NULL;
++    struct CMBlockBufferRec *buffer = calloc(1, sizeof(*buffer));
++    if (!buffer)
++        return NULL;
++    buffer->retainCount = 1;
++    if (flags & kCMBlockBufferAlwaysCopyDataFlag) {
++        buffer->data = malloc(dataLength);
++        if (!buffer->data) {
++            free(buffer);
++            return NULL;
++        }
++        memcpy(buffer->data, (char *) memoryBlock + offsetToData, dataLength);
++        buffer->ownsData = 1;
++    } else {
++        buffer->data = (char *) memoryBlock + offsetToData;
++        buffer->ownsData = 0;
++    }
++    buffer->length = dataLength;
++    *blockBufferOut = buffer;
++    return buffer;
++}
++
++CMBlockBufferRef CMBlockBufferCreateContiguous(CFAllocatorRef allocator,
++                                               CMBlockBufferRef sourceBuffer,
++                                               CFAllocatorRef blockAllocator,
++                                               void *customBlockSource,
++                                               size_t offsetToData,
++                                               size_t dataLength,
++                                               uint32_t flags,
++                                               CMBlockBufferRef *blockBufferOut)
++{
++    if (!sourceBuffer || !blockBufferOut)
++        return NULL;
++    /* A single block is already contiguous; wrap or copy as requested. */
++    if (dataLength == 0)
++        dataLength = sourceBuffer->length - offsetToData;
++    if (offsetToData + dataLength > sourceBuffer->length)
++        return NULL;
++    return CMBlockBufferCreateWithMemoryBlock(allocator, sourceBuffer->data,
++                                              sourceBuffer->length, blockAllocator,
++                                              customBlockSource, offsetToData, dataLength,
++                                              flags, blockBufferOut);
++}
++
++CMBlockBufferRef CMBlockBufferRetain(CMBlockBufferRef buffer)
++{
++    if (buffer)
++        buffer->retainCount += 1;
++    return buffer;
++}
++
++void CMBlockBufferRelease(CMBlockBufferRef buffer)
++{
++    if (!buffer)
++        return;
++    if (--buffer->retainCount != 0)
++        return;
++    if (buffer->ownsData)
++        free(buffer->data);
++    free(buffer);
++}
++
++OSStatus CMBlockBufferGetDataLength(CMBlockBufferRef buffer)
++{
++    return buffer ? (OSStatus) buffer->length : 0;
++}
++
++OSStatus CMBlockBufferGetDataPointer(CMBlockBufferRef buffer,
++                                     size_t offset,
++                                     size_t *lengthAtOffsetOut,
++                                     size_t *totalLengthOut,
++                                     void **dataPointerOut)
++{
++    if (!buffer || offset > buffer->length)
++        return kCMBlockBufferBadPointerParameterErr;
++    if (dataPointerOut)
++        *dataPointerOut = (char *) buffer->data + offset;
++    if (lengthAtOffsetOut)
++        *lengthAtOffsetOut = buffer->length - offset;
++    if (totalLengthOut)
++        *totalLengthOut = buffer->length;
++    return 0;
++}
++
++Boolean CMBlockBufferIsRangeContiguous(CMBlockBufferRef buffer,
++                                       size_t offset,
++                                       size_t length)
++{
++    return buffer && offset + (length ? length : buffer->length) <= buffer->length;
++}
++
++OSStatus CMBlockBufferReplaceDataBytes(void *sourceBytes,
++                                       CMBlockBufferRef destinationBuffer,
++                                       size_t offsetIntoDestination,
++                                       size_t dataLength)
++{
++    if (!destinationBuffer || !sourceBytes)
++        return kCMBlockBufferBadPointerParameterErr;
++    if (offsetIntoDestination + dataLength > destinationBuffer->length)
++        return kCMBlockBufferBadLengthParameterErr;
++    memcpy((char *) destinationBuffer->data + offsetIntoDestination, sourceBytes, dataLength);
++    return 0;
++}
++
++OSStatus CMBlockBufferAssureBlockMemory(CMBlockBufferRef buffer)
++{
++    return buffer ? 0 : kCMBlockBufferBadBlockBufferErr;
++}
++
++/* ---- sample buffer: one compressed sample for the session. ---- */
++
++struct CMSampleBufferRec {
++    uint32_t retainCount;
++    CMBlockBufferRef data;
++    CMFormatDescriptionRef format;
++    CMTime presentationTimeStamp;
++    CMTime duration;
++    Boolean dataReady;
++    CFArrayRef attachments; /* lazily created empty array */
++};
++
++OSStatus CMSampleBufferCreate(CFAllocatorRef allocator,
++                              CMBlockBufferRef dataBuffer,
++                              Boolean dataReady,
++                              CMSampleBufferMakeDataReadyCallback makeDataReadyCallback,
++                              void *makeDataReadyRefcon,
++                              CMFormatDescriptionRef formatDescription,
++                              size_t numSamples,
++                              size_t numSampleTimingEntries,
++                              const CMSampleTimingInfo *sampleTimingArray,
++                              size_t numSampleSizeEntries,
++                              const size_t *sampleSizeArray,
++                              CMSampleBufferRef *sampleBufferOut)
++{
++    (void) allocator;
++    (void) makeDataReadyCallback;
++    (void) makeDataReadyRefcon;
++    (void) numSamples;
++    (void) numSampleTimingEntries;
++    (void) sampleTimingArray;
++    (void) numSampleSizeEntries;
++    (void) sampleSizeArray;
++    if (!sampleBufferOut || !formatDescription)
++        return kCMSampleBufferError_RequiredParameterMissing;
++    struct CMSampleBufferRec *sample = calloc(1, sizeof(*sample));
++    if (!sample)
++        return kCMSampleBufferError_AllocationFailed;
++    sample->retainCount = 1;
++    sample->data = dataBuffer ? CMBlockBufferRetain(dataBuffer) : NULL;
++    sample->format = CMFormatDescriptionRetain(formatDescription);
++    sample->dataReady = dataReady;
++    sample->presentationTimeStamp = kCMTimeInvalid;
++    sample->duration = kCMTimeInvalid;
++    if (numSampleTimingEntries > 0 && sampleTimingArray) {
++        sample->presentationTimeStamp = sampleTimingArray[0].presentationTimeStamp;
++        sample->duration = sampleTimingArray[0].duration;
++    }
++    *sampleBufferOut = sample;
++    return 0;
++}
++
++CMSampleBufferRef CMSampleBufferRetain(CMSampleBufferRef sample)
++{
++    if (sample)
++        sample->retainCount += 1;
++    return sample;
++}
++
++void CMSampleBufferRelease(CMSampleBufferRef sample)
++{
++    if (!sample)
++        return;
++    if (--sample->retainCount != 0)
++        return;
++    if (sample->data)
++        CMBlockBufferRelease(sample->data);
++    if (sample->format)
++        CMFormatDescriptionRelease(sample->format);
++    if (sample->attachments)
++        CFRelease(sample->attachments);
++    free(sample);
++}
++
++CMFormatDescriptionRef CMSampleBufferGetFormatDescription(CMSampleBufferRef sample)
++{
++    return sample ? sample->format : NULL;
++}
++
++CMBlockBufferRef CMSampleBufferGetDataBuffer(CMSampleBufferRef sample)
++{
++    return sample ? sample->data : NULL;
++}
++
++CMTime CMSampleBufferGetPresentationTimeStamp(CMSampleBufferRef sample)
++{
++    return sample ? sample->presentationTimeStamp : kCMTimeInvalid;
++}
++
++CMTime CMSampleBufferGetDuration(CMSampleBufferRef sample)
++{
++    return sample ? sample->duration : kCMTimeInvalid;
++}
++
++size_t CMSampleBufferGetNumSamples(CMSampleBufferRef sample)
++{
++    return sample ? 1 : 0;
++}
++
++Boolean CMSampleBufferIsValid(CMSampleBufferRef sample)
++{
++    return sample != NULL;
++}
++
++OSStatus CMSampleBufferSetDataBuffer(CMSampleBufferRef sample, CMBlockBufferRef dataBuffer)
++{
++    if (!sample)
++        return kCMSampleBufferError_RequiredParameterMissing;
++    if (sample->data)
++        CMBlockBufferRelease(sample->data);
++    sample->data = dataBuffer ? CMBlockBufferRetain(dataBuffer) : NULL;
++    return 0;
++}
++
++CFArrayRef CMSampleBufferGetSampleAttachmentsArray(CMSampleBufferRef sample,
++                                                   Boolean createIfNecessary)
++{
++    (void) createIfNecessary;
++    if (!sample)
++        return NULL;
++    /* One empty, immutable attachments array: the decode path never attaches
++     * flags, and Chromium reads the array without creating entries. */
++    static CFArrayRef empty;
++    if (!empty) {
++        const void *nothing[1] = { kCFNull };
++        empty = CFArrayCreate(NULL, nothing, 0, &kCFTypeArrayCallBacks);
++    }
++    if (!sample->attachments)
++        sample->attachments = CFRetain(empty);
++    return sample->attachments;
++}
+diff --git a/src/frameworks/VideoToolbox/CMakeLists.txt b/src/frameworks/VideoToolbox/CMakeLists.txt
+index 959803c9..8e29b463 100644
+--- a/src/frameworks/VideoToolbox/CMakeLists.txt
++++ b/src/frameworks/VideoToolbox/CMakeLists.txt
+@@ -12,6 +12,8 @@ generate_sdk_framework(VideoToolbox
+     HEADER "include/VideoToolbox"
+ )
+ 
++# The native FFmpeg wrappers come from CoreAudio's CMake (wrap_elf is global).
++
+ add_framework(VideoToolbox
+     FAT
+     CURRENT_VERSION
+@@ -21,9 +23,16 @@ add_framework(VideoToolbox
+         src/VideoToolbox.m
+         src/VTCompressionProperties.c
+         src/FigMetalTransferHelper.m
++        src/VTH264Core.c
++        src/VTDecompression.c
+ 
+     DEPENDENCIES
+         system
+         objc
+         Foundation
++        CoreFoundation
++        CoreMedia
++        CoreVideo
++        avcodec
++        avutil
+ )
+diff --git a/src/frameworks/VideoToolbox/include/VideoToolbox/VTDecompressionSession.h b/src/frameworks/VideoToolbox/include/VideoToolbox/VTDecompressionSession.h
+new file mode 100644
+index 00000000..b404dbc6
+--- /dev/null
++++ b/src/frameworks/VideoToolbox/include/VideoToolbox/VTDecompressionSession.h
+@@ -0,0 +1,69 @@
++#ifndef VTDECOMPRESSIONSESSION_H
++#define VTDECOMPRESSIONSESSION_H
++
++/* darling-lol: the hardware H.264 decode session, implemented in
++ * src/VTDecompression.c over the host FFmpeg/VAAPI core (VTH264Core.c).
++ * Signatures match the macOS headers. */
++
++#include <sys/cdefs.h>
++#include <CoreFoundation/CFBase.h>
++#include <CoreFoundation/CFDictionary.h>
++#include <CoreFoundation/CFString.h>
++#include <CoreMedia/CMTime.h>
++#include <CoreMedia/RclolMedia.h>
++#include <CoreVideo/CVPixelBuffer.h>
++#include <CoreVideo/CVPixelBufferPool.h>
++
++__BEGIN_DECLS
++
++typedef struct VTDecompressionSessionRec *VTDecompressionSessionRef;
++typedef uint32_t VTDecodeFrameFlags;
++typedef uint32_t VTDecodeInfoFlags;
++
++enum {
++    kVTVideoDecoderMalfunctionErr = -12909,
++    kVTVideoDecoderUnsupportedCodecFormatErr = -12913,
++    kVTPropertyNotSupportedErr = -12900,
++    kVTVideoDecoderSpecificationErr = -12912,
++};
++
++extern const CFStringRef kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder;
++extern const CFStringRef kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder;
++extern const CFStringRef kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder;
++extern const CFStringRef kVTDecompressionPropertyKey_RealTime;
++
++typedef struct {
++    void *decompressionOutputRefCon;
++    void (*decompressionOutputCallback)(void *decompressionOutputRefCon,
++                                        void *sourceFrameRefCon,
++                                        OSStatus status,
++                                        VTDecodeInfoFlags infoFlags,
++                                        CVImageBufferRef imageBuffer,
++                                        CMTime presentationTimeStamp,
++                                        CMTime presentationDuration);
++} VTDecompressionOutputCallback;
++
++OSStatus VTDecompressionSessionCreate(CFAllocatorRef allocator,
++                                       CMFormatDescriptionRef videoFormatDescription,
++                                       CFDictionaryRef videoDecoderSpecification,
++                                       CFDictionaryRef destinationImageBufferAttributes,
++                                       const VTDecompressionOutputCallback *outputCallback,
++                                       VTDecompressionSessionRef *sessionOut);
++OSStatus VTDecompressionSessionDecodeFrame(VTDecompressionSessionRef session,
++                                           CMSampleBufferRef sampleBuffer,
++                                           VTDecodeFrameFlags decodeFlags,
++                                           VTDecodeInfoFlags *infoFlagsOut,
++                                           void *sourceFrameRefCon);
++OSStatus VTDecompressionSessionWaitForAsynchronousFrames(VTDecompressionSessionRef session);
++OSStatus VTDecompressionSessionInvalidate(VTDecompressionSessionRef session);
++Boolean VTDecompressionSessionIsValid(VTDecompressionSessionRef session);
++OSStatus VTDecompressionSessionCopyProperty(VTDecompressionSessionRef session,
++                                            CFStringRef propertyKey,
++                                            void *propertyTypeOut,
++                                            void *propertyValueOut);
++OSStatus VTDecompressionSessionCopyPixelBufferPool(VTDecompressionSessionRef session,
++                                                   CVPixelBufferPoolRef *poolOut);
++
++__END_DECLS
++
++#endif /* VTDECOMPRESSIONSESSION_H */
+diff --git a/src/frameworks/VideoToolbox/include/VideoToolbox/VideoToolbox.h b/src/frameworks/VideoToolbox/include/VideoToolbox/VideoToolbox.h
+index eb533744..db63b8d0 100644
+--- a/src/frameworks/VideoToolbox/include/VideoToolbox/VideoToolbox.h
++++ b/src/frameworks/VideoToolbox/include/VideoToolbox/VideoToolbox.h
+@@ -77,21 +77,14 @@ void* VTDecoderSessionSetPixelBufferAttributes(void);
+ void* VTDecoderSessionTrace(void);
+ void* VTDecompressionSessionCanAcceptFormatDescription(void);
+ void* VTDecompressionSessionCopyBlackPixelBuffer(void);
+-void* VTDecompressionSessionCopyProperty(void);
+ void* VTDecompressionSessionCopySerializableProperties(void);
+ void* VTDecompressionSessionCopySupportedPropertyDictionary(void);
+-void* VTDecompressionSessionCreate(void);
+-void* VTDecompressionSessionCreateWithOptions(void);
+-void* VTDecompressionSessionDecodeFrame(void);
+-void* VTDecompressionSessionDecodeFrameWithOutputHandler(void);
+ void* VTDecompressionSessionFinishDelayedFrames(void);
+ void* VTDecompressionSessionGetMinAndMaxOutputPresentationTimeStampOfFramesBeingDecoded(void);
+ void* VTDecompressionSessionGetMinOutputPresentationTimeStampOfFramesBeingDecoded(void);
+ void* VTDecompressionSessionGetTypeID(void);
+-void* VTDecompressionSessionInvalidate(void);
+ void* VTDecompressionSessionSetProperties(void);
+ void* VTDecompressionSessionSetProperty(void);
+-void* VTDecompressionSessionWaitForAsynchronousFrames(void);
+ void* VTDistributedCompressionGetSegmentRanges(void);
+ void* VTDistributedCompressionGetSegmentsToReencode(void);
+ void* VTDistributedPreprocessingGetOverlap(void);
+@@ -276,4 +269,6 @@ void* VTXPCMessageSetCMSampleBuffer(void);
+ void* VTXPCMessageSetCVPixelBuffer(void);
+ void* VTXPCMessageSetVideoFormatDescription(void);
+ 
++#include <VideoToolbox/VTDecompressionSession.h>
++
+ #endif
+diff --git a/src/frameworks/VideoToolbox/src/VTDecompression.c b/src/frameworks/VideoToolbox/src/VTDecompression.c
+new file mode 100644
+index 00000000..b5b1116b
+--- /dev/null
++++ b/src/frameworks/VideoToolbox/src/VTDecompression.c
+@@ -0,0 +1,303 @@
++/* darling-lol: the hardware video decode session over the host FFmpeg/VAAPI
++ * core (VTH264Core.c). Chromium's macOS video stack validates a session with
++ * VTDecompressionSessionCreate, asks whether hardware decode is in use and
++ * then feeds one CMSampleBuffer per access unit; frames come back through the
++ * output callback as NV12 CVPixelBuffers from the session's pool. Delivery is
++ * synchronous within DecodeFrame (the callback may legally fire there), so
++ * WaitForAsynchronousFrames is a no-op. */
++
++#include <CoreFoundation/CFBase.h>
++#include <CoreFoundation/CFNumber.h>
++#include <CoreFoundation/CFString.h>
++#include <CoreMedia/RclolMedia.h>
++#include <CoreVideo/CVPixelBuffer.h>
++#include <CoreVideo/CVPixelBufferPool.h>
++#include <VideoToolbox/VTDecompressionSession.h>
++#include "VTH264Core.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++struct VTDecompressionSessionRec {
++    uint32_t retainCount;
++    int invalidated;
++    int hardware;
++    struct rclol_vt_decoder *decoder;
++    void (*callback)(void *decompressionOutputRefCon, void *sourceFrameRefCon,
++                     OSStatus status, VTDecodeInfoFlags infoFlags,
++                     CVImageBufferRef imageBuffer, CMTime presentationTimeStamp,
++                     CMTime presentationDuration);
++    void *callbackRefCon;
++    CVPixelBufferPoolRef pool;
++    int32_t timeScale;      /* of the samples' presentation timestamps */
++    uint8_t *seed;          /* Annex B parameter sets fed before the first AU */
++    size_t seedSize;
++    int seeded;
++};
++
++struct RclolDeliverCtx {
++    struct VTDecompressionSessionRec *session;
++    int delivered;
++};
++
++static const uint8_t rclolAnnexBStartCode[4] = { 0, 0, 0, 1 };
++
++/* Copy the decoded NV12 planes into a pool pixel buffer. */
++static void rclolDeliverFrame(void *opaque, int64_t pts, int width, int height,
++                              const uint8_t *y, int yStride,
++                              const uint8_t *uv, int uvStride, int hardware)
++{
++    struct RclolDeliverCtx *ctx = opaque;
++    struct VTDecompressionSessionRec *session = ctx->session;
++    (void) hardware;
++    if (session->invalidated)
++        return;
++
++    CVPixelBufferRef buffer = NULL;
++    if (session->pool &&
++        CVPixelBufferPoolCreatePixelBuffer(session->pool, &buffer) != kCVReturnSuccess)
++        return;
++    if (!buffer)
++        return;
++    if (CVPixelBufferGetWidth(buffer) != (size_t) width ||
++        CVPixelBufferGetHeight(buffer) != (size_t) height) {
++        /* The pool was configured with other dimensions; make one directly. */
++        CVPixelBufferRelease(buffer);
++        if (CVPixelBufferCreatePlanar(NULL, width, height,
++                                      kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
++                                      &buffer) != kCVReturnSuccess)
++            return;
++    }
++
++    CVPixelBufferLockBaseAddress(buffer, 0);
++    uint8_t *dstY = CVPixelBufferGetBaseAddressOfPlane(buffer, 0);
++    uint8_t *dstUV = CVPixelBufferGetBaseAddressOfPlane(buffer, 1);
++    const size_t dstYStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
++    const size_t dstUVStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1);
++    if (dstY && dstUV) {
++        for (int row = 0; row < height; ++row)
++            memcpy(dstY + (size_t) row * dstYStride, y + (size_t) row * yStride, width);
++        for (int row = 0; row < (height + 1) / 2; ++row)
++            memcpy(dstUV + (size_t) row * dstUVStride, uv + (size_t) row * uvStride,
++                   (size_t)((width + 1) / 2) * 2);
++    }
++    CVPixelBufferUnlockBaseAddress(buffer, 0);
++
++    CMTime timestamp = { (CMTimeValue) pts, session->timeScale > 0 ? session->timeScale : 90000,
++                         kCMTimeFlags_Valid, 0 };
++    ctx->delivered += 1;
++    if (session->callback)
++        session->callback(session->callbackRefCon, NULL, 0, 0,
++                          (CVImageBufferRef) buffer, timestamp, kCMTimeInvalid);
++    CVPixelBufferRelease(buffer);
++}
++
++static int rclolCodecSupported(CMFormatDescriptionRef formatDescription)
++{
++    return formatDescription &&
++           CMVideoFormatDescriptionGetCodecType(formatDescription) == 'avc1';
++}
++
++OSStatus VTDecompressionSessionCreate(CFAllocatorRef allocator,
++                                      CMFormatDescriptionRef videoFormatDescription,
++                                      CFDictionaryRef videoDecoderSpecification,
++                                      CFDictionaryRef destinationImageBufferAttributes,
++                                      const VTDecompressionOutputCallback *outputCallback,
++                                      VTDecompressionSessionRef *sessionOut)
++{
++    (void) allocator;
++    (void) videoDecoderSpecification;
++    if (!sessionOut || !videoFormatDescription || !outputCallback ||
++        !outputCallback->decompressionOutputCallback)
++        return kVTVideoDecoderMalfunctionErr;
++    if (!rclolCodecSupported(videoFormatDescription))
++        return kVTVideoDecoderUnsupportedCodecFormatErr;
++
++    struct VTDecompressionSessionRec *session = calloc(1, sizeof(*session));
++    if (!session)
++        return kVTVideoDecoderMalfunctionErr;
++    session->retainCount = 1;
++
++    /* Annex B seed: the parameter sets, fed before the first access unit. */
++    const uint8_t *sets[8];
++    size_t sizes[8];
++    size_t setCount = RclolFormatDescriptionGetParameterSets(videoFormatDescription,
++                                                            sets, sizes, 8);
++    size_t seedSize = 0;
++    for (size_t i = 0; i < setCount; ++i)
++        seedSize += 4 + sizes[i];
++    session->seed = malloc(seedSize ? seedSize : 1);
++    if (!session->seed) {
++        free(session);
++        return kVTVideoDecoderMalfunctionErr;
++    }
++    size_t offset = 0;
++    for (size_t i = 0; i < setCount; ++i) {
++        memcpy(session->seed + offset, rclolAnnexBStartCode, 4);
++        offset += 4;
++        memcpy(session->seed + offset, sets[i], sizes[i]);
++        offset += sizes[i];
++    }
++    session->seedSize = seedSize;
++
++    int hardware = 0;
++    enum rclol_vt_status status = rclol_vt_decoder_create(&session->decoder, &hardware);
++    if (status != RCLOL_VT_OK) {
++        free(session->seed);
++        free(session);
++        return kVTVideoDecoderMalfunctionErr;
++    }
++    session->hardware = hardware;
++    session->callback = outputCallback->decompressionOutputCallback;
++    session->callbackRefCon = outputCallback->decompressionOutputRefCon;
++    session->timeScale = 90000;
++
++    /* The output pool honors Chromium's destination attributes; the session
++     * guarantees the frame geometry regardless. */
++    CMVideoDimensions dimensions;
++    CMVideoFormatDescriptionGetDimensions(videoFormatDescription, &dimensions);
++    CFMutableDictionaryRef attributes = NULL;
++    if (destinationImageBufferAttributes)
++        attributes = CFDictionaryCreateMutableCopy(NULL, 0, destinationImageBufferAttributes);
++    else
++        attributes = CFDictionaryCreateMutable(NULL, 0,
++                                               &kCFTypeDictionaryKeyCallBacks,
++                                               &kCFTypeDictionaryValueCallBacks);
++    if (attributes) {
++        CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt64Type,
++                                            &(int64_t) { dimensions.width });
++        CFDictionarySetValue(attributes, kCVPixelBufferWidthKey, number);
++        CFRelease(number);
++        number = CFNumberCreate(NULL, kCFNumberSInt64Type,
++                                &(int64_t) { dimensions.height });
++        CFDictionarySetValue(attributes, kCVPixelBufferHeightKey, number);
++        CFRelease(number);
++    }
++    CVPixelBufferPoolRef pool = NULL;
++    if (CVPixelBufferPoolCreate(NULL, NULL, attributes, &pool) == kCVReturnSuccess)
++        session->pool = pool;
++    if (attributes)
++        CFRelease(attributes);
++
++    *sessionOut = session;
++    return 0;
++}
++
++VTDecompressionSessionRef VTDecompressionSessionRetain(VTDecompressionSessionRef session)
++{
++    if (session)
++        session->retainCount += 1;
++    return session;
++}
++
++void VTDecompressionSessionRelease(VTDecompressionSessionRef session)
++{
++    if (!session)
++        return;
++    if (--session->retainCount != 0)
++        return;
++    VTDecompressionSessionInvalidate(session);
++    if (session->pool)
++        CVPixelBufferPoolRelease(session->pool);
++    free(session->seed);
++    free(session);
++}
++
++OSStatus VTDecompressionSessionDecodeFrame(VTDecompressionSessionRef session,
++                                           CMSampleBufferRef sampleBuffer,
++                                           VTDecodeFrameFlags decodeFlags,
++                                           VTDecodeInfoFlags *infoFlagsOut,
++                                           void *sourceFrameRefCon)
++{
++    (void) decodeFlags;
++    (void) sourceFrameRefCon;
++    if (infoFlagsOut)
++        *infoFlagsOut = 0;
++    if (!session || session->invalidated || !sampleBuffer)
++        return kVTVideoDecoderMalfunctionErr;
++
++    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
++    if (!block)
++        return kVTVideoDecoderMalfunctionErr;
++    void *data = NULL;
++    size_t length = 0;
++    if (CMBlockBufferGetDataPointer(block, 0, NULL, NULL, &data) != 0 || !data)
++        return kVTVideoDecoderMalfunctionErr;
++    length = (size_t) CMBlockBufferGetDataLength(block);
++    if (length == 0)
++        return kVTVideoDecoderMalfunctionErr;
++
++    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
++    if (session->timeScale <= 0 && pts.timescale > 0)
++        session->timeScale = pts.timescale;
++    const int64_t ptsValue = pts.timescale > 0 ? pts.value : 0;
++
++    struct RclolDeliverCtx ctx = { session, 0 };
++
++    /* The parameter sets travel with the first access unit. */
++    if (!session->seeded && session->seedSize > 0) {
++        session->seeded = 1;
++        rclol_vt_decoder_decode(session->decoder, session->seed, session->seedSize,
++                                 ptsValue - 1 < 0 ? ptsValue : ptsValue - 1,
++                                 NULL, NULL);
++    }
++
++    int delivered = rclol_vt_decoder_decode(session->decoder, data, length,
++                                             ptsValue, rclolDeliverFrame, &ctx);
++    if (delivered < 0)
++        return kVTVideoDecoderMalfunctionErr;
++    return 0;
++}
++
++OSStatus VTDecompressionSessionWaitForAsynchronousFrames(VTDecompressionSessionRef session)
++{
++    /* Frames are delivered inside DecodeFrame. */
++    (void) session;
++    return 0;
++}
++
++OSStatus VTDecompressionSessionInvalidate(VTDecompressionSessionRef session)
++{
++    if (!session)
++        return kVTVideoDecoderMalfunctionErr;
++    session->invalidated = 1;
++    if (session->decoder) {
++        rclol_vt_decoder_destroy(session->decoder);
++        session->decoder = NULL;
++    }
++    return 0;
++}
++
++Boolean VTDecompressionSessionIsValid(VTDecompressionSessionRef session)
++{
++    return session && !session->invalidated;
++}
++
++OSStatus VTDecompressionSessionCopyProperty(VTDecompressionSessionRef session,
++                                            CFStringRef propertyKey,
++                                             void *propertyTypeOut,
++                                             void *propertyValueOut)
++{
++    (void) propertyTypeOut;
++    if (!session || !propertyKey || !propertyValueOut)
++        return kVTPropertyNotSupportedErr;
++    const void **valueOut = (const void **) propertyValueOut;
++    if (CFEqual(propertyKey, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder)) {
++        *valueOut = session->hardware ? kCFBooleanTrue : kCFBooleanFalse;
++        return 0;
++    }
++    if (CFEqual(propertyKey, kVTDecompressionPropertyKey_RealTime)) {
++        *valueOut = kCFBooleanFalse;
++        return 0;
++    }
++    return kVTPropertyNotSupportedErr;
++}
++
++OSStatus VTDecompressionSessionCopyPixelBufferPool(VTDecompressionSessionRef session,
++                                                   CVPixelBufferPoolRef *poolOut)
++{
++    if (!session || !poolOut || !session->pool)
++        return kVTVideoDecoderMalfunctionErr;
++    *poolOut = CVPixelBufferPoolRetain(session->pool);
++    return 0;
++}
