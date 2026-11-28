@@ -143,5 +143,78 @@ int main(int argc, char** argv) {
         self.run_case(hz=30, expect_interval=16666667, expect_game=True, game_argv0=True)
 
 
+@unittest.skipUnless(shutil.which('c++'), 'C++ compiler required')
+class MetalPresentAdmission(unittest.TestCase):
+    """The Metal present admission interval: the game is exempt (0), clients pace
+    at RCLOL_REFRESH_HZ and unset keeps 60 Hz."""
+
+    @classmethod
+    def setUpClass(cls):
+        checker = _CheckerShim()
+        layer = checker.patched('cocotron', 'QuartzCore/CAMetalLayer.mm')
+        cls.admission = function_text(layer, 'static uint64_t rclolMetalPresentIntervalNS(void)')
+
+    def run_case(self, *, hz=None, expect_ns, expect_zero=False, game_argv0=False):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            source = r'''
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace metal {
+''' + self.admission + r'''
+}
+
+int main() {
+    const unsigned long long interval = metal::rclolMetalPresentIntervalNS();
+    const unsigned long long expect = ''' + ('0' if expect_zero else str(expect_ns)) + r''';
+    if (interval != expect) {
+        fprintf(stderr, "admission interval %llu expected %llu\n", interval, expect);
+        return 1;
+    }
+    puts("OK");
+    return 0;
+}
+'''
+            (path / 'check.cpp').write_text(source)
+            binary = path / 'check'
+            result = subprocess.run(['c++', '-std=c++17', str(path / 'check.cpp'), '-o', str(binary)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            env = {k: v for k, v in os.environ.items() if not k.startswith('TEST_')}
+            if hz is not None:
+                env['RCLOL_REFRESH_HZ'] = str(hz)
+            else:
+                env.pop('RCLOL_REFRESH_HZ', None)
+            if game_argv0:
+                # The helper reads argv[0]; run it under the game's argv[0] like the gate test.
+                reexec = path / 'reexec.cpp'
+                reexec.write_text(r'''
+#include <unistd.h>
+int main(int argc, char** argv) { (void) argc; execv(argv[1], argv + 2); return 127; }
+''')
+                helper = path / 'reexec'
+                subprocess.run(['c++', '-std=c++17', str(reexec), '-o', str(helper)], check=True)
+                run = subprocess.run([str(helper), str(binary), GAME_ARGV0],
+                                     capture_output=True, text=True, env=env, timeout=10)
+            else:
+                run = subprocess.run([str(binary)], capture_output=True, text=True, env=env, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_client_paces_at_refresh_hz(self):
+        self.run_case(hz=30, expect_ns=33333333)
+
+    def test_client_keeps_60hz_without_override(self):
+        self.run_case(hz=None, expect_ns=16666666)
+
+    def test_game_process_is_exempt(self):
+        self.run_case(hz=30, expect_ns=0, expect_zero=True, game_argv0=True)
+
+
 if __name__ == '__main__':
     unittest.main()
+
