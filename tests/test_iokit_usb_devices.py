@@ -46,6 +46,8 @@ class IokitUsbDevicesTests(unittest.TestCase):
         self.assertIn('devGetManufacturerStringIndex', iokituser)
         self.assertIn('devGetProductStringIndex', iokituser)
         self.assertIn('devGetSerialNumberStringIndex', iokituser)
+        self.assertIn('IOObjectRetain(obj->service);', iokituser)
+        self.assertIn('IOObjectRelease(obj->service);', iokituser)
 
     @unittest.skipUnless(shutil.which('c++'), 'no C++ compiler')
     def test_host_usb_sysfs_discovery_filters_root_hubs_and_interfaces(self):

@@ -70,10 +70,10 @@ index 6336aa3..81f56d9 100644
                          &factories, &plists );
      if( KERN_SUCCESS != kr) {
 diff --git a/usb.subproj/IOUSBLib.c b/usb.subproj/IOUSBLib.c
-index 3a41021..a56f03e 100644
+index 3a41021..c1cf3e0 100644
 --- a/usb.subproj/IOUSBLib.c
 +++ b/usb.subproj/IOUSBLib.c
-@@ -27,20 +27,448 @@
+@@ -27,20 +27,453 @@
   *
   */
  
@@ -95,6 +95,7 @@ index 3a41021..a56f03e 100644
 +    IOCFPlugInInterface *plugInVtbl;
 +    IOUSBDeviceInterface182 *deviceVtbl;
 +    _Atomic SInt32 refCount;
++    io_service_t service;
 +    UInt16 vendorId;
 +    UInt16 productId;
 +    UInt16 releaseNum;
@@ -146,6 +147,8 @@ index 3a41021..a56f03e 100644
 +static ULONG usbReleaseObj(DarlingUSBDevicePlugIn *obj) {
 +    SInt32 prev = atomic_fetch_sub_explicit(&obj->refCount, 1, memory_order_acq_rel);
 +    if (prev <= 1) {
++        if (obj->service != IO_OBJECT_NULL)
++            IOObjectRelease(obj->service);
 +        free(obj);
 +        return 0;
 +    }
@@ -505,6 +508,8 @@ index 3a41021..a56f03e 100644
 +    obj->plugInVtbl = &gUSBPlugInVtbl;
 +    obj->deviceVtbl = &gUSBDeviceVtbl;
 +    atomic_init(&obj->refCount, 1);
++    obj->service = service;
++    IOObjectRetain(obj->service);
 +
 +    obj->vendorId = (UInt16)readRegistryUInt32(service, CFSTR("idVendor"), 0);
 +    obj->productId = (UInt16)readRegistryUInt32(service, CFSTR("idProduct"), 0);
