@@ -43,7 +43,7 @@
       "revision": "534684e6748dffbd875c6cd1942477a52b66a077",
       "repository": "https://github.com/darlinghq/darling-iokituser.git",
       "patch": "patches/IOKitUser.patch",
-      "modified_files": 1,
+      "modified_files": 3,
       "new_files": []
     },
     {
@@ -205,7 +205,10 @@
         "src/IOEthernetInterface.mm",
         "src/HostSecureBoot.h",
         "src/IODTNVRAM.h",
-        "src/IODTNVRAM.mm"
+        "src/IODTNVRAM.mm",
+        "src/HostUSBDevices.h",
+        "src/IOUSBHostDevice.h",
+        "src/IOUSBHostDevice.mm"
       ]
     },
     {

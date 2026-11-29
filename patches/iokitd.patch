@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 84161fd..70479c5 100644
+index 84161fd..fd56ec9 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -17,6 +17,8 @@ include_directories(
@@ -11,7 +11,7 @@ index 84161fd..70479c5 100644
  
  mig(iokitmig.defs)
  mig(powermanagement.defs)
-@@ -36,7 +38,16 @@ set(iokitd_sources
+@@ -36,7 +38,17 @@ set(iokitd_sources
  	src/IODisplayConnect.mm
  	src/IODisplayConnectX11.mm
  	src/PowerAssertions.mm
@@ -21,6 +21,7 @@ index 84161fd..70479c5 100644
 +	src/IODTNVRAM.mm
 +	src/IOGraphicsAccelerator.mm
 +	src/IOEthernetInterface.mm
++	src/IOUSBHostDevice.mm
 +	src/IOPMrootDomain.mm
 +	src/IOInterestNotification.mm
 +	src/LogindSleep.c
@@ -770,22 +771,23 @@ index aaed046..7a190c3 100644
 +	}
 +}
 diff --git a/src/main.mm b/src/main.mm
-index 37ce9b8..d2d7ead 100644
+index 37ce9b8..324968d 100644
 --- a/src/main.mm
 +++ b/src/main.mm
-@@ -32,6 +32,11 @@
+@@ -32,6 +32,12 @@
  #include "IODisplayConnectX11.h"
  #include "PowerAssertions.h"
  #include "IOSurfaceRoot.h"
 +#include "IOGraphicsAccelerator.h"
 +#include "IOEthernetInterface.h"
++#include "IOUSBHostDevice.h"
 +#include "IOPlatformExpertDevice.h"
 +#include "IODTNVRAM.h"
 +#include "IOPMrootDomain.h"
  
  extern "C" {
  #include "iokitmigServer.h"
-@@ -127,6 +132,8 @@ int main(int argc, const char** argv)
+@@ -127,6 +133,8 @@ int main(int argc, const char** argv)
  	dispatch_resume(deathSource);
  	dispatch_resume(pwrMgmtPortSource);
  
@@ -794,7 +796,7 @@ index 37ce9b8..d2d7ead 100644
  	os_log(OS_LOG_DEFAULT, "iokitd up and running.");
  
  	dispatch_main();
-@@ -146,5 +153,10 @@ static void discoverAllDevices()
+@@ -146,5 +154,11 @@ static void discoverAllDevices()
  	// Trick to make sure the root object gets instantiated first and gets the lowest ID
  	IORegistryEntry::root();
  	IODisplayConnectX11::discoverDevices(registry);
@@ -802,6 +804,7 @@ index 37ce9b8..d2d7ead 100644
 +	IODTNVRAM::registerSelf(registry);
 +	IOGraphicsAccelerator::registerSelf(registry);
 +	IOEthernetInterface::registerSelf(registry);
++	IOUSBHostDevice::registerSelf(registry);
  	IOSurfaceRoot::registerSelf(registry);
 +	IOPMrootDomain::registerSelf(registry);
  }
@@ -4695,4 +4698,278 @@ index 0000000..eb97cc0
 +	targetServiceRegistry->registerService(nvram);
 +	nvram->registerInPlane(kIOServicePlane, "options", IORegistryEntry::root());
 +	nvram->registerInPlane(kIODeviceTreePlane, "options", IORegistryEntry::root());
++}
+diff --git a/src/HostUSBDevices.h b/src/HostUSBDevices.h
+new file mode 100644
+index 0000000..ceaf9d0
+--- /dev/null
++++ b/src/HostUSBDevices.h
+@@ -0,0 +1,165 @@
++#ifndef DARLING_HOST_USB_DEVICES_H
++#define DARLING_HOST_USB_DEVICES_H
++
++#include <algorithm>
++#include <cctype>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <dirent.h>
++#include <fstream>
++#include <string>
++#include <vector>
++
++namespace HostUSBDevices {
++
++struct DeviceInfo {
++	std::string sysfsName;
++	std::string registryName;
++	uint16_t vendorId = 0;
++	uint16_t productId = 0;
++	uint16_t bcdDevice = 0;
++	uint8_t deviceClass = 0;
++	uint8_t deviceSubClass = 0;
++	uint8_t deviceProtocol = 0;
++	uint8_t busNumber = 0;
++	uint8_t deviceAddress = 0;
++	uint32_t locationId = 0;
++	std::string manufacturer;
++	std::string product;
++	std::string serial;
++};
++
++inline std::string readTrimmedFile(const std::string& path)
++{
++	std::ifstream in(path);
++	if (!in.is_open())
++		return {};
++	std::string line;
++	std::getline(in, line);
++	while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t'))
++		line.pop_back();
++	size_t start = 0;
++	while (start < line.size() && (line[start] == ' ' || line[start] == '\t'))
++		++start;
++	return line.substr(start);
++}
++
++inline bool parseUnsigned(const std::string& text, int base, uint32_t& out)
++{
++	if (text.empty())
++		return false;
++	char* end = nullptr;
++	unsigned long value = std::strtoul(text.c_str(), &end, base);
++	if (!end || *end != '\0')
++		return false;
++	out = static_cast<uint32_t>(value);
++	return true;
++}
++
++inline std::string sanitizeRegistryName(const std::string& raw, uint32_t locationId)
++{
++	std::string clean;
++	clean.reserve(raw.size());
++	for (unsigned char c : raw)
++	{
++		if (c >= 32 && c <= 126 && c != '/' && c != ':')
++			clean.push_back(static_cast<char>(c));
++	}
++	while (!clean.empty() && clean.back() == ' ')
++		clean.pop_back();
++	if (clean.empty())
++		clean = "IOUSBHostDevice";
++	char suffix[16];
++	std::snprintf(suffix, sizeof(suffix), "@%08x", locationId);
++	return clean + suffix;
++}
++
++inline std::vector<DeviceInfo> discoverFromDir(const std::string& baseDir)
++{
++	std::vector<DeviceInfo> result;
++	DIR* dir = opendir(baseDir.c_str());
++	if (!dir)
++		return result;
++
++	struct dirent* ent;
++	while ((ent = readdir(dir)) != nullptr)
++	{
++		std::string name(ent->d_name);
++		if (name.empty() || name[0] == '.')
++			continue;
++		// Skip USB interface entries (e.g. "1-3:1.0") and Linux virtual root hubs ("usb1").
++		if (name.find(':') != std::string::npos)
++			continue;
++		if (name.rfind("usb", 0) == 0)
++			continue;
++
++		std::string devDir = baseDir + "/" + name;
++		uint32_t vid = 0, pid = 0;
++		if (!parseUnsigned(readTrimmedFile(devDir + "/idVendor"), 16, vid))
++			continue;
++		if (!parseUnsigned(readTrimmedFile(devDir + "/idProduct"), 16, pid))
++			continue;
++		// Never expose Linux Foundation virtual root hubs (0x1d6b).
++		if (vid == 0x1d6b)
++			continue;
++
++		uint32_t bcd = 0, cls = 0, sub = 0, proto = 0, bus = 0, dev = 0;
++		parseUnsigned(readTrimmedFile(devDir + "/bcdDevice"), 16, bcd);
++		parseUnsigned(readTrimmedFile(devDir + "/bDeviceClass"), 16, cls);
++		parseUnsigned(readTrimmedFile(devDir + "/bDeviceSubClass"), 16, sub);
++		parseUnsigned(readTrimmedFile(devDir + "/bDeviceProtocol"), 16, proto);
++		parseUnsigned(readTrimmedFile(devDir + "/busnum"), 10, bus);
++		parseUnsigned(readTrimmedFile(devDir + "/devnum"), 10, dev);
++
++		// Skip root hubs on address 1 with hub class even if vendor differs.
++		if (cls == 0x09 && dev == 1)
++			continue;
++
++		DeviceInfo info;
++		info.sysfsName = name;
++		info.vendorId = static_cast<uint16_t>(vid);
++		info.productId = static_cast<uint16_t>(pid);
++		info.bcdDevice = static_cast<uint16_t>(bcd);
++		info.deviceClass = static_cast<uint8_t>(cls);
++		info.deviceSubClass = static_cast<uint8_t>(sub);
++		info.deviceProtocol = static_cast<uint8_t>(proto);
++		info.busNumber = static_cast<uint8_t>(bus);
++		info.deviceAddress = static_cast<uint8_t>(dev);
++		info.locationId = (static_cast<uint32_t>(info.busNumber) << 24) |
++		                  (static_cast<uint32_t>(info.deviceAddress) << 16);
++		info.manufacturer = readTrimmedFile(devDir + "/manufacturer");
++		info.product = readTrimmedFile(devDir + "/product");
++		info.serial = readTrimmedFile(devDir + "/serial");
++		info.registryName = sanitizeRegistryName(info.product, info.locationId);
++		result.push_back(std::move(info));
++	}
++	closedir(dir);
++
++	std::sort(result.begin(), result.end(), [](const DeviceInfo& a, const DeviceInfo& b) {
++		if (a.busNumber != b.busNumber)
++			return a.busNumber < b.busNumber;
++		if (a.deviceAddress != b.deviceAddress)
++			return a.deviceAddress < b.deviceAddress;
++		return a.sysfsName < b.sysfsName;
++	});
++	return result;
++}
++
++inline std::vector<DeviceInfo> discover(const std::string& sysfsRoot = "")
++{
++	if (!sysfsRoot.empty())
++		return discoverFromDir(sysfsRoot + "/sys/bus/usb/devices");
++
++	const char* rootEnv = std::getenv("RCLOL_SYSTEM_ROOT");
++	std::string hostRoot = (rootEnv && *rootEnv) ? std::string(rootEnv) : std::string("/Volumes/SystemRoot");
++	std::vector<DeviceInfo> result = discoverFromDir(hostRoot + "/sys/bus/usb/devices");
++	if (!result.empty())
++		return result;
++	return discoverFromDir("/sys/bus/usb/devices");
++}
++
++} // namespace HostUSBDevices
++
++#endif
+diff --git a/src/IOUSBHostDevice.h b/src/IOUSBHostDevice.h
+new file mode 100644
+index 0000000..8484fc1
+--- /dev/null
++++ b/src/IOUSBHostDevice.h
+@@ -0,0 +1,22 @@
++#ifndef DARLING_IOUSB_HOST_DEVICE_H
++#define DARLING_IOUSB_HOST_DEVICE_H
++
++#include "IOService.h"
++#include "ServiceRegistry.h"
++#include "HostUSBDevices.h"
++
++class IOUSBHostDevice : public IOService
++{
++public:
++	explicit IOUSBHostDevice(const HostUSBDevices::DeviceInfo& info);
++	virtual const char* className() const override;
++	virtual bool conformsTo(const char* className) override;
++	virtual NSDictionary* matchingDictionary() override;
++	virtual NSDictionary* getProperties() override;
++	static void registerSelf(ServiceRegistry* targetServiceRegistry);
++
++private:
++	HostUSBDevices::DeviceInfo m_info;
++};
++
++#endif
+diff --git a/src/IOUSBHostDevice.mm b/src/IOUSBHostDevice.mm
+new file mode 100644
+index 0000000..c767c2c
+--- /dev/null
++++ b/src/IOUSBHostDevice.mm
+@@ -0,0 +1,69 @@
++#include "IOUSBHostDevice.h"
++#import <Foundation/NSArray.h>
++#import <Foundation/NSDictionary.h>
++#import <Foundation/NSNumber.h>
++#import <Foundation/NSString.h>
++#include <IOKit/IOKitKeys.h>
++#include <cstring>
++
++IOUSBHostDevice::IOUSBHostDevice(const HostUSBDevices::DeviceInfo& info)
++	: m_info(info)
++{
++}
++
++const char* IOUSBHostDevice::className() const
++{
++	return "IOUSBHostDevice";
++}
++
++bool IOUSBHostDevice::conformsTo(const char* className)
++{
++	if (std::strcmp(className, "IOUSBHostDevice") == 0
++	    || std::strcmp(className, "IOUSBDevice") == 0)
++		return true;
++	return IOService::conformsTo(className);
++}
++
++NSDictionary* IOUSBHostDevice::matchingDictionary()
++{
++	return @{
++		@"IOProviderClass": @[ @"IOUSBHostDevice", @"IOUSBDevice" ],
++		@"IOClass": @"IOUSBHostDevice",
++	};
++}
++
++NSDictionary* IOUSBHostDevice::getProperties()
++{
++	NSMutableDictionary* properties = [NSMutableDictionary dictionaryWithDictionary: @{
++		@"idVendor": @(m_info.vendorId),
++		@"idProduct": @(m_info.productId),
++		@"bcdDevice": @(m_info.bcdDevice),
++		@"bDeviceClass": @(m_info.deviceClass),
++		@"bDeviceSubClass": @(m_info.deviceSubClass),
++		@"bDeviceProtocol": @(m_info.deviceProtocol),
++		@"USB Address": @(m_info.deviceAddress),
++		@"locationID": @(m_info.locationId),
++		@"iManufacturer": @(m_info.manufacturer.empty() ? 0 : 1),
++		@"iProduct": @(m_info.product.empty() ? 0 : 2),
++		@"iSerialNumber": @(m_info.serial.empty() ? 0 : 3),
++	}];
++	if (!m_info.manufacturer.empty())
++		properties[@"USB Vendor Name"] = [NSString stringWithUTF8String: m_info.manufacturer.c_str()];
++	if (!m_info.product.empty())
++		properties[@"USB Product Name"] = [NSString stringWithUTF8String: m_info.product.c_str()];
++	if (!m_info.serial.empty())
++		properties[@"USB Serial Number"] = [NSString stringWithUTF8String: m_info.serial.c_str()];
++	return properties;
++}
++
++void IOUSBHostDevice::registerSelf(ServiceRegistry* targetServiceRegistry)
++{
++	std::vector<HostUSBDevices::DeviceInfo> devices = HostUSBDevices::discover();
++	for (const auto& info : devices)
++	{
++		IOUSBHostDevice* device = new IOUSBHostDevice(info);
++		targetServiceRegistry->registerService(device);
++		device->registerInPlane(kIOServicePlane, info.registryName.c_str(), IORegistryEntry::root());
++		device->registerInPlane(kIOUSBPlane, info.registryName.c_str(), IORegistryEntry::root());
++	}
 +}
