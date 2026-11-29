@@ -779,10 +779,147 @@ index 202121cd9..5672fcba1 100644
  	return noErr;
  }
 diff --git a/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp b/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp
-index dca819b06..fc4016e60 100644
+index dca819b06..2c3584af2 100644
 --- a/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp
 +++ b/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp
-@@ -67,6 +67,11 @@ void AudioConverter::flush()
+@@ -23,7 +23,9 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ #include <cstring>
+ #include <cassert>
+ #include <iostream>
++#include <mutex>
+ #include <sstream>
++#include <dlfcn.h>
+ #include "stub.h"
+ 
+ extern "C" {
+@@ -34,6 +36,107 @@ extern "C" {
+ 
+ static constexpr int ENCODER_FRAME_SAMPLES = 1024;
+ 
++namespace {
++struct FfmpegApi {
++	decltype(&::av_strerror) av_strerror = nullptr;
++	decltype(&::av_samples_get_buffer_size) av_samples_get_buffer_size = nullptr;
++	decltype(&::av_samples_alloc) av_samples_alloc = nullptr;
++	decltype(&::av_malloc) av_malloc = nullptr;
++	decltype(&::av_free) av_free = nullptr;
++	decltype(&::av_freep) av_freep = nullptr;
++	decltype(&::av_opt_set_int) av_opt_set_int = nullptr;
++#ifdef HAVE_AV_FRAME_ALLOC
++	decltype(&::av_frame_alloc) av_frame_alloc = nullptr;
++	decltype(&::av_frame_free) av_frame_free = nullptr;
++	decltype(&::av_frame_unref) av_frame_unref = nullptr;
++#else
++	decltype(&::avcodec_alloc_frame) avcodec_alloc_frame = nullptr;
++	decltype(&::avcodec_free_frame) avcodec_free_frame = nullptr;
++	decltype(&::avcodec_get_frame_defaults) avcodec_get_frame_defaults = nullptr;
++#endif
++	decltype(&::avcodec_find_decoder) avcodec_find_decoder = nullptr;
++	decltype(&::avcodec_find_encoder) avcodec_find_encoder = nullptr;
++	decltype(&::avcodec_alloc_context3) avcodec_alloc_context3 = nullptr;
++	decltype(&::avcodec_free_context) avcodec_free_context = nullptr;
++	decltype(&::avcodec_open2) avcodec_open2 = nullptr;
++	decltype(&::avcodec_flush_buffers) avcodec_flush_buffers = nullptr;
++	decltype(&::avcodec_fill_audio_frame) avcodec_fill_audio_frame = nullptr;
++	decltype(&::avcodec_send_packet) avcodec_send_packet = nullptr;
++	decltype(&::avcodec_receive_frame) avcodec_receive_frame = nullptr;
++	decltype(&::avcodec_send_frame) avcodec_send_frame = nullptr;
++	decltype(&::avcodec_receive_packet) avcodec_receive_packet = nullptr;
++	decltype(&::av_init_packet) av_init_packet = nullptr;
++	decltype(&::av_packet_unref) av_packet_unref = nullptr;
++	decltype(&::swr_alloc) swr_alloc = nullptr;
++	decltype(&::swr_init) swr_init = nullptr;
++	decltype(&::swr_free) swr_free = nullptr;
++	decltype(&::swr_convert) swr_convert = nullptr;
++	decltype(&::swr_get_out_samples) swr_get_out_samples = nullptr;
++	bool ready = false;
++};
++
++FfmpegApi g_ff;
++std::once_flag g_ff_once;
++
++template <typename Fn>
++bool loadFfmpegSym(void* handle, const char* name, Fn& out)
++{
++	out = reinterpret_cast<Fn>(dlsym(handle, name));
++	return out != nullptr;
++}
++
++/* Load the native FFmpeg wrappers lazily on first AudioConverter::create() so
++ * processes that only link AudioToolbox for AudioUnit/AUHAL do not pull four
++ * /usr/lib/native/lib*.dylib bridges into dyld at process startup. */
++bool ensureFfmpeg()
++{
++	std::call_once(g_ff_once, []() {
++		void* h_util = dlopen("/usr/lib/native/libavutil.dylib", RTLD_NOW | RTLD_LOCAL);
++		void* h_codec = dlopen("/usr/lib/native/libavcodec.dylib", RTLD_NOW | RTLD_LOCAL);
++		void* h_swr = dlopen("/usr/lib/native/libswresample.dylib", RTLD_NOW | RTLD_LOCAL);
++		if (!h_util || !h_codec || !h_swr)
++			return;
++		bool ok = true;
++		ok &= loadFfmpegSym(h_util, "av_strerror", g_ff.av_strerror);
++		ok &= loadFfmpegSym(h_util, "av_samples_get_buffer_size", g_ff.av_samples_get_buffer_size);
++		ok &= loadFfmpegSym(h_util, "av_samples_alloc", g_ff.av_samples_alloc);
++		ok &= loadFfmpegSym(h_util, "av_malloc", g_ff.av_malloc);
++		ok &= loadFfmpegSym(h_util, "av_free", g_ff.av_free);
++		ok &= loadFfmpegSym(h_util, "av_freep", g_ff.av_freep);
++		ok &= loadFfmpegSym(h_util, "av_opt_set_int", g_ff.av_opt_set_int);
++#ifdef HAVE_AV_FRAME_ALLOC
++		ok &= loadFfmpegSym(h_util, "av_frame_alloc", g_ff.av_frame_alloc);
++		ok &= loadFfmpegSym(h_util, "av_frame_free", g_ff.av_frame_free);
++		ok &= loadFfmpegSym(h_util, "av_frame_unref", g_ff.av_frame_unref);
++#else
++		ok &= loadFfmpegSym(h_codec, "avcodec_alloc_frame", g_ff.avcodec_alloc_frame);
++		ok &= loadFfmpegSym(h_codec, "avcodec_free_frame", g_ff.avcodec_free_frame);
++		ok &= loadFfmpegSym(h_codec, "avcodec_get_frame_defaults", g_ff.avcodec_get_frame_defaults);
++#endif
++		ok &= loadFfmpegSym(h_codec, "avcodec_find_decoder", g_ff.avcodec_find_decoder);
++		ok &= loadFfmpegSym(h_codec, "avcodec_find_encoder", g_ff.avcodec_find_encoder);
++		ok &= loadFfmpegSym(h_codec, "avcodec_alloc_context3", g_ff.avcodec_alloc_context3);
++		ok &= loadFfmpegSym(h_codec, "avcodec_free_context", g_ff.avcodec_free_context);
++		ok &= loadFfmpegSym(h_codec, "avcodec_open2", g_ff.avcodec_open2);
++		ok &= loadFfmpegSym(h_codec, "avcodec_flush_buffers", g_ff.avcodec_flush_buffers);
++		ok &= loadFfmpegSym(h_codec, "avcodec_fill_audio_frame", g_ff.avcodec_fill_audio_frame);
++		ok &= loadFfmpegSym(h_codec, "avcodec_send_packet", g_ff.avcodec_send_packet);
++		ok &= loadFfmpegSym(h_codec, "avcodec_receive_frame", g_ff.avcodec_receive_frame);
++		ok &= loadFfmpegSym(h_codec, "avcodec_send_frame", g_ff.avcodec_send_frame);
++		ok &= loadFfmpegSym(h_codec, "avcodec_receive_packet", g_ff.avcodec_receive_packet);
++		ok &= loadFfmpegSym(h_codec, "av_init_packet", g_ff.av_init_packet);
++		ok &= loadFfmpegSym(h_codec, "av_packet_unref", g_ff.av_packet_unref);
++		ok &= loadFfmpegSym(h_swr, "swr_alloc", g_ff.swr_alloc);
++		ok &= loadFfmpegSym(h_swr, "swr_init", g_ff.swr_init);
++		ok &= loadFfmpegSym(h_swr, "swr_free", g_ff.swr_free);
++		ok &= loadFfmpegSym(h_swr, "swr_convert", g_ff.swr_convert);
++		ok &= loadFfmpegSym(h_swr, "swr_get_out_samples", g_ff.swr_get_out_samples);
++		g_ff.ready = ok;
++	});
++	return g_ff.ready;
++}
++} // namespace
++
+ // http://blinkingblip.wordpress.com/
+ 
+ static void throwFFMPEGError(int errnum, const char* function)
+@@ -41,7 +144,7 @@ static void throwFFMPEGError(int errnum, const char* function)
+ 	char buf[256];
+ 	std::stringstream ss;
+ 
+-	if (av_strerror(errnum, buf, sizeof(buf)) == 0)
++	if (g_ff.av_strerror && g_ff.av_strerror(errnum, buf, sizeof(buf)) == 0)
+ 		ss << function << ": " << buf;
+ 	else
+ 		ss << function << ": unknown error";
+@@ -59,14 +162,21 @@ AudioConverter::AudioConverter(const AudioStreamBasicDescription* inSourceFormat
+ void AudioConverter::flush()
+ {
+ 	TRACE();
+-	avcodec_flush_buffers(m_decoder);
+-	avcodec_flush_buffers(m_encoder);
++	g_ff.avcodec_flush_buffers(m_decoder);
++	g_ff.avcodec_flush_buffers(m_encoder);
+ 	//avcodec_close(m_encoder);
+ }
+ 
  OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceFormat, const AudioStreamBasicDescription* inDestinationFormat, AudioConverter** out)
  {
  	TRACE2(inSourceFormat, inDestinationFormat);
@@ -791,17 +928,306 @@ index dca819b06..fc4016e60 100644
 +    *out = nullptr;
 +    if (!inSourceFormat || !inDestinationFormat)
 +        return paramErr;
++    if (!ensureFfmpeg())
++        return paramErr;
  	
  	// TODO: non-interleaved audio
  
-@@ -118,6 +123,7 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
- 	if (avcodec_open2((*out)->m_decoder, codecIn, nullptr) < 0)
+@@ -85,8 +195,8 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
+ 		return paramErr;
+ 	}
+ 
+-	codecIn = avcodec_find_decoder(idIn);
+-	codecOut = avcodec_find_encoder(idOut);
++	codecIn = g_ff.avcodec_find_decoder(idIn);
++	codecOut = g_ff.avcodec_find_encoder(idOut);
+ 
+ 	if (!codecIn || !codecOut)
+ 	{
+@@ -96,7 +206,7 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
+ 
+ 	*out = new AudioConverter(inSourceFormat, inDestinationFormat);
+ 
+-	(*out)->m_decoder = cIn = avcodec_alloc_context3(codecIn);
++	(*out)->m_decoder = cIn = g_ff.avcodec_alloc_context3(codecIn);
+ 	
+ 	if (inSourceFormat->mFormatID == kAudioFormatLinearPCM)
+ 	{
+@@ -115,16 +225,17 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
+ #endif
+ 	}
+ 	
+-	if (avcodec_open2((*out)->m_decoder, codecIn, nullptr) < 0)
++	if (g_ff.avcodec_open2((*out)->m_decoder, codecIn, nullptr) < 0)
  	{
  		delete *out;
 +        *out = nullptr;
  		std::cerr << "AudioConverter::create(): avcodec_open() failed, format in = " << std::hex << inSourceFormat->mFormatID << ", out = " << inDestinationFormat->mFormatID << std::dec << std::endl;
  
  		return paramErr;
+ 	}
+ 
+ 	// The encoder will be initialized after we process the first packet
+-	(*out)->m_encoder = cOut = avcodec_alloc_context3(codecOut);
++	(*out)->m_encoder = cOut = g_ff.avcodec_alloc_context3(codecOut);
+ 	(*out)->m_codecIn = codecIn;
+ 	(*out)->m_codecOut = codecOut;
+ 
+@@ -158,7 +269,7 @@ void AudioConverter::initEncoder()
+ 	std::cout << "\tFormat: 0x" << std::hex << m_encoder->sample_fmt << std::dec << std::endl;
+ #endif
+ 	
+-	err = avcodec_open2(m_encoder, m_codecOut, 0);
++	err = g_ff.avcodec_open2(m_encoder, m_codecOut, 0);
+ 	if (err < 0)
+ 		throwFFMPEGError(err, "avcodec_open2() encoder");
+ 	
+@@ -169,9 +280,9 @@ void AudioConverter::initEncoder()
+ void AudioConverter::allocateBuffers()
+ {
+ #ifdef HAVE_AV_FRAME_ALLOC
+-	m_audioFrame = av_frame_alloc();
++	m_audioFrame = g_ff.av_frame_alloc();
+ #else
+-	m_audioFrame = avcodec_alloc_frame();
++	m_audioFrame = g_ff.avcodec_alloc_frame();
+ #endif
+ 	
+ 	m_audioFrame->nb_samples = ENCODER_FRAME_SAMPLES;
+@@ -181,12 +292,12 @@ void AudioConverter::allocateBuffers()
+ #if LIBAVCODEC_VERSION_MAJOR >= 61
+ 	m_audioFrame->ch_layout.order = m_encoder->ch_layout.order;
+ 	m_audioFrame->ch_layout.nb_channels = m_encoder->ch_layout.nb_channels;
+-	int audioSampleBuffer_size = av_samples_get_buffer_size(nullptr, m_encoder->ch_layout.nb_channels, m_audioFrame->nb_samples, m_encoder->sample_fmt, 0);
++	int audioSampleBuffer_size = g_ff.av_samples_get_buffer_size(nullptr, m_encoder->ch_layout.nb_channels, m_audioFrame->nb_samples, m_encoder->sample_fmt, 0);
+ #else
+ 	m_audioFrame->channel_layout = m_encoder->channel_layout;
+-	int audioSampleBuffer_size = av_samples_get_buffer_size(nullptr, m_encoder->channels, m_audioFrame->nb_samples, m_encoder->sample_fmt, 0);
++	int audioSampleBuffer_size = g_ff.av_samples_get_buffer_size(nullptr, m_encoder->channels, m_audioFrame->nb_samples, m_encoder->sample_fmt, 0);
+ #endif
+-	void* audioSampleBuffer = (uint8_t*) av_malloc(audioSampleBuffer_size);
++	void* audioSampleBuffer = (uint8_t*) g_ff.av_malloc(audioSampleBuffer_size);
+ 
+ 	if (!audioSampleBuffer)
+ 	{
+@@ -196,10 +307,10 @@ void AudioConverter::allocateBuffers()
+ 
+ 	// Setup the data pointers in the AVFrame
+ #if LIBAVCODEC_VERSION_MAJOR >= 61
+-	if (int err = avcodec_fill_audio_frame(m_audioFrame, m_encoder->ch_layout.nb_channels, m_encoder->sample_fmt,
++	if (int err = g_ff.avcodec_fill_audio_frame(m_audioFrame, m_encoder->ch_layout.nb_channels, m_encoder->sample_fmt,
+ 		(const uint8_t*) audioSampleBuffer, audioSampleBuffer_size, 0 ); err < 0)
+ #else
+-	if (int err = avcodec_fill_audio_frame(m_audioFrame, m_encoder->channels, m_encoder->sample_fmt,
++	if (int err = g_ff.avcodec_fill_audio_frame(m_audioFrame, m_encoder->channels, m_encoder->sample_fmt,
+ 		(const uint8_t*) audioSampleBuffer, audioSampleBuffer_size, 0 ); err < 0)
+ #endif
+ 	{
+@@ -211,14 +322,14 @@ void AudioConverter::allocateBuffers()
+ AudioConverter::~AudioConverter()
+ {
+ 	TRACE();
+-	if (m_decoder)
+-		avcodec_free_context(&m_decoder);
+-	if (m_encoder)
+-		avcodec_free_context(&m_encoder);
+-	if (m_audioFrame)
+-		av_free(m_audioFrame);
+-	if (m_resampler)
+-		swr_free(&m_resampler);
++	if (m_decoder && g_ff.avcodec_free_context)
++		g_ff.avcodec_free_context(&m_decoder);
++	if (m_encoder && g_ff.avcodec_free_context)
++		g_ff.avcodec_free_context(&m_encoder);
++	if (m_audioFrame && g_ff.av_free)
++		g_ff.av_free(m_audioFrame);
++	if (m_resampler && g_ff.swr_free)
++		g_ff.swr_free(&m_resampler);
+ }
+ 
+ template <typename T> OSStatus setPropertyT(UInt32 inPropertyDataSize, T* localProperty, const void* propertySource)
+@@ -337,17 +448,17 @@ void AudioConverter::setupResampler(const AVFrame* frame)
+ 	if (m_resampler != nullptr)
+ 		throw std::logic_error("Resampler already created");
+ 	
+-	m_resampler = swr_alloc();
++	m_resampler = g_ff.swr_alloc();
+ 	m_targetFormat = CACodecSampleFormat(&m_destinationFormat);
+ 	
+-	av_opt_set_int(m_resampler, "in_channel_layout", CAChannelCountToLayout(m_sourceFormat.mChannelsPerFrame), 0);
+-	av_opt_set_int(m_resampler, "out_channel_layout", CAChannelCountToLayout(m_destinationFormat.mChannelsPerFrame), 0);
+-	av_opt_set_int(m_resampler, "in_channels", m_sourceFormat.mChannelsPerFrame, 0);
+-	av_opt_set_int(m_resampler, "out_channels", m_destinationFormat.mChannelsPerFrame, 0);
+-	av_opt_set_int(m_resampler, "in_sample_rate", frame->sample_rate, 0);
+-	av_opt_set_int(m_resampler, "out_sample_rate", m_destinationFormat.mSampleRate, 0);
+-	av_opt_set_int(m_resampler, "in_sample_fmt", frame->format, 0);
+-	av_opt_set_int(m_resampler, "out_sample_fmt", m_targetFormat, 0);
++	g_ff.av_opt_set_int(m_resampler, "in_channel_layout", CAChannelCountToLayout(m_sourceFormat.mChannelsPerFrame), 0);
++	g_ff.av_opt_set_int(m_resampler, "out_channel_layout", CAChannelCountToLayout(m_destinationFormat.mChannelsPerFrame), 0);
++	g_ff.av_opt_set_int(m_resampler, "in_channels", m_sourceFormat.mChannelsPerFrame, 0);
++	g_ff.av_opt_set_int(m_resampler, "out_channels", m_destinationFormat.mChannelsPerFrame, 0);
++	g_ff.av_opt_set_int(m_resampler, "in_sample_rate", frame->sample_rate, 0);
++	g_ff.av_opt_set_int(m_resampler, "out_sample_rate", m_destinationFormat.mSampleRate, 0);
++	g_ff.av_opt_set_int(m_resampler, "in_sample_fmt", frame->format, 0);
++	g_ff.av_opt_set_int(m_resampler, "out_sample_fmt", m_targetFormat, 0);
+ 
+ #ifdef DEBUG_AUDIOCONVERTER
+ 	std::cout << "RESAMPLER:\n";
+@@ -361,7 +472,7 @@ void AudioConverter::setupResampler(const AVFrame* frame)
+ 	m_encoderOutput.open("/tmp/encoder.out.raw", std::ios_base::binary | std::ios_base::out);
+ #endif
+ 	
+-	err = swr_init(m_resampler);
++	err = g_ff.swr_init(m_resampler);
+ 	if (err < 0)
+ 		throwFFMPEGError(err, "swr_init()");
+ }
+@@ -372,11 +483,11 @@ OSStatus AudioConverter::fillComplex(AudioConverterComplexInputDataProc dataProc
+ 	AVFrame* srcaudio;
+ 
+ #ifdef HAVE_AV_FRAME_ALLOC
+-	srcaudio = av_frame_alloc();
+-	av_frame_unref(srcaudio);
++	srcaudio = g_ff.av_frame_alloc();
++	g_ff.av_frame_unref(srcaudio);
+ #else
+-	srcaudio = avcodec_alloc_frame();
+-	avcodec_get_frame_defaults(srcaudio);
++	srcaudio = g_ff.avcodec_alloc_frame();
++	g_ff.avcodec_get_frame_defaults(srcaudio);
+ #endif
+ 	
+ 	try
+@@ -406,7 +517,7 @@ OSStatus AudioConverter::fillComplex(AudioConverterComplexInputDataProc dataProc
+ 					if (m_avpktOutUsed >= m_avpktOut.size)
+ 					{
+ 						m_avpktOutUsed = 0;
+-						av_packet_unref(&m_avpktOut);
++						g_ff.av_packet_unref(&m_avpktOut);
+ 					}
+ 				}
+ 				else
+@@ -422,18 +533,18 @@ OSStatus AudioConverter::fillComplex(AudioConverterComplexInputDataProc dataProc
+ end:
+ 		
+ #ifdef HAVE_AV_FRAME_ALLOC
+-		av_frame_free(&srcaudio);
++		g_ff.av_frame_free(&srcaudio);
+ #else
+-		avcodec_free_frame(&srcaudio);
++		g_ff.avcodec_free_frame(&srcaudio);
+ #endif
+ 	}
+ 	catch (const std::exception& e)
+ 	{
+ 		std::cerr << "AudioConverter::fillComplex(): Exception: " << e.what();
+ #ifdef HAVE_AV_FRAME_ALLOC
+-		av_frame_free(&srcaudio);
++		g_ff.av_frame_free(&srcaudio);
+ #else
+-		avcodec_free_frame(&srcaudio);
++		g_ff.avcodec_free_frame(&srcaudio);
+ #endif
+ 		return ioErr;
+ 	}
+@@ -441,9 +552,9 @@ end:
+ 	{
+ 		std::cerr << "AudioConverter::fillComplex(): OSStatus error: " << err;
+ #ifdef HAVE_AV_FRAME_ALLOC
+-		av_frame_free(&srcaudio);
++		g_ff.av_frame_free(&srcaudio);
+ #else
+-		avcodec_free_frame(&srcaudio);
++		g_ff.avcodec_free_frame(&srcaudio);
+ #endif
+ 		return err;
+ 	}
+@@ -480,7 +591,7 @@ bool AudioConverter::feedDecoder(AudioConverterComplexInputDataProc dataProc, vo
+ 		m_avpkt.data += err;
+ #else
+ 		#warning TODO: test this new avcodec decoder code
+-		err = avcodec_send_packet(m_decoder, &m_avpkt);
++		err = g_ff.avcodec_send_packet(m_decoder, &m_avpkt);
+ 
+ 		if (err < 0) {
+ 			if (err == AVERROR(EAGAIN)) {
+@@ -496,7 +607,7 @@ bool AudioConverter::feedDecoder(AudioConverterComplexInputDataProc dataProc, vo
+ 			m_avpkt.size = 0;
+ 		}
+ 
+-		err = avcodec_receive_frame(m_decoder, srcaudio);
++		err = g_ff.avcodec_receive_frame(m_decoder, srcaudio);
+ 
+ 		if (err < 0) {
+ 			gotFrame = false;
+@@ -524,7 +635,7 @@ bool AudioConverter::feedDecoder(AudioConverterComplexInputDataProc dataProc, vo
+ #endif
+ 			
+ 			// Resample PCM
+-			err = swr_convert(m_resampler, nullptr, 0, (const uint8_t**)&srcaudio->data[0], srcaudio->nb_samples);
++			err = g_ff.swr_convert(m_resampler, nullptr, 0, (const uint8_t**)&srcaudio->data[0], srcaudio->nb_samples);
+ 			if (err < 0)
+ 				throwFFMPEGError(err, "swr_convert()");
+ 		}
+@@ -553,14 +664,14 @@ bool AudioConverter::feedEncoder()
+ 	const size_t bytesPerFrame = m_destinationFormat.mChannelsPerFrame * bytesPerSample;
+ 	const size_t requiredBytes = bytesPerFrame * ENCODER_FRAME_SAMPLES;
+ 
+-	while (m_audioFramePrebuf.size() < requiredBytes && (avail = swr_get_out_samples(m_resampler, 0)) > 0)
++	while (m_audioFramePrebuf.size() < requiredBytes && (avail = g_ff.swr_get_out_samples(m_resampler, 0)) > 0)
+ 	{
+-		av_samples_alloc(&output, &out_linesize, m_destinationFormat.mChannelsPerFrame,
++		g_ff.av_samples_alloc(&output, &out_linesize, m_destinationFormat.mChannelsPerFrame,
+ 			avail, m_encoder->sample_fmt, 0);
+ 
+-		if ((avail = swr_convert(m_resampler, &output, avail, nullptr, 0)) < 0)
++		if ((avail = g_ff.swr_convert(m_resampler, &output, avail, nullptr, 0)) < 0)
+ 		{
+-			av_freep(&output);
++			g_ff.av_freep(&output);
+ 			throwFFMPEGError(err, "swr_convert()");
+ 		}
+ 
+@@ -570,10 +681,10 @@ bool AudioConverter::feedEncoder()
+ #endif
+ 
+ 		m_audioFramePrebuf.push(output, avail * bytesPerFrame);
+-		av_freep(&output);
++		g_ff.av_freep(&output);
+ 	}
+ 
+-	av_init_packet(&m_avpktOut);
++	g_ff.av_init_packet(&m_avpktOut);
+ 	m_avpktOut.data = 0;
+ 	m_avpktOut.size = 0;
+ 	m_avpktOutUsed = 0;
+@@ -582,7 +693,7 @@ bool AudioConverter::feedEncoder()
+ 	{
+ 		try
+ 		{
+-			err = avcodec_fill_audio_frame(m_audioFrame, m_destinationFormat.mChannelsPerFrame,
++			err = g_ff.avcodec_fill_audio_frame(m_audioFrame, m_destinationFormat.mChannelsPerFrame,
+ 					m_targetFormat, m_audioFramePrebuf.data(), requiredBytes, 0);
+ 			
+ 			if (err < 0)
+@@ -594,7 +705,7 @@ bool AudioConverter::feedEncoder()
+ 				throwFFMPEGError(err, "avcodec_encode_audio2()");
+ #else
+ 			#warning TODO: test this new avcodec encoder code
+-			err = avcodec_send_frame(m_encoder, m_audioFrame);
++			err = g_ff.avcodec_send_frame(m_encoder, m_audioFrame);
+ 
+ 			if (err < 0) {
+ 				if (err == AVERROR(EAGAIN)) {
+@@ -607,7 +718,7 @@ bool AudioConverter::feedEncoder()
+ 				}
+ 			}
+ 
+-			err = avcodec_receive_packet(m_encoder, &m_avpkt);
++			err = g_ff.avcodec_receive_packet(m_encoder, &m_avpkt);
+ 
+ 			if (err < 0) {
+ 				gotFrame = false;
 diff --git a/src/CoreAudio/AudioToolbox/ComponentDispatch.h b/src/CoreAudio/AudioToolbox/ComponentDispatch.h
 index ee6a9b171..8505c3553 100644
 --- a/src/CoreAudio/AudioToolbox/ComponentDispatch.h
@@ -15315,3 +15741,18 @@ index 00000000..e04f28b2
 +		return status;
 +	}
 +}
+diff --git a/src/CoreAudio/AudioToolbox/CMakeLists.txt b/src/CoreAudio/AudioToolbox/CMakeLists.txt
+index a71b9608c..dcb29a10a 100644
+--- a/src/CoreAudio/AudioToolbox/CMakeLists.txt
++++ b/src/CoreAudio/AudioToolbox/CMakeLists.txt
+@@ -44,10 +44,6 @@ add_framework(AudioToolbox
+ 		CoreAudio
+ 		CoreServices
+ 		objc
+-		avformat
+-		swresample
+-		avcodec
+-		avutil
+ )
+ 
+ add_framework(AudioUnit
