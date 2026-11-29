@@ -1102,10 +1102,10 @@ index 0000000..38ad635
 +#endif
 diff --git a/src/IOPlatformExpertDevice.mm b/src/IOPlatformExpertDevice.mm
 new file mode 100644
-index 0000000..a7c8d95
+index 0000000..132d48a
 --- /dev/null
 +++ b/src/IOPlatformExpertDevice.mm
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,150 @@
 +#include "IOPlatformExpertDevice.h"
 +#include "PlatformIdentity.h"
 +#import <Foundation/NSString.h>
@@ -1222,6 +1222,7 @@ index 0000000..a7c8d95
 +		@"manufacturer": dataForString(@"Apple Inc."),
 +		@"model": dataForString(@"MacBookPro16,1"),
 +		@"product-name": dataForString(@"MacBookPro16,1"),
++		@"compatible": dataForString(@"MacBookPro16,1"),
 +		@"board-id": dataForString(@"Mac-E1008331FDC96864"),
 +	}];
 +
@@ -3609,10 +3610,10 @@ index 90155ed..e955bd4 100644
  	static std::unordered_map<uint64_t, IORegistryEntry*> m_entriesById;
 diff --git a/src/PlatformIdentity.h b/src/PlatformIdentity.h
 new file mode 100644
-index 0000000..6c87959
+index 0000000..4c945a3
 --- /dev/null
 +++ b/src/PlatformIdentity.h
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,82 @@
 +#ifndef DARLING_PLATFORM_IDENTITY_H
 +#define DARLING_PLATFORM_IDENTITY_H
 +#import <Foundation/Foundation.h>
@@ -3674,6 +3675,7 @@ index 0000000..6c87959
 +    if (result[@"provisioning_UDID"] && result[@"IOPlatformUUID"] &&
 +        ![result[@"provisioning_UDID"] isEqual:result[@"IOPlatformUUID"]]) return nil;
 +    if (result[@"model"] && !result[@"product-name"]) result[@"product-name"] = result[@"model"];
++    if (result[@"model"] && !result[@"compatible"]) result[@"compatible"] = result[@"model"];
 +    return result;
 +}
 +

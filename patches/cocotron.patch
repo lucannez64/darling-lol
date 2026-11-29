@@ -1360,7 +1360,7 @@ index cacd899..9422d86 100644
      NSInvalidAbstractInvocation();
      return nil;
 diff --git a/AppKit/NSEvent.subproj/NSEvent.m b/AppKit/NSEvent.subproj/NSEvent.m
-index d0bad98..e2f4073 100644
+index d0bad9862..9c307f039 100644
 --- a/AppKit/NSEvent.subproj/NSEvent.m
 +++ b/AppKit/NSEvent.subproj/NSEvent.m
 @@ -29,6 +29,48 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
@@ -1444,7 +1444,7 @@ index d0bad98..e2f4073 100644
                                     windowNumber: windowNum
                                          context: context
                                          subtype: subtype
-@@ -350,14 +397,23 @@ static NSTimer *_periodicTimer = nil;
+@@ -350,14 +397,35 @@ static NSTimer *_periodicTimer = nil;
  }
  
  + (id) addLocalMonitorForEventsMatchingMask: (NSEventMask) mask
@@ -1469,6 +1469,18 @@ index d0bad98..e2f4073 100644
 +    if ([_NSLocalEventMonitors indexOfObjectIdenticalTo: eventMonitor] != NSNotFound) {
 +        [_NSLocalEventMonitors removeObjectIdenticalTo: eventMonitor];
 +    }
++}
++
+++ (NSEvent *) _delayedEventMatchingMask: (NSEventMask) mask pull: (BOOL) pull {
++    (void) mask;
++    (void) pull;
++    return nil;
++}
++
++- (instancetype) _initWithCGEvent: (void *) cgEvent eventRef: (void *) eventRef {
++    (void) cgEvent;
++    (void) eventRef;
++    return [super init];
  }
  
  @end
