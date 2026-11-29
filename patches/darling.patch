@@ -8367,7 +8367,7 @@ index ffd7fe05..82183da2 100644
 +        }
 +        glBindFramebuffer(GL_READ_FRAMEBUFFER,0);glDeleteFramebuffers(1,&fbo);
 +        if(!p_eglMakeCurrent(ctx->egl_display,ctx->egl_surface,ctx->egl_surface,ctx->egl_context))ok=0;
-+        else if(presented){glWaitSync(presented,0,GL_TIMEOUT_IGNORED);glDeleteSync(presented);presented=NULL;}
++        if(presented){glWaitSync(presented,0,GL_TIMEOUT_IGNORED);glDeleteSync(presented);presented=NULL;}
 +        if(presented)glDeleteSync(presented);
 +    }
 +    if(completion)glDeleteSync(completion);
