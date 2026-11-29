@@ -27,7 +27,7 @@ class EGLConfigFallbackText(unittest.TestCase):
         chooser = runtime.function(text, 'chooseDefaultConfig')
         outside = text.replace(chooser, '')
         self.assertNotRegex(outside, r'p_eglChooseConfig\([^;]*\battribute_list\b')
-        for caller in ('CGLRegisterNativeDisplay', 'ensureDefaultDisplay', 'getCGLDisplay'):
+        for caller in ('ensureDefaultDisplay', 'getCGLDisplay', 'CGLRegisterNativeWaylandDisplay'):
             self.assertIn('chooseDefaultConfig(', runtime.function(text, caller), caller)
         # The working path runs the original query first and returns its result.
         first = chooser.index('p_eglChooseConfig(disp, attribute_list, out, 1, count)')
