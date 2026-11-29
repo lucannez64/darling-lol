@@ -4730,7 +4730,7 @@ index f273989..c4fbb42 100644
 +	return hw_out("Mac", sizeof("Mac"), old, oldlen);
 +}
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
-index bd9cdc2..cffcbe2 100644
+index bd9cdc2a..ed0a52a5 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
 @@ -13,6 +13,7 @@
@@ -4774,7 +4774,18 @@ index bd9cdc2..cffcbe2 100644
  	{ .oid = KERN_SYSV, .type = CTLTYPE_NODE, .exttype = "", .name = "sysv", .subctls = sysctls_kern_sysv },
  	{ .oid = -1 }
  };
-@@ -139,18 +152,23 @@ sysctl_handler(handle_boottime)
+@@ -106,6 +119,10 @@ sysctl_handler(handle_msgbuf)
+ 
+ sysctl_handler(handle_proc)
+ {
++	if (nlen < 3)
++		return -ENOENT;
++	if (name[2] == KERN_PROC_ALL)
++		return _sysctl_proc(KERN_PROC_ALL, (nlen >= 4) ? name[3] : 0, (struct kinfo_proc*) old, oldlen);
+ 	if (nlen < 4)
+ 		return -ENOENT;
+ 	return _sysctl_proc(name[2], name[3], (struct kinfo_proc*) old, oldlen);
+@@ -139,18 +156,23 @@ sysctl_handler(handle_boottime)
  	// Fill in struct timeval { tv_sec, tv_usec }
  	struct sysinfo info;
  	struct bsd_timeval* tv;
@@ -4804,7 +4815,7 @@ index bd9cdc2..cffcbe2 100644
  
  		// we don't want the microseconds to be constantly jumping around
  		// (that actually causes an infinite loop in `_mach_boottime_usec` in libc)
-@@ -342,3 +360,40 @@ static sysctl_handler(handle_osrevision) {
+@@ -342,3 +364,40 @@ static sysctl_handler(handle_osrevision) {
  	*oldlen = sizeof(*ovalue);
  	return 0;
  }
@@ -13394,10 +13405,10 @@ index a1b55f5..e6540d8 100644
  host_statistics64(
  #endif
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
-index 6600da78..87ec832f 100644
+index 6600da78..ce8ec1c6 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
-@@ -43,7 +43,9 @@ extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
+@@ -43,15 +43,17 @@ extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
  int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* buflen)
  {
  	int fd, ret = 0;
@@ -13407,8 +13418,77 @@ index 6600da78..87ec832f 100644
 +	char dents[1024];
  	long basep = 0;
  	int nproc = 0;
++	unsigned long capacity;
  	struct kinfo_proc_chain *first = NULL, *last = NULL;
-@@ -124,6 +126,48 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
+ 
+ 	if (buflen == NULL)
+ 		return -EFAULT;
+-	if (*buflen > 0 && out == NULL)
+-		return -EFAULT;
++	capacity = (out != NULL) ? *buflen : 0;
+ 
+ 	fd = sys_open_nocancel("/proc", BSD_O_RDONLY | BSD_O_DIRECTORY, 0);
+ 	if (fd < 0)
+@@ -74,7 +76,7 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
+ 			}
+ 
+ 			// Avoid loading process info unless really needed
+-			if (what != KERN_PROC_ALL || *buflen > 0)
++			if (what != KERN_PROC_ALL || (out != NULL && capacity > 0))
+ 			{
+ 				cur = load_proc(dent->d_name, what, flag);
+ 
+@@ -97,23 +99,35 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
+ 		}
+ 	}
+ 
+-	if (*buflen < nproc*sizeof(struct kinfo_proc))
+-	{
+-		*buflen = nproc*sizeof(struct kinfo_proc);
+-		ret = out ? -ENOSPC : 0;
+-	}
+-	else
++	if (ret == 0)
+ 	{
+-		struct kinfo_proc_chain *next;
+-		int i;
++		if (out == NULL)
++		{
++			// Mirror XNU's KERN_PROCSLOP (5 * sizeof(struct kinfo_proc))
++			// headroom on multi-process queries so processes spawned between
++			// the size probe and the fetch do not immediately fail.
++			int slop = (what == KERN_PROC_PID) ? 0 : 5;
++			*buflen = (unsigned long)(nproc + slop) * sizeof(struct kinfo_proc);
++			ret = 0;
++		}
++		else if (capacity < nproc*sizeof(struct kinfo_proc))
++		{
++			*buflen = nproc*sizeof(struct kinfo_proc);
++			ret = -ENOSPC;
++		}
++		else
++		{
++			struct kinfo_proc_chain *next;
++			int i;
+ 
+-		*buflen = nproc*sizeof(struct kinfo_proc);
++			*buflen = nproc*sizeof(struct kinfo_proc);
+ 
+-		next = first;
+-		for (i = 0; next != NULL; i++)
+-		{
+-			memcpy(&out[i], &next->kinfo, sizeof(struct kinfo_proc));
+-			next = next->next;
++			next = first;
++			for (i = 0; next != NULL; i++)
++			{
++				memcpy(&out[i], &next->kinfo, sizeof(struct kinfo_proc));
++				next = next->next;
++			}
+ 		}
+ 	}
+ 
+@@ -124,6 +138,48 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
  	return ret;
  }
  
@@ -13457,7 +13537,7 @@ index 6600da78..87ec832f 100644
  bool read_string(const char* path, char* dst, int maxlen)
  {
  	int fd, rd;
-@@ -215,7 +259,10 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
+@@ -215,7 +271,10 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
  
  	// comm
  	READELEM();
