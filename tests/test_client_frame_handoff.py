@@ -311,6 +311,7 @@ typedef int32_t EGLint;
 #define GL_RGBA 0x1908
 #define GL_UNSIGNED_BYTE 0x1401
 #define GL_NO_ERROR 0
+#define kCGLNoError 0
 
 struct _CGLContextObj {
     GLuint retain_count;
@@ -355,6 +356,7 @@ static size_t IOSurfaceGetWidth(IOSurfaceRef s) { (void)s; return 1280; }
 static size_t IOSurfaceGetHeight(IOSurfaceRef s) { (void)s; return 720; }
 static IOSurfaceID IOSurfaceGetID(IOSurfaceRef s) { (void)s; return 1; }
 static CGLContextObj CGLGetCurrentContext(void) { return mock_current_ctx; }
+static int CGLSetCurrentContext(CGLContextObj ctx) { mock_current_ctx = ctx; return kCGLNoError; }
 static CGLContextObj CGLRetainContext(CGLContextObj c) { if (c) ++c->retain_count; return c; }
 static void CGLReleaseContext(CGLContextObj c) { if (c) --c->retain_count; }
 static uint64_t nativeMonotonicNS(void) { return mock_now_ns; }
