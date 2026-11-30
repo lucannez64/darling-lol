@@ -7105,7 +7105,7 @@ index 0000000..dec5552
 +	return -ENOSYS;
 +}
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
-index c2f70fbb..a8291c05 100644
+index c2f70fbb..fee24344 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
 @@ -7,6 +7,7 @@
@@ -7541,7 +7541,17 @@ index c2f70fbb..a8291c05 100644
  }
  
  static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
-@@ -390,7 +669,9 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
+@@ -368,8 +647,7 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
+ 	char path[64], stat[1024];
+ 	char *statptr;
+ 	const char* elem;
+-	static int uid = -1;
+-	static int gid = -1;
++	int uid, gid;
+ 
+ 	struct proc_bsdshortinfo* info = (struct proc_bsdshortinfo*) buffer;
+ 	if (bufsize < sizeof(*info))
+@@ -390,7 +668,9 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
  
  	// comm
  	READELEM();
@@ -7552,7 +7562,20 @@ index c2f70fbb..a8291c05 100644
  
  	// process state
  	READELEM();
-@@ -437,7 +718,8 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
+@@ -421,11 +701,7 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
+ 	READELEM();
+ 	info->pbsi_pgid = __simple_atoi(elem, NULL);
+ 
+-	if (uid == -1)
+-	{
+-		uid = sys_getuid();
+-		gid = sys_getgid();
+-	}
++	darling_process_uidgid(pid, &uid, &gid);
+ 	info->pbsi_uid = info->pbsi_ruid = info->pbsi_svuid = uid;
+ 	info->pbsi_gid = info->pbsi_rgid = info->pbsi_svgid = gid;
+ 
+@@ -437,7 +713,8 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
  	if (is_64_bit)
  		info->pbsi_flags |= P_LP64;
  
@@ -7562,7 +7585,7 @@ index c2f70fbb..a8291c05 100644
  reterr:
  	return -EINVAL;
  }
-@@ -455,7 +737,56 @@ static long _proc_pidinfo_regionpath_setup(int32_t pid, struct rdline_buffer* bu
+@@ -455,7 +732,56 @@ static long _proc_pidinfo_regionpath_setup(int32_t pid, struct rdline_buffer* bu
  	return fd;
  };
  
@@ -7620,7 +7643,7 @@ index c2f70fbb..a8291c05 100644
  {
  	struct rdline_buffer buf;
  	int fd;
-@@ -465,51 +796,60 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
+@@ -465,51 +791,60 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
  
  	if (!buffer)
  		return -EFAULT;
@@ -7707,7 +7730,7 @@ index c2f70fbb..a8291c05 100644
  }
  
  static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, int32_t buffer_size) {
-@@ -526,9 +866,11 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
+@@ -526,9 +861,11 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
  
  	if (!buffer)
  		return -EFAULT;
@@ -7720,7 +7743,7 @@ index c2f70fbb..a8291c05 100644
  	fd = _proc_pidinfo_regionpath_setup(pid, &readline_buffer);
  	if (fd < 0)
  		return fd;
-@@ -545,7 +887,7 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
+@@ -545,7 +882,7 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
  			NULL,
  			my_rp.prpo_path
  		)) {
@@ -7729,7 +7752,7 @@ index c2f70fbb..a8291c05 100644
  				found = true;
  				break;
  			}
-@@ -554,8 +896,12 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
+@@ -554,8 +891,12 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
  
  	close_internal(fd);
  
@@ -7743,7 +7766,7 @@ index c2f70fbb..a8291c05 100644
  };
  
  // Parses line such as:
-@@ -643,8 +989,14 @@ static bool parse_smaps_firstline(
+@@ -643,8 +984,14 @@ static bool parse_smaps_firstline(
  	// Read file name (may be empty)
  	while (*p == ' ')
  		p++;
@@ -7760,7 +7783,7 @@ index c2f70fbb..a8291c05 100644
  
  	return true;
  }
-@@ -727,7 +1079,7 @@ static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t bufsize)
+@@ -727,7 +1074,7 @@ static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t bufsize)
  	uint64_t rss = __simple_atoi(elem, NULL);
  
  	ti->pti_virtual_size = vsize;
@@ -7769,7 +7792,7 @@ index c2f70fbb..a8291c05 100644
  	ti->pti_total_user = utime;
  	ti->pti_total_system = stime;
  	// ti->pti_threads_user
-@@ -827,3 +1179,88 @@ bail:
+@@ -827,3 +1174,88 @@ bail:
  	close_internal(fd);
  	return count * sizeof(uint64_t);
  }
@@ -13428,7 +13451,7 @@ index a1b55f5..e6540d8 100644
  host_statistics64(
  #endif
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
-index 6600da78..ce8ec1c6 100644
+index 6600da78..0e940e85 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
 @@ -43,15 +43,17 @@ extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
@@ -13560,7 +13583,37 @@ index 6600da78..ce8ec1c6 100644
  bool read_string(const char* path, char* dst, int maxlen)
  {
  	int fd, rd;
-@@ -215,7 +271,10 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
+@@ -182,6 +238,20 @@ void skip_stat_elems(char** buf, int count)
+ 		next_stat_elem(buf);
+ }
+ 
++void darling_process_uidgid(int pid, int* uid, int* gid)
++{
++	int32_t target_uid = -1, target_gid = -1;
++
++	if (dserver_rpc_process_uidgid(pid, &target_uid, &target_gid) == 0 &&
++			target_uid >= 0 && target_gid >= 0) {
++		*uid = target_uid;
++		*gid = target_gid;
++		return;
++	}
++	*uid = sys_getuid();
++	*gid = sys_getgid();
++}
++
+ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
+ {
+ 	char path[56];
+@@ -189,7 +259,7 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
+ 	char *statptr;
+ 	const char* elem;
+ 	struct kinfo_proc_chain* kinfo;
+-	static int uid = -1, gid = -1;
++	int uid, gid;
+ 
+ 	__simple_sprintf(path, "/proc/%s/stat", name);
+ 
+@@ -215,7 +285,10 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
  
  	// comm
  	READELEM();
@@ -13572,11 +13625,27 @@ index 6600da78..ce8ec1c6 100644
  
  	// process state
  	READELEM();
+@@ -269,12 +342,9 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
+ 	READELEM();
+ 	kinfo->kinfo.kp_proc.p_nice = __simple_atoi(elem, NULL);
+ 
+-	// In the container, everything is owned by us
+-	if (uid == -1 || gid == -1)
+-	{
+-		uid = sys_getuid();
+-		gid = sys_getgid();
+-	}
++	// Each process's own guest credentials: launchd and the daemons it starts
++	// run as root unless their job sets UserName, like on macOS.
++	darling_process_uidgid(kinfo->kinfo.kp_proc.p_pid, &uid, &gid);
+ 
+ 	kinfo->kinfo.kp_eproc.e_pcred.p_ruid = uid;
+ 	kinfo->kinfo.kp_eproc.e_pcred.p_svuid = uid;
 diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
-index 407996e..4bcdfa8 100644
+index 407996e7..152fcabb 100644
 --- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
 +++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
-@@ -8,4 +8,10 @@ bool read_string(const char* path, char* dst, int maxlen);
+@@ -8,4 +8,15 @@ bool read_string(const char* path, char* dst, int maxlen);
  const char* next_stat_elem(char** buf);
  void skip_stat_elems(char** buf, int count);
  
@@ -13585,6 +13654,11 @@ index 407996e..4bcdfa8 100644
 +// process, which macOS never reports. Returns false for processes darlingserver
 +// does not know (host processes) so KERN_PROC_* omits them.
 +bool darling_process_name(int pid, char* out, unsigned long size);
++
++// The guest credentials of `pid` (its audit-token uid/gid, set by launchd or
++// setuid), as XNU reports them per process. Falls back to the caller's own
++// uid/gid when darlingserver does not know the process.
++void darling_process_uidgid(int pid, int* uid, int* gid);
 +
  #endif // _SYSCTL_PROC_H
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/gethostuuid.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/gethostuuid.c
