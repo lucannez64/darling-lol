@@ -70,10 +70,10 @@ index 6336aa3..81f56d9 100644
                          &factories, &plists );
      if( KERN_SUCCESS != kr) {
 diff --git a/usb.subproj/IOUSBLib.c b/usb.subproj/IOUSBLib.c
-index 3a41021..c1cf3e0 100644
+index 3a41021..9fdd688 100644
 --- a/usb.subproj/IOUSBLib.c
 +++ b/usb.subproj/IOUSBLib.c
-@@ -27,20 +27,453 @@
+@@ -27,20 +27,483 @@
   *
   */
  
@@ -93,7 +93,7 @@ index 3a41021..c1cf3e0 100644
 -//#include <CoreFoundation/CFMachPort.h>
 +typedef struct DarlingUSBDevicePlugIn {
 +    IOCFPlugInInterface *plugInVtbl;
-+    IOUSBDeviceInterface182 *deviceVtbl;
++    IOUSBDeviceInterface300 *deviceVtbl;
 +    _Atomic SInt32 refCount;
 +    io_service_t service;
 +    UInt16 vendorId;
@@ -412,6 +412,32 @@ index 3a41021..c1cf3e0 100644
 +    return kIOReturnSuccess;
 +}
 +
++/* IOUSBDeviceInterface187..300 methods. The vtable has the full 300 layout so
++ * every interface version accepted by QueryInterface has all of its slots. */
++static IOReturn devReEnumerate(void *self, UInt32 options) {
++    (void)self; (void)options;
++    return kIOReturnNotOpen;
++}
++static IOReturn devGetBusMicroFrameNumber(void *self, UInt64 *microFrame, AbsoluteTime *atTime) {
++    (void)self; (void)microFrame; (void)atTime;
++    return kIOReturnUnsupported;
++}
++static IOReturn devGetIOUSBLibVersion(void *self, NumVersion *ioUSBLibVersion, NumVersion *usbFamilyVersion) {
++    (void)self;
++    NumVersion v;
++    memset(&v, 0, sizeof(v));
++    v.majorRev = 9;
++    v.minorAndBugRev = 0x42;
++    v.stage = 0x80; /* finalStage */
++    if (ioUSBLibVersion) *ioUSBLibVersion = v;
++    if (usbFamilyVersion) *usbFamilyVersion = v;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetBusFrameNumberWithTime(void *self, UInt64 *frame, AbsoluteTime *atTime) {
++    (void)self; (void)frame; (void)atTime;
++    return kIOReturnUnsupported;
++}
++
 +static IOCFPlugInInterface gUSBPlugInVtbl = {
 +    NULL,
 +    plugInQueryInterface,
@@ -424,7 +450,7 @@ index 3a41021..c1cf3e0 100644
 +    plugInStop,
 +};
 +
-+static IOUSBDeviceInterface182 gUSBDeviceVtbl = {
++static IOUSBDeviceInterface300 gUSBDeviceVtbl = {
 +    NULL,
 +    devQueryInterface,
 +    devAddRef,
@@ -462,6 +488,10 @@ index 3a41021..c1cf3e0 100644
 +    devGetManufacturerStringIndex,
 +    devGetProductStringIndex,
 +    devGetSerialNumberStringIndex,
++    devReEnumerate,
++    devGetBusMicroFrameNumber,
++    devGetIOUSBLibVersion,
++    devGetBusFrameNumberWithTime,
 +};
 +
 +static uint32_t readRegistryUInt32(io_service_t service, CFStringRef key, uint32_t fallback) {

@@ -329,6 +329,30 @@ int main(void)
 }
 ''')
 
+    def test_regionpathinfo2_skips_linux_shared_anonymous_mappings(self):
+        helper = extract_fn(added(), 'static bool smaps_path_is_shared_anon(')
+        self.assertIn('smaps_path_is_shared_anon(my_rpi.prp_vip.vip_path)', added())
+        self.run_c(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <string.h>
+''' + helper + r'''
+int main(void)
+{
+	/* MAP_SHARED|MAP_ANONYMOUS, SysV shm and memfd are not vnode-backed on macOS. */
+	assert(smaps_path_is_shared_anon("/dev/zero (deleted)"));
+	assert(smaps_path_is_shared_anon("/dev/zero"));
+	assert(smaps_path_is_shared_anon("/SYSV0000abcd (deleted)"));
+	assert(smaps_path_is_shared_anon("/memfd:wayland-shm (deleted)"));
+	/* Real files stay eligible, including deleted ones. */
+	assert(!smaps_path_is_shared_anon("/tmp/old.dylib (deleted)"));
+	assert(!smaps_path_is_shared_anon("/dev/zero2 (deleted)"));
+	assert(!smaps_path_is_shared_anon("/usr/lib/libFoo.dylib"));
+	assert(!smaps_path_is_shared_anon("/SYSV-looking/file"));
+	return 0;
+}
+''')
+
     def test_reconstructed_uniqinfo_ppid_zero_and_region_walk_over_hole(self):
         full = reconstruct_proc_info()
         if full is None:
@@ -336,6 +360,7 @@ int main(void)
         uniq_fn = extract_fn(full, 'static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize)\n{')
         unexpand_fn = extract_fn(full, 'static void unexpand_smaps_path(')
         rpi_fn = extract_fn(full, 'static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize, bool only_vnodes)\n{')
+        rpi_fn = extract_fn(full, 'static bool smaps_path_is_shared_anon(') + '\n' + rpi_fn
 
         self.run_c(r'''
 #include <assert.h>

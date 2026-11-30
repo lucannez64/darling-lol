@@ -7105,7 +7105,7 @@ index 0000000..dec5552
 +	return -ENOSYS;
 +}
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
-index c2f70fbb..80404b0b 100644
+index c2f70fbb..a8291c05 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
 @@ -7,6 +7,7 @@
@@ -7562,7 +7562,7 @@ index c2f70fbb..80404b0b 100644
  reterr:
  	return -EINVAL;
  }
-@@ -455,7 +737,33 @@ static long _proc_pidinfo_regionpath_setup(int32_t pid, struct rdline_buffer* bu
+@@ -455,7 +737,56 @@ static long _proc_pidinfo_regionpath_setup(int32_t pid, struct rdline_buffer* bu
  	return fd;
  };
  
@@ -7593,11 +7593,34 @@ index c2f70fbb..80404b0b 100644
 +	}
 +}
 +
++// Linux names shared anonymous memory after a pseudo file: MAP_SHARED|MAP_ANONYMOUS
++// shows up as "/dev/zero (deleted)", SysV shm as "/SYSV<key> (deleted)" and memfd as
++// "/memfd:<name> (deleted)". None is vnode-backed on macOS, so PROC_PIDREGIONPATHINFO2
++// must skip them. Real deleted files stay eligible.
++static bool smaps_path_is_shared_anon(const char* path)
++{
++	static const char deleted[] = " (deleted)";
++	__SIZE_TYPE__ len = strlen(path);
++	__SIZE_TYPE__ dlen = sizeof(deleted) - 1;
++
++	if (len == 9 && strncmp(path, "/dev/zero", 9) == 0)
++		return true;
++	if (len < dlen || strncmp(path + len - dlen, deleted, dlen) != 0)
++		return false;
++	if (len == 9 + dlen && strncmp(path, "/dev/zero", 9) == 0)
++		return true;
++	if (strncmp(path, "/SYSV", 5) == 0)
++		return true;
++	if (strncmp(path, "/memfd:", 7) == 0)
++		return true;
++	return false;
++}
++
 +static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize, bool only_vnodes)
  {
  	struct rdline_buffer buf;
  	int fd;
-@@ -465,51 +773,60 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
+@@ -465,51 +796,60 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
  
  	if (!buffer)
  		return -EFAULT;
@@ -7645,7 +7668,7 @@ index c2f70fbb..80404b0b 100644
 +				if (only_vnodes)
  				{
 -					foundRegion = true;
-+					if (my_rpi.prp_vip.vip_path[0] != '/')
++					if (my_rpi.prp_vip.vip_path[0] != '/' || smaps_path_is_shared_anon(my_rpi.prp_vip.vip_path))
 +					{
 +						memset(&my_rpi, 0, sizeof(my_rpi));
 +						continue;
@@ -7684,7 +7707,7 @@ index c2f70fbb..80404b0b 100644
  }
  
  static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, int32_t buffer_size) {
-@@ -526,9 +843,11 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
+@@ -526,9 +866,11 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
  
  	if (!buffer)
  		return -EFAULT;
@@ -7697,7 +7720,7 @@ index c2f70fbb..80404b0b 100644
  	fd = _proc_pidinfo_regionpath_setup(pid, &readline_buffer);
  	if (fd < 0)
  		return fd;
-@@ -545,7 +864,7 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
+@@ -545,7 +887,7 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
  			NULL,
  			my_rp.prpo_path
  		)) {
@@ -7706,7 +7729,7 @@ index c2f70fbb..80404b0b 100644
  				found = true;
  				break;
  			}
-@@ -554,8 +873,12 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
+@@ -554,8 +896,12 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
  
  	close_internal(fd);
  
@@ -7720,7 +7743,7 @@ index c2f70fbb..80404b0b 100644
  };
  
  // Parses line such as:
-@@ -643,8 +966,14 @@ static bool parse_smaps_firstline(
+@@ -643,8 +989,14 @@ static bool parse_smaps_firstline(
  	// Read file name (may be empty)
  	while (*p == ' ')
  		p++;
@@ -7737,7 +7760,7 @@ index c2f70fbb..80404b0b 100644
  
  	return true;
  }
-@@ -727,7 +1056,7 @@ static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t bufsize)
+@@ -727,7 +1079,7 @@ static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t bufsize)
  	uint64_t rss = __simple_atoi(elem, NULL);
  
  	ti->pti_virtual_size = vsize;
@@ -7746,7 +7769,7 @@ index c2f70fbb..80404b0b 100644
  	ti->pti_total_user = utime;
  	ti->pti_total_system = stime;
  	// ti->pti_threads_user
-@@ -827,3 +1156,88 @@ bail:
+@@ -827,3 +1179,88 @@ bail:
  	close_internal(fd);
  	return count * sizeof(uint64_t);
  }
@@ -14183,10 +14206,10 @@ index c0acf2b7..0808a3b2 100644
  	if (ret < 0)
 diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/darwin_syscall_trap.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/darwin_syscall_trap.h
 new file mode 100644
-index 00000000..da0b950a
+index 00000000..97c63703
 --- /dev/null
 +++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/darwin_syscall_trap.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,64 @@
 +#ifndef _RCLOL_DARWIN_SYSCALL_TRAP_H
 +#define _RCLOL_DARWIN_SYSCALL_TRAP_H
 +
@@ -14214,8 +14237,10 @@ index 00000000..da0b950a
 +#ifdef __x86_64__
 +
 +// Install the seccomp(SECCOMP_RET_TRAP) filter once per process hierarchy
-+// (skipped if already inherited across execve or disabled via
-+// RCLOL_DARWIN_SYSCALL_TRAP=0). Call from sigexc_setup() after SIGSYS is armed.
++// (skipped if already inherited across execve). RCLOL_DARWIN_SYSCALL_TRAP=0
++// only stops a new install: an inherited filter is still detected and served,
++// so set it before the first Darling process starts. Call from sigexc_setup()
++// after SIGSYS is armed.
 +void rclol_darwin_syscall_setup(void);
 +
 +// Returns non-zero while raw Darwin syscall trapping is active.
@@ -14251,10 +14276,10 @@ index 00000000..da0b950a
 +#endif // _RCLOL_DARWIN_SYSCALL_TRAP_H
 diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c
 new file mode 100644
-index 00000000..5e7416f6
+index 00000000..22871c66
 --- /dev/null
 +++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,459 @@
 +// darling-lol: seccomp(SECCOMP_RET_TRAP) dispatcher for raw inline x86-64
 +// Darwin `syscall` (0f 05) instructions. See darwin_syscall_trap.h.
 +
@@ -14267,8 +14292,10 @@ index 00000000..5e7416f6
 +
 +#include <darling/emulation/common/base.h>
 +#include <darling/emulation/common/simple.h>
++#include <darling/emulation/conversion/signal/duct_signals.h>
 +#include <darling/emulation/conversion/signal/sigaction.h>
 +#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/linux_premigration/signal/cpuid_trace.h>
 +#include <darling/emulation/xnu_syscall/bsd/bsd_syscall_table.h>
 +#include <darling/emulation/xnu_syscall/bsd/impl/unistd/pipe.h>
 +#include <darling/emulation/xnu_syscall/mach/mach_syscall_table.h>
@@ -14299,6 +14326,14 @@ index 00000000..5e7416f6
 +
 +#define RCLOL_DARWIN_BSD_GETPID       0x02000014U
 +#define RCLOL_DARWIN_BSD_PIPE_NR      42U
++#define RCLOL_DARWIN_BSD_FORK_NR      2U
++#define RCLOL_DARWIN_BSD_VFORK_NR     66U
++#define RCLOL_DARWIN_BSD_SIGPROCMASK_NR    48U
++#define RCLOL_DARWIN_BSD_PTHREAD_SIGMASK_NR 329U
++#define RCLOL_DARWIN_SIG_BLOCK        1
++#define RCLOL_DARWIN_SIG_UNBLOCK      2
++#define RCLOL_DARWIN_SIG_SETMASK      3
++#define RCLOL_BSD_EINVAL              22L
 +#define RCLOL_BSD_ENOSYS              78L
 +#define RCLOL_MACH_KERN_FAILURE       5L
 +
@@ -14319,7 +14354,86 @@ index 00000000..5e7416f6
 +	struct rclol_sock_filter* filter;
 +};
 +
-+typedef long (*rclol_syscall6_fn)(long, long, long, long, long, long);
++// Darling's handlers take their real argument count. Calling one through an
++// 8-argument pointer is safe on x86-64 SysV: arguments 7 and 8 go on the stack
++// and a callee with fewer parameters never reads them.
++typedef long (*rclol_syscall8_fn)(long, long, long, long, long, long, long, long);
++
++// XNU passes arguments past the sixth on the user stack, above the return
++// address of the libsystem wrapper (rsp + 8, rsp + 16). Only these syscalls
++// take more than six (syscalls.master / osfmk syscall_sw.c).
++static int darwin_bsd_stack_args(uint32_t nr)
++{
++	switch (nr) {
++	case 222: // getdirentriesattr
++	case 304: // psynch_cvsignal
++	case 305: // psynch_cvwait
++	case 374: // kevent_qos
++	case 375: // kevent_id
++	case 447: // connectx
++	case 545: // proc_info_extended_id
++		return 2;
++	case 303: // psynch_cvbroad
++	case 312: // psynch_cvclrprepost
++	case 323: // process_policy
++	case 366: // bsdthread_register
++	case 369: // kevent64
++	case 484: // guarded_open_dprotected_np
++	case 520: // terminate_with_payload
++		return 1;
++	default:
++		return 0;
++	}
++}
++
++static int darwin_mach_stack_args(uint32_t nr)
++{
++	switch (nr) {
++	case 32:  // mach_msg_overwrite_trap
++	case 100: // iokit_user_client_trap
++		return 2;
++	case 31:  // mach_msg_trap
++	case 77:  // _kernelrpc_mach_port_request_notification_trap
++		return 1;
++	default:
++		return 0;
++	}
++}
++
++// Raw sigprocmask/__pthread_sigmask runs inside the SIGSYS handler, where the
++// live mask is the handler's mask and rt_sigreturn restores the saved one.
++// Apply the change to the saved mask instead so it survives the return, and
++// report the caller's mask (not the handler's) as the old set.
++static long darwin_raw_sigprocmask(int how, const sigset_t* set, sigset_t* oldset,
++	linux_sigset_t* saved)
++{
++	linux_sigset_t next = *saved;
++
++	if (set != NULL) {
++		linux_sigset_t in;
++		sigset_bsd_to_linux(set, &in);
++		switch (how) {
++		case RCLOL_DARWIN_SIG_BLOCK:
++			next |= in;
++			break;
++		case RCLOL_DARWIN_SIG_UNBLOCK:
++			next &= ~in;
++			break;
++		case RCLOL_DARWIN_SIG_SETMASK:
++			next = in;
++			break;
++		default:
++			return -RCLOL_BSD_EINVAL;
++		}
++		next = rclol_cpuid_fault_mask(next);
++		next = rclol_darwin_syscall_mask(next);
++	}
++
++	if (oldset != NULL)
++		sigset_linux_to_bsd(saved, oldset);
++	*saved = next;
++	return 0;
++}
 +
 +static volatile int darwin_syscall_active = 0;
 +static volatile int darwin_syscall_trace = 0;
@@ -14391,7 +14505,8 @@ index 00000000..5e7416f6
 +
 +static void dispatch_darwin_syscall(
 +	uint32_t raw_nr,
-+	long a1, long a2, long a3, long a4, long a5, long a6,
++	long a1, long a2, long a3, long a4, long a5, long a6, long a7, long a8,
++	linux_sigset_t* saved_mask,
 +	long long* out_rax, long long* out_rdx, long long* out_efl)
 +{
 +	uint32_t cls = raw_nr >> 24;
@@ -14412,14 +14527,32 @@ index 00000000..5e7416f6
 +				*out_rdx = (long long) fds[1];
 +				*out_efl &= ~1LL;
 +			}
++		} else if (nr == RCLOL_DARWIN_BSD_SIGPROCMASK_NR || nr == RCLOL_DARWIN_BSD_PTHREAD_SIGMASK_NR) {
++			ret = darwin_raw_sigprocmask((int) a1, (const sigset_t*) a2, (sigset_t*) a3, saved_mask);
++			if (ret < 0) {
++				*out_rax = -ret;
++				*out_efl |= 1LL;
++				is_err = 1;
++			} else {
++				*out_rax = 0;
++				*out_rdx = 0;
++				*out_efl &= ~1LL;
++			}
 +		} else if (nr < (sizeof(__bsd_syscall_table) / sizeof(__bsd_syscall_table[0])) &&
 +		           __bsd_syscall_table[nr] != NULL) {
-+			rclol_syscall6_fn fn = (rclol_syscall6_fn) __bsd_syscall_table[nr];
-+			ret = fn(a1, a2, a3, a4, a5, a6);
++			rclol_syscall8_fn fn = (rclol_syscall8_fn) __bsd_syscall_table[nr];
++			ret = fn(a1, a2, a3, a4, a5, a6, a7, a8);
 +			if ((unsigned long) ret >= (unsigned long) -4095L) {
 +				*out_rax = -ret;
 +				*out_efl |= 1LL;
 +				is_err = 1;
++			} else if ((nr == RCLOL_DARWIN_BSD_FORK_NR || nr == RCLOL_DARWIN_BSD_VFORK_NR) && ret == 0) {
++				// XNU fork ABI: the child gets RDX = 1 (the libsystem
++				// wrapper then zeroes RAX); the parent gets RDX = 0 and
++				// the child PID in RAX.
++				*out_rax = 0;
++				*out_rdx = 1;
++				*out_efl &= ~1LL;
 +			} else {
 +				*out_rax = ret;
 +				*out_rdx = 0;
@@ -14434,8 +14567,8 @@ index 00000000..5e7416f6
 +	} else if (cls == RCLOL_DARWIN_CLASS_MACH) {
 +		if (nr < (sizeof(__mach_syscall_table) / sizeof(__mach_syscall_table[0])) &&
 +		    __mach_syscall_table[nr] != NULL) {
-+			rclol_syscall6_fn fn = (rclol_syscall6_fn) __mach_syscall_table[nr];
-+			ret = fn(a1, a2, a3, a4, a5, a6);
++			rclol_syscall8_fn fn = (rclol_syscall8_fn) __mach_syscall_table[nr];
++			ret = fn(a1, a2, a3, a4, a5, a6, a7, a8);
 +			*out_rax = ret;
 +			*out_efl &= ~1LL;
 +		} else {
@@ -14446,8 +14579,8 @@ index 00000000..5e7416f6
 +	} else if (cls == RCLOL_DARWIN_CLASS_MACHDEP) {
 +		if (nr < (sizeof(__machdep_syscall_table) / sizeof(__machdep_syscall_table[0])) &&
 +		    __machdep_syscall_table[nr] != NULL) {
-+			rclol_syscall6_fn fn = (rclol_syscall6_fn) __machdep_syscall_table[nr];
-+			ret = fn(a1, a2, a3, a4, a5, a6);
++			rclol_syscall8_fn fn = (rclol_syscall8_fn) __machdep_syscall_table[nr];
++			ret = fn(a1, a2, a3, a4, a5, a6, 0, 0);
 +			*out_rax = ret;
 +			*out_efl &= ~1LL;
 +		} else {
@@ -14499,6 +14632,24 @@ index 00000000..5e7416f6
 +		return true;
 +	}
 +
++	// Arguments 7 and 8 sit above the wrapper's return address. Read only as
++	// many as the syscall takes, so a call with six or fewer never touches
++	// the user stack.
++	long a7 = 0, a8 = 0;
++	uint32_t cls = raw_nr >> 24;
++	uint32_t nr = raw_nr & 0x00ffffffU;
++	int stack_args = 0;
++	if (cls == RCLOL_DARWIN_CLASS_BSD)
++		stack_args = darwin_bsd_stack_args(nr);
++	else if (cls == RCLOL_DARWIN_CLASS_MACH)
++		stack_args = darwin_mach_stack_args(nr);
++	if (stack_args > 0) {
++		const volatile long* user_sp = (const volatile long*) (uintptr_t) regs->rsp;
++		a7 = user_sp[1];
++		if (stack_args > 1)
++			a8 = user_sp[2];
++	}
++
 +	dispatch_darwin_syscall(
 +		raw_nr,
 +		(long) regs->rdi,
@@ -14507,6 +14658,9 @@ index 00000000..5e7416f6
 +		(long) regs->r10,
 +		(long) regs->r8,
 +		(long) regs->r9,
++		a7,
++		a8,
++		&ctxt->uc_sigmask,
 +		&regs->rax,
 +		&regs->rdx,
 +		&regs->efl);
@@ -14515,8 +14669,6 @@ index 00000000..5e7416f6
 +
 +void rclol_darwin_syscall_setup(void)
 +{
-+	if (env_flag_matches("RCLOL_DARWIN_SYSCALL_TRAP", "0"))
-+		return;
 +	if (env_flag_matches("RCLOL_SYSCALL_TRACE", "1"))
 +		darwin_syscall_trace = 1;
 +
@@ -14526,10 +14678,13 @@ index 00000000..5e7416f6
 +	LINUX_SYSCALL(__NR_rt_sigprocmask, RCLOL_LINUX_SIG_UNBLOCK,
 +		&sigsys_set, NULL, sizeof(linux_sigset_t));
 +
-+	darwin_syscall_active = 1;
-+
 +	// Check whether our seccomp filter is already inherited from an ancestor
-+	// across fork/execve so we never stack duplicate BPF filters.
++	// across fork/execve so we never stack duplicate BPF filters. This runs
++	// even with RCLOL_DARWIN_SYSCALL_TRAP=0: Linux keeps an inherited filter
++	// across execve, so raw Darwin syscalls still trap and SIGSYS must stay
++	// deliverable. The opt-out only stops this process from installing one;
++	// set it before the first Darling process starts to disable the trap.
++	// Without a filter the probe reaches Linux and fails with -ENOSYS.
 +	darwin_syscall_probe_hit = 0;
 +	darwin_syscall_probing = 1;
 +	long probe_ret = 0;
@@ -14543,8 +14698,14 @@ index 00000000..5e7416f6
 +	(void) probe_ret;
 +	darwin_syscall_probing = 0;
 +
-+	if (darwin_syscall_probe_hit)
++	if (darwin_syscall_probe_hit) {
++		darwin_syscall_active = 1;
 +		return;
++	}
++	if (env_flag_matches("RCLOL_DARWIN_SYSCALL_TRAP", "0"))
++		return;
++
++	darwin_syscall_active = 1;
 +
 +	// BPF filter: trap only x86-64 syscalls with Darwin class-tagged numbers
 +	// [0x01000000, 0x05000000). Every Linux syscall (< 0x10000) returns ALLOW.

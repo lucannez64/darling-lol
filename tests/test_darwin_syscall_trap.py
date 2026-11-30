@@ -105,6 +105,9 @@ int main(void)
         body_start = src_c.index('// Minimal Linux seccomp / BPF ABI')
         body_end = src_c.rindex('#endif // __x86_64__')
         impl = src_c[body_start:body_end]
+        header = patched_lines(TRAP_H)
+        mask_helper = header[header.index('static inline unsigned long long rclol_darwin_syscall_mask('):]
+        mask_helper = mask_helper[:mask_helper.index('\n}\n') + 3]
 
         harness = f"""
 #define _GNU_SOURCE
@@ -151,12 +154,22 @@ struct linux_ucontext {{
 #define LINUX_SYSCALL(nr, ...) syscall((nr), __VA_ARGS__)
 static void __simple_printf(const char* fmt, ...) {{ (void)fmt; }}
 
+/* Darwin sigset_t is 32 bits; the test keeps Linux bit numbering (identity
+ * conversion) so masks can be checked against the host's live mask. */
+typedef unsigned int darwin_sigset_t;
+static void sigset_bsd_to_linux(const darwin_sigset_t* b, linux_sigset_t* l) {{ *l = *b; }}
+static void sigset_linux_to_bsd(const linux_sigset_t* l, darwin_sigset_t* b) {{ *b = (darwin_sigset_t)*l; }}
+static unsigned long long rclol_cpuid_fault_mask(unsigned long long m) {{ return m; }}
+int rclol_darwin_syscall_active(void);
+{mask_helper}
+
 void* __bsd_syscall_table[600];
 void* __mach_syscall_table[128];
 void* __machdep_syscall_table[10];
 
 static volatile int g_sigsys_count = 0;
 static volatile long g_last_args[6];
+static volatile long g_a7, g_a8;
 
 static long fake_getpid(long a1, long a2, long a3, long a4, long a5, long a6) {{
     g_last_args[0] = a1; g_last_args[1] = a2; g_last_args[2] = a3;
@@ -178,8 +191,31 @@ long sys_pipe(int fds[2]) {{
 }}
 static long fake_task_self(void) {{ return 0x103; }}
 static long fake_machdep(long a1) {{ return a1 + 9; }}
+static long fake_fork(void) {{
+    pid_t p = fork();
+    return p < 0 ? -errno : p;
+}}
+static long fake_eight(long a1, long a2, long a3, long a4, long a5, long a6, long a7, long a8) {{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    g_a7 = a7; g_a8 = a8;
+    return 0;
+}}
 
+#define sigset_t darwin_sigset_t
 {impl}
+#undef sigset_t
+
+/* raw8(a1..a6, a7, a8, nr): like a libsystem wrapper, args 7 and 8 are on
+ * the stack above the return address when `syscall` runs. */
+long raw8(long a1, long a2, long a3, long a4, long a5, long a6, long a7, long a8, long nr);
+__asm__(
+    ".text\\n"
+    ".globl raw8\\n"
+    "raw8:\\n"
+    "  movq 24(%rsp), %rax\\n"
+    "  movq %rcx, %r10\\n"
+    "  syscall\\n"
+    "  ret\\n");
 
 static void sigsys_handler(int sig, siginfo_t* info, void* uctx) {{
     (void)sig;
@@ -214,12 +250,31 @@ int main(void) {{
     __bsd_syscall_table[483] = (void*)fake_csrctl;
     __mach_syscall_table[28] = (void*)fake_task_self;
     __machdep_syscall_table[3] = (void*)fake_machdep;
+    __bsd_syscall_table[2] = (void*)fake_fork;
+    __bsd_syscall_table[305] = (void*)fake_eight; /* psynch_cvwait, 8 args */
+    __bsd_syscall_table[303] = (void*)fake_eight; /* psynch_cvbroad, 7 args */
+    __mach_syscall_table[32] = (void*)fake_eight; /* mach_msg_overwrite_trap, 8 args */
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = sigsys_handler;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     assert(sigaction(SIGSYS, &sa, NULL) == 0);
+
+    if (getenv("RCLOL_TEST_INHERITED")) {{
+        /* Started by execve under an installed filter with the opt-out set:
+         * the inherited filter still traps, so setup must detect it and keep
+         * SIGSYS deliverable even when the guest blocks every signal. */
+        rclol_darwin_syscall_setup();
+        assert(rclol_darwin_syscall_active());
+        assert(darwin_syscall_probe_hit == 1);
+        linux_sigset_t all = rclol_darwin_syscall_mask(~0ull);
+        assert(syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, NULL, sizeof(all)) == 0);
+        long rax = 0, rdx = 0; uint8_t cf = 0;
+        raw_call(0x02000014U, 0, 0, 0, 0, 0, 0, &rax, &rdx, &cf);
+        assert(cf == 0 && rax == 12345);
+        return 0;
+    }}
 
     if (getenv("RCLOL_DARWIN_SYSCALL_TRAP") && strcmp(getenv("RCLOL_DARWIN_SYSCALL_TRAP"), "0") == 0) {{
         rclol_darwin_syscall_setup();
@@ -282,6 +337,63 @@ int main(void) {{
     rclol_darwin_syscall_setup();
     assert(rclol_darwin_syscall_active());
     assert(darwin_syscall_probe_hit == 1);
+
+    /* 10. Raw sigprocmask changes the caller's mask, not just the handler's,
+     *     and the old set is the caller's mask. */
+    sigset_t host;
+    sigemptyset(&host);
+    assert(sigprocmask(SIG_SETMASK, &host, NULL) == 0);
+    darwin_sigset_t blk = 1u << (SIGUSR1 - 1), old = 0xffffffffu;
+    raw_call(0x02000030U, 1 /* SIG_BLOCK */, (long)&blk, (long)&old, 0, 0, 0, &rax, &rdx, &cf);
+    assert(cf == 0 && rax == 0 && old == 0);
+    assert(sigprocmask(SIG_BLOCK, NULL, &host) == 0);
+    assert(sigismember(&host, SIGUSR1) == 1);
+    /* SIG_SETMASK of everything keeps SIGSYS deliverable */
+    darwin_sigset_t all = 0xffffffffu;
+    raw_call(0x02000149U, 3 /* SIG_SETMASK via __pthread_sigmask */, (long)&all, 0, 0, 0, 0, &rax, &rdx, &cf);
+    assert(cf == 0 && rax == 0);
+    assert(sigprocmask(SIG_BLOCK, NULL, &host) == 0);
+    assert(sigismember(&host, SIGUSR2) == 1 && sigismember(&host, SIGSYS) == 0);
+    raw_call(0x02000030U, 9 /* bad how */, (long)&blk, 0, 0, 0, 0, &rax, &rdx, &cf);
+    assert(cf == 1 && rax == 22);
+    sigemptyset(&host);
+    assert(sigprocmask(SIG_SETMASK, &host, NULL) == 0);
+
+    /* 11. Raw fork: child sees RDX = 1, parent RDX = 0 and the child PID */
+    raw_call(0x02000002U, 0, 0, 0, 0, 0, 0, &rax, &rdx, &cf);
+    if (cf == 0 && rdx == 1)
+        _exit(42);
+    assert(cf == 0 && rdx == 0 && rax > 0);
+    int st = 0;
+    assert(waitpid((pid_t)rax, &st, 0) == (pid_t)rax);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 42);
+
+    /* 12. Arguments past the sixth come from the user stack */
+    g_a7 = g_a8 = 0;
+    assert(raw8(1, 2, 3, 4, 5, 6, 0x777, 0x888, 0x02000131) == 0);
+    assert(g_a7 == 0x777 && g_a8 == 0x888);
+    g_a7 = g_a8 = 0;
+    assert(raw8(1, 2, 3, 4, 5, 6, 0x777, 0x888, 0x0200012f) == 0);
+    assert(g_a7 == 0x777 && g_a8 == 0); /* 7-arg call reads only one */
+    g_a7 = g_a8 = 0;
+    assert(raw8(1, 2, 3, 4, 5, 6, 0x777, 0x888, 0x01000020) == 0);
+    assert(g_a7 == 0x777 && g_a8 == 0x888);
+    g_a7 = g_a8 = 0;
+    raw_call(0x02000014U, 1, 2, 3, 4, 5, 6, &rax, &rdx, &cf); /* 6 args: no stack read */
+    assert(g_a7 == 0 && g_a8 == 0);
+
+    /* 13. A child execs with the opt-out under the inherited filter */
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {{
+        setenv("RCLOL_DARWIN_SYSCALL_TRAP", "0", 1);
+        setenv("RCLOL_TEST_INHERITED", "1", 1);
+        char* argv[] = {{ "trap_test", NULL }};
+        execv("/proc/self/exe", argv);
+        _exit(99);
+    }}
+    assert(waitpid(child, &st, 0) == child);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
 
     return 0;
 }}

@@ -48,6 +48,14 @@ class IokitUsbDevicesTests(unittest.TestCase):
         self.assertIn('devGetSerialNumberStringIndex', iokituser)
         self.assertIn('IOObjectRetain(obj->service);', iokituser)
         self.assertIn('IOObjectRelease(obj->service);', iokituser)
+        # Every interface version QueryInterface accepts (up to 300) must get
+        # a vtable with all of its slots; 320 and later stay unsupported.
+        self.assertIn('static IOUSBDeviceInterface300 gUSBDeviceVtbl = {', iokituser)
+        self.assertNotIn('static IOUSBDeviceInterface182 gUSBDeviceVtbl', iokituser)
+        for slot in ('devReEnumerate,', 'devGetBusMicroFrameNumber,',
+                     'devGetIOUSBLibVersion,', 'devGetBusFrameNumberWithTime,'):
+            self.assertIn('+    ' + slot + '\n', iokituser)
+        self.assertNotIn('kIOUSBDeviceInterfaceID320', iokituser)
 
     @unittest.skipUnless(shutil.which('c++'), 'no C++ compiler')
     def test_host_usb_sysfs_discovery_filters_root_hubs_and_interfaces(self):
@@ -99,33 +107,46 @@ class IokitUsbDevicesTests(unittest.TestCase):
             cpp.write_text(f'''
 #include "HostUSBDevices.h"
 #include <cassert>
+#include <cstdlib>
 
-int main() {{
+int main(int argc, char** argv) {{
+    unsigned expectAddress = argc > 1 ? static_cast<unsigned>(std::atoi(argv[1])) : 2u;
     auto devs = HostUSBDevices::discover("{root}");
     assert(devs.size() == 2);
 
     assert(devs[0].vendorId == 0x258a);
     assert(devs[0].productId == 0x0016);
     assert(devs[0].busNumber == 1);
-    assert(devs[0].deviceAddress == 2);
-    assert(devs[0].locationId == 0x01020000u);
+    assert(devs[0].deviceAddress == expectAddress);
+    assert(devs[0].locationId == 0x01300000u);
     assert(devs[0].manufacturer == "BY Tech");
     assert(devs[0].product == "Usb Gaming Keyboard");
     assert(devs[0].serial == "SN123");
-    assert(devs[0].registryName == "Usb Gaming Keyboard@01020000");
+    assert(devs[0].registryName == "Usb Gaming Keyboard@01300000");
 
     assert(devs[1].vendorId == 0x8087);
     assert(devs[1].productId == 0x0029);
     assert(devs[1].deviceClass == 0xe0);
-    assert(devs[1].locationId == 0x01030000u);
+    assert(devs[1].locationId == 0x01500000u);
     assert(devs[1].manufacturer.empty());
     assert(devs[1].product.empty());
-    assert(devs[1].registryName == "IOUSBHostDevice@01030000");
+    assert(devs[1].registryName == "IOUSBHostDevice@01500000");
+
+    // locationID names the port chain, never the device address.
+    assert(HostUSBDevices::locationIdFromSysfsName("2-1.4.2", 2) == 0x02142000u);
+    assert(HostUSBDevices::locationIdFromSysfsName("1-12", 1) == 0x01c00000u);
+    assert(HostUSBDevices::locationIdFromSysfsName("1-20", 1) == 0x01f00000u);
+    assert(HostUSBDevices::locationIdFromSysfsName("3-1.1.1.1.1.1.1", 3) == 0x03111111u);
     return 0;
 }}
 ''')
             subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', str(cpp), '-o', str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
+
+            # The same port keeps its locationID after Linux re-enumerates
+            # the device at a new address.
+            (usb_dir / '1-3' / 'devnum').write_text('7\n')
+            subprocess.run([str(exe), '7'], check=True)
 
 
 if __name__ == '__main__':
