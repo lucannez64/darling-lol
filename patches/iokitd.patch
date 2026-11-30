@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 84161fd..70479c5 100644
+index 84161fd..fd56ec9 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -17,6 +17,8 @@ include_directories(
@@ -11,7 +11,7 @@ index 84161fd..70479c5 100644
  
  mig(iokitmig.defs)
  mig(powermanagement.defs)
-@@ -36,7 +38,16 @@ set(iokitd_sources
+@@ -36,7 +38,17 @@ set(iokitd_sources
  	src/IODisplayConnect.mm
  	src/IODisplayConnectX11.mm
  	src/PowerAssertions.mm
@@ -21,6 +21,7 @@ index 84161fd..70479c5 100644
 +	src/IODTNVRAM.mm
 +	src/IOGraphicsAccelerator.mm
 +	src/IOEthernetInterface.mm
++	src/IOUSBHostDevice.mm
 +	src/IOPMrootDomain.mm
 +	src/IOInterestNotification.mm
 +	src/LogindSleep.c
@@ -647,10 +648,16 @@ index 34e74ad..0d0740b 100644
  	std::list<IOService*> m_registeredServices;
  };
 diff --git a/src/ServiceRegistry.mm b/src/ServiceRegistry.mm
-index aaed046..7a190c3 100644
+index aaed046..bff6394 100644
 --- a/src/ServiceRegistry.mm
 +++ b/src/ServiceRegistry.mm
-@@ -24,6 +24,9 @@
+@@ -19,11 +19,15 @@
+ 
+ #include "iokitd.h"
+ #include "ServiceRegistry.h"
++#include "IOUSBHostDevice.h"
+ #include <IOKit/IOCFUnserialize.h>
+ #include <CoreFoundation/CFString.h>
  #include <IOKit/IOReturn.h>
  #include <os/log.h>
  #include <stdexcept>
@@ -660,7 +667,7 @@ index aaed046..7a190c3 100644
  #include "IOIterator.h"
  
  extern "C" {
-@@ -49,6 +52,16 @@ IOIterator* ServiceRegistry::iteratorForMatchingServices(NSDictionary* criteria)
+@@ -49,6 +53,16 @@ IOIterator* ServiceRegistry::iteratorForMatchingServices(NSDictionary* criteria)
  	return new IOIterator(matching);
  }
  
@@ -677,7 +684,7 @@ index aaed046..7a190c3 100644
  void ServiceRegistry::registerService(IOService* service)
  {
  	m_registeredServices.push_back(service);
-@@ -118,3 +131,91 @@ kern_return_t is_io_service_get_matching_services
+@@ -118,3 +132,95 @@ kern_return_t is_io_service_get_matching_services
      // Old unsupported API
      return kIOReturnUnsupported;
  }
@@ -747,9 +754,13 @@ index aaed046..7a190c3 100644
 +		NSDictionary* criteria = unserializeMatching("io_service_add_notification_bin_64", matching, matchingCnt);
 +		IOIterator* iterator;
 +
-+		// The registry is fixed once iokitd has started, so no service is ever published or
-+		// terminated later. The notification object is the iterator of the services that match
-+		// now (as in IOKit for the publish/matched types); termination types start out empty.
++		// Host USB devices are discovered lazily and may not have been published
++		// when iokitd first came up, so refresh them before taking the snapshot a
++		// subscriber receives. This makes a subscriber that registers before the
++		// host sysfs was visible still see the devices in its initial iterator.
++		// Delivery remains snapshot-based (as in IOKit for the publish/matched
++		// types); termination types start out empty.
++		IOUSBHostDevice::refreshRegistration(ServiceRegistry::instance());
 +		if (!strcmp(notification_type, "IOServicePublish") ||
 +			!strcmp(notification_type, "IOServiceFirstMatch") ||
 +			!strcmp(notification_type, "IOServiceMatched"))
@@ -770,22 +781,45 @@ index aaed046..7a190c3 100644
 +	}
 +}
 diff --git a/src/main.mm b/src/main.mm
-index 37ce9b8..d2d7ead 100644
+index 37ce9b8..365f193 100644
 --- a/src/main.mm
 +++ b/src/main.mm
-@@ -32,6 +32,11 @@
+@@ -32,6 +32,12 @@
  #include "IODisplayConnectX11.h"
  #include "PowerAssertions.h"
  #include "IOSurfaceRoot.h"
 +#include "IOGraphicsAccelerator.h"
 +#include "IOEthernetInterface.h"
++#include "IOUSBHostDevice.h"
 +#include "IOPlatformExpertDevice.h"
 +#include "IODTNVRAM.h"
 +#include "IOPMrootDomain.h"
  
  extern "C" {
  #include "iokitmigServer.h"
-@@ -127,6 +132,8 @@ int main(int argc, const char** argv)
+@@ -42,6 +48,7 @@ static const char* SERVICE_NAME = "org.darlinghq.iokitd";
+ mach_port_t g_masterPort, g_deathPort, g_powerManagementPort;
+ 
+ static void discoverAllDevices();
++static void scheduleUsbRediscovery(dispatch_queue_t queue);
+ static boolean_t iokitSaveAuditTrail(mach_msg_header_t *message, mach_msg_header_t *reply);
+ 
+ int main(int argc, const char** argv)
+@@ -78,6 +85,13 @@ int main(int argc, const char** argv)
+ 
+ 	dispatch_queue_t queue = dispatch_get_main_queue();
+ 
++	// discoverAllDevices() reads host USB devices from the host sysfs once. If
++	// iokitd starts before that sysfs is visible, the set is empty for the
++	// daemon's life and clients (e.g. the League compatibility checker) see no
++	// USB devices. Re-scan on a short timer until at least one device appears,
++	// then stop, so host USB devices show up regardless of startup ordering.
++	scheduleUsbRediscovery(queue);
++
+ 	////////////////////////////////
+ 	// IOKit main port            //
+ 	////////////////////////////////
+@@ -127,6 +141,8 @@ int main(int argc, const char** argv)
  	dispatch_resume(deathSource);
  	dispatch_resume(pwrMgmtPortSource);
  
@@ -794,7 +828,36 @@ index 37ce9b8..d2d7ead 100644
  	os_log(OS_LOG_DEFAULT, "iokitd up and running.");
  
  	dispatch_main();
-@@ -146,5 +153,10 @@ static void discoverAllDevices()
+@@ -140,11 +156,40 @@ static boolean_t iokitSaveAuditTrail(mach_msg_header_t *message, mach_msg_header
+ 	return iokit_server(message, reply);
+ }
+ 
++static void scheduleUsbRediscovery(dispatch_queue_t queue)
++{
++	// Common case: startup discovery already found the host USB devices.
++	if (IOUSBHostDevice::refreshRegistration(ServiceRegistry::instance()) > 0)
++		return;
++
++	static dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
++	if (!timer)
++		return;
++	dispatch_source_set_timer(timer,
++		dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
++		2 * NSEC_PER_SEC, NSEC_PER_SEC);
++	dispatch_source_set_event_handler(timer, ^{
++		static int tries = 0;
++		size_t found = IOUSBHostDevice::refreshRegistration(ServiceRegistry::instance());
++		// Stop once devices appear, or give up after ~60s so the timer is not
++		// left running forever on a host that genuinely has no USB devices.
++		if (found > 0 || ++tries >= 30)
++			dispatch_source_cancel(timer);
++	});
++	dispatch_resume(timer);
++}
++
+ static void discoverAllDevices()
+ {
+ 	ServiceRegistry* registry = ServiceRegistry::instance();
  	// Trick to make sure the root object gets instantiated first and gets the lowest ID
  	IORegistryEntry::root();
  	IODisplayConnectX11::discoverDevices(registry);
@@ -802,6 +865,7 @@ index 37ce9b8..d2d7ead 100644
 +	IODTNVRAM::registerSelf(registry);
 +	IOGraphicsAccelerator::registerSelf(registry);
 +	IOEthernetInterface::registerSelf(registry);
++	IOUSBHostDevice::registerSelf(registry);
  	IOSurfaceRoot::registerSelf(registry);
 +	IOPMrootDomain::registerSelf(registry);
  }
@@ -1102,10 +1166,10 @@ index 0000000..38ad635
 +#endif
 diff --git a/src/IOPlatformExpertDevice.mm b/src/IOPlatformExpertDevice.mm
 new file mode 100644
-index 0000000..a7c8d95
+index 0000000..132d48a
 --- /dev/null
 +++ b/src/IOPlatformExpertDevice.mm
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,150 @@
 +#include "IOPlatformExpertDevice.h"
 +#include "PlatformIdentity.h"
 +#import <Foundation/NSString.h>
@@ -1222,6 +1286,7 @@ index 0000000..a7c8d95
 +		@"manufacturer": dataForString(@"Apple Inc."),
 +		@"model": dataForString(@"MacBookPro16,1"),
 +		@"product-name": dataForString(@"MacBookPro16,1"),
++		@"compatible": dataForString(@"MacBookPro16,1"),
 +		@"board-id": dataForString(@"Mac-E1008331FDC96864"),
 +	}];
 +
@@ -3609,10 +3674,10 @@ index 90155ed..e955bd4 100644
  	static std::unordered_map<uint64_t, IORegistryEntry*> m_entriesById;
 diff --git a/src/PlatformIdentity.h b/src/PlatformIdentity.h
 new file mode 100644
-index 0000000..6c87959
+index 0000000..4c945a3
 --- /dev/null
 +++ b/src/PlatformIdentity.h
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,82 @@
 +#ifndef DARLING_PLATFORM_IDENTITY_H
 +#define DARLING_PLATFORM_IDENTITY_H
 +#import <Foundation/Foundation.h>
@@ -3674,6 +3739,7 @@ index 0000000..6c87959
 +    if (result[@"provisioning_UDID"] && result[@"IOPlatformUUID"] &&
 +        ![result[@"provisioning_UDID"] isEqual:result[@"IOPlatformUUID"]]) return nil;
 +    if (result[@"model"] && !result[@"product-name"]) result[@"product-name"] = result[@"model"];
++    if (result[@"model"] && !result[@"compatible"]) result[@"compatible"] = result[@"model"];
 +    return result;
 +}
 +
@@ -4693,4 +4759,390 @@ index 0000000..eb97cc0
 +	targetServiceRegistry->registerService(nvram);
 +	nvram->registerInPlane(kIOServicePlane, "options", IORegistryEntry::root());
 +	nvram->registerInPlane(kIODeviceTreePlane, "options", IORegistryEntry::root());
++}
+diff --git a/src/HostUSBDevices.h b/src/HostUSBDevices.h
+new file mode 100644
+index 0000000..e1c5555
+--- /dev/null
++++ b/src/HostUSBDevices.h
+@@ -0,0 +1,235 @@
++#ifndef DARLING_HOST_USB_DEVICES_H
++#define DARLING_HOST_USB_DEVICES_H
++
++#include <algorithm>
++#include <cctype>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <dirent.h>
++#include <fstream>
++#include <string>
++#include <vector>
++
++namespace HostUSBDevices {
++
++struct DeviceInfo {
++	std::string sysfsName;
++	std::string registryName;
++	uint16_t vendorId = 0;
++	uint16_t productId = 0;
++	uint16_t bcdDevice = 0;
++	uint8_t deviceClass = 0;
++	uint8_t deviceSubClass = 0;
++	uint8_t deviceProtocol = 0;
++	uint8_t busNumber = 0;
++	uint8_t deviceAddress = 0;
++	uint32_t locationId = 0;
++	std::string manufacturer;
++	std::string product;
++	std::string serial;
++};
++
++inline std::string readTrimmedFile(const std::string& path)
++{
++	std::ifstream in(path);
++	if (!in.is_open())
++		return {};
++	std::string line;
++	std::getline(in, line);
++	while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t'))
++		line.pop_back();
++	size_t start = 0;
++	while (start < line.size() && (line[start] == ' ' || line[start] == '\t'))
++		++start;
++	return line.substr(start);
++}
++
++inline bool parseUnsigned(const std::string& text, int base, uint32_t& out)
++{
++	if (text.empty())
++		return false;
++	char* end = nullptr;
++	unsigned long value = std::strtoul(text.c_str(), &end, base);
++	if (!end || *end != '\0')
++		return false;
++	out = static_cast<uint32_t>(value);
++	return true;
++}
++
++// Apple's locationID packs one 4-bit nibble per hub port, so a Linux port
++// number above 15 cannot be represented and two such ports would share a
++// locationID (e.g. 1-15 and 1-16). Report whether any port in the sysfs chain
++// overflows the nibble, so the registry name can stay unique in that case.
++inline bool portChainOverflowsNibble(const std::string& sysfsName)
++{
++	size_t dash = sysfsName.find('-');
++	if (dash == std::string::npos)
++		return false;
++	uint32_t port = 0;
++	bool have = false;
++	for (size_t i = dash + 1; i <= sysfsName.size(); ++i)
++	{
++		char c = (i < sysfsName.size()) ? sysfsName[i] : '.';
++		if (c >= '0' && c <= '9') { port = port * 10 + uint32_t(c - '0'); have = true; }
++		else if (c == '.') { if (have && port > 0xf) return true; port = 0; have = false; }
++		else break;
++	}
++	return false;
++}
++
++inline std::string sanitizeRegistryName(const std::string& raw, uint32_t locationId,
++                                        const std::string& sysfsName = std::string())
++{
++	std::string clean;
++	clean.reserve(raw.size());
++	for (unsigned char c : raw)
++	{
++		if (c >= 32 && c <= 126 && c != '/' && c != ':')
++			clean.push_back(static_cast<char>(c));
++	}
++	while (!clean.empty() && clean.back() == ' ')
++		clean.pop_back();
++	if (clean.empty())
++		clean = "IOUSBHostDevice";
++	char suffix[16];
++	std::snprintf(suffix, sizeof(suffix), "@%08x", locationId);
++	clean += suffix;
++	// The locationID alone is ambiguous once a port exceeds 15; append the
++	// stable sysfs port chain (which is unique per port and independent of the
++	// USB address) so each device still gets a distinct, stable registry path.
++	if (!sysfsName.empty() && portChainOverflowsNibble(sysfsName))
++	{
++		clean.push_back('-');
++		for (char c : sysfsName)
++			if ((c >= '0' && c <= '9') || c == '-')
++				clean.push_back(c);
++	}
++	return clean;
++}
++
++// Apple's locationID is 0xBBPPPPPP: the bus number in the top byte, then one
++// nibble per hub port from the root down. It names the port, not the device,
++// so it stays the same when Linux hands the device a new address. Linux keeps
++// the same port chain in the sysfs name: "<bus>-<port>[.<port>...]".
++inline uint32_t locationIdFromSysfsName(const std::string& name, uint32_t bus)
++{
++	uint32_t location = (bus & 0xffu) << 24;
++	size_t dash = name.find('-');
++	if (dash == std::string::npos || dash + 1 >= name.size())
++		return location;
++	int shift = 20;
++	uint32_t port = 0;
++	bool havePort = false;
++	for (size_t i = dash + 1; i <= name.size(); ++i)
++	{
++		char c = (i < name.size()) ? name[i] : '.';
++		if (c >= '0' && c <= '9')
++		{
++			port = port * 10 + static_cast<uint32_t>(c - '0');
++			havePort = true;
++		}
++		else if (c == '.' && havePort)
++		{
++			if (shift < 0)
++				break;
++			location |= (port > 0xf ? 0xfu : port) << shift;
++			shift -= 4;
++			port = 0;
++			havePort = false;
++		}
++		else
++		{
++			break;
++		}
++	}
++	return location;
++}
++
++inline std::vector<DeviceInfo> discoverFromDir(const std::string& baseDir)
++{
++	std::vector<DeviceInfo> result;
++	DIR* dir = opendir(baseDir.c_str());
++	if (!dir)
++		return result;
++
++	struct dirent* ent;
++	while ((ent = readdir(dir)) != nullptr)
++	{
++		std::string name(ent->d_name);
++		if (name.empty() || name[0] == '.')
++			continue;
++		// Skip USB interface entries (e.g. "1-3:1.0") and Linux virtual root hubs ("usb1").
++		if (name.find(':') != std::string::npos)
++			continue;
++		if (name.rfind("usb", 0) == 0)
++			continue;
++
++		std::string devDir = baseDir + "/" + name;
++		uint32_t vid = 0, pid = 0;
++		if (!parseUnsigned(readTrimmedFile(devDir + "/idVendor"), 16, vid))
++			continue;
++		if (!parseUnsigned(readTrimmedFile(devDir + "/idProduct"), 16, pid))
++			continue;
++		// Never expose Linux Foundation virtual root hubs (0x1d6b).
++		if (vid == 0x1d6b)
++			continue;
++
++		uint32_t bcd = 0, cls = 0, sub = 0, proto = 0, bus = 0, dev = 0;
++		parseUnsigned(readTrimmedFile(devDir + "/bcdDevice"), 16, bcd);
++		parseUnsigned(readTrimmedFile(devDir + "/bDeviceClass"), 16, cls);
++		parseUnsigned(readTrimmedFile(devDir + "/bDeviceSubClass"), 16, sub);
++		parseUnsigned(readTrimmedFile(devDir + "/bDeviceProtocol"), 16, proto);
++		parseUnsigned(readTrimmedFile(devDir + "/busnum"), 10, bus);
++		parseUnsigned(readTrimmedFile(devDir + "/devnum"), 10, dev);
++
++		// Skip root hubs on address 1 with hub class even if vendor differs.
++		if (cls == 0x09 && dev == 1)
++			continue;
++
++		DeviceInfo info;
++		info.sysfsName = name;
++		info.vendorId = static_cast<uint16_t>(vid);
++		info.productId = static_cast<uint16_t>(pid);
++		info.bcdDevice = static_cast<uint16_t>(bcd);
++		info.deviceClass = static_cast<uint8_t>(cls);
++		info.deviceSubClass = static_cast<uint8_t>(sub);
++		info.deviceProtocol = static_cast<uint8_t>(proto);
++		info.busNumber = static_cast<uint8_t>(bus);
++		info.deviceAddress = static_cast<uint8_t>(dev);
++		info.locationId = locationIdFromSysfsName(name, bus);
++		info.manufacturer = readTrimmedFile(devDir + "/manufacturer");
++		info.product = readTrimmedFile(devDir + "/product");
++		info.serial = readTrimmedFile(devDir + "/serial");
++		info.registryName = sanitizeRegistryName(info.product, info.locationId, info.sysfsName);
++		result.push_back(std::move(info));
++	}
++	closedir(dir);
++
++	std::sort(result.begin(), result.end(), [](const DeviceInfo& a, const DeviceInfo& b) {
++		if (a.busNumber != b.busNumber)
++			return a.busNumber < b.busNumber;
++		if (a.locationId != b.locationId)
++			return a.locationId < b.locationId;
++		return a.sysfsName < b.sysfsName;
++	});
++	return result;
++}
++
++inline std::vector<DeviceInfo> discover(const std::string& sysfsRoot = "")
++{
++	if (!sysfsRoot.empty())
++		return discoverFromDir(sysfsRoot + "/sys/bus/usb/devices");
++
++	const char* rootEnv = std::getenv("RCLOL_SYSTEM_ROOT");
++	std::string hostRoot = (rootEnv && *rootEnv) ? std::string(rootEnv) : std::string("/Volumes/SystemRoot");
++	std::vector<DeviceInfo> result = discoverFromDir(hostRoot + "/sys/bus/usb/devices");
++	if (!result.empty())
++		return result;
++	return discoverFromDir("/sys/bus/usb/devices");
++}
++
++} // namespace HostUSBDevices
++
++#endif
+diff --git a/src/IOUSBHostDevice.h b/src/IOUSBHostDevice.h
+new file mode 100644
+index 0000000..6eebbfa
+--- /dev/null
++++ b/src/IOUSBHostDevice.h
+@@ -0,0 +1,27 @@
++#ifndef DARLING_IOUSB_HOST_DEVICE_H
++#define DARLING_IOUSB_HOST_DEVICE_H
++
++#include "IOService.h"
++#include "ServiceRegistry.h"
++#include "HostUSBDevices.h"
++
++class IOUSBHostDevice : public IOService
++{
++public:
++	explicit IOUSBHostDevice(const HostUSBDevices::DeviceInfo& info);
++	virtual const char* className() const override;
++	virtual bool conformsTo(const char* className) override;
++	virtual NSDictionary* matchingDictionary() override;
++	virtual NSDictionary* getProperties() override;
++	static void registerSelf(ServiceRegistry* targetServiceRegistry);
++	// Discover host USB devices and register any not already present, returning
++	// the number of devices registered so far. Safe to call repeatedly: a daemon
++	// that ran its startup discovery before the host sysfs was visible still
++	// populates on a later call. Registry mutation stays on the main queue.
++	static size_t refreshRegistration(ServiceRegistry* targetServiceRegistry);
++
++private:
++	HostUSBDevices::DeviceInfo m_info;
++};
++
++#endif
+diff --git a/src/IOUSBHostDevice.mm b/src/IOUSBHostDevice.mm
+new file mode 100644
+index 0000000..0b1f326
+--- /dev/null
++++ b/src/IOUSBHostDevice.mm
+@@ -0,0 +1,106 @@
++#include "IOUSBHostDevice.h"
++#import <Foundation/NSArray.h>
++#import <Foundation/NSDictionary.h>
++#import <Foundation/NSNumber.h>
++#import <Foundation/NSString.h>
++#include <IOKit/IOKitKeys.h>
++#include <cstring>
++#include <os/log.h>
++#include <set>
++
++IOUSBHostDevice::IOUSBHostDevice(const HostUSBDevices::DeviceInfo& info)
++	: m_info(info)
++{
++}
++
++const char* IOUSBHostDevice::className() const
++{
++	return "IOUSBHostDevice";
++}
++
++bool IOUSBHostDevice::conformsTo(const char* className)
++{
++	if (std::strcmp(className, "IOUSBHostDevice") == 0
++	    || std::strcmp(className, "IOUSBDevice") == 0)
++		return true;
++	return IOService::conformsTo(className);
++}
++
++NSDictionary* IOUSBHostDevice::matchingDictionary()
++{
++	// IOService::matches() only consults this dictionary, so the descriptor
++	// fields must be here for descriptor-qualified queries (e.g. IOUSBDevice
++	// with idVendor/idProduct) to match. A query that names only the class
++	// still matches; one whose IDs differ from the device is rejected.
++	return @{
++		@"IOProviderClass": @[ @"IOUSBHostDevice", @"IOUSBDevice" ],
++		@"IOClass": @"IOUSBHostDevice",
++		@"idVendor": @(m_info.vendorId),
++		@"idProduct": @(m_info.productId),
++		@"bcdDevice": @(m_info.bcdDevice),
++		@"bDeviceClass": @(m_info.deviceClass),
++		@"bDeviceSubClass": @(m_info.deviceSubClass),
++		@"bDeviceProtocol": @(m_info.deviceProtocol),
++		@"locationID": @(m_info.locationId),
++	};
++}
++
++NSDictionary* IOUSBHostDevice::getProperties()
++{
++	NSMutableDictionary* properties = [NSMutableDictionary dictionaryWithDictionary: @{
++		@"idVendor": @(m_info.vendorId),
++		@"idProduct": @(m_info.productId),
++		@"bcdDevice": @(m_info.bcdDevice),
++		@"bDeviceClass": @(m_info.deviceClass),
++		@"bDeviceSubClass": @(m_info.deviceSubClass),
++		@"bDeviceProtocol": @(m_info.deviceProtocol),
++		@"USB Address": @(m_info.deviceAddress),
++		@"locationID": @(m_info.locationId),
++		@"iManufacturer": @(m_info.manufacturer.empty() ? 0 : 1),
++		@"iProduct": @(m_info.product.empty() ? 0 : 2),
++		@"iSerialNumber": @(m_info.serial.empty() ? 0 : 3),
++	}];
++	if (!m_info.manufacturer.empty())
++		properties[@"USB Vendor Name"] = [NSString stringWithUTF8String: m_info.manufacturer.c_str()];
++	if (!m_info.product.empty())
++		properties[@"USB Product Name"] = [NSString stringWithUTF8String: m_info.product.c_str()];
++	if (!m_info.serial.empty())
++		properties[@"USB Serial Number"] = [NSString stringWithUTF8String: m_info.serial.c_str()];
++	return properties;
++}
++
++size_t IOUSBHostDevice::refreshRegistration(ServiceRegistry* targetServiceRegistry)
++{
++	// Ports already published, keyed by the stable sysfs port name (e.g.
++	// "1-3"), which is unique per port and unaffected by the USB address. The
++	// nibble-packed locationID is not a safe key: ports above 15 share one.
++	// Only new ports are added; a port that went away keeps its (harmless,
++	// unopenable) entry, and a re-enumerated port keeps its first DeviceInfo.
++	// A client reads the set once at launch, so this is enough to make the
++	// host devices appear.
++	static std::set<std::string> registeredPorts;
++	size_t before = registeredPorts.size();
++	std::vector<HostUSBDevices::DeviceInfo> devices = HostUSBDevices::discover();
++	for (const auto& info : devices)
++	{
++		if (registeredPorts.count(info.sysfsName))
++			continue;
++		IOUSBHostDevice* device = new IOUSBHostDevice(info);
++		targetServiceRegistry->registerService(device);
++		device->registerInPlane(kIOServicePlane, info.registryName.c_str(), IORegistryEntry::root());
++		device->registerInPlane(kIOUSBPlane, info.registryName.c_str(), IORegistryEntry::root());
++		// Record the port only once it is published, so a publication that
++		// throws (e.g. allocation failure) is retried on the next scan and is
++		// not counted as registered.
++		registeredPorts.insert(info.sysfsName);
++	}
++	if (registeredPorts.size() != before)
++		os_log(OS_LOG_DEFAULT, "iokitd: host USB devices registered: %zu (scan saw %zu)",
++			registeredPorts.size(), devices.size());
++	return registeredPorts.size();
++}
++
++void IOUSBHostDevice::registerSelf(ServiceRegistry* targetServiceRegistry)
++{
++	refreshRegistration(targetServiceRegistry);
 +}
