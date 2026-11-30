@@ -36,6 +36,15 @@ class IokitUsbDevicesTests(unittest.TestCase):
         mm = new_file_from_patch(IOKITD_PATCH, 'src/IOUSBHostDevice.mm')
         self.assertIn('device->registerInPlane(kIOServicePlane, info.registryName.c_str(), IORegistryEntry::root());', mm)
         self.assertIn('device->registerInPlane(kIOUSBPlane, info.registryName.c_str(), IORegistryEntry::root());', mm)
+        # Discovery runs once at startup; if the host sysfs was not visible then,
+        # a short re-scan timer in main.mm recovers the devices and stops once any
+        # appear. refreshRegistration dedupes by locationID so re-scans never
+        # double-register a port.
+        self.assertIn('refreshRegistration', mm)
+        self.assertIn('registeredLocations.insert(info.locationId)', mm)
+        self.assertIn('+	scheduleUsbRediscovery(queue);\n', iokitd)
+        self.assertIn('dispatch_source_cancel(timer)', iokitd)
+        self.assertIn('IOUSBHostDevice::refreshRegistration(ServiceRegistry::instance())', iokitd)
 
         iokituser = IOKITUSER_PATCH.read_text()
         self.assertIn('CFEqual(pluginType, kIOUSBDeviceUserClientTypeID)', iokituser)
@@ -147,6 +156,63 @@ int main(int argc, char** argv) {{
             # the device at a new address.
             (usb_dir / '1-3' / 'devnum').write_text('7\n')
             subprocess.run([str(exe), '7'], check=True)
+
+    @unittest.skipUnless(shutil.which('c++'), 'no C++ compiler')
+    def test_discovery_recovers_devices_added_after_an_empty_scan(self):
+        # iokitd's refresh loop relies on discover() re-reading sysfs each call,
+        # so a device that was not visible at daemon startup is still found by a
+        # later scan, and re-scans dedupe by locationID (the add-only set in
+        # IOUSBHostDevice::refreshRegistration).
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'HostUSBDevices.h').write_text(
+                new_file_from_patch(IOKITD_PATCH, 'src/HostUSBDevices.h')
+            )
+            cpp = root / 'check.cpp'
+            exe = root / 'check'
+            cpp.write_text('''
+#include "HostUSBDevices.h"
+#include <cassert>
+#include <fstream>
+#include <set>
+#include <string>
+#include <sys/stat.h>
+using namespace HostUSBDevices;
+
+static std::set<uint32_t> reg;
+static size_t refresh(const std::string& base) {
+    for (const auto& i : discover(base)) reg.insert(i.locationId);
+    return reg.size();
+}
+static void mkdev(const std::string& devs, const char* name, const char* vid, const char* pid,
+                  const char* bus, const char* dev) {
+    std::string d = devs + "/" + name;
+    mkdir(d.c_str(), 0755);
+    auto w = [&](const char* f, const char* v) { std::ofstream(d + "/" + f) << v << "\\n"; };
+    w("idVendor", vid); w("idProduct", pid); w("busnum", bus); w("devnum", dev); w("bDeviceClass", "00");
+}
+int main(int argc, char** argv) {
+    std::string root = argv[1];
+    std::string devs = root + "/sys/bus/usb/devices";
+    // 1) an empty sysfs (iokitd started before the host was visible) finds nothing
+    assert(refresh(root) == 0);
+    // 2) a device present on a later scan is picked up
+    mkdev(devs, "1-3", "258a", "0016", "1", "2");
+    assert(refresh(root) == 1);
+    // 3) a second device on another port
+    mkdev(devs, "1-5", "8087", "0029", "1", "3");
+    assert(refresh(root) == 2);
+    // 4) re-scanning with no change does not double-register
+    assert(refresh(root) == 2);
+    // 5) re-enumeration at a new address keeps the same port, no duplicate
+    std::ofstream(devs + "/1-3/devnum") << "7\\n";
+    assert(refresh(root) == 2);
+    return 0;
+}
+''')
+            (root / 'sys/bus/usb/devices').mkdir(parents=True)
+            subprocess.run(['c++', '-std=c++17', '-Wall', str(cpp), '-o', str(exe)], check=True)
+            subprocess.run([str(exe), str(root)], check=True)
 
 
 if __name__ == '__main__':

@@ -771,7 +771,7 @@ index aaed046..7a190c3 100644
 +	}
 +}
 diff --git a/src/main.mm b/src/main.mm
-index 37ce9b8..324968d 100644
+index 37ce9b8..365f193 100644
 --- a/src/main.mm
 +++ b/src/main.mm
 @@ -32,6 +32,12 @@
@@ -787,7 +787,29 @@ index 37ce9b8..324968d 100644
  
  extern "C" {
  #include "iokitmigServer.h"
-@@ -127,6 +133,8 @@ int main(int argc, const char** argv)
+@@ -42,6 +48,7 @@ static const char* SERVICE_NAME = "org.darlinghq.iokitd";
+ mach_port_t g_masterPort, g_deathPort, g_powerManagementPort;
+ 
+ static void discoverAllDevices();
++static void scheduleUsbRediscovery(dispatch_queue_t queue);
+ static boolean_t iokitSaveAuditTrail(mach_msg_header_t *message, mach_msg_header_t *reply);
+ 
+ int main(int argc, const char** argv)
+@@ -78,6 +85,13 @@ int main(int argc, const char** argv)
+ 
+ 	dispatch_queue_t queue = dispatch_get_main_queue();
+ 
++	// discoverAllDevices() reads host USB devices from the host sysfs once. If
++	// iokitd starts before that sysfs is visible, the set is empty for the
++	// daemon's life and clients (e.g. the League compatibility checker) see no
++	// USB devices. Re-scan on a short timer until at least one device appears,
++	// then stop, so host USB devices show up regardless of startup ordering.
++	scheduleUsbRediscovery(queue);
++
+ 	////////////////////////////////
+ 	// IOKit main port            //
+ 	////////////////////////////////
+@@ -127,6 +141,8 @@ int main(int argc, const char** argv)
  	dispatch_resume(deathSource);
  	dispatch_resume(pwrMgmtPortSource);
  
@@ -796,7 +818,36 @@ index 37ce9b8..324968d 100644
  	os_log(OS_LOG_DEFAULT, "iokitd up and running.");
  
  	dispatch_main();
-@@ -146,5 +154,11 @@ static void discoverAllDevices()
+@@ -140,11 +156,40 @@ static boolean_t iokitSaveAuditTrail(mach_msg_header_t *message, mach_msg_header
+ 	return iokit_server(message, reply);
+ }
+ 
++static void scheduleUsbRediscovery(dispatch_queue_t queue)
++{
++	// Common case: startup discovery already found the host USB devices.
++	if (IOUSBHostDevice::refreshRegistration(ServiceRegistry::instance()) > 0)
++		return;
++
++	static dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
++	if (!timer)
++		return;
++	dispatch_source_set_timer(timer,
++		dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
++		2 * NSEC_PER_SEC, NSEC_PER_SEC);
++	dispatch_source_set_event_handler(timer, ^{
++		static int tries = 0;
++		size_t found = IOUSBHostDevice::refreshRegistration(ServiceRegistry::instance());
++		// Stop once devices appear, or give up after ~60s so the timer is not
++		// left running forever on a host that genuinely has no USB devices.
++		if (found > 0 || ++tries >= 30)
++			dispatch_source_cancel(timer);
++	});
++	dispatch_resume(timer);
++}
++
+ static void discoverAllDevices()
+ {
+ 	ServiceRegistry* registry = ServiceRegistry::instance();
  	// Trick to make sure the root object gets instantiated first and gets the lowest ID
  	IORegistryEntry::root();
  	IODisplayConnectX11::discoverDevices(registry);
@@ -4909,10 +4960,10 @@ index 0000000..4fd239c
 +#endif
 diff --git a/src/IOUSBHostDevice.h b/src/IOUSBHostDevice.h
 new file mode 100644
-index 0000000..8484fc1
+index 0000000..6eebbfa
 --- /dev/null
 +++ b/src/IOUSBHostDevice.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,27 @@
 +#ifndef DARLING_IOUSB_HOST_DEVICE_H
 +#define DARLING_IOUSB_HOST_DEVICE_H
 +
@@ -4929,6 +4980,11 @@ index 0000000..8484fc1
 +	virtual NSDictionary* matchingDictionary() override;
 +	virtual NSDictionary* getProperties() override;
 +	static void registerSelf(ServiceRegistry* targetServiceRegistry);
++	// Discover host USB devices and register any not already present, returning
++	// the number of devices registered so far. Safe to call repeatedly: a daemon
++	// that ran its startup discovery before the host sysfs was visible still
++	// populates on a later call. Registry mutation stays on the main queue.
++	static size_t refreshRegistration(ServiceRegistry* targetServiceRegistry);
 +
 +private:
 +	HostUSBDevices::DeviceInfo m_info;
@@ -4937,10 +4993,10 @@ index 0000000..8484fc1
 +#endif
 diff --git a/src/IOUSBHostDevice.mm b/src/IOUSBHostDevice.mm
 new file mode 100644
-index 0000000..c767c2c
+index 0000000..5a48634
 --- /dev/null
 +++ b/src/IOUSBHostDevice.mm
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,88 @@
 +#include "IOUSBHostDevice.h"
 +#import <Foundation/NSArray.h>
 +#import <Foundation/NSDictionary.h>
@@ -4948,6 +5004,8 @@ index 0000000..c767c2c
 +#import <Foundation/NSString.h>
 +#include <IOKit/IOKitKeys.h>
 +#include <cstring>
++#include <os/log.h>
++#include <set>
 +
 +IOUSBHostDevice::IOUSBHostDevice(const HostUSBDevices::DeviceInfo& info)
 +	: m_info(info)
@@ -4999,14 +5057,31 @@ index 0000000..c767c2c
 +	return properties;
 +}
 +
-+void IOUSBHostDevice::registerSelf(ServiceRegistry* targetServiceRegistry)
++size_t IOUSBHostDevice::refreshRegistration(ServiceRegistry* targetServiceRegistry)
 +{
++	// Ports already published, keyed by stable locationID. Only new ports are
++	// added; a port that went away keeps its (harmless, unopenable) entry, and a
++	// re-enumerated port keeps its first DeviceInfo. A client reads the set once
++	// at launch, so this is enough to make the host devices appear.
++	static std::set<uint32_t> registeredLocations;
++	size_t before = registeredLocations.size();
 +	std::vector<HostUSBDevices::DeviceInfo> devices = HostUSBDevices::discover();
 +	for (const auto& info : devices)
 +	{
++		if (!registeredLocations.insert(info.locationId).second)
++			continue;
 +		IOUSBHostDevice* device = new IOUSBHostDevice(info);
 +		targetServiceRegistry->registerService(device);
 +		device->registerInPlane(kIOServicePlane, info.registryName.c_str(), IORegistryEntry::root());
 +		device->registerInPlane(kIOUSBPlane, info.registryName.c_str(), IORegistryEntry::root());
 +	}
++	if (registeredLocations.size() != before)
++		os_log(OS_LOG_DEFAULT, "iokitd: host USB devices registered: %zu (scan saw %zu)",
++			registeredLocations.size(), devices.size());
++	return registeredLocations.size();
++}
++
++void IOUSBHostDevice::registerSelf(ServiceRegistry* targetServiceRegistry)
++{
++	refreshRegistration(targetServiceRegistry);
 +}
