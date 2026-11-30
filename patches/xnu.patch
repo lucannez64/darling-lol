@@ -9753,7 +9753,7 @@ index c1b2d50..fa6f707 100644
  	return ret;
  }
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
-index b998456f..baeeb521 100644
+index b998456f..299ce7ae 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
 @@ -12,9 +12,30 @@
@@ -10878,7 +10878,7 @@ index b998456f..baeeb521 100644
  	}
  
  	return code;
-@@ -293,6 +1280,37 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
+@@ -293,6 +1280,42 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
  	if (target != 0 && target != mach_task_self())
  		return MACH_SEND_INVALID_DEST;
  
@@ -10905,9 +10905,14 @@ index b998456f..baeeb521 100644
 +	 * (This does not make the mapping copy-on-write the way XNU does; without
 +	 * that, VM_PROT_COPY on a read-only shared mapping still differs.) */
 +	bool copy = (new_protection & VM_PROT_COPY) != 0;
++	struct dc_maxprot_save saved_entries[8];
++	int saved_count = 0; /* >=0: entries in saved_entries; -1: too many, use saved_max */
 +	int saved_max = 0;
 +	if (copy) {
-+		saved_max = __darling_maxprot_get(address, size);
++		saved_count = __darling_maxprot_save(address, size, saved_entries,
++		    (int)(sizeof(saved_entries) / sizeof(saved_entries[0])));
++		if (saved_count < 0)
++			saved_max = __darling_maxprot_get(address, size); /* >8 caps: fall back to the intersection */
 +		__darling_maxprot_forget(address, size);
 +	} else if (!__darling_maxprot_allows(address, size, new_protection & VM_PROT_ALL)) {
 +		return KERN_PROTECTION_FAILURE;
@@ -10916,20 +10921,26 @@ index b998456f..baeeb521 100644
  	if (new_protection & VM_PROT_READ)
  		prot |= PROT_READ;
  	if (new_protection & VM_PROT_WRITE)
-@@ -301,8 +1319,11 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
+@@ -301,8 +1324,17 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
  		prot |= PROT_EXEC;
  
  	ret = mprotect((void*)address, size, prot);
 -	if (ret == -1)
 +	if (ret == -1) {
-+		if (copy)
-+			__darling_maxprot_record(address, size, saved_max); /* records nothing if it was uncapped */
++		if (copy) {
++			/* restore each subrange's original cap, so a failed COPY leaves
++			 * the table exactly as it was */
++			if (saved_count >= 0)
++				__darling_maxprot_load(saved_entries, saved_count);
++			else
++				__darling_maxprot_record(address, size, saved_max);
++		}
  		return KERN_FAILURE;
 +	}
  
  	return KERN_SUCCESS;
  }
-@@ -514,6 +1535,12 @@ kern_return_t _kernelrpc_mach_port_construct_trap_impl(
+@@ -514,6 +1546,12 @@ kern_return_t _kernelrpc_mach_port_construct_trap_impl(
  		__simple_printf("mach_port_construct failed (internally): %d\n", code);
  		__simple_abort();
  	}
@@ -10942,7 +10953,7 @@ index b998456f..baeeb521 100644
  
  	return code;
  }
-@@ -673,16 +1700,16 @@ kern_return_t macx_backing_store_recovery_impl(
+@@ -673,16 +1711,16 @@ kern_return_t macx_backing_store_recovery_impl(
  	return KERN_FAILURE;
  }
  
@@ -10962,7 +10973,7 @@ index b998456f..baeeb521 100644
  	return 0;
  }
  
-@@ -692,12 +1719,53 @@ kern_return_t syscall_thread_switch_impl(
+@@ -692,12 +1730,53 @@ kern_return_t syscall_thread_switch_impl(
  				int option,
  				mach_msg_timeout_t option_time)
  {
@@ -11020,7 +11031,7 @@ index b998456f..baeeb521 100644
  
  	// TODO: we could implement this with yield_to() in LKM
  	return KERN_SUCCESS;
-@@ -721,7 +1789,11 @@ kern_return_t task_for_pid_impl(
+@@ -721,7 +1800,11 @@ kern_return_t task_for_pid_impl(
  				int pid,
  				mach_port_name_t *t)
  {
@@ -12356,10 +12367,10 @@ index 0000000..983fb6c
 +    return dc_sip_check_write(host_path);
 +}
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
-index 282a5a19..c34da1e1 100644
+index 282a5a19..8a8f0d2f 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
-@@ -1,10 +1,320 @@
+@@ -1,10 +1,363 @@
  #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
 +#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
 +
@@ -12584,6 +12595,49 @@ index 282a5a19..c34da1e1 100644
 +	return max;
 +}
 +
++/* Snapshot the caps overlapping [addr, addr+len), clipped to the range, into
++ * out (up to cap). Returns the count, or -1 if more than cap entries overlap.
++ * Lets a VM_PROT_COPY that clears the caps restore exactly the originals,
++ * per subrange, if its own change then fails. */
++int __darling_maxprot_save(unsigned long addr, unsigned long len, struct dc_maxprot_save* out, int cap)
++{
++	struct dc_maxprot_table* t = dc_maxprot_table();
++	if (t == NULL || len == 0)
++		return 0;
++	unsigned long start, end;
++	dc_round(addr, len, &start, &end);
++	dc_maxprot_lock(t);
++	int n = 0;
++	for (int i = 0; i < t->count; i++) {
++		if (t->e[i].start >= end)
++			break;
++		if (t->e[i].end <= start)
++			continue;
++		if (n >= cap) {
++			dc_maxprot_unlock(t);
++			return -1;
++		}
++		out[n].start = t->e[i].start < start ? start : t->e[i].start;
++		out[n].end = t->e[i].end > end ? end : t->e[i].end;
++		out[n].max = t->e[i].max;
++		n++;
++	}
++	dc_maxprot_unlock(t);
++	return n;
++}
++
++/* Re-record saved caps (after __darling_maxprot_save + a failed change). */
++void __darling_maxprot_load(const struct dc_maxprot_save* in, int count)
++{
++	struct dc_maxprot_table* t = dc_maxprot_table();
++	if (t == NULL)
++		return;
++	dc_maxprot_lock(t);
++	for (int i = 0; i < count; i++)
++		dc_maxprot_set_locked(t, in[i].start, in[i].end, in[i].max);
++	dc_maxprot_unlock(t);
++}
++
 +/* The range was unmapped, replaced, or copied (VM_PROT_COPY): its maximum is
 + * everything again. */
 +void __darling_maxprot_forget(unsigned long addr, unsigned long len)
@@ -12680,7 +12734,7 @@ index 282a5a19..c34da1e1 100644
  static int prot_bsd_to_linux(int prot)
  {
  	int linux_prot = 0;
-@@ -27,6 +337,12 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
+@@ -27,6 +380,12 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
  
  	linux_prot = prot_bsd_to_linux(prot);
  
@@ -12693,7 +12747,7 @@ index 282a5a19..c34da1e1 100644
  	// if (flags & MAP_32BIT)
  	// 	linux_flags |= LINUX_MAP_32BIT;
  	if (flags & MAP_ANON)
-@@ -51,6 +367,8 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
+@@ -51,6 +410,8 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
  
  	if ((unsigned long)ret > (unsigned long) -4096)
  		ret = (void*)(long) errno_linux_to_bsd((int) ret);
@@ -12702,7 +12756,7 @@ index 282a5a19..c34da1e1 100644
  
  	return ret;
  }
-@@ -62,14 +380,49 @@ long sys_munmap(void* addr, unsigned long len)
+@@ -62,14 +423,49 @@ long sys_munmap(void* addr, unsigned long len)
  	ret = LINUX_SYSCALL2(__NR_munmap, addr, len);
  	if (ret < 0)
  		ret = errno_linux_to_bsd(ret);
@@ -12752,7 +12806,7 @@ index 282a5a19..c34da1e1 100644
  	linux_prot = prot_bsd_to_linux(prot);
  
  	ret = LINUX_SYSCALL3(__NR_mprotect, addr, len, linux_prot);
-@@ -90,11 +443,28 @@ long sys_mincore(void* addr, unsigned long len, unsigned char* vec)
+@@ -90,11 +486,28 @@ long sys_mincore(void* addr, unsigned long len, unsigned char* vec)
  	return ret;
  }
  
@@ -15586,10 +15640,10 @@ index acd83d8a..d82a48a3 100644
 +
  #endif // LINUX_PROC_INFO_H
 diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/mman/mman.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/mman/mman.h
-index 12f30c57..18fb3dae 100644
+index 12f30c57..6e8e92bf 100644
 --- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/mman/mman.h
 +++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/mman/mman.h
-@@ -8,4 +8,14 @@ long sys_mincore(void* addr, unsigned long len, unsigned char* vec);
+@@ -8,4 +8,18 @@ long sys_mincore(void* addr, unsigned long len, unsigned char* vec);
  long sys_mlock(void* addr, unsigned long len);
  long sys_munlock(void* addr, unsigned long len);
  
@@ -15597,6 +15651,10 @@ index 12f30c57..18fb3dae 100644
 + * Protections are VM_PROT_* bits (READ 1, WRITE 2, EXECUTE 4). */
 +int __darling_maxprot_allows(unsigned long addr, unsigned long len, int prot);
 +int __darling_maxprot_get(unsigned long addr, unsigned long len);
++/* One saved cap entry (see __darling_maxprot_save/load). */
++struct dc_maxprot_save { unsigned long start, end; int max; };
++int __darling_maxprot_save(unsigned long addr, unsigned long len, struct dc_maxprot_save* out, int cap);
++void __darling_maxprot_load(const struct dc_maxprot_save* in, int count);
 +void __darling_maxprot_forget(unsigned long addr, unsigned long len);
 +void __darling_maxprot_record(unsigned long addr, unsigned long len, int max);
 +int __darling_maxprot_lower(unsigned long addr, unsigned long len, int new_max);

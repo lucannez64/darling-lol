@@ -29,6 +29,7 @@ HARNESS = r'''
 #include <assert.h>
 #include <stdio.h>
 #define VARIANT_DYLD 1
+struct dc_maxprot_save { unsigned long start, end; int max; };
 TABLE
 
 #define R 1
@@ -70,10 +71,23 @@ int main(void)
     /* get() reports the cap so a VM_PROT_COPY path can save and restore it. */
     assert(__darling_maxprot_get(text, P) == (R | X));
     assert(__darling_maxprot_get(0x900000, P) == (R | W | X)); /* uncapped */
-    __darling_maxprot_forget(text, P);               /* COPY drops the cap... */
-    assert(__darling_maxprot_allows(text, P, R | W | X));
-    __darling_maxprot_record(text, P, R | X);        /* ...and a failed change restores it */
-    assert(!__darling_maxprot_allows(text, P, R | W));
+
+    /* save/forget/load restores each subrange's own cap exactly. A range with
+     * a capped page and an uncapped page must come back the same, not with the
+     * uncapped page newly capped to the intersection. */
+    __darling_maxprot_forget(0, ~0ul >> 1);            /* clean slate */
+    struct dc_maxprot_save saved[8];
+    unsigned long lo = 0x400000;
+    __darling_maxprot_record(lo, P, R | X);            /* page 0 capped R|X */
+    assert(__darling_maxprot_allows(lo + P, P, R | W | X)); /* page 1 uncapped */
+    int n = __darling_maxprot_save(lo, 2 * P, saved, 8);
+    assert(n == 1);
+    __darling_maxprot_forget(lo, 2 * P);               /* COPY drops caps... */
+    assert(__darling_maxprot_allows(lo, P, R | W | X));
+    __darling_maxprot_load(saved, n);                  /* ...failed change restores them */
+    assert(!__darling_maxprot_allows(lo, P, R | W));       /* page 0 re-capped */
+    assert(__darling_maxprot_allows(lo + P, P, R | W | X)); /* page 1 still uncapped */
+    __darling_maxprot_forget(0, ~0ul >> 1);
     /* Full maximum records nothing. */
     __darling_maxprot_record(0x300000, P, R | W | X);
     assert(__darling_maxprot_allows(0x300000, P, R | W | X));
@@ -138,12 +152,13 @@ class MaxProtTests(unittest.TestCase):
         self.assertIn('return KERN_INVALID_ARGUMENT;', body)  # COPY with set_maximum
         self.assertIn('return KERN_PROTECTION_FAILURE;', body)
         self.assertIn('__darling_maxprot_clamp_current(', body)
-        # VM_PROT_COPY drops the cap before mprotect and restores it on failure.
-        self.assertIn('saved_max = __darling_maxprot_get(address, size);', body)
+        # VM_PROT_COPY drops the caps before mprotect, snapshots them, and
+        # restores each subrange's own cap if the change fails.
+        self.assertIn('__darling_maxprot_save(address, size, saved_entries', body)
         self.assertIn('__darling_maxprot_forget(address, size);', body)
-        self.assertIn('__darling_maxprot_record(address, size, saved_max);', body)
+        self.assertIn('__darling_maxprot_load(saved_entries, saved_count);', body)
         self.assertLess(body.index('__darling_maxprot_forget(address, size);'), body.index('ret = mprotect('))
-        self.assertLess(body.index('ret = mprotect('), body.index('__darling_maxprot_record(address, size, saved_max);'))
+        self.assertLess(body.index('ret = mprotect('), body.index('__darling_maxprot_load(saved_entries, saved_count);'))
         # set_maximum must not fall through to mprotect with the new maximum
         self.assertLess(body.index('if (set_maximum) {'), body.index('ret = mprotect('))
 

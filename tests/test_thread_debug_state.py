@@ -38,6 +38,9 @@ typedef struct {
 #define x86_DEBUG_STATE64_COUNT ((mach_msg_type_number_t) (sizeof(x86_debug_state64_t) / sizeof(int)))
 enum { dserver_rpc_architecture_x86_64 = 1, dserver_rpc_architecture_i386 = 2 };
 struct task { int architecture; };
+struct fake_thread { uint64_t debug_state[8]; };
+static struct fake_thread the_thread;
+#define dthread (&the_thread)
 static int stub_calls;
 #define dtape_stub(msg) (stub_calls++)
 
@@ -55,6 +58,7 @@ int main(void) {
     x86_debug_state64_t ds;
     mach_msg_type_number_t count;
 
+    /* A fresh thread (debug_state zeroed) reads back all zeros. */
     memset(&ds, 0xa5, sizeof(ds));
     count = x86_DEBUG_STATE64_COUNT;
     assert(get64(&t64, (thread_state_t) &ds, &count) == KERN_SUCCESS);
@@ -68,25 +72,49 @@ int main(void) {
     count = x86_DEBUG_STATE64_COUNT;
     assert(get64(&t32, (thread_state_t) &ds, &count) == KERN_INVALID_ARGUMENT);
 
-    /* Clearing (no local-enable bits) succeeds like XNU. */
+    /* Disabled state is stored and read back, as XNU keeps the PCB registers
+     * even with the enables clear. dr7 gets its reserved bits fixed (bit 10
+     * set); dr4/dr5 read back 0. */
     memset(&ds, 0, sizeof(ds));
     ds.dr0 = 0x1000;
+    ds.dr3 = 0xdead000;
+    ds.dr6 = 0xffff0ff0;
     assert(set64(&t64, (thread_state_t) &ds, x86_DEBUG_STATE64_COUNT) == KERN_SUCCESS);
     assert(stub_calls == 0);
+    memset(&ds, 0xa5, sizeof(ds));
+    count = x86_DEBUG_STATE64_COUNT;
+    assert(get64(&t64, (thread_state_t) &ds, &count) == KERN_SUCCESS);
+    assert(ds.dr0 == 0x1000);
+    assert(ds.dr3 == 0xdead000);
+    assert(ds.dr6 == 0xffff0ff0);
+    assert(ds.dr4 == 0 && ds.dr5 == 0);
+    assert(ds.dr7 == (1ull << 10));
 
-    /* Global-enable bits are rejected like XNU. */
+    /* Global-enable bits are rejected like XNU, and nothing is stored. */
     for (int i = 0; i < 4; i++) {
+        memset(&ds, 0, sizeof(ds));
         ds.dr7 = 2ull << (2 * i);
         assert(set64(&t64, (thread_state_t) &ds, x86_DEBUG_STATE64_COUNT) == KERN_INVALID_ARGUMENT);
     }
 
+    /* An execute breakpoint (R/W 00) with a non-zero LEN field is invalid. */
+    memset(&ds, 0, sizeof(ds));
+    ds.dr7 = 0x40000; /* LEN0 = 01, R/W0 = 00 */
+    assert(set64(&t64, (thread_state_t) &ds, x86_DEBUG_STATE64_COUNT) == KERN_INVALID_ARGUMENT);
+
     /* Arming a breakpoint is still not supported, and the stub fires. */
+    memset(&ds, 0, sizeof(ds));
     ds.dr7 = 1;
     assert(set64(&t64, (thread_state_t) &ds, x86_DEBUG_STATE64_COUNT) == KERN_NOT_SUPPORTED);
     assert(stub_calls == 1);
 
+    /* The failed sets above did not change the stored state. */
+    count = x86_DEBUG_STATE64_COUNT;
+    assert(get64(&t64, (thread_state_t) &ds, &count) == KERN_SUCCESS);
+    assert(ds.dr0 == 0x1000 && ds.dr7 == (1ull << 10));
+
     assert(set64(&t64, (thread_state_t) &ds, x86_DEBUG_STATE64_COUNT - 1) == KERN_INVALID_ARGUMENT);
-    ds.dr7 = 0;
+    memset(&ds, 0, sizeof(ds));
     assert(set64(&t32, (thread_state_t) &ds, x86_DEBUG_STATE64_COUNT) == KERN_INVALID_ARGUMENT);
     return 0;
 }
