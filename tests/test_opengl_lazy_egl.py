@@ -1,9 +1,73 @@
 """OpenGL.framework defers loading /usr/lib/native/libEGL.dylib until CGL use."""
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+REGISTRATION_FIXTURE = r'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+typedef void *EGLDisplay, *EGLConfig, *EGLSurface, *CGLWindowRef;
+typedef int EGLint, CGLError;
+typedef unsigned EGLBoolean;
+typedef void *EGLNativeDisplayType;
+#define CGL_EXPORT
+#define EGL_NO_DISPLAY ((EGLDisplay) 0)
+#define EGL_DEFAULT_DISPLAY ((EGLNativeDisplayType) 0)
+#define EGL_OPENGL_API 0x30A2
+#define kCGLNoError 0
+static EGLDisplay display;
+static EGLConfig config;
+static int num_config;
+static int wayland_mode;
+@STATE@
+static int displays_a, displays_b, inits;
+static void *native_a = &displays_a, *native_b = &displays_b;
+static EGLDisplay egl_a = (EGLDisplay) 0xa, egl_b = (EGLDisplay) 0xb;
+static EGLDisplay surface_owner = EGL_NO_DISPLAY, destroyed_on = EGL_NO_DISPLAY;
+static void ensure_native_egl(void) {}
+static EGLBoolean init(EGLDisplay d, EGLint *a, EGLint *b) { (void) d; (void) a; (void) b; ++inits; return 1; }
+static EGLBoolean choose(EGLDisplay d, const EGLint *a, EGLConfig *c, EGLint n, EGLint *k) { (void) d; (void) a; (void) c; (void) n; (void) k; return 1; }
+static EGLBoolean bind(unsigned api) { (void) api; return 1; }
+static EGLDisplay get_display(EGLNativeDisplayType n) { (void) n; return EGL_NO_DISPLAY; }
+static EGLBoolean destroy(EGLDisplay d, EGLSurface s) { (void) s; if (d != surface_owner) return 0; destroyed_on = d; return 1; }
+static EGLBoolean (*p_eglInitialize)(EGLDisplay, EGLint *, EGLint *) = init;
+static EGLBoolean (*p_eglChooseConfig)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *) = choose;
+static EGLBoolean (*p_eglBindAPI)(unsigned) = bind;
+static EGLDisplay (*p_eglGetDisplay)(EGLNativeDisplayType) = get_display;
+static EGLBoolean (*p_eglDestroySurface)(EGLDisplay, EGLSurface) = destroy;
+static EGLDisplay x11EGLDisplay(EGLNativeDisplayType native) { return native == native_b ? egl_b : egl_a; }
+static EGLBoolean chooseDefaultConfig(EGLDisplay d, EGLConfig *out, EGLint *count, const char *where) {
+    (void) where; *out = d; *count = 1; return 1;
+}
+static int CGSMainConnectionID(void) { return 1; }
+static void *_CGSNativeDisplay(int cid) { (void) cid; return native_a; }
+@FUNCTIONS@
+int main(void) {
+    ensureDefaultDisplay();                  /* default chosen before AppKit registers */
+    assert(display == egl_a && inits == 1);
+    CGLRegisterNativeDisplay(native_a);      /* the same connection keeps it */
+    assert(display == egl_a && config != NULL);
+    ensureDefaultDisplay();
+    assert(inits == 1);
+    surface_owner = egl_a;                   /* a window surface made on that default */
+    CGLRegisterNativeDisplay(native_b);      /* a new connection drops the stale default */
+    assert(display == EGL_NO_DISPLAY && config == NULL);
+    ensureDefaultDisplay();
+    assert(display == egl_b && inits == 2);
+    CGLDestroyWindow((CGLWindowRef) 0x51);   /* the old surface is released on its own display */
+    assert(destroyed_on == egl_a);
+    wayland_mode = 1;                        /* Wayland owns the display once registered */
+    CGLRegisterNativeDisplay(native_a);
+    assert(display == egl_b);
+    return 0;
+}
+'''
 
 
 def opengl_patch_section():
@@ -68,6 +132,32 @@ class OpenGLLazyEGLTests(unittest.TestCase):
         self.assertIn('ensure_native_egl();', body)
         self.assertIn('registered_native_display', body)
         self.assertIn('default_display_mutex', body)
+
+    def _function(self, signature_pattern):
+        match = re.search(signature_pattern + r'\s*\{', self.text)
+        self.assertIsNotNone(match, f'missing function matching {signature_pattern}')
+        return self.text[match.start():match.end()] + self._function_body(signature_pattern) + '}\n'
+
+    @unittest.skipUnless(shutil.which('cc'), 'C compiler required')
+    def test_new_x11_registration_replaces_a_stale_default_display(self):
+        start = self.text.index('static void *registered_native_display;')
+        end = self.text.index('PTHREAD_MUTEX_INITIALIZER;', start) + len('PTHREAD_MUTEX_INITIALIZER;')
+        functions = ''.join(self._function(pattern) for pattern in (
+            r'CGLError CGLRegisterNativeDisplay\(void \*native_display\)',
+            r'static void ensureDefaultDisplay\(void\)',
+            r'CGL_EXPORT void CGLDestroyWindow\(CGLWindowRef window\)',
+        ))
+        fixture = (REGISTRATION_FIXTURE
+                   .replace('@STATE@', self.text[start:end])
+                   .replace('@FUNCTIONS@', functions))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / 'registration.c').write_text(fixture)
+            result = subprocess.run(['cc', '-std=c11', '-pthread', str(path / 'registration.c'),
+                                     '-o', str(path / 'registration')], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            run = subprocess.run([str(path / 'registration')], capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_window_and_context_entry_points_initialize_or_guard_egl(self):
         get_win = self._function_body(r'CGLWindowRef CGLGetWindow\(void \*native_window\)')

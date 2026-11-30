@@ -7537,7 +7537,7 @@ index deca16b87..d75d5e22d 100644
  
  set_property(TARGET OpenGL APPEND_STRING PROPERTY LINK_FLAGS
 diff --git a/src/frameworks/OpenGL/OpenGL.c b/src/frameworks/OpenGL/OpenGL.c
-index ffd7fe054..b9c1a5448 100644
+index ffd7fe054..86c48e568 100644
 --- a/src/frameworks/OpenGL/OpenGL.c
 +++ b/src/frameworks/OpenGL/OpenGL.c
 @@ -2,11 +2,22 @@
@@ -7796,34 +7796,52 @@ index ffd7fe054..b9c1a5448 100644
          return 1;
      default:
          return 0;
-@@ -91,43 +293,161 @@ static int attributes_count(const CGLPixelFormatAttribute *attrs) {
+@@ -91,43 +293,177 @@ static int attributes_count(const CGLPixelFormatAttribute *attrs) {
      return result;
  }
  
+-CGLError CGLRegisterNativeDisplay(void *native_display) {
 +/* darling-lol Wayland (RCLOL_WAYLAND=1): once the Wayland display is up it owns
 + * the process's EGL state. The game process keeps an X11 connection for other
 + * things, so X11 registration and per-connection lookups must not replace it. */
 +static int wayland_mode;
 +static struct _CGLDisplay wayland_cgl_display;
 +static void *registered_native_display;
++/* The native display the cached default EGL display was created for, and the
++ * default it replaced, kept so CGLDestroyWindow can release surfaces made on it. */
++static void *default_native_display;
++static EGLDisplay retired_display;
 +static pthread_mutex_t default_display_mutex = PTHREAD_MUTEX_INITIALIZER;
-+
- CGLError CGLRegisterNativeDisplay(void *native_display) {
+ 
+-    display = eglGetDisplay(native_display);
++CGLError CGLRegisterNativeDisplay(void *native_display) {
 +    if (wayland_mode)
 +        return kCGLNoError;
  
--    display = eglGetDisplay(native_display);
+-    if (display == EGL_NO_DISPLAY) {
+-        return kCGLBadConnection;
 +    /* Defer dlopen(/usr/lib/native/libEGL.dylib) until an OpenGL/CGL context
 +     * or surface is actually requested, so Metal-only processes never load
 +     * libEGL.dylib just from AppKit display initialization. */
 +    pthread_mutex_lock(&default_display_mutex);
 +    registered_native_display = native_display;
++    /* A default chosen for another X11 connection must not outlive the new
++     * registration: drop it so ensureDefaultDisplay() selects this one. Existing
++     * contexts keep their own egl_display for cleanup. */
++    if (!wayland_mode && display != EGL_NO_DISPLAY && display != NULL &&
++        default_native_display != native_display) {
++        retired_display = display;
++        display = EGL_NO_DISPLAY;
++        config = NULL;
++        num_config = 0;
++        default_native_display = NULL;
+     }
 +    pthread_mutex_unlock(&default_display_mutex);
 +    return kCGLNoError;
 +}
  
--    if (display == EGL_NO_DISPLAY) {
--        return kCGLBadConnection;
+-    eglInitialize(display, NULL, NULL);
+-    eglChooseConfig(display, attribute_list, &config, 1, &num_config);
 +/* A config can back an OpenGL window surface: EGL_WINDOW_BIT and EGL_OPENGL_BIT. */
 +static int configIsWindowGL(EGLDisplay disp, EGLConfig cfg) {
 +    EGLint surface_type = 0, renderable = 0;
@@ -7832,12 +7850,13 @@ index ffd7fe054..b9c1a5448 100644
 +        p_eglGetConfigAttrib(disp, cfg, EGL_RENDERABLE_TYPE, &renderable) &&
 +        (surface_type & EGL_WINDOW_BIT) && (renderable & EGL_OPENGL_BIT);
 +}
-+
+ 
+-    eglBindAPI(EGL_OPENGL_API);
 +static CGLError waylandDisplayFailed(EGLint error) {
 +    fprintf(stderr, "darling-wayland: EGL Wayland display failed (0x%x)\n", (unsigned) error);
 +    return kCGLBadConnection;
 +}
-+
+ 
 +/* Only assigns the globals after every step succeeds; a failure leaves the
 + * previously registered display in place. */
 +CGLError CGLRegisterNativeWaylandDisplay(void *wl_display) {
@@ -7865,7 +7884,7 @@ index ffd7fe054..b9c1a5448 100644
 +        } else {
 +            cfg = NULL;
 +        }
-     }
++    }
 +    if (cfg == NULL)
 +        return waylandDisplayFailed(p_eglGetError ? (EGLint) p_eglGetError() : 0);
 +
@@ -7884,15 +7903,13 @@ index ffd7fe054..b9c1a5448 100644
 +
 +    const char *vendor = p_eglQueryString ? p_eglQueryString(disp, EGL_VENDOR) : NULL;
 +    fprintf(stderr, "darling-wayland: EGL on the Wayland display (vendor %s)\n", vendor ? vendor : "?");
-+    return kCGLNoError;
-+}
-+
+     return kCGLNoError;
+ }
+ 
 +int CGLUsesWaylandDisplay(void) {
 +    return wayland_mode;
 +}
- 
--    eglInitialize(display, NULL, NULL);
--    eglChooseConfig(display, attribute_list, &config, 1, &num_config);
++
 +/* darling-lol M57: processes that create a CGL context without first calling
 + * CGLRegisterNativeDisplay (e.g. Chromium's GPU process) previously got
 + * display==0/config==0 and CGLCreateContext always failed. Lazily initialise a
@@ -7905,15 +7922,13 @@ index ffd7fe054..b9c1a5448 100644
 +        pthread_mutex_unlock(&default_display_mutex);
 +        return;
 +    }
- 
--    eglBindAPI(EGL_OPENGL_API);
++
 +    ensure_native_egl();
 +    if (!p_eglInitialize || !p_eglChooseConfig || !p_eglBindAPI) {
 +        pthread_mutex_unlock(&default_display_mutex);
 +        return;
 +    }
- 
--    return kCGLNoError;
++
 +    void *nativeDisplay = registered_native_display
 +        ? registered_native_display
 +        : _CGSNativeDisplay(CGSMainConnectionID());
@@ -7932,11 +7947,12 @@ index ffd7fe054..b9c1a5448 100644
 +    if (m58dg_ini && m58dg_ch && cfg != NULL) {
 +        display = disp;
 +        config = cfg;
++        default_native_display = nativeDisplay;
 +        p_eglBindAPI(EGL_OPENGL_API);
 +    }
 +    pthread_mutex_unlock(&default_display_mutex);
- }
- 
++}
++
  static struct _CGLDisplay* getCGLDisplay(CGSConnectionID cid)
  {
      struct _CGLDisplay* rv;
@@ -7969,7 +7985,7 @@ index ffd7fe054..b9c1a5448 100644
  
          pthread_mutex_lock(&g_displaysMutex);
          CFDictionaryAddValue(g_displays, (const void*)(unsigned long) cid, rv);
-@@ -139,6 +459,8 @@ static struct _CGLDisplay* getCGLDisplay(CGSConnectionID cid)
+@@ -139,6 +475,8 @@ static struct _CGLDisplay* getCGLDisplay(CGSConnectionID cid)
  
  CGLError CGLSetSurface(CGLContextObj gl, CGSConnectionID cid, CGSWindowID wid, CGSSurfaceID sid)
  {
@@ -7978,7 +7994,7 @@ index ffd7fe054..b9c1a5448 100644
      struct _CGLDisplay* disp = getCGLDisplay(cid);
      if (!disp)
          return kCGLBadConnection;
-@@ -152,16 +474,21 @@ CGLError CGLSetSurface(CGLContextObj gl, CGSConnectionID cid, CGSWindowID wid, C
+@@ -152,16 +490,21 @@ CGLError CGLSetSurface(CGLContextObj gl, CGSConnectionID cid, CGSWindowID wid, C
      if (!window)
          return kCGLBadWindow;
  
@@ -8002,7 +8018,7 @@ index ffd7fe054..b9c1a5448 100644
  
      if (surface == EGL_NO_SURFACE) {
          return NULL;
-@@ -170,15 +497,79 @@ CGLWindowRef CGLGetWindow(void *native_window) {
+@@ -170,15 +513,83 @@ CGLWindowRef CGLGetWindow(void *native_window) {
      return (CGLWindowRef) surface;
  }
  
@@ -8062,9 +8078,13 @@ index ffd7fe054..b9c1a5448 100644
  CGL_EXPORT void CGLDestroyWindow(CGLWindowRef window) {
 -    eglDestroySurface(display, (EGLSurface) window);
 +    /* CGLGetWindow returns NULL when eglCreateWindowSurface fails. */
-+    if (window == NULL || !display || !p_eglDestroySurface)
++    if (window == NULL || !p_eglDestroySurface)
 +        return;
-+    p_eglDestroySurface(display, (EGLSurface) window);
++    /* A surface made before a re-registration belongs to the retired default. */
++    if (display && p_eglDestroySurface(display, (EGLSurface) window))
++        return;
++    if (retired_display && retired_display != display)
++        p_eglDestroySurface(retired_display, (EGLSurface) window);
  }
  
  CGL_EXPORT CGLError CGLContextMakeCurrentAndAttachToWindow(CGLContextObj context, CGLWindowRef window) {
@@ -8084,7 +8104,7 @@ index ffd7fe054..b9c1a5448 100644
  }
  
  static pthread_key_t current_context_key;
-@@ -198,18 +589,42 @@ CGLContextObj CGLGetCurrentContext(void) {
+@@ -198,18 +609,42 @@ CGLContextObj CGLGetCurrentContext(void) {
      return pthread_getspecific(key);
  }
  
@@ -8132,7 +8152,7 @@ index ffd7fe054..b9c1a5448 100644
  }
  
  CGLError CGLSetFullScreen(CGLContextObj ctx) {
-@@ -223,11 +638,13 @@ CGLError CGLChoosePixelFormat(
+@@ -223,11 +658,13 @@ CGLError CGLChoosePixelFormat(
      CGLPixelFormatObj *result,
      GLint *number_of_screens
  ) {
@@ -8147,7 +8167,7 @@ index ffd7fe054..b9c1a5448 100644
      for (int i = 0; i < count; i++) {
          format->attributes[i] = attrs[i];
      }
-@@ -251,6 +668,10 @@ CGLError CGLDescribePixelFormat(
+@@ -251,6 +688,10 @@ CGLError CGLDescribePixelFormat(
      CGLPixelFormatAttribute attr,
      GLint *value
  ) {
@@ -8158,7 +8178,7 @@ index ffd7fe054..b9c1a5448 100644
      for (int i = 0; format->attributes[i] != 0; i++) {
          int has_arg = attribute_has_argument(format->attributes[i]);
  
-@@ -303,37 +724,101 @@ GLuint CGLGetPixelFormatRetainCount(CGLPixelFormatObj pixelFormat) {
+@@ -303,37 +744,101 @@ GLuint CGLGetPixelFormatRetainCount(CGLPixelFormatObj pixelFormat) {
      return pixelFormat->retain_count;
  }
  
@@ -8263,7 +8283,7 @@ index ffd7fe054..b9c1a5448 100644
      return context;
  }
  
-@@ -342,11 +827,17 @@ void CGLReleaseContext(CGLContextObj context) {
+@@ -342,11 +847,17 @@ void CGLReleaseContext(CGLContextObj context) {
          return;
      }
  
@@ -8284,7 +8304,7 @@ index ffd7fe054..b9c1a5448 100644
  
      if (CGLGetCurrentContext() == context) {
          CGLSetCurrentContext(NULL);
-@@ -354,7 +845,11 @@ void CGLReleaseContext(CGLContextObj context) {
+@@ -354,7 +865,11 @@ void CGLReleaseContext(CGLContextObj context) {
  
      pthread_mutex_destroy(&(context->lock));
  
@@ -8297,7 +8317,7 @@ index ffd7fe054..b9c1a5448 100644
  
      free(context);
  }
-@@ -384,8 +879,351 @@ CGLError CGLUnlockContext(CGLContextObj context) {
+@@ -384,8 +899,351 @@ CGLError CGLUnlockContext(CGLContextObj context) {
  }
  
  CGLError CGLFlushDrawable(CGLContextObj context) {
@@ -8651,7 +8671,7 @@ index ffd7fe054..b9c1a5448 100644
  }
  
  CGLError CGLSetParameter(CGLContextObj context, CGLContextParameter parameter, const GLint *value) {
-@@ -395,9 +1233,21 @@ CGLError CGLSetParameter(CGLContextObj context, CGLContextParameter parameter, c
+@@ -395,9 +1253,21 @@ CGLError CGLSetParameter(CGLContextObj context, CGLContextParameter parameter, c
      if (parameter == kCGLCPSwapInterval)
      {
          GLint v = *value;
@@ -8675,7 +8695,7 @@ index ffd7fe054..b9c1a5448 100644
          return success ? kCGLNoError : kCGLBadValue;
      }
      fprintf(stderr, "CGLSetParameter unimplemented for parameter %d\n", parameter);
-@@ -417,14 +1267,19 @@ CGLError CGLGetParameter(CGLContextObj context, CGLContextParameter parameter, G
+@@ -417,14 +1287,19 @@ CGLError CGLGetParameter(CGLContextObj context, CGLContextParameter parameter, G
      return kCGLNoError;
  }
  
