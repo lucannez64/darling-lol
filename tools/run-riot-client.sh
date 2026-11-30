@@ -97,6 +97,23 @@ host_gpus_all_nvidia() {
  done
  [ "$drm_vendors" = 10de ]
 }
+# Prints the first readable NVIDIA Vulkan manifest for a 64-bit process in the icd.d
+# directories $@. Distributions that ship the 32-bit driver install
+# nvidia_icd.i686.json, which sorts before nvidia_icd.x86_64.json; pinning it leaves
+# the client with no Vulkan device and League reports no Metal support (issue #385).
+nvidia_64bit_icd() {
+ for icd_dir in "$@"; do
+  for nvicd in "$icd_dir"/nvidia_icd*.json; do
+   [ -r "$nvicd" ] || continue
+   case "${nvicd##*/}" in *i686*|*i386*|*x86.json|*32.json) continue;; esac
+   icd_arch=$(sed -n 's/.*"library_arch"[[:space:]]*:[[:space:]]*"\([0-9]*\)".*/\1/p' "$nvicd" 2>/dev/null || true)
+   [ "$icd_arch" = 32 ] && continue
+   printf '%s\n' "$nvicd"
+   return 0
+  done
+ done
+ return 1
+}
 # Prints the VRAM in MB of the only NVIDIA GPU. The profiler applies this one scalar to
 # NVIDIA cards, so nothing is printed unless nvidia-smi reports exactly one GPU. Other
 # hosts never run nvidia-smi; it gets a time limit because it can hang on a broken driver.
@@ -194,14 +211,10 @@ if [ -z "${VK_DRIVER_FILES:-}" ] && [ -z "${VK_ICD_FILENAMES:-}" ]; then
   for sw in /usr/share/vulkan/icd.d/lvp_icd*.json /etc/vulkan/icd.d/lvp_icd*.json; do
    [ -r "$sw" ] && { has_sw_icd=1; break; }
   done
-  if [ "$has_sw_icd" = 1 ]; then
-   for nvicd in /usr/share/vulkan/icd.d/nvidia_icd*.json /etc/vulkan/icd.d/nvidia_icd*.json; do
-    if [ -r "$nvicd" ]; then
-     export VK_DRIVER_FILES="$nvicd"
-     export VK_ICD_FILENAMES="$nvicd"
-     break
-    fi
-   done
+  if [ "$has_sw_icd" = 1 ] &&
+     nvicd=$(nvidia_64bit_icd /usr/share/vulkan/icd.d /etc/vulkan/icd.d); then
+   export VK_DRIVER_FILES="$nvicd"
+   export VK_ICD_FILENAMES="$nvicd"
   fi
  fi
 fi
