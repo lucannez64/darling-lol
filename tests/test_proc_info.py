@@ -76,6 +76,8 @@ class ProcInfoCompatTests(unittest.TestCase):
         text = added()
         self.assertIn('case PROC_PIDLISTFDS:', text)
         self.assertIn('return _proc_pidinfo_listfds(pid, buffer, bufsize);', text)
+        self.assertIn('case PROC_PIDREGIONPATHINFO2:', text)
+        self.assertIn('return _proc_pidinfo_regionpathinfo(pid, arg, buffer, bufsize, true);', text)
         self.assertIn('ti->pti_resident_size = rss * 4096ULL;', text)
         self.assertNotIn('static char fakeuuid[16];', text)
 
@@ -327,13 +329,38 @@ int main(void)
 }
 ''')
 
+    def test_regionpathinfo2_skips_linux_shared_anonymous_mappings(self):
+        helper = extract_fn(added(), 'static bool smaps_path_is_shared_anon(')
+        self.assertIn('smaps_path_is_shared_anon(my_rpi.prp_vip.vip_path)', added())
+        self.run_c(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <string.h>
+''' + helper + r'''
+int main(void)
+{
+	/* MAP_SHARED|MAP_ANONYMOUS, SysV shm and memfd are not vnode-backed on macOS. */
+	assert(smaps_path_is_shared_anon("/dev/zero (deleted)"));
+	assert(smaps_path_is_shared_anon("/dev/zero"));
+	assert(smaps_path_is_shared_anon("/SYSV0000abcd (deleted)"));
+	assert(smaps_path_is_shared_anon("/memfd:wayland-shm (deleted)"));
+	/* Real files stay eligible, including deleted ones. */
+	assert(!smaps_path_is_shared_anon("/tmp/old.dylib (deleted)"));
+	assert(!smaps_path_is_shared_anon("/dev/zero2 (deleted)"));
+	assert(!smaps_path_is_shared_anon("/usr/lib/libFoo.dylib"));
+	assert(!smaps_path_is_shared_anon("/SYSV-looking/file"));
+	return 0;
+}
+''')
+
     def test_reconstructed_uniqinfo_ppid_zero_and_region_walk_over_hole(self):
         full = reconstruct_proc_info()
         if full is None:
             self.skipTest('build/darling-src/src/external/xnu not present')
         uniq_fn = extract_fn(full, 'static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize)\n{')
         unexpand_fn = extract_fn(full, 'static void unexpand_smaps_path(')
-        rpi_fn = extract_fn(full, 'static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize)\n{')
+        rpi_fn = extract_fn(full, 'static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize, bool only_vnodes)\n{')
+        rpi_fn = extract_fn(full, 'static bool smaps_path_is_shared_anon(') + '\n' + rpi_fn
 
         self.run_c(r'''
 #include <assert.h>
@@ -433,14 +460,17 @@ static int vchroot_unexpand(struct vchroot_unexpand_args* args)
 	if (strncmp(args->path, prefix, plen) == 0 && (args->path[plen] == '/' || args->path[plen] == '\0')) {
 		memmove(args->path, args->path + plen, strlen(args->path + plen) + 1);
 		if (args->path[0] == '\0') strcpy(args->path, "/");
+		return 0;
 	}
-	return 0;
+	return -ENOENT;
 }
 
 static const char* fake_smaps[] = {
 	"1000-2000 r-xp 00000000 08:01 10 /mnt/kingston/darling-test/Applications/App",
 	"5000-7000 rw-p 00000000 00:00 0 [heap]",
+	"7000-8000 r-xp 00000000 08:02 99 /usr/lib/x86_64-linux-gnu/libc.so.6",
 	"9000-b000 r--p 00001000 08:01 11 /mnt/kingston/darling-test/usr/lib/libFoo.dylib",
+	"c000-d000 rw-p 00000000 00:00 0 ",
 	NULL
 };
 
@@ -491,19 +521,35 @@ int main(void)
 
 	/* PROC_PIDREGIONPATHINFO: exact hit, hole -> next region, past end -> -ESRCH. */
 	struct proc_regionwithpathinfo rpi;
-	assert(_proc_pidinfo_regionpathinfo(100, 0x1500, &rpi, (int32_t) sizeof(rpi)) == (long) sizeof(rpi));
+	assert(_proc_pidinfo_regionpathinfo(100, 0x1500, &rpi, (int32_t) sizeof(rpi), false) == (long) sizeof(rpi));
 	assert(rpi.prp_prinfo.pri_address == 0x1000 && rpi.prp_prinfo.pri_size == 0x1000);
+	assert(rpi.prp_prinfo.pri_max_protection == rpi.prp_prinfo.pri_protection);
 	assert(strcmp(rpi.prp_vip.vip_path, "/Applications/App") == 0);
 
-	assert(_proc_pidinfo_regionpathinfo(100, 0x3000, &rpi, (int32_t) sizeof(rpi)) == (long) sizeof(rpi));
+	assert(_proc_pidinfo_regionpathinfo(100, 0x3000, &rpi, (int32_t) sizeof(rpi), false) == (long) sizeof(rpi));
 	assert(rpi.prp_prinfo.pri_address == 0x5000 && rpi.prp_prinfo.pri_size == 0x2000);
 	assert(rpi.prp_vip.vip_path[0] == '\0');
 
-	assert(_proc_pidinfo_regionpathinfo(100, 0x7000, &rpi, (int32_t) sizeof(rpi)) == (long) sizeof(rpi));
+	assert(_proc_pidinfo_regionpathinfo(100, 0x8000, &rpi, (int32_t) sizeof(rpi), false) == (long) sizeof(rpi));
 	assert(rpi.prp_prinfo.pri_address == 0x9000);
 	assert(strcmp(rpi.prp_vip.vip_path, "/usr/lib/libFoo.dylib") == 0);
 
-	assert(_proc_pidinfo_regionpathinfo(100, 0xb000, &rpi, (int32_t) sizeof(rpi)) == -ESRCH);
+	assert(_proc_pidinfo_regionpathinfo(100, 0xd000, &rpi, (int32_t) sizeof(rpi), false) == -ESRCH);
+
+	/* PROC_PIDREGIONPATHINFO2 (only_vnodes=true): skips [heap] and host-only paths,
+	 * returns next guest vnode mapping, and returns -EINVAL when only anonymous or
+	 * no mappings remain (matching XNU bsd/kern/proc_info.c). */
+	assert(_proc_pidinfo_regionpathinfo(100, 0x1500, &rpi, (int32_t) sizeof(rpi), true) == (long) sizeof(rpi));
+	assert(rpi.prp_prinfo.pri_address == 0x1000 && rpi.prp_prinfo.pri_size == 0x1000);
+	assert(strcmp(rpi.prp_vip.vip_path, "/Applications/App") == 0);
+
+	assert(_proc_pidinfo_regionpathinfo(100, 0x3000, &rpi, (int32_t) sizeof(rpi), true) == (long) sizeof(rpi));
+	assert(rpi.prp_prinfo.pri_address == 0x9000 && rpi.prp_prinfo.pri_size == 0x2000);
+	assert(rpi.prp_prinfo.pri_max_protection == rpi.prp_prinfo.pri_protection);
+	assert(strcmp(rpi.prp_vip.vip_path, "/usr/lib/libFoo.dylib") == 0);
+
+	assert(_proc_pidinfo_regionpathinfo(100, 0xb000, &rpi, (int32_t) sizeof(rpi), true) == -EINVAL);
+	assert(_proc_pidinfo_regionpathinfo(100, 0xd000, &rpi, (int32_t) sizeof(rpi), true) == -EINVAL);
 	return 0;
 }
 ''')

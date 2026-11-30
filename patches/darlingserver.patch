@@ -1648,12 +1648,27 @@ index dc1cfa5..f2520e7 100644
  
  bool work_interval_port_type_render_server(mach_port_name_t port_name) {
 diff --git a/duct-tape/src/task.c b/duct-tape/src/task.c
-index a9eb4bc..82bf0b8 100644
+index a9eb4bc..622e25d 100644
 --- a/duct-tape/src/task.c
 +++ b/duct-tape/src/task.c
-@@ -521,7 +521,9 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
+@@ -520,8 +520,24 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
+ 			return KERN_SUCCESS;
  		};
  
++		case TASK_EXTMOD_INFO: {
++			task_extmod_info_t info = (task_extmod_info_t)task_info_out;
++
++			if (*task_info_count < TASK_EXTMOD_INFO_COUNT) {
++				return KERN_INVALID_ARGUMENT;
++			}
++
++			memset(info->task_uuid, 0, sizeof(info->task_uuid));
++			info->extmod_statistics = xtask->extmod_statistics;
++			*task_info_count = TASK_EXTMOD_INFO_COUNT;
++
++			return KERN_SUCCESS;
++		};
++
  		default:
 -			dtape_stub_unsafe("unimplemented flavor");
 +			/* Unsupported task-info flavors are guest API errors, not fatal
@@ -1662,7 +1677,7 @@ index a9eb4bc..82bf0b8 100644
  	}
  };
  
-@@ -585,7 +587,7 @@ kern_return_t task_restartable_ranges_synchronize(task_t task) {
+@@ -585,7 +601,7 @@ kern_return_t task_restartable_ranges_synchronize(task_t task) {
  };
  
  kern_return_t task_set_exc_guard_behavior(task_t task, task_exc_guard_behavior_t behavior) {
@@ -1671,7 +1686,7 @@ index a9eb4bc..82bf0b8 100644
  };
  
  kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_info_in, mach_msg_type_number_t task_info_count) {
-@@ -593,7 +595,8 @@ kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_
+@@ -593,7 +609,8 @@ kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_
  };
  
  kern_return_t task_set_phys_footprint_limit(task_t task, int new_limit_mb, int* old_limit_mb) {
@@ -1681,7 +1696,7 @@ index a9eb4bc..82bf0b8 100644
  };
  
  kern_return_t task_set_state(task_t task, int flavor, thread_state_t state, mach_msg_type_number_t state_count) {
-@@ -629,6 +632,15 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
+@@ -629,6 +646,19 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
  		goto out;
  	}
  
@@ -1691,6 +1706,10 @@ index a9eb4bc..82bf0b8 100644
 +		    !dtape_hooks->task_allows_debug(caller_task->context, looked_up_task->context, task_name)) {
 +			kr = KERN_PROTECTION_FAILURE;
 +			goto out;
++		}
++		if (!task_name && caller_task && caller_task != looked_up_task) {
++			caller_task->xnu_task.extmod_statistics.task_for_pid_caller_count++;
++			looked_up_task->xnu_task.extmod_statistics.task_for_pid_count++;
 +		}
 +	}
 +
