@@ -1322,7 +1322,10 @@ become `AMD Radeon Pro 5500M` and Intel becomes `Intel UHD Graphics 630`, the
 MacBookPro16,1's two GPUs; set `compat.gpu.name=host` to keep the real card name
 with the rest of the compat profile. NVIDIA-specific runtime tuning keys on the
 real Vulkan vendor, not on the reported name.
-The working set is still the host's. `DARLING_METAL_MAC_GPU_NAME=0` and
+A device named as the 5500M reports `compat.gpu.vram` (4096 MB by default) as its
+working set, and one named as the UHD 630 reports 1536 MB, the shared memory that
+model lists for it; `compat.gpu.vram=host` keeps the host's working set for the
+5500M. `DARLING_METAL_MAC_GPU_NAME=0` and
 `DARLING_METAL_GPU_NAME` remain lower-level per-process overrides.
 
 `registryID` is a non-zero value derived from the card's PCI IDs; iokitd publishes
