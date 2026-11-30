@@ -39,8 +39,9 @@ __attribute__((constructor)) static void darling_rootless_init(void)
 	unsetenv(SAVED_PRELOAD_ENV);
 	unsetenv(REQUEST_ENV);
 
-	if (getegid() != 0)
-		(void) setegid(0);
-	if (geteuid() != 0)
-		(void) seteuid(0);
+	// A failure leaves the IDs as they were; Darling's own check reports it.
+	if (getegid() != 0 && setegid(0) != 0)
+		return;
+	if (geteuid() != 0 && seteuid(0) != 0)
+		return;
 }
