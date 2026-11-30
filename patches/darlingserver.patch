@@ -786,7 +786,7 @@ index 69bdf24..634b437 100644
  
  	libsimple_lock_lock(&mutex->dtape_queue_lock);
 diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
-index 3114947..4f3bba7 100644
+index 3114947..af754e3 100644
 --- a/duct-tape/src/memory.c
 +++ b/duct-tape/src/memory.c
 @@ -11,8 +11,10 @@
@@ -1522,7 +1522,7 @@ index 3114947..4f3bba7 100644
  		// special case for what LLDB does with dyld info
  		dtape_map_shared_descriptor_retain(src_existing_entries[0]->descriptor);
  		descriptor = src_existing_entries[0]->descriptor;
-@@ -1018,11 +1570,42 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
+@@ -1018,11 +1570,40 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
  	// a successful copy-out consumes the copy
  	mem_copy = NULL;
  
@@ -1531,46 +1531,44 @@ index 3114947..4f3bba7 100644
 -	// LLDB doesn't like it when we tell it that memory is executable;
 -	// so don't tell it that it's executable, even if it is
 -	*cur_protection = VM_PROT_READ | VM_PROT_WRITE;
-+	// darling-lol: XNU's copy keeps each source entry's current protection
-+	// and reports the intersection as cur_protection, with the full maximum
-+	// (measured on macOS 15: a copy of r-x __TEXT comes back cur r-x, max
-+	// rwx). The copy was allocated rwx so the data could be written; give
-+	// each part the protection of the source region it came from. libobjc's
-+	// block trampolines copy an r-x template and only execute it, so r-x is
-+	// what they need. If the source regions cannot be read, keep the old
-+	// behaviour (rwx mapping, reported as rw).
++	// darling-lol: XNU's copy keeps the source's current protection and
++	// reports it as cur_protection, with the full maximum (measured on macOS
++	// 15: a copy of r-x __TEXT comes back cur r-x, max rwx). The destination
++	// was allocated rwx so the data could be written; tighten it to the
++	// source's protection. In practice a copy remap comes from one uniformly
++	// protected region (libobjc's block trampolines copy an r-x template and
++	// only execute it; mach_vm_read-style copies take one segment), so only
++	// the single-region case is handled: the source region covering
++	// memory_address must span the whole copied range [memory_address,
++	// memory_address+size). Its protection is applied to exactly the
++	// destination allocation [addr, addr + round_up(size)), never beyond it.
++	// Anything else (a split source, an unreadable region, a failed change)
++	// keeps the old behaviour: left rwx, reported rw.
 +	{
 +		const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
-+		uintptr_t src_start = (uintptr_t) memory_address & ~(page - 1);
-+		uintptr_t src_end = ((uintptr_t) memory_address + size + page - 1) & ~(page - 1);
-+		uintptr_t at = src_start;
-+		vm_prot_t cur_all = VM_PROT_ALL;
-+		bool covered = true;
-+		while (at < src_end) {
-+			dtape_memory_region_info_t region;
-+			if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, at, &region) ||
-+			    region.start_address > at) {
-+				covered = false;
-+				break;
-+			}
-+			uintptr_t region_end = region.start_address + region.page_count * page;
-+			uintptr_t hi = region_end < src_end ? region_end : src_end;
-+			vm_prot_t p = dtape_prot_from_region(region.protection);
-+			int linux_prot = ((p & VM_PROT_READ) ? PROT_READ : 0) | ((p & VM_PROT_WRITE) ? PROT_WRITE : 0) |
-+			    ((p & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
-+			if (linux_prot != (PROT_READ | PROT_WRITE | PROT_EXEC))
-+				dtape_hooks->task_change_protection(target_map->dtape_task->context, addr + (at - src_start),
-+				    (hi - at) / page, linux_prot);
-+			cur_all &= p;
-+			at = hi;
++		const size_t dest_pages = dtape_byte_count_to_page_count_round_up(size);
++		dtape_memory_region_info_t region;
++		vm_prot_t src_prot = VM_PROT_NONE;
++		bool uniform = size != 0 &&
++		    dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, (uintptr_t) memory_address, &region) &&
++		    region.start_address <= (uintptr_t) memory_address &&
++		    region.start_address + region.page_count * page >= (uintptr_t) memory_address + size;
++		if (uniform) {
++			src_prot = dtape_prot_from_region(region.protection);
++			int linux_prot = ((src_prot & VM_PROT_READ) ? PROT_READ : 0) |
++			    ((src_prot & VM_PROT_WRITE) ? PROT_WRITE : 0) |
++			    ((src_prot & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
++			if (linux_prot != (PROT_READ | PROT_WRITE | PROT_EXEC) &&
++			    !dtape_hooks->task_change_protection(target_map->dtape_task->context, addr, dest_pages, linux_prot))
++				uniform = false; /* could not tighten: fall back, leave it rwx */
 +		}
 +		*max_protection = VM_PROT_ALL;
-+		*cur_protection = covered ? cur_all : (VM_PROT_READ | VM_PROT_WRITE);
++		*cur_protection = uniform ? src_prot : (VM_PROT_READ | VM_PROT_WRITE);
 +	}
  	*address = addr;
  
  out:
-@@ -1441,6 +2024,10 @@ mach_destroy_memory_entry(
+@@ -1441,6 +2022,10 @@ mach_destroy_memory_entry(
  	named_entry->ref_count -= 1;
  
  	if (named_entry->ref_count == 0) {
@@ -1581,7 +1579,7 @@ index 3114947..4f3bba7 100644
  		if (named_entry->is_sub_map) {
  			vm_map_deallocate(named_entry->backing.map);
  		} else if (named_entry->is_copy) {
-@@ -1456,6 +2043,9 @@ mach_destroy_memory_entry(
+@@ -1456,6 +2041,9 @@ mach_destroy_memory_entry(
  
  		named_entry_unlock(named_entry);
  		named_entry_lock_destroy(named_entry);

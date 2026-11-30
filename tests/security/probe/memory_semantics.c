@@ -86,10 +86,14 @@ static void rlimit_case(void)
 {
 	struct rlimit rl;
 	int rc = getrlimit(RLIMIT_MEMLOCK, &rl);
+	int err = errno;
 	begin_case("getrlimit_memlock");
-	printf(", \"rc\": %d, \"cur_infinite\": %d, \"max_infinite\": %d, \"cur\": %llu, \"max\": %llu",
-	       rc, rl.rlim_cur == RLIM_INFINITY, rl.rlim_max == RLIM_INFINITY,
-	       (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max);
+	if (rc == 0)
+		printf(", \"rc\": 0, \"cur_infinite\": %d, \"max_infinite\": %d, \"cur\": %llu, \"max\": %llu",
+		       rl.rlim_cur == RLIM_INFINITY, rl.rlim_max == RLIM_INFINITY,
+		       (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max);
+	else
+		printf(", \"rc\": %d, \"errno\": %d", rc, err);
 	end_case();
 }
 
@@ -325,17 +329,23 @@ static void text_cases(size_t page, const struct mach_header *mh)
 	kr = mach_vm_remap(mach_task_self(), &copy, page, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
 	                   (mach_vm_address_t)(uintptr_t)text, TRUE, &cur, &max, VM_INHERIT_NONE);
 	begin_case("mach_vm_remap_text_copy");
-	printf(", \"kr\": %d, \"cur_prot\": %d, \"max_prot\": %d, \"equal\": %d", kr, cur, max,
-	       kr == KERN_SUCCESS && memcmp((void *)(uintptr_t)copy, text, page) == 0);
+	printf(", \"kr\": %d", kr);
+	if (kr == KERN_SUCCESS)
+		printf(", \"cur_prot\": %d, \"max_prot\": %d, \"equal\": %d", cur, max,
+		       memcmp((void *)(uintptr_t)copy, text, page) == 0);
 	end_case();
 	if (kr == KERN_SUCCESS)
 		mach_vm_deallocate(mach_task_self(), copy, page);
 
 	copy = 0;
+	cur = 0;
+	max = 0;
 	kr = mach_vm_remap(mach_task_self(), &copy, page, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
 	                   (mach_vm_address_t)(uintptr_t)text, FALSE, &cur, &max, VM_INHERIT_NONE);
 	begin_case("mach_vm_remap_text_share");
-	printf(", \"kr\": %d, \"cur_prot\": %d, \"max_prot\": %d", kr, cur, max);
+	printf(", \"kr\": %d", kr);
+	if (kr == KERN_SUCCESS)
+		printf(", \"cur_prot\": %d, \"max_prot\": %d", cur, max);
 	end_case();
 	if (kr == KERN_SUCCESS)
 		mach_vm_deallocate(mach_task_self(), copy, page);

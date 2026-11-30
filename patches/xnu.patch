@@ -8184,7 +8184,7 @@ index 927ccbb..ae353d3 100644
  	if (ret < 0)
  		ret = errno_linux_to_bsd(ret);
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
-index 76b6f53..a6c24ff 100644
+index 76b6f53e..f3aac40b 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
 @@ -4,6 +4,7 @@
@@ -8225,7 +8225,7 @@ index 76b6f53..a6c24ff 100644
  	else if (ret == 0)
  	{
  		// in the child
-@@ -39,6 +43,11 @@ long sys_fork(void)
+@@ -39,6 +43,16 @@ long sys_fork(void)
  		// that should also take care of closing descriptors for any other threads.
  		guard_table_postfork_child();
  
@@ -8233,6 +8233,11 @@ index 76b6f53..a6c24ff 100644
 +		 * so local Mach semaphores inherited from the parent must not be served in the child. */
 +		extern void __darling_local_semaphores_after_fork(void);
 +		__darling_local_semaphores_after_fork();
++
++		/* release the maximum-protection table lock if another, now-gone
++		 * thread held it when we forked (see mman.c). */
++		extern void __darling_maxprot_after_fork(void);
++		__darling_maxprot_after_fork();
 +
  		// create a new dserver RPC socket
  		__dserver_per_thread_socket_refresh();
@@ -9748,7 +9753,7 @@ index c1b2d50..fa6f707 100644
  	return ret;
  }
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
-index b998456f..dd0f9a8b 100644
+index b998456f..baeeb521 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
 @@ -12,9 +12,30 @@
@@ -10873,7 +10878,7 @@ index b998456f..dd0f9a8b 100644
  	}
  
  	return code;
-@@ -293,6 +1280,28 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
+@@ -293,6 +1280,37 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
  	if (target != 0 && target != mach_task_self())
  		return MACH_SEND_INVALID_DEST;
  
@@ -10892,8 +10897,17 @@ index b998456f..dd0f9a8b 100644
 +		return KERN_SUCCESS;
 +	}
 +
-+	if (new_protection & VM_PROT_COPY) {
-+		/* a private copy of the range: its maximum is everything again */
++	/* VM_PROT_COPY asks for a private copy, so the range's maximum becomes
++	 * everything again and the new protection may exceed the old maximum. The
++	 * cap is dropped before the change (mprotect itself enforces the cap), but
++	 * saved first and restored if the change fails, so a failed request keeps
++	 * its cap. A plain request must stay within the maximum.
++	 * (This does not make the mapping copy-on-write the way XNU does; without
++	 * that, VM_PROT_COPY on a read-only shared mapping still differs.) */
++	bool copy = (new_protection & VM_PROT_COPY) != 0;
++	int saved_max = 0;
++	if (copy) {
++		saved_max = __darling_maxprot_get(address, size);
 +		__darling_maxprot_forget(address, size);
 +	} else if (!__darling_maxprot_allows(address, size, new_protection & VM_PROT_ALL)) {
 +		return KERN_PROTECTION_FAILURE;
@@ -10902,7 +10916,20 @@ index b998456f..dd0f9a8b 100644
  	if (new_protection & VM_PROT_READ)
  		prot |= PROT_READ;
  	if (new_protection & VM_PROT_WRITE)
-@@ -514,6 +1523,12 @@ kern_return_t _kernelrpc_mach_port_construct_trap_impl(
+@@ -301,8 +1319,11 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
+ 		prot |= PROT_EXEC;
+ 
+ 	ret = mprotect((void*)address, size, prot);
+-	if (ret == -1)
++	if (ret == -1) {
++		if (copy)
++			__darling_maxprot_record(address, size, saved_max); /* records nothing if it was uncapped */
+ 		return KERN_FAILURE;
++	}
+ 
+ 	return KERN_SUCCESS;
+ }
+@@ -514,6 +1535,12 @@ kern_return_t _kernelrpc_mach_port_construct_trap_impl(
  		__simple_printf("mach_port_construct failed (internally): %d\n", code);
  		__simple_abort();
  	}
@@ -10915,7 +10942,7 @@ index b998456f..dd0f9a8b 100644
  
  	return code;
  }
-@@ -673,16 +1688,16 @@ kern_return_t macx_backing_store_recovery_impl(
+@@ -673,16 +1700,16 @@ kern_return_t macx_backing_store_recovery_impl(
  	return KERN_FAILURE;
  }
  
@@ -10935,7 +10962,7 @@ index b998456f..dd0f9a8b 100644
  	return 0;
  }
  
-@@ -692,12 +1707,53 @@ kern_return_t syscall_thread_switch_impl(
+@@ -692,12 +1719,53 @@ kern_return_t syscall_thread_switch_impl(
  				int option,
  				mach_msg_timeout_t option_time)
  {
@@ -10993,7 +11020,7 @@ index b998456f..dd0f9a8b 100644
  
  	// TODO: we could implement this with yield_to() in LKM
  	return KERN_SUCCESS;
-@@ -721,7 +1777,11 @@ kern_return_t task_for_pid_impl(
+@@ -721,7 +1789,11 @@ kern_return_t task_for_pid_impl(
  				int pid,
  				mach_port_name_t *t)
  {
@@ -12329,10 +12356,10 @@ index 0000000..983fb6c
 +    return dc_sip_check_write(host_path);
 +}
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
-index 282a5a19..448e8575 100644
+index 282a5a19..c34da1e1 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
-@@ -1,10 +1,292 @@
+@@ -1,10 +1,320 @@
  #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
 +#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
 +
@@ -12414,6 +12441,18 @@ index 282a5a19..448e8575 100644
 +{
 +	while (__atomic_exchange_n(&t->lock, 1, __ATOMIC_ACQUIRE))
 +		__builtin_ia32_pause();
++}
++
++/* darling-lol: after a host fork, only the forking thread survives. If another
++ * thread held the table lock when fork() ran, the child inherits it held and
++ * would spin forever on its next table call. The forking thread is never
++ * itself inside a table call here, so clearing the lock in the child releases
++ * it safely. sys_fork calls this in the child. */
++void __darling_maxprot_after_fork(void)
++{
++	struct dc_maxprot_table* t = dc_maxprot_table();
++	if (t != NULL)
++		__atomic_store_n(&t->lock, 0, __ATOMIC_RELEASE);
 +}
 +
 +static void dc_maxprot_unlock(struct dc_maxprot_table* t)
@@ -12529,6 +12568,22 @@ index 282a5a19..448e8575 100644
 +	return (prot & DC_MAXPROT_ALL & ~max) == 0;
 +}
 +
++/* The intersection of the maxima over [addr, addr+len), as VM_PROT_* bits
++ * (DC_MAXPROT_ALL where no entry caps). Lets a caller save a cap before
++ * clearing it and put it back if its own change fails. */
++int __darling_maxprot_get(unsigned long addr, unsigned long len)
++{
++	struct dc_maxprot_table* t = dc_maxprot_table();
++	if (t == NULL || __atomic_load_n(&t->count, __ATOMIC_ACQUIRE) == 0 || len == 0)
++		return DC_MAXPROT_ALL;
++	unsigned long start, end;
++	dc_round(addr, len, &start, &end);
++	dc_maxprot_lock(t);
++	int max = dc_maxprot_min_locked(t, start, end);
++	dc_maxprot_unlock(t);
++	return max;
++}
++
 +/* The range was unmapped, replaced, or copied (VM_PROT_COPY): its maximum is
 + * everything again. */
 +void __darling_maxprot_forget(unsigned long addr, unsigned long len)
@@ -12625,7 +12680,7 @@ index 282a5a19..448e8575 100644
  static int prot_bsd_to_linux(int prot)
  {
  	int linux_prot = 0;
-@@ -27,6 +309,12 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
+@@ -27,6 +337,12 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
  
  	linux_prot = prot_bsd_to_linux(prot);
  
@@ -12638,7 +12693,7 @@ index 282a5a19..448e8575 100644
  	// if (flags & MAP_32BIT)
  	// 	linux_flags |= LINUX_MAP_32BIT;
  	if (flags & MAP_ANON)
-@@ -51,6 +339,8 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
+@@ -51,6 +367,8 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
  
  	if ((unsigned long)ret > (unsigned long) -4096)
  		ret = (void*)(long) errno_linux_to_bsd((int) ret);
@@ -12647,7 +12702,7 @@ index 282a5a19..448e8575 100644
  
  	return ret;
  }
-@@ -62,14 +352,49 @@ long sys_munmap(void* addr, unsigned long len)
+@@ -62,14 +380,49 @@ long sys_munmap(void* addr, unsigned long len)
  	ret = LINUX_SYSCALL2(__NR_munmap, addr, len);
  	if (ret < 0)
  		ret = errno_linux_to_bsd(ret);
@@ -12697,7 +12752,7 @@ index 282a5a19..448e8575 100644
  	linux_prot = prot_bsd_to_linux(prot);
  
  	ret = LINUX_SYSCALL3(__NR_mprotect, addr, len, linux_prot);
-@@ -90,11 +415,28 @@ long sys_mincore(void* addr, unsigned long len, unsigned char* vec)
+@@ -90,11 +443,28 @@ long sys_mincore(void* addr, unsigned long len, unsigned char* vec)
  	return ret;
  }
  
@@ -15531,19 +15586,21 @@ index acd83d8a..d82a48a3 100644
 +
  #endif // LINUX_PROC_INFO_H
 diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/mman/mman.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/mman/mman.h
-index 12f30c57..645ac947 100644
+index 12f30c57..18fb3dae 100644
 --- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/mman/mman.h
 +++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/mman/mman.h
-@@ -8,4 +8,12 @@ long sys_mincore(void* addr, unsigned long len, unsigned char* vec);
+@@ -8,4 +8,14 @@ long sys_mincore(void* addr, unsigned long len, unsigned char* vec);
  long sys_mlock(void* addr, unsigned long len);
  long sys_munlock(void* addr, unsigned long len);
  
 +/* darling-lol: maximum protection kept per range, XNU-style (see mman.c).
 + * Protections are VM_PROT_* bits (READ 1, WRITE 2, EXECUTE 4). */
 +int __darling_maxprot_allows(unsigned long addr, unsigned long len, int prot);
++int __darling_maxprot_get(unsigned long addr, unsigned long len);
 +void __darling_maxprot_forget(unsigned long addr, unsigned long len);
 +void __darling_maxprot_record(unsigned long addr, unsigned long len, int max);
 +int __darling_maxprot_lower(unsigned long addr, unsigned long len, int new_max);
 +void __darling_maxprot_clamp_current(unsigned long addr, unsigned long len, int max);
++void __darling_maxprot_after_fork(void);
 +
  #endif // LINUX_MMAN_H

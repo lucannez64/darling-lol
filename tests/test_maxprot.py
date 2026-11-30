@@ -67,6 +67,13 @@ int main(void)
     assert(__darling_maxprot_allows(text, 8 * P, R | X));
     assert(!__darling_maxprot_allows(text, P, R | W));
     assert(!__darling_maxprot_allows(text, P, R | W | X));
+    /* get() reports the cap so a VM_PROT_COPY path can save and restore it. */
+    assert(__darling_maxprot_get(text, P) == (R | X));
+    assert(__darling_maxprot_get(0x900000, P) == (R | W | X)); /* uncapped */
+    __darling_maxprot_forget(text, P);               /* COPY drops the cap... */
+    assert(__darling_maxprot_allows(text, P, R | W | X));
+    __darling_maxprot_record(text, P, R | X);        /* ...and a failed change restores it */
+    assert(!__darling_maxprot_allows(text, P, R | W));
     /* Full maximum records nothing. */
     __darling_maxprot_record(0x300000, P, R | W | X);
     assert(__darling_maxprot_allows(0x300000, P, R | W | X));
@@ -131,7 +138,12 @@ class MaxProtTests(unittest.TestCase):
         self.assertIn('return KERN_INVALID_ARGUMENT;', body)  # COPY with set_maximum
         self.assertIn('return KERN_PROTECTION_FAILURE;', body)
         self.assertIn('__darling_maxprot_clamp_current(', body)
-        self.assertIn('__darling_maxprot_forget(address, size);', body)  # VM_PROT_COPY
+        # VM_PROT_COPY drops the cap before mprotect and restores it on failure.
+        self.assertIn('saved_max = __darling_maxprot_get(address, size);', body)
+        self.assertIn('__darling_maxprot_forget(address, size);', body)
+        self.assertIn('__darling_maxprot_record(address, size, saved_max);', body)
+        self.assertLess(body.index('__darling_maxprot_forget(address, size);'), body.index('ret = mprotect('))
+        self.assertLess(body.index('ret = mprotect('), body.index('__darling_maxprot_record(address, size, saved_max);'))
         # set_maximum must not fall through to mprotect with the new maximum
         self.assertLess(body.index('if (set_maximum) {'), body.index('ret = mprotect('))
 
@@ -152,8 +164,10 @@ class MaxProtTests(unittest.TestCase):
         memory = self.patched('darlingserver', 'duct-tape/src/memory.c')
         remap = memory[memory.index('kern_return_t mach_vm_remap_external('):]
         remap = remap[:remap.index('\n};\n')]
-        self.assertIn('dtape_hooks->task_change_protection(target_map->dtape_task->context', remap)
-        self.assertIn('*cur_protection = covered ? cur_all : (VM_PROT_READ | VM_PROT_WRITE);', remap)
+        # One protection over exactly the destination allocation, fall back to rw.
+        self.assertIn('dtape_hooks->task_change_protection(target_map->dtape_task->context, addr, dest_pages, linux_prot)', remap)
+        self.assertIn('*cur_protection = uniform ? src_prot : (VM_PROT_READ | VM_PROT_WRITE);', remap)
+        self.assertIn('uniform = false; /* could not tighten', remap)  # failed change -> fallback
         self.assertNotIn('rclol_vmquery', memory)
 
 

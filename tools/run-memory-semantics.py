@@ -27,27 +27,43 @@ source = root / 'tests/security/probe/memory_semantics.c'
 out = root / 'build/memory-semantics'
 
 
+# Compared per case; page-info dispositions and the architecture-dependent
+# segment page count are listed by the probe but excluded (they vary by run
+# or by the page size, not by Darling vs macOS).
+DIFF_KEYS = ('rc', 'errno', 'kr', 'cur_prot', 'max_prot', 'equal', 'found',
+             'size', 'count', 'cur_infinite', 'max_infinite')
+
+
 def diff_reports(darling, macos):
-    """Print every case whose return code or errno differs from macOS."""
+    """Print every case whose result differs from macOS, and any case present
+    on only one side. Returns (differing, missing) counts."""
+    d_arch, m_arch = darling.get('arch'), macos.get('arch')
+    if d_arch and m_arch and d_arch != m_arch:
+        print(f'  WARNING: comparing Darling {d_arch} against a macOS {m_arch} baseline; '
+              'differences may be architecture, not Darling. Use the matching slice.')
     mac = {c['case']: c for c in macos.get('cases', [])}
+    darling_cases = {c['case'] for c in darling.get('cases', [])}
     differing = 0
     for case in darling.get('cases', []):
         ref = mac.get(case['case'])
         if ref is None:
             print(f"  {case['case']:36} only on Darling: {case}")
             continue
-        keys = [k for k in ('rc', 'errno', 'kr', 'cur_prot', 'max_prot', 'equal', 'found', 'cur_infinite')
-                if k in case or k in ref]
+        keys = [k for k in DIFF_KEYS if k in case or k in ref]
         changed = [k for k in keys if case.get(k) != ref.get(k)]
         if changed:
             differing += 1
             mine = ', '.join(f'{k}={case.get(k)}' for k in changed)
             theirs = ', '.join(f'{k}={ref.get(k)}' for k in changed)
             print(f"  {case['case']:36} Darling {mine}   macOS {theirs}")
-    for name in mac.keys() - {c['case'] for c in darling.get('cases', [])}:
+    missing = sorted((mac.keys() - darling_cases) | {c['case'] for c in darling.get('cases', [])
+                                                     if c['case'] not in mac})
+    for name in mac.keys() - darling_cases:
         print(f'  {name:36} only on macOS: {mac[name]}')
-    print(f'{differing} case(s) differ (page info dispositions are listed by the '
-          'probe but not compared: they depend on residency).')
+    note = f', {len(missing)} case(s) on only one side' if missing else ''
+    print(f'{differing} case(s) differ{note} (page dispositions and segment page '
+          'counts are not compared).')
+    return differing, missing
 
 
 def main():
@@ -88,6 +104,7 @@ def main():
                     '-dynamiclib', '-isysroot', sdk, str(out / 'lib.o'), '-lSystem',
                     '-o', str(out / 'memory_semantics_lib.dylib')], check=True)
 
+    guest_user = config.get('guest_user') or os.environ.get('USER') or os.environ.get('LOGNAME')
     private = Path(tempfile.mkdtemp(prefix='private-', dir=out))
     env = {k: os.environ[k] for k in ('PATH', 'HOME', 'USER', 'LOGNAME', 'XDG_RUNTIME_DIR',
            'DBUS_SESSION_BUS_ADDRESS', 'LANG') if k in os.environ}
@@ -97,7 +114,7 @@ def main():
     if args.lib_dir:
         library_path.append('/Volumes/SystemRoot' + str(Path(args.lib_dir).resolve()))
     if use_overlays:
-        runtime = Path(args.overlay_prefix) / 'Users' / config.get('guest_user', os.environ['USER'])
+        runtime = Path(args.overlay_prefix).resolve() / 'Users' / guest_user
         if not (runtime / 'RuntimeLibraries').is_dir():
             print(f'note: no overlays at {runtime}; the probe runs on the installed SDK libraries only')
         command.append('DYLD_FRAMEWORK_PATH=/Volumes/SystemRoot' + str(runtime / 'RuntimeFrameworks'))
@@ -109,11 +126,20 @@ def main():
     try:
         with (out / 'darling.log').open('w') as log:
             result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=90)
-        text = (out / 'darling.log').read_text(errors='replace')
+        log_path = out / 'darling.log'
+        text = log_path.read_text(errors='replace')
         start = text.find('{\n  "probe"')
-        if start < 0:
-            raise SystemExit('No JSON report; inspect build/memory-semantics/darling.log')
-        report, _ = json.JSONDecoder().raw_decode(text[start:])
+        try:
+            report, _ = json.JSONDecoder().raw_decode(text[start:]) if start >= 0 else (None, 0)
+        except json.JSONDecodeError:
+            report = None
+        if report is None:
+            # A probe killed after printing the header leaves a truncated
+            # report; report its exit status rather than only a parse error.
+            if result.returncode:
+                raise SystemExit(f'Probe exited {result.returncode} with no complete report; '
+                                 f'inspect {log_path}')
+            raise SystemExit(f'No complete JSON report; inspect {log_path}')
         report['collection'] = {'environment': 'Darling private prefix',
                                 'overlay_prefix': str(args.overlay_prefix),
                                 'lib_dir': sorted(p.name for p in Path(args.lib_dir).iterdir())
