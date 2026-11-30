@@ -73,6 +73,14 @@ def main():
     subprocess.run(['clang', '-target', 'x86_64-apple-macosx11.0', '-fuse-ld=lld', '-nostdlib',
                     '-isysroot', sdk, str(out / 'probe.o'), '-lSystem', '-o', str(out / 'probe')],
                    check=True)
+    # The test dylib the probe loads with dlopen, so __TEXT cases also run on
+    # an image dyld mapped.
+    lib_source = root / 'tests/security/probe/memory_semantics_lib.c'
+    subprocess.run(['clang', *flags['C_DEFINES'], *flags['C_INCLUDES'], *flags['C_FLAGS'],
+                    '-x', 'c', '-c', str(lib_source), '-o', str(out / 'lib.o')], check=True)
+    subprocess.run(['clang', '-target', 'x86_64-apple-macosx11.0', '-fuse-ld=lld', '-nostdlib',
+                    '-dynamiclib', '-isysroot', sdk, str(out / 'lib.o'), '-lSystem',
+                    '-o', str(out / 'memory_semantics_lib.dylib')], check=True)
 
     private = Path(tempfile.mkdtemp(prefix='private-', dir=out))
     env = {k: os.environ[k] for k in ('PATH', 'HOME', 'USER', 'LOGNAME', 'XDG_RUNTIME_DIR',
@@ -84,7 +92,8 @@ def main():
     command = ['darling', 'shell', 'env',
                'DYLD_FRAMEWORK_PATH=/Volumes/SystemRoot' + str(runtime / 'RuntimeFrameworks'),
                'DYLD_LIBRARY_PATH=/Volumes/SystemRoot' + str(runtime / 'RuntimeLibraries'),
-               '/Volumes/SystemRoot' + str(out / 'probe')]
+               '/Volumes/SystemRoot' + str(out / 'probe'),
+               '/Volumes/SystemRoot' + str(out / 'memory_semantics_lib.dylib')]
     try:
         with (out / 'darling.log').open('w') as log:
             result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=90)

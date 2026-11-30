@@ -24,6 +24,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,7 +38,7 @@
 
 static int first_case = 1;
 
-static void begin_case(const char *name)
+static void begin_case_raw(const char *name)
 {
 	printf("%s\n    {\"case\": \"%s\"", first_case ? "" : ",", name);
 	first_case = 0;
@@ -49,20 +50,26 @@ static void end_case(void)
 }
 
 /* A POSIX call: return value and errno. */
-static void posix_case(const char *name, int rc, int err)
+static void posix_case_raw(const char *name, int rc, int err)
 {
-	begin_case(name);
+	begin_case_raw(name);
 	printf(", \"rc\": %d, \"errno\": %d", rc, rc == 0 ? 0 : err);
 	end_case();
 }
 
 /* A Mach call: kern_return_t. */
-static void mach_case(const char *name, kern_return_t kr)
+static void mach_case_raw(const char *name, kern_return_t kr)
 {
-	begin_case(name);
+	begin_case_raw(name);
 	printf(", \"kr\": %d", kr);
 	end_case();
 }
+
+/* Process-wide cases keep plain names; the per-image __TEXT cases further
+ * down redefine these to add the image prefix. */
+#define begin_case(name) begin_case_raw(name)
+#define posix_case(name, rc, err) posix_case_raw(name, rc, err)
+#define mach_case(name, kr) mach_case_raw(name, kr)
 
 static const char *arch_name(void)
 {
@@ -199,10 +206,29 @@ static void anon_cases(size_t page)
 	}
 }
 
-/* Calls on the probe's own __TEXT. Nothing is written to it. */
-static void text_cases(size_t page)
+/* Case names are "<image>_<case>" ("main_" for the executable, "dylib_" for
+ * the dlopen'ed test library) so both images can be told apart in the diff. */
+static char case_prefix[16] = "main";
+static char case_name_buf[96];
+static const char *cn(const char *name)
 {
-	const struct mach_header *mh = _dyld_get_image_header(0);
+	snprintf(case_name_buf, sizeof(case_name_buf), "%s_%s", case_prefix, name);
+	return case_name_buf;
+}
+#undef begin_case
+#undef posix_case
+#undef mach_case
+#define begin_case(name) begin_case_raw(cn(name))
+#define posix_case(name, rc, err) posix_case_raw(cn(name), rc, err)
+#define mach_case(name, kr) mach_case_raw(cn(name), kr)
+
+/* Keeps the main executable's __TEXT several pages long even with 16 KiB
+ * pages, so there is always a page past the header to test. */
+__attribute__((used)) static const unsigned char memory_semantics_text_pad[65536] = { 1 };
+
+/* Calls on an image's __TEXT. Nothing is written to it. */
+static void text_cases(size_t page, const struct mach_header *mh)
+{
 	unsigned long size = 0;
 #ifdef __LP64__
 	uint8_t *text = getsegmentdata((const struct mach_header_64 *)mh, "__TEXT", &size);
@@ -315,16 +341,32 @@ static void text_cases(size_t page)
 		mach_vm_deallocate(mach_task_self(), copy, page);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	size_t page = (size_t)getpagesize();
-	printf("{\n  \"probe\": \"memory_semantics\",\n  \"version\": 1,\n");
+	printf("{\n  \"probe\": \"memory_semantics\",\n  \"version\": 2,\n");
 	printf("  \"arch\": \"%s\",\n  \"page_size\": %zu,\n  \"vm_page_size\": %lu,\n",
 	       arch_name(), page, (unsigned long)vm_page_size);
 	printf("  \"cases\": [");
 	rlimit_case();
 	anon_cases(page);
-	text_cases(page);
+
+	strcpy(case_prefix, "main");
+	text_cases(page, _dyld_get_image_header(0));
+
+	/* argv[1]: path of memory_semantics_lib.dylib, loaded by dyld. */
+	if (argc > 1) {
+		strcpy(case_prefix, "dylib");
+		void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+		void *marker = lib ? dlsym(lib, "memory_semantics_lib_marker") : NULL;
+		Dl_info info;
+		int found = marker && dladdr(marker, &info) && info.dli_fbase;
+		begin_case("loaded");
+		printf(", \"found\": %d", found);
+		end_case();
+		if (found)
+			text_cases(page, (const struct mach_header *)info.dli_fbase);
+	}
 	printf("\n  ]\n}\n");
 	return 0;
 }
