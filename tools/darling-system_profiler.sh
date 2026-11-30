@@ -73,7 +73,31 @@ presented_as_integrated() {
  return 1
 }
 
-displays() { # one line per GPU: vendor|device|vram MB or empty|name|bus
+vram_text() { # MB -> the unit system_profiler prints: whole gigabytes as GB
+ mb=$(printf '%s' "$1" | sed 's/^0*//') # a leading zero would read as octal below
+ if [ $((mb % 1024)) -eq 0 ]; then echo "$((mb / 1024)) GB"; else echo "$mb MB"; fi
+}
+
+# The rest of what a MacBookPro16,1 lists for its two GPUs after the device ID.
+mac_gpu_details() { # $1 = kind; label|xml key|text value|xml value per line
+ case "$1" in
+  mac_igpu) echo 'Revision ID|spdisplays_revision-id|0x0002|0x0002';;
+  mac_dgpu)
+   echo 'Revision ID|spdisplays_revision-id|0x0040|0x0040'
+   echo 'ROM Revision|spdisplays_rom-revision|113-D3220E-190|113-D3220E-190'
+   echo 'VBIOS Version|spdisplays_vbios-version|113-D32206U1-020|113-D32206U1-020'
+   echo 'Option ROM Version|spdisplays_optionrom-version|113-D32206U1-020|113-D32206U1-020'
+   echo 'EFI Driver Version|spdisplays_efi-version|01.A1.190|01.A1.190';;
+  *) return;;
+ esac
+ echo 'Automatic Graphics Switching|spdisplays_automatic_graphics_switching|Supported|spdisplays_supported'
+ echo 'gMux Version|spdisplays_gmux-version|5.0.0|5.0.0'
+ echo 'Metal Support|spdisplays_mtlgpufamilysupport|Metal 3|spdisplays_metal3'
+}
+
+displays() { # one line per GPU: kind|vendor|device|vram MB or empty|name|bus
+ # kind is mac_dgpu or mac_igpu for a card shown as one of the Mac's GPUs, else empty.
+ # It comes first so that a host name holding a "|" cannot reach it.
  # HOST reports the host card. COMPAT is the default MacBookPro16,1 presentation,
  # selected by tools/system.prop; it only changes the reported identity, never
  # the host, the driver, or the GPU that actually presents frames. The mac name
@@ -113,7 +137,7 @@ displays() { # one line per GPU: vendor|device|vram MB or empty|name|bus
   # The host value comes from nvidia-smi for a single NVIDIA GPU; other cards must not inherit it.
   if [ -z "$vram" ] && [ "$vendor" = 10de ]; then vram=$host_vram; fi
   [ -n "$profile_vram" ] && vram=$profile_vram
-  name=; bus=builtin
+  name=; bus=builtin; kind=
   if [ "$vendor" = 10de ] && [ -r "$card/device/uevent" ]; then
    slot=$(sed -n 's/^PCI_SLOT_NAME=//p' "$card/device/uevent" | head -n 1)
    if [ -n "$slot" ] && [ -r "$host/proc/driver/nvidia/gpus/$slot/information" ]; then
@@ -128,14 +152,14 @@ displays() { # one line per GPU: vendor|device|vram MB or empty|name|bus
    case "$vendor" in
     1002|10de) vendor=1002; device=7340; name='AMD Radeon Pro 5500M'
           valid_vram "$vram" || vram=4096
-          bus=pcie;;
+          bus=pcie; kind=mac_dgpu;;
     8086) vendor=8086; device=3e9b; name='Intel UHD Graphics 630'
-          vram=; bus=builtin;;
+          vram=; bus=builtin; kind=mac_igpu;;
    esac
   elif [ "$gpu_mode" != host ]; then
    name=$gpu_mode
   fi
-  echo "$vendor|$device|$vram|$name|$bus"
+  echo "$kind|$vendor|$device|$vram|$name|$bus"
  done
 }
 
@@ -235,16 +259,41 @@ if [ "$xml" = 1 ]; then
    SPHardwareDataType) hardware | overview_xml hardware_overview;;
    SPSoftwareDataType) software | overview_xml os_overview;;
    SPDisplaysDataType)
-    displays | while IFS='|' read -r vendor device vram name bus; do
+    displays | while IFS='|' read -r kind vendor device vram name bus; do
      name=$(printf '%s' "$name" | escape)
      echo '   <dict>'
-     echo "    <key>_name</key><string>$name</string>"
-     echo "    <key>spdisplays_bus</key><string>spdisplays_$bus</string>"
-     echo "    <key>spdisplays_device-id</key><string>0x$device</string>"
-     echo "    <key>spdisplays_vendor</key><string>${name%% *} (0x$vendor)</string>"
-     [ -z "$vram" ] || echo "    <key>spdisplays_vram</key><string>$vram MB</string>"
-     echo "    <key>sppci_model</key><string>$name</string>"
-     echo '    <key>sppci_device_type</key><string>spdisplays_gpu</string>'
+     case "$kind" in mac_igpu|mac_dgpu)
+      { # the keys macOS uses for this GPU, in the sorted order it writes them
+       case "$kind" in
+        mac_igpu)
+         echo '_name|kHW_IntelUHDGraphics630Item'
+         echo '_spdisplays_vram|1536 MB'
+         echo 'spdisplays_vendor|Intel'
+         echo 'spdisplays_vram_shared|1536 MB'
+         echo 'sppci_bus|spdisplays_builtin';;
+        mac_dgpu)
+         echo '_name|kHW_AMDRadeonPro5500MItem'
+         echo 'spdisplays_pcie_width|x16'
+         echo 'spdisplays_vendor|sppci_vendor_amd'
+         echo "spdisplays_vram|$(vram_text "$vram")"
+         echo 'sppci_bus|spdisplays_pcie_device';;
+       esac
+       echo "spdisplays_device-id|0x$device"
+       mac_gpu_details "$kind" | while IFS='|' read -r label key text value; do echo "$key|$value"; done
+       echo "sppci_model|$name"
+       echo 'sppci_device_type|spdisplays_gpu'
+      } | LC_ALL=C sort -t '|' -k 1,1 | while IFS='|' read -r key value; do
+       echo "    <key>$key</key><string>$value</string>"
+      done;;
+     *)
+      echo "    <key>_name</key><string>$name</string>"
+      echo "    <key>spdisplays_bus</key><string>spdisplays_$bus</string>"
+      echo "    <key>spdisplays_device-id</key><string>0x$device</string>"
+      echo "    <key>spdisplays_vendor</key><string>${name%% *} (0x$vendor)</string>"
+      [ -z "$vram" ] || echo "    <key>spdisplays_vram</key><string>$vram MB</string>"
+      echo "    <key>sppci_model</key><string>$name</string>"
+      echo '    <key>sppci_device_type</key><string>spdisplays_gpu</string>';;
+     esac
      echo '   </dict>'
     done;;
    SPEthernetDataType)
@@ -281,11 +330,20 @@ for type in $types; do
   SPSoftwareDataType) software | overview_text Software 'System Software Overview';;
   SPDisplaysDataType)
    printf 'Graphics/Displays:\n\n'
-   displays | while IFS='|' read -r vendor device vram name bus; do
+   displays | while IFS='|' read -r kind vendor device vram name bus; do
     [ "$bus" = pcie ] && bus_text=PCIe || bus_text='Built-In'
     printf '    %s:\n\n      Chipset Model: %s\n      Type: GPU\n      Bus: %s\n' "$name" "$name" "$bus_text"
-    [ -z "$vram" ] || printf '      VRAM (Total): %s MB\n' "$vram"
-    printf '      Vendor: %s (0x%s)\n      Device ID: 0x%s\n\n' "${name%% *}" "$vendor" "$device"
+    case "$kind" in
+     mac_igpu) printf '      VRAM (Dynamic, Max): 1536 MB\n      Vendor: Intel\n';;
+     mac_dgpu) printf '      PCIe Lane Width: x16\n      VRAM (Total): %s\n      Vendor: AMD (0x1002)\n' "$(vram_text "$vram")";;
+     *) [ -z "$vram" ] || printf '      VRAM (Total): %s MB\n' "$vram"
+        printf '      Vendor: %s (0x%s)\n' "${name%% *}" "$vendor";;
+    esac
+    printf '      Device ID: 0x%s\n' "$device"
+    mac_gpu_details "$kind" | while IFS='|' read -r label key text value; do
+     printf '      %s: %s\n' "$label" "$text"
+    done
+    echo
    done;;
   SPEthernetDataType)
    printf 'Ethernet Cards:\n\n'

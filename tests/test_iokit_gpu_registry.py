@@ -274,8 +274,10 @@ int main(int argc, char** argv)
         ids = []
         for item in plistlib.loads(report.stdout.encode())[0]['_items']:
             device = re.fullmatch(r'0x([0-9a-f]+)', item['spdisplays_device-id'])
-            vendor = re.search(r'0x([0-9a-f]+)', item['spdisplays_vendor'])
-            ids.append((int(vendor.group(1), 16), int(device.group(1), 16)))
+            # The Mac's two GPUs carry the vendor the way macOS spells it, without the ID.
+            vendor = {'Intel': '8086', 'sppci_vendor_amd': '1002'}.get(item['spdisplays_vendor'])
+            vendor = vendor or re.search(r'0x([0-9a-f]+)', item['spdisplays_vendor']).group(1)
+            ids.append((int(vendor, 16), int(device.group(1), 16)))
         return ids
 
     def test_registry_ids_agree_with_metal_for_every_device_id(self):
