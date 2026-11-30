@@ -238,6 +238,28 @@ font aliases with both an empty home directory and icon-only user fonts. This
 checks font availability; CAPTCHA text rendering still needs manual verification
 in Riot's UI.
 
+### NVIDIA on other distributions
+
+On NixOS the FHS environment finds the NVIDIA driver through
+`/run/opengl-driver`. On other distributions it has its own `/usr`, which hides
+the host's NVIDIA Vulkan driver. The loader then sees only llvmpipe, a CPU
+device the game cannot run on. The session prints a warning when the NVIDIA
+driver is loaded but no NVIDIA Vulkan driver is visible.
+
+Use [nixGL](https://github.com/nix-community/nixGL) to supply a Vulkan driver
+that matches the host driver version. It needs an unfree-package opt-in:
+
+```sh
+NIXPKGS_ALLOW_UNFREE=1 nix build --impure \
+  github:nix-community/nixGL#nixVulkanNvidia --out-link "$HOME/.nix-vulkan-nvidia"
+# Check: the NVIDIA GPU must be listed, not only llvmpipe.
+"$HOME"/.nix-vulkan-nvidia/bin/nixVulkanNvidia* darling-lol --shell -c 'vulkaninfo --summary'
+# Launch through the same wrapper:
+"$HOME"/.nix-vulkan-nvidia/bin/nixVulkanNvidia* darling-lol
+```
+
+Rebuild the wrapper after the host NVIDIA driver changes version.
+
 ## Files and operational limits
 
 - Workspace: `${XDG_DATA_HOME:-$HOME/.local/share}/darling-lol`.

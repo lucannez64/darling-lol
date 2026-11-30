@@ -1,7 +1,13 @@
 CC ?= cc
 CLANG ?= clang
 CFLAGS ?= -D_GNU_SOURCE -O2 -g -Wall -Wextra -std=c11 -Wno-deprecated-declarations
-LDLIBS ?= -lcrypto
+PKG_CONFIG ?= pkg-config
+# Ask pkg-config where OpenSSL lives: the Nix FHS compiler does not search
+# /usr/include, so a plain -lcrypto build misses openssl/evp.h (issue #383).
+CRYPTO_CFLAGS := $(shell $(PKG_CONFIG) --cflags libcrypto 2>/dev/null)
+CRYPTO_LIBS := $(shell $(PKG_CONFIG) --libs libcrypto 2>/dev/null)
+CPPFLAGS += $(CRYPTO_CFLAGS)
+LDLIBS ?= $(if $(CRYPTO_LIBS),$(CRYPTO_LIBS),-lcrypto)
 
 BIN := dc-codesign
 FUZZ_BIN := dc-parse-fuzz
@@ -13,13 +19,13 @@ FUZZ_FLAGS := -D_GNU_SOURCE -g -O1 -fsanitize=fuzzer,address,undefined -fno-omit
 all: $(BIN)
 
 $(BIN): $(SRC) dc_codesign.h
-	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(SRC) $(LDLIBS)
 
 test: $(BIN)
 	./test.sh
 
 $(FUZZ_BIN): fuzz/dc_parse_fuzz.c dc_codesign.c dc_codesign.h
-	$(CLANG) $(FUZZ_FLAGS) -o $@ fuzz/dc_parse_fuzz.c dc_codesign.c -lcrypto
+	$(CLANG) $(CPPFLAGS) $(FUZZ_FLAGS) -o $@ fuzz/dc_parse_fuzz.c dc_codesign.c $(LDLIBS)
 
 fuzz: $(FUZZ_BIN)
 
