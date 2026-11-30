@@ -40,8 +40,10 @@
       );
 
       darlingEntry = pkgs.writeShellScript "darling-lol-entry" (builtins.readFile ./scripts/fhs-entry.sh);
-      darlingRunner = pkgs.runCommand "darling-lol-rootless-runner" { } ''
-        mkdir -p $out/bin
+      darlingRunner = pkgs.runCommandCC "darling-lol-rootless-runner" { } ''
+        mkdir -p $out/bin $out/lib
+        $CC -O2 -Wall -Wextra -Werror -shared -fPIC \
+          -o $out/lib/darling-rootless-init.so ${./scripts/darling-rootless-init.c}
         cp ${./scripts/darling-rootless.sh} $out/bin/darling
         chmod +x $out/bin/darling
         patchShebangs $out/bin/darling
@@ -175,6 +177,7 @@
           unset FONTCONFIG_PATH FONTCONFIG_SYSROOT
           export FONTCONFIG_FILE=${darlingFontsConf}
           export DARLING_RUNNER_DIR=${darlingRunner}/bin
+          export DARLING_ROOTLESS_INIT=${darlingRunner}/lib/darling-rootless-init.so
           export PATH="$DARLING_RUNNER_DIR:/usr/local/bin:''${PATH:-}"
           export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig:/usr/lib/pkgconfig:/usr/lib64/pkgconfig:/usr/share/pkgconfig:''${PKG_CONFIG_PATH:-}"
           export CMAKE_PREFIX_PATH="/usr/local:/usr:/usr/lib/cmake/llvm:''${CMAKE_PREFIX_PATH:-}"
