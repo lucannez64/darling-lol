@@ -119,6 +119,7 @@ int main(void)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <ucontext.h>
@@ -150,8 +151,10 @@ struct linux_ucontext {{
     linux_sigset_t uc_sigmask;
 }};
 
-#define LINUX_SYSCALL0(nr) syscall((nr))
-#define LINUX_SYSCALL(nr, ...) syscall((nr), __VA_ARGS__)
+/* Darling's LINUX_SYSCALL returns -errno on failure, not -1/errno. */
+static long rclol_sc_ret(long r) {{ return r == -1 ? -errno : r; }}
+#define LINUX_SYSCALL0(nr) rclol_sc_ret(syscall((nr)))
+#define LINUX_SYSCALL(nr, ...) rclol_sc_ret(syscall((nr), __VA_ARGS__))
 static void __simple_printf(const char* fmt, ...) {{ (void)fmt; }}
 
 /* Darwin sigset_t is 32 bits; the test keeps Linux bit numbering (identity
@@ -222,6 +225,32 @@ __asm__(
     "  syscall\\n"
     "  ret\\n");
 
+/* raw_on_stack(nr, sp): issue a raw syscall with RSP switched to `sp`, so the
+ * spilled arguments at sp+8 can sit on an unmapped page. Returns RAX, negated
+ * when the carry flag reports an error. */
+long raw_on_stack(long nr, long sp);
+__asm__(
+    ".text\\n"
+    ".globl raw_on_stack\\n"
+    "raw_on_stack:\\n"
+    "  pushq %rbx\\n"
+    "  movq %rsp, %rbx\\n"
+    "  movq %rdi, %rax\\n"
+    "  movq %rsi, %rsp\\n"
+    "  xorl %edi, %edi\\n"
+    "  xorl %esi, %esi\\n"
+    "  xorl %edx, %edx\\n"
+    "  xorl %r10d, %r10d\\n"
+    "  xorl %r8d, %r8d\\n"
+    "  xorl %r9d, %r9d\\n"
+    "  syscall\\n"
+    "  jnc 1f\\n"
+    "  negq %rax\\n"
+    "1:\\n"
+    "  movq %rbx, %rsp\\n"
+    "  popq %rbx\\n"
+    "  ret\\n");
+
 static void sigsys_handler(int sig, siginfo_t* info, void* uctx) {{
     (void)sig;
     g_sigsys_count++;
@@ -261,11 +290,21 @@ int main(void) {{
     __bsd_syscall_table[305] = (void*)fake_eight; /* psynch_cvwait, 8 args */
     __bsd_syscall_table[303] = (void*)fake_eight; /* psynch_cvbroad, 7 args */
     __mach_syscall_table[32] = (void*)fake_eight; /* mach_msg_overwrite_trap, 8 args */
+    __bsd_syscall_table[369] = (void*)fake_eight; /* kevent64, 7 args */
+
+    /* An alternate signal stack lets the EFAULT test run a syscall with RSP
+     * at the edge of an unmapped page. */
+    static char altstack_mem[1 << 16];
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = altstack_mem;
+    ss.ss_size = sizeof(altstack_mem);
+    assert(sigaltstack(&ss, NULL) == 0);
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = sigsys_handler;
-    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
     assert(sigaction(SIGSYS, &sa, NULL) == 0);
 
     if (getenv("RCLOL_TEST_INHERITED")) {{
@@ -415,6 +454,40 @@ int main(void) {{
     assert(sigprocmask(SIG_BLOCK, NULL, &host) == 0 && sigismember(&host, SIGUSR1) == 1);
     sigemptyset(&host);
     assert(sigprocmask(SIG_SETMASK, &host, NULL) == 0);
+
+    /* 14. An out-of-range or nested indirect target is rejected with ENOSYS,
+     *     never masked down to a valid slot (0x02000014 must not run getpid). */
+    raw_call(0x02000000U, 0x02000014L, 0, 0, 0, 0, 0, &rax, &rdx, &cf);
+    assert(cf == 1 && rax == 78);
+    raw_call(0x02000000U, 0, 0, 0, 0, 0, 0, &rax, &rdx, &cf);
+    assert(cf == 1 && rax == 78);
+
+    /* 15. Unreadable arguments return EFAULT instead of faulting inside the
+     *     SIGSYS handler. Needs process_vm_readv on our own pid. */
+    char pv_src[8] = "x", pv_dst[8];
+    struct rclol_iovec pv_l, pv_r;
+    pv_l.base = pv_dst; pv_l.len = 1;
+    pv_r.base = pv_src; pv_r.len = 1;
+    if (syscall(__NR_process_vm_readv, getpid(), &pv_l, 1, &pv_r, 1, 0) == 1) {{
+        /* sigprocmask with an unmapped set: EFAULT, caller's mask and the
+         * old-set buffer left untouched. */
+        darwin_sigset_t oldm = 0x5a5a;
+        raw_call(0x02000030U, 1 /* SIG_BLOCK */, 8 /* unmapped */, (long)&oldm, 0, 0, 0, &rax, &rdx, &cf);
+        assert(cf == 1 && rax == 14);
+        assert(oldm == 0x5a5a);
+        assert(sigprocmask(SIG_BLOCK, NULL, &host) == 0 && sigismember(&host, SIGUSR1) == 0);
+
+        /* kevent64 (7 args) whose seventh argument sits on an unmapped page:
+         * EFAULT with carry set, and the handler never runs. */
+        long pg = sysconf(_SC_PAGESIZE);
+        char* m = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(m != MAP_FAILED);
+        assert(mprotect(m + pg, pg, PROT_NONE) == 0);
+        g_a7 = 0x4242;
+        assert(raw_on_stack(0x02000171L, (long)(m + pg - 8)) == -14);
+        assert(g_a7 == 0x4242);
+        munmap(m, 2 * pg);
+    }}
 
     /* 13. A child execs with the opt-out under the inherited filter */
     fflush(stdout);

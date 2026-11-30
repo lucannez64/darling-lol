@@ -41,7 +41,8 @@ class IokitUsbDevicesTests(unittest.TestCase):
         # appear. refreshRegistration dedupes by locationID so re-scans never
         # double-register a port.
         self.assertIn('refreshRegistration', mm)
-        self.assertIn('registeredLocations.insert(info.locationId)', mm)
+        self.assertIn('registeredPorts.insert(info.sysfsName)', mm)
+        self.assertNotIn('registeredLocations', mm)
         self.assertIn('+	scheduleUsbRediscovery(queue);\n', iokitd)
         self.assertIn('dispatch_source_cancel(timer)', iokitd)
         self.assertIn('IOUSBHostDevice::refreshRegistration(ServiceRegistry::instance())', iokitd)
@@ -189,9 +190,10 @@ int main(int argc, char** argv) {{
 #include <sys/stat.h>
 using namespace HostUSBDevices;
 
-static std::set<uint32_t> reg;
+// Mirrors IOUSBHostDevice::refreshRegistration: keyed by sysfs port name.
+static std::set<std::string> reg;
 static size_t refresh(const std::string& base) {
-    for (const auto& i : discover(base)) reg.insert(i.locationId);
+    for (const auto& i : discover(base)) reg.insert(i.sysfsName);
     return reg.size();
 }
 static void mkdev(const std::string& devs, const char* name, const char* vid, const char* pid,
@@ -217,6 +219,11 @@ int main(int argc, char** argv) {
     // 5) re-enumeration at a new address keeps the same port, no duplicate
     std::ofstream(devs + "/1-3/devnum") << "7\\n";
     assert(refresh(root) == 2);
+    // 6) ports 15 and 16 share a nibble-packed locationID; both still register
+    mkdev(devs, "1-15", "1234", "0001", "1", "8");
+    mkdev(devs, "1-16", "1234", "0001", "1", "9");
+    assert(locationIdFromSysfsName("1-15", 1) == locationIdFromSysfsName("1-16", 1));
+    assert(refresh(root) == 4);
     return 0;
 }
 ''')

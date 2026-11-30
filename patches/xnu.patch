@@ -14276,10 +14276,10 @@ index 00000000..97c63703
 +#endif // _RCLOL_DARWIN_SYSCALL_TRAP_H
 diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c
 new file mode 100644
-index 00000000..70b156b2
+index 00000000..4f95d67d
 --- /dev/null
 +++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,566 @@
 +// darling-lol: seccomp(SECCOMP_RET_TRAP) dispatcher for raw inline x86-64
 +// Darwin `syscall` (0f 05) instructions. See darwin_syscall_trap.h.
 +
@@ -14331,7 +14331,11 @@ index 00000000..70b156b2
 +#define RCLOL_DARWIN_BSD_SIGPROCMASK_NR    48U
 +#define RCLOL_DARWIN_BSD_PTHREAD_SIGMASK_NR 329U
 +#define RCLOL_DARWIN_BSD_INDIRECT_NR       0U
++#define RCLOL_DARWIN_BSD_INVALID_NR        0x00ffffffU
 +#define RCLOL_DARWIN_MACHDEP_SET_TSD_NR    3U
++#define RCLOL_BSD_EFAULT                   14L
++#define RCLOL_MACH_KERN_INVALID_ARGUMENT   4L
++#define RCLOL_LINUX_EFAULT                 14L
 +#define RCLOL_DARWIN_SIG_BLOCK        1
 +#define RCLOL_DARWIN_SIG_UNBLOCK      2
 +#define RCLOL_DARWIN_SIG_SETMASK      3
@@ -14406,6 +14410,35 @@ index 00000000..70b156b2
 +// live mask is the handler's mask and rt_sigreturn restores the saved one.
 +// Apply the change to the saved mask instead so it survives the return, and
 +// report the caller's mask (not the handler's) as the old set.
++
++struct rclol_iovec {
++	void* base;
++	size_t len;
++};
++
++// Fault-reporting copy from this process's own memory, the SIGSYS-handler
++// equivalent of XNU's copyin: process_vm_readv on our own pid returns EFAULT
++// for an unmapped source instead of raising SIGSEGV inside the handler.
++// Returns 0 on success, -1 if the source is unreadable. If the syscall is not
++// available (ENOSYS, or EPERM under a restrictive sandbox) fall back to a
++// plain read, so a valid pointer is never misreported as a fault.
++static int darwin_copy_from_self(void* dst, uintptr_t src, size_t len)
++{
++	struct rclol_iovec local = { dst, len };
++	struct rclol_iovec remote = { (void*) src, len };
++	long r = LINUX_SYSCALL(__NR_process_vm_readv, LINUX_SYSCALL0(__NR_getpid),
++		&local, 1, &remote, 1, 0);
++	if (r == (long) len)
++		return 0;
++	if (r == -RCLOL_LINUX_EFAULT || (r >= 0 && r < (long) len))
++		return -1;
++	const volatile unsigned char* s = (const volatile unsigned char*) src;
++	unsigned char* d = (unsigned char*) dst;
++	for (size_t i = 0; i < len; i++)
++		d[i] = s[i];
++	return 0;
++}
++
 +static long darwin_raw_sigprocmask(int how, const sigset_t* set, sigset_t* oldset,
 +	linux_sigset_t* saved)
 +{
@@ -14413,11 +14446,12 @@ index 00000000..70b156b2
 +
 +	if (set != NULL) {
 +		linux_sigset_t in;
-+		// Copy the caller's mask into a local before converting it, matching XNU,
-+		// which reads the user set into kernel storage first. The mask is only
-+		// written back to *saved after the new value is fully computed, so a
-+		// failure here leaves the caller's mask unchanged.
-+		sigset_t local_set = *set;
++		// Copy the caller's mask in with a fault-reporting read, like XNU's
++		// copyin: an unreadable set returns EFAULT and leaves the caller's mask
++		// unchanged (nothing is written back to *saved on this path).
++		sigset_t local_set;
++		if (darwin_copy_from_self(&local_set, (uintptr_t) set, sizeof(local_set)) != 0)
++			return -RCLOL_BSD_EFAULT;
 +		sigset_bsd_to_linux(&local_set, &in);
 +		switch (how) {
 +		case RCLOL_DARWIN_SIG_BLOCK:
@@ -14660,31 +14694,65 @@ index 00000000..70b156b2
 +	// and argument layout as the direct form.
 +	int indirect = (cls == RCLOL_DARWIN_CLASS_BSD && nr == RCLOL_DARWIN_BSD_INDIRECT_NR);
 +	if (indirect) {
-+		nr = (uint32_t) regs->rdi & 0x00ffffffU;
++		// XNU uses the indirect number as given and rejects an out-of-range
++		// one; never mask it down, or e.g. 0x02000014 would run getpid. A
++		// nested indirect (target 0) is rejected the same way.
++		unsigned long target = (unsigned long) regs->rdi;
++		if (target == RCLOL_DARWIN_BSD_INDIRECT_NR || target >= RCLOL_DARWIN_BSD_INVALID_NR)
++			nr = RCLOL_DARWIN_BSD_INVALID_NR;
++		else
++			nr = (uint32_t) target;
 +		raw_nr = (RCLOL_DARWIN_CLASS_BSD << 24) | nr;
 +	}
 +
-+	// The register arguments, then any that spill onto the stack above the
-+	// wrapper's return address. Read stack words only for a supported target
-+	// (arity is non-zero only for known slots), so an unsupported or
-+	// six-or-fewer-argument call never touches the user stack.
-+	const volatile long* user_sp = (const volatile long*) (uintptr_t) regs->rsp;
-+	long a1, a2, a3, a4, a5, a6, a7 = 0, a8 = 0;
++	// Stack words are read only for a supported target, so an unsupported
++	// slot is rejected by the dispatcher without touching the user stack.
++	int supported = 0;
 +	int stack_args = 0;
-+	if (cls == RCLOL_DARWIN_CLASS_BSD)
-+		stack_args = darwin_bsd_stack_args(nr);
-+	else if (cls == RCLOL_DARWIN_CLASS_MACH)
-+		stack_args = darwin_mach_stack_args(nr);
++	if (cls == RCLOL_DARWIN_CLASS_BSD) {
++		supported = nr == RCLOL_DARWIN_BSD_PIPE_NR ||
++			nr == RCLOL_DARWIN_BSD_SIGPROCMASK_NR ||
++			nr == RCLOL_DARWIN_BSD_PTHREAD_SIGMASK_NR ||
++			(nr < (sizeof(__bsd_syscall_table) / sizeof(__bsd_syscall_table[0])) &&
++			 __bsd_syscall_table[nr] != NULL);
++		if (supported)
++			stack_args = darwin_bsd_stack_args(nr);
++	} else if (cls == RCLOL_DARWIN_CLASS_MACH) {
++		supported = nr < (sizeof(__mach_syscall_table) / sizeof(__mach_syscall_table[0])) &&
++			__mach_syscall_table[nr] != NULL;
++		if (supported)
++			stack_args = darwin_mach_stack_args(nr);
++	}
 +
++	// An indirect call's sixth argument has already spilled to the stack, so
++	// it needs one more stack word than the direct form.
++	long stack_words[3] = { 0, 0, 0 };
++	int stack_needed = (indirect && supported) ? 1 + stack_args : stack_args;
++	if (stack_needed > 0 &&
++	    darwin_copy_from_self(stack_words, (uintptr_t) regs->rsp + sizeof(long),
++	                          (size_t) stack_needed * sizeof(long)) != 0) {
++		// Unreadable stack arguments: return the class error, as XNU does when
++		// copyin of the spilled arguments fails.
++		if (cls == RCLOL_DARWIN_CLASS_MACH) {
++			regs->rax = RCLOL_MACH_KERN_INVALID_ARGUMENT;
++			regs->efl &= ~1LL;
++		} else {
++			regs->rax = RCLOL_BSD_EFAULT;
++			regs->efl |= 1LL;
++		}
++		return true;
++	}
++
++	long a1, a2, a3, a4, a5, a6, a7, a8;
 +	if (indirect) {
 +		a1 = (long) regs->rsi;
 +		a2 = (long) regs->rdx;
 +		a3 = (long) regs->r10;
 +		a4 = (long) regs->r8;
 +		a5 = (long) regs->r9;
-+		a6 = user_sp[1];                 // sixth arg already spilled
-+		if (stack_args > 0) a7 = user_sp[2];
-+		if (stack_args > 1) a8 = user_sp[3];
++		a6 = stack_words[0];
++		a7 = stack_words[1];
++		a8 = stack_words[2];
 +	} else {
 +		a1 = (long) regs->rdi;
 +		a2 = (long) regs->rsi;
@@ -14692,8 +14760,8 @@ index 00000000..70b156b2
 +		a4 = (long) regs->r10;
 +		a5 = (long) regs->r8;
 +		a6 = (long) regs->r9;
-+		if (stack_args > 0) a7 = user_sp[1];
-+		if (stack_args > 1) a8 = user_sp[2];
++		a7 = stack_words[0];
++		a8 = stack_words[1];
 +	}
 +
 +	dispatch_darwin_syscall(
