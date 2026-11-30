@@ -38,3 +38,533 @@ index 81ed8f7..fd964ee 100644
      return( notify->wakePort );
  }
  
+diff --git a/IOCFPlugIn.c b/IOCFPlugIn.c
+index 6336aa3..81f56d9 100644
+--- a/IOCFPlugIn.c
++++ b/IOCFPlugIn.c
+@@ -24,6 +24,13 @@
+ 
+ #include <IOKit/IOCFPlugIn.h>
+ #include <IOKit/kext/OSKext.h>
++#include <IOKit/usb/IOUSBLib.h>
++
++__private_extern__ kern_return_t
++_IOUSBCreateDevicePlugInInterface(io_service_t service,
++                                  CFUUIDRef interfaceType,
++                                  IOCFPlugInInterface ***theInterface,
++                                  SInt32 *theScore);
+ 
+ #if 0 // for local logging
+ #include <asl.h>
+@@ -217,6 +224,12 @@ IOCreatePlugInInterfaceForService(io_service_t service,
+     IOCFPlugInInterface **	interface;
+     Boolean		haveOne;
+ 
++    if (pluginType && CFEqual(pluginType, kIOUSBDeviceUserClientTypeID)) {
++        kr = _IOUSBCreateDevicePlugInInterface(service, interfaceType, theInterface, theScore);
++        if (kr == kIOReturnSuccess)
++            return kr;
++    }
++
+     kr = IOFindPlugIns( service, pluginType,
+                         &factories, &plists );
+     if( KERN_SUCCESS != kr) {
+diff --git a/usb.subproj/IOUSBLib.c b/usb.subproj/IOUSBLib.c
+index 3a41021..9fdd688 100644
+--- a/usb.subproj/IOUSBLib.c
++++ b/usb.subproj/IOUSBLib.c
+@@ -27,20 +27,483 @@
+  *
+  */
+ 
+-//#define CFRUNLOOP_NEW_API 1
++#include <CoreFoundation/CoreFoundation.h>
++#include <IOKit/IOCFPlugIn.h>
++#include <IOKit/IOKitLib.h>
++#include <IOKit/usb/IOUSBLib.h>
++#include <stdatomic.h>
++#include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+-//#include <stdio.h>
+-//#include <bsd/string.h>
+-//#include <CoreFoundation/CoreFoundation.h>
+-//#include <CoreFoundation/CFMachPort.h>
++typedef struct DarlingUSBDevicePlugIn {
++    IOCFPlugInInterface *plugInVtbl;
++    IOUSBDeviceInterface300 *deviceVtbl;
++    _Atomic SInt32 refCount;
++    io_service_t service;
++    UInt16 vendorId;
++    UInt16 productId;
++    UInt16 releaseNum;
++    UInt8 deviceClass;
++    UInt8 deviceSubClass;
++    UInt8 deviceProtocol;
++    UInt8 deviceAddress;
++    UInt8 iManufacturer;
++    UInt8 iProduct;
++    UInt8 iSerialNumber;
++    UInt32 locationId;
++    char manufacturer[256];
++    char product[256];
++    char serial[256];
++} DarlingUSBDevicePlugIn;
+ 
+-//#include <libkern/OSByteOrder.h>
+-//#include <IOKit/IOKitLib.h>
+-//#include "IOUSBLib.h"
+-//#include <IOKit/usb/USB.h>
+-//#include <IOKit/usb/IOUSBUserClient.h>
++static DarlingUSBDevicePlugIn *fromPlugIn(void *self) {
++    return (DarlingUSBDevicePlugIn *)self;
++}
+ 
+-//#include <mach/mach_interface.h>
++static DarlingUSBDevicePlugIn *fromDevice(void *self) {
++    return (DarlingUSBDevicePlugIn *)((char *)self - offsetof(DarlingUSBDevicePlugIn, deviceVtbl));
++}
++
++static Boolean uuidMatches(REFIID iid, CFUUIDRef ref) {
++    CFUUIDBytes b = CFUUIDGetUUIDBytes(ref);
++    return memcmp(&iid, &b, sizeof(CFUUIDBytes)) == 0;
++}
++
++static Boolean isSupportedUSBDeviceInterfaceUUID(REFIID iid) {
++    return uuidMatches(iid, kIOUSBDeviceInterfaceID) ||
++           uuidMatches(iid, kIOUSBDeviceInterfaceID182) ||
++           uuidMatches(iid, kIOUSBDeviceInterfaceID187) ||
++           uuidMatches(iid, kIOUSBDeviceInterfaceID197) ||
++           uuidMatches(iid, kIOUSBDeviceInterfaceID245) ||
++           uuidMatches(iid, kIOUSBDeviceInterfaceID300);
++}
++
++static ULONG usbAddRefObj(DarlingUSBDevicePlugIn *obj) {
++    return (ULONG)(atomic_fetch_add_explicit(&obj->refCount, 1, memory_order_relaxed) + 1);
++}
++
++static ULONG usbReleaseObj(DarlingUSBDevicePlugIn *obj) {
++    SInt32 prev = atomic_fetch_sub_explicit(&obj->refCount, 1, memory_order_acq_rel);
++    if (prev <= 1) {
++        if (obj->service != IO_OBJECT_NULL)
++            IOObjectRelease(obj->service);
++        free(obj);
++        return 0;
++    }
++    return (ULONG)(prev - 1);
++}
++
++static HRESULT usbQueryInterfaceObj(DarlingUSBDevicePlugIn *obj, REFIID iid, LPVOID *ppv) {
++    if (!ppv) return E_INVALIDARG;
++    *ppv = NULL;
++    if (uuidMatches(iid, IUnknownUUID) || uuidMatches(iid, kIOCFPlugInInterfaceID)) {
++        usbAddRefObj(obj);
++        *ppv = &obj->plugInVtbl;
++        return S_OK;
++    }
++    if (isSupportedUSBDeviceInterfaceUUID(iid)) {
++        usbAddRefObj(obj);
++        *ppv = &obj->deviceVtbl;
++        return S_OK;
++    }
++    return E_NOINTERFACE;
++}
++
++/* IOCFPlugInInterface methods */
++static HRESULT plugInQueryInterface(void *self, REFIID iid, LPVOID *ppv) {
++    return usbQueryInterfaceObj(fromPlugIn(self), iid, ppv);
++}
++static ULONG plugInAddRef(void *self) {
++    return usbAddRefObj(fromPlugIn(self));
++}
++static ULONG plugInRelease(void *self) {
++    return usbReleaseObj(fromPlugIn(self));
++}
++static IOReturn plugInProbe(void *self, CFDictionaryRef propertyTable, io_service_t service, SInt32 *order) {
++    (void)self; (void)propertyTable; (void)service;
++    if (order) *order = 0;
++    return kIOReturnSuccess;
++}
++static IOReturn plugInStart(void *self, CFDictionaryRef propertyTable, io_service_t service) {
++    (void)self; (void)propertyTable; (void)service;
++    return kIOReturnSuccess;
++}
++static IOReturn plugInStop(void *self) {
++    (void)self;
++    return kIOReturnSuccess;
++}
++
++/* IOUSBDeviceInterface182 methods */
++static HRESULT devQueryInterface(void *self, REFIID iid, LPVOID *ppv) {
++    return usbQueryInterfaceObj(fromDevice(self), iid, ppv);
++}
++static ULONG devAddRef(void *self) {
++    return usbAddRefObj(fromDevice(self));
++}
++static ULONG devRelease(void *self) {
++    return usbReleaseObj(fromDevice(self));
++}
++static IOReturn devCreateAsyncEventSource(void *self, CFRunLoopSourceRef *source) {
++    (void)self;
++    if (source) *source = NULL;
++    return kIOReturnUnsupported;
++}
++static CFRunLoopSourceRef devGetAsyncEventSource(void *self) {
++    (void)self;
++    return NULL;
++}
++static IOReturn devCreateAsyncPort(void *self, mach_port_t *port) {
++    (void)self;
++    if (port) *port = MACH_PORT_NULL;
++    return kIOReturnUnsupported;
++}
++static mach_port_t devGetAsyncPort(void *self) {
++    (void)self;
++    return MACH_PORT_NULL;
++}
++static IOReturn devOpen(void *self) {
++    (void)self;
++    return kIOReturnSuccess;
++}
++static IOReturn devClose(void *self) {
++    (void)self;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetClass(void *self, UInt8 *devClass) {
++    if (!devClass) return kIOReturnBadArgument;
++    *devClass = fromDevice(self)->deviceClass;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetSubClass(void *self, UInt8 *devSubClass) {
++    if (!devSubClass) return kIOReturnBadArgument;
++    *devSubClass = fromDevice(self)->deviceSubClass;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetProtocol(void *self, UInt8 *devProtocol) {
++    if (!devProtocol) return kIOReturnBadArgument;
++    *devProtocol = fromDevice(self)->deviceProtocol;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetVendor(void *self, UInt16 *devVendor) {
++    if (!devVendor) return kIOReturnBadArgument;
++    *devVendor = fromDevice(self)->vendorId;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetProduct(void *self, UInt16 *devProduct) {
++    if (!devProduct) return kIOReturnBadArgument;
++    *devProduct = fromDevice(self)->productId;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetReleaseNumber(void *self, UInt16 *devRelNum) {
++    if (!devRelNum) return kIOReturnBadArgument;
++    *devRelNum = fromDevice(self)->releaseNum;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetAddress(void *self, USBDeviceAddress *addr) {
++    if (!addr) return kIOReturnBadArgument;
++    *addr = fromDevice(self)->deviceAddress;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetBusPowerAvailable(void *self, UInt32 *powerAvailable) {
++    (void)self;
++    if (!powerAvailable) return kIOReturnBadArgument;
++    *powerAvailable = 250;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetSpeed(void *self, UInt8 *devSpeed) {
++    (void)self;
++    if (!devSpeed) return kIOReturnBadArgument;
++    *devSpeed = kUSBDeviceSpeedHigh;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetNumberOfConfigurations(void *self, UInt8 *numConfig) {
++    (void)self;
++    if (!numConfig) return kIOReturnBadArgument;
++    *numConfig = 1;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetLocationID(void *self, UInt32 *locationID) {
++    if (!locationID) return kIOReturnBadArgument;
++    *locationID = fromDevice(self)->locationId;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetConfigDescPtr(void *self, UInt8 configIndex, IOUSBConfigurationDescriptorPtr *desc) {
++    (void)self; (void)configIndex;
++    if (desc) *desc = NULL;
++    return kIOReturnUnsupported;
++}
++static IOReturn devGetConfiguration(void *self, UInt8 *configNum) {
++    (void)self;
++    if (!configNum) return kIOReturnBadArgument;
++    *configNum = 1;
++    return kIOReturnSuccess;
++}
++static IOReturn devSetConfiguration(void *self, UInt8 configNum) {
++    (void)self; (void)configNum;
++    return kIOReturnUnsupported;
++}
++static IOReturn devGetBusFrameNumber(void *self, UInt64 *frame, AbsoluteTime *atTime) {
++    (void)self; (void)frame; (void)atTime;
++    return kIOReturnUnsupported;
++}
++static IOReturn devResetDevice(void *self) {
++    (void)self;
++    return kIOReturnUnsupported;
++}
++static IOReturn devFillStringDescriptor(const char *utf8, void *outBuf, UInt16 maxLen, UInt32 *lenDone) {
++    if (!outBuf || maxLen < 2)
++        return kIOReturnBadArgument;
++    uint8_t *dst = (uint8_t *)outBuf;
++    size_t slen = utf8 ? strlen(utf8) : 0;
++    if (slen == 0)
++        return kIOReturnNotFound;
++    /* USB string descriptor bLength is 1 byte (max 254 bytes => max 126 UTF-16 code units). */
++    size_t maxChars = (maxLen - 2) / 2;
++    if (maxChars > 126) maxChars = 126;
++    size_t count = slen < maxChars ? slen : maxChars;
++    uint8_t totalBytes = (uint8_t)(2 + count * 2);
++    dst[0] = totalBytes;
++    dst[1] = 0x03; /* kUSBStringDesc */
++    for (size_t i = 0; i < count; ++i) {
++        dst[2 + i * 2] = (uint8_t)utf8[i];
++        dst[2 + i * 2 + 1] = 0;
++    }
++    if (lenDone) *lenDone = totalBytes;
++    return kIOReturnSuccess;
++}
++static IOReturn devDeviceRequest(void *self, IOUSBDevRequest *req) {
++    DarlingUSBDevicePlugIn *obj = fromDevice(self);
++    if (!req || !req->pData)
++        return kIOReturnBadArgument;
++    req->wLenDone = 0;
++    /* Standard IN GET_DESCRIPTOR for USB String Descriptor (wValue = 0x0300 | index) */
++    if (req->bmRequestType == 0x80 && req->bRequest == 0x06 && ((req->wValue >> 8) & 0xFF) == 0x03) {
++        UInt8 index = (UInt8)(req->wValue & 0xFF);
++        if (index == 0) {
++            if (req->wLength < 4) return kIOReturnNoSpace;
++            uint8_t *dst = (uint8_t *)req->pData;
++            dst[0] = 4;
++            dst[1] = 0x03;
++            dst[2] = 0x09;
++            dst[3] = 0x04;
++            req->wLenDone = 4;
++            return kIOReturnSuccess;
++        }
++        if (index == obj->iManufacturer && obj->manufacturer[0])
++            return devFillStringDescriptor(obj->manufacturer, req->pData, req->wLength, &req->wLenDone);
++        if (index == obj->iProduct && obj->product[0])
++            return devFillStringDescriptor(obj->product, req->pData, req->wLength, &req->wLenDone);
++        if (index == obj->iSerialNumber && obj->serial[0])
++            return devFillStringDescriptor(obj->serial, req->pData, req->wLength, &req->wLenDone);
++        return kIOReturnNotFound;
++    }
++    return kIOReturnUnsupported;
++}
++static IOReturn devDeviceRequestAsync(void *self, IOUSBDevRequest *req, IOAsyncCallback1 callback, void *refCon) {
++    (void)self; (void)req; (void)callback; (void)refCon;
++    return kIOReturnUnsupported;
++}
++static IOReturn devCreateInterfaceIterator(void *self, IOUSBFindInterfaceRequest *req, io_iterator_t *iter) {
++    (void)self; (void)req;
++    if (iter) *iter = IO_OBJECT_NULL;
++    return kIOReturnUnsupported;
++}
++static IOReturn devDeviceRequestTO(void *self, IOUSBDevRequestTO *req) {
++    if (!req) return kIOReturnBadArgument;
++    IOUSBDevRequest plain;
++    plain.bmRequestType = req->bmRequestType;
++    plain.bRequest = req->bRequest;
++    plain.wValue = req->wValue;
++    plain.wIndex = req->wIndex;
++    plain.wLength = req->wLength;
++    plain.pData = req->pData;
++    plain.wLenDone = 0;
++    IOReturn kr = devDeviceRequest(self, &plain);
++    req->wLenDone = plain.wLenDone;
++    return kr;
++}
++static IOReturn devDeviceRequestAsyncTO(void *self, IOUSBDevRequestTO *req, IOAsyncCallback1 callback, void *refCon) {
++    (void)self; (void)req; (void)callback; (void)refCon;
++    return kIOReturnUnsupported;
++}
++static IOReturn devSuspend(void *self, Boolean suspend) {
++    (void)self; (void)suspend;
++    return kIOReturnUnsupported;
++}
++static IOReturn devAbortPipeZero(void *self) {
++    (void)self;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetManufacturerStringIndex(void *self, UInt8 *msi) {
++    if (!msi) return kIOReturnBadArgument;
++    *msi = fromDevice(self)->iManufacturer;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetProductStringIndex(void *self, UInt8 *psi) {
++    if (!psi) return kIOReturnBadArgument;
++    *psi = fromDevice(self)->iProduct;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetSerialNumberStringIndex(void *self, UInt8 *snsi) {
++    if (!snsi) return kIOReturnBadArgument;
++    *snsi = fromDevice(self)->iSerialNumber;
++    return kIOReturnSuccess;
++}
++
++/* IOUSBDeviceInterface187..300 methods. The vtable has the full 300 layout so
++ * every interface version accepted by QueryInterface has all of its slots. */
++static IOReturn devReEnumerate(void *self, UInt32 options) {
++    (void)self; (void)options;
++    return kIOReturnNotOpen;
++}
++static IOReturn devGetBusMicroFrameNumber(void *self, UInt64 *microFrame, AbsoluteTime *atTime) {
++    (void)self; (void)microFrame; (void)atTime;
++    return kIOReturnUnsupported;
++}
++static IOReturn devGetIOUSBLibVersion(void *self, NumVersion *ioUSBLibVersion, NumVersion *usbFamilyVersion) {
++    (void)self;
++    NumVersion v;
++    memset(&v, 0, sizeof(v));
++    v.majorRev = 9;
++    v.minorAndBugRev = 0x42;
++    v.stage = 0x80; /* finalStage */
++    if (ioUSBLibVersion) *ioUSBLibVersion = v;
++    if (usbFamilyVersion) *usbFamilyVersion = v;
++    return kIOReturnSuccess;
++}
++static IOReturn devGetBusFrameNumberWithTime(void *self, UInt64 *frame, AbsoluteTime *atTime) {
++    (void)self; (void)frame; (void)atTime;
++    return kIOReturnUnsupported;
++}
++
++static IOCFPlugInInterface gUSBPlugInVtbl = {
++    NULL,
++    plugInQueryInterface,
++    plugInAddRef,
++    plugInRelease,
++    1,
++    0,
++    plugInProbe,
++    plugInStart,
++    plugInStop,
++};
++
++static IOUSBDeviceInterface300 gUSBDeviceVtbl = {
++    NULL,
++    devQueryInterface,
++    devAddRef,
++    devRelease,
++    devCreateAsyncEventSource,
++    devGetAsyncEventSource,
++    devCreateAsyncPort,
++    devGetAsyncPort,
++    devOpen,
++    devClose,
++    devGetClass,
++    devGetSubClass,
++    devGetProtocol,
++    devGetVendor,
++    devGetProduct,
++    devGetReleaseNumber,
++    devGetAddress,
++    devGetBusPowerAvailable,
++    devGetSpeed,
++    devGetNumberOfConfigurations,
++    devGetLocationID,
++    devGetConfigDescPtr,
++    devGetConfiguration,
++    devSetConfiguration,
++    devGetBusFrameNumber,
++    devResetDevice,
++    devDeviceRequest,
++    devDeviceRequestAsync,
++    devCreateInterfaceIterator,
++    devOpen,
++    devDeviceRequestTO,
++    devDeviceRequestAsyncTO,
++    devSuspend,
++    devAbortPipeZero,
++    devGetManufacturerStringIndex,
++    devGetProductStringIndex,
++    devGetSerialNumberStringIndex,
++    devReEnumerate,
++    devGetBusMicroFrameNumber,
++    devGetIOUSBLibVersion,
++    devGetBusFrameNumberWithTime,
++};
++
++static uint32_t readRegistryUInt32(io_service_t service, CFStringRef key, uint32_t fallback) {
++    CFTypeRef val = IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
++    if (!val) return fallback;
++    uint32_t out = fallback;
++    if (CFGetTypeID(val) == CFNumberGetTypeID()) {
++        int64_t tmp = 0;
++        if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &tmp))
++            out = (uint32_t)tmp;
++    }
++    CFRelease(val);
++    return out;
++}
++
++static void readRegistryString(io_service_t service, CFStringRef key, char *buf, size_t bufSize) {
++    buf[0] = '\0';
++    CFTypeRef val = IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
++    if (!val) return;
++    if (CFGetTypeID(val) == CFStringGetTypeID()) {
++        CFStringGetCString((CFStringRef)val, buf, (CFIndex)bufSize, kCFStringEncodingUTF8);
++    }
++    CFRelease(val);
++}
++
++__private_extern__ kern_return_t
++_IOUSBCreateDevicePlugInInterface(io_service_t service,
++                                  CFUUIDRef interfaceType,
++                                  IOCFPlugInInterface ***theInterface,
++                                  SInt32 *theScore)
++{
++    if (!service || !interfaceType || !theInterface)
++        return kIOReturnBadArgument;
++    if (!CFEqual(interfaceType, kIOCFPlugInInterfaceID))
++        return kIOReturnUnsupported;
++    if (!IOObjectConformsTo(service, "IOUSBHostDevice") &&
++        !IOObjectConformsTo(service, "IOUSBDevice"))
++        return kIOReturnUnsupported;
++
++    DarlingUSBDevicePlugIn *obj = (DarlingUSBDevicePlugIn *)calloc(1, sizeof(*obj));
++    if (!obj)
++        return kIOReturnNoMemory;
++
++    obj->plugInVtbl = &gUSBPlugInVtbl;
++    obj->deviceVtbl = &gUSBDeviceVtbl;
++    atomic_init(&obj->refCount, 1);
++    obj->service = service;
++    IOObjectRetain(obj->service);
++
++    obj->vendorId = (UInt16)readRegistryUInt32(service, CFSTR("idVendor"), 0);
++    obj->productId = (UInt16)readRegistryUInt32(service, CFSTR("idProduct"), 0);
++    obj->releaseNum = (UInt16)readRegistryUInt32(service, CFSTR("bcdDevice"), 0);
++    obj->deviceClass = (UInt8)readRegistryUInt32(service, CFSTR("bDeviceClass"), 0);
++    obj->deviceSubClass = (UInt8)readRegistryUInt32(service, CFSTR("bDeviceSubClass"), 0);
++    obj->deviceProtocol = (UInt8)readRegistryUInt32(service, CFSTR("bDeviceProtocol"), 0);
++    obj->deviceAddress = (UInt8)readRegistryUInt32(service, CFSTR("USB Address"), 0);
++    obj->locationId = readRegistryUInt32(service, CFSTR("locationID"), 0);
++    obj->iManufacturer = (UInt8)readRegistryUInt32(service, CFSTR("iManufacturer"), 0);
++    obj->iProduct = (UInt8)readRegistryUInt32(service, CFSTR("iProduct"), 0);
++    obj->iSerialNumber = (UInt8)readRegistryUInt32(service, CFSTR("iSerialNumber"), 0);
++
++    readRegistryString(service, CFSTR("USB Vendor Name"), obj->manufacturer, sizeof(obj->manufacturer));
++    readRegistryString(service, CFSTR("USB Product Name"), obj->product, sizeof(obj->product));
++    readRegistryString(service, CFSTR("USB Serial Number"), obj->serial, sizeof(obj->serial));
++
++    if (obj->iManufacturer == 0 && obj->manufacturer[0]) obj->iManufacturer = 1;
++    if (obj->iProduct == 0 && obj->product[0]) obj->iProduct = 2;
++    if (obj->iSerialNumber == 0 && obj->serial[0]) obj->iSerialNumber = 3;
++
++    *theInterface = &obj->plugInVtbl;
++    if (theScore) *theScore = 0;
++    return kIOReturnSuccess;
++}
+ 
+ __private_extern__
+ const char _IOKIT_USB_IOUSBLIB_C_subproj_workaround[] = "_IOKIT_USB_IOUSBLIB_C_";

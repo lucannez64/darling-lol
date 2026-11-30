@@ -43,7 +43,7 @@
       "revision": "534684e6748dffbd875c6cd1942477a52b66a077",
       "repository": "https://github.com/darlinghq/darling-iokituser.git",
       "patch": "patches/IOKitUser.patch",
-      "modified_files": 1,
+      "modified_files": 3,
       "new_files": []
     },
     {
@@ -205,7 +205,10 @@
         "src/IOEthernetInterface.mm",
         "src/HostSecureBoot.h",
         "src/IODTNVRAM.h",
-        "src/IODTNVRAM.mm"
+        "src/IODTNVRAM.mm",
+        "src/HostUSBDevices.h",
+        "src/IOUSBHostDevice.h",
+        "src/IOUSBHostDevice.mm"
       ]
     },
     {
@@ -354,7 +357,7 @@
       "revision": "fa29287aa2f0115271e091f1031f53c9e024005d",
       "repository": "https://github.com/darlinghq/darling-xnu.git",
       "patch": "patches/xnu.patch",
-      "modified_files": 111,
+      "modified_files": 112,
       "new_files": [
         "darling/src/libsystem_kernel/emulation/include/common/cpu_topology.h",
         "darling/src/libsystem_kernel/emulation/include/common/private_mutex.h",
@@ -375,7 +378,9 @@
         "darling/src/libsystem_kernel/emulation/include/common/cpu_identity.h",
         "darling/src/libsystem_kernel/emulation/src/common/cpu_identity.c",
         "darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/thread_selfusage.h",
-        "darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c"
+        "darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c",
+        "darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/darwin_syscall_trap.h",
+        "darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c"
       ]
     },
     {
