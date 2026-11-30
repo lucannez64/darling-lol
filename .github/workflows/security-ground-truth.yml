@@ -24,7 +24,7 @@ jobs:
       matrix:
         # arm64 runners. Intel hosts can run the same probe manually; the
         # GitHub Intel labels are retired or persistently queued.
-        os: [macos-15]
+        os: [macos-15, macos-latest, macos-14]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
