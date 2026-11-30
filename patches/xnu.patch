@@ -14276,10 +14276,10 @@ index 00000000..97c63703
 +#endif // _RCLOL_DARWIN_SYSCALL_TRAP_H
 diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c
 new file mode 100644
-index 00000000..22871c66
+index 00000000..70b156b2
 --- /dev/null
 +++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c
-@@ -0,0 +1,459 @@
+@@ -0,0 +1,498 @@
 +// darling-lol: seccomp(SECCOMP_RET_TRAP) dispatcher for raw inline x86-64
 +// Darwin `syscall` (0f 05) instructions. See darwin_syscall_trap.h.
 +
@@ -14330,6 +14330,8 @@ index 00000000..22871c66
 +#define RCLOL_DARWIN_BSD_VFORK_NR     66U
 +#define RCLOL_DARWIN_BSD_SIGPROCMASK_NR    48U
 +#define RCLOL_DARWIN_BSD_PTHREAD_SIGMASK_NR 329U
++#define RCLOL_DARWIN_BSD_INDIRECT_NR       0U
++#define RCLOL_DARWIN_MACHDEP_SET_TSD_NR    3U
 +#define RCLOL_DARWIN_SIG_BLOCK        1
 +#define RCLOL_DARWIN_SIG_UNBLOCK      2
 +#define RCLOL_DARWIN_SIG_SETMASK      3
@@ -14411,7 +14413,12 @@ index 00000000..22871c66
 +
 +	if (set != NULL) {
 +		linux_sigset_t in;
-+		sigset_bsd_to_linux(set, &in);
++		// Copy the caller's mask into a local before converting it, matching XNU,
++		// which reads the user set into kernel storage first. The mask is only
++		// written back to *saved after the new value is fully computed, so a
++		// failure here leaves the caller's mask unchanged.
++		sigset_t local_set = *set;
++		sigset_bsd_to_linux(&local_set, &in);
 +		switch (how) {
 +		case RCLOL_DARWIN_SIG_BLOCK:
 +			next |= in;
@@ -14547,10 +14554,12 @@ index 00000000..22871c66
 +				*out_efl |= 1LL;
 +				is_err = 1;
 +			} else if ((nr == RCLOL_DARWIN_BSD_FORK_NR || nr == RCLOL_DARWIN_BSD_VFORK_NR) && ret == 0) {
-+				// XNU fork ABI: the child gets RDX = 1 (the libsystem
-+				// wrapper then zeroes RAX); the parent gets RDX = 0 and
-+				// the child PID in RAX.
-+				*out_rax = 0;
++				// XNU fork ABI at the raw trap boundary: the child gets its
++				// own PID in RAX and RDX = 1 (the libsystem wrapper then
++				// turns that into 0); the parent gets the child PID in RAX
++				// and RDX = 0. An inline caller that reads RAX directly in
++				// the child must see the child PID, not 0.
++				*out_rax = (long long) LINUX_SYSCALL0(__NR_getpid);
 +				*out_rdx = 1;
 +				*out_efl &= ~1LL;
 +			} else {
@@ -14577,7 +14586,16 @@ index 00000000..22871c66
 +			*out_efl &= ~1LL;
 +		}
 +	} else if (cls == RCLOL_DARWIN_CLASS_MACHDEP) {
-+		if (nr < (sizeof(__machdep_syscall_table) / sizeof(__machdep_syscall_table[0])) &&
++		if (nr == RCLOL_DARWIN_MACHDEP_SET_TSD_NR) {
++			// machdep slot 3 (thread_set_tsd_base) returns void, so calling it
++			// through rclol_syscall8_fn would copy an undefined value to RAX.
++			// Use a typed adapter and report success (XNU's handler cannot fail
++			// once the base is set).
++			typedef void (*rclol_set_tsd_fn)(void*, int);
++			((rclol_set_tsd_fn) __machdep_syscall_table[nr])((void*) a1, (int) a2);
++			*out_rax = 0;
++			*out_efl &= ~1LL;
++		} else if (nr < (sizeof(__machdep_syscall_table) / sizeof(__machdep_syscall_table[0])) &&
 +		    __machdep_syscall_table[nr] != NULL) {
 +			rclol_syscall8_fn fn = (rclol_syscall8_fn) __machdep_syscall_table[nr];
 +			ret = fn(a1, a2, a3, a4, a5, a6, 0, 0);
@@ -14632,34 +14650,55 @@ index 00000000..22871c66
 +		return true;
 +	}
 +
-+	// Arguments 7 and 8 sit above the wrapper's return address. Read only as
-+	// many as the syscall takes, so a call with six or fewer never touches
-+	// the user stack.
-+	long a7 = 0, a8 = 0;
 +	uint32_t cls = raw_nr >> 24;
 +	uint32_t nr = raw_nr & 0x00ffffffU;
++
++	// XNU resolves the BSD indirect syscall (slot 0, SYS_syscall) before
++	// decoding arguments: the real number is the first argument and the rest
++	// shift down by one, with the sixth coming from the user stack. Resolve it
++	// here so an inline syscall(SYS_sigprocmask, ...) reaches the same handler
++	// and argument layout as the direct form.
++	int indirect = (cls == RCLOL_DARWIN_CLASS_BSD && nr == RCLOL_DARWIN_BSD_INDIRECT_NR);
++	if (indirect) {
++		nr = (uint32_t) regs->rdi & 0x00ffffffU;
++		raw_nr = (RCLOL_DARWIN_CLASS_BSD << 24) | nr;
++	}
++
++	// The register arguments, then any that spill onto the stack above the
++	// wrapper's return address. Read stack words only for a supported target
++	// (arity is non-zero only for known slots), so an unsupported or
++	// six-or-fewer-argument call never touches the user stack.
++	const volatile long* user_sp = (const volatile long*) (uintptr_t) regs->rsp;
++	long a1, a2, a3, a4, a5, a6, a7 = 0, a8 = 0;
 +	int stack_args = 0;
 +	if (cls == RCLOL_DARWIN_CLASS_BSD)
 +		stack_args = darwin_bsd_stack_args(nr);
 +	else if (cls == RCLOL_DARWIN_CLASS_MACH)
 +		stack_args = darwin_mach_stack_args(nr);
-+	if (stack_args > 0) {
-+		const volatile long* user_sp = (const volatile long*) (uintptr_t) regs->rsp;
-+		a7 = user_sp[1];
-+		if (stack_args > 1)
-+			a8 = user_sp[2];
++
++	if (indirect) {
++		a1 = (long) regs->rsi;
++		a2 = (long) regs->rdx;
++		a3 = (long) regs->r10;
++		a4 = (long) regs->r8;
++		a5 = (long) regs->r9;
++		a6 = user_sp[1];                 // sixth arg already spilled
++		if (stack_args > 0) a7 = user_sp[2];
++		if (stack_args > 1) a8 = user_sp[3];
++	} else {
++		a1 = (long) regs->rdi;
++		a2 = (long) regs->rsi;
++		a3 = (long) regs->rdx;
++		a4 = (long) regs->r10;
++		a5 = (long) regs->r8;
++		a6 = (long) regs->r9;
++		if (stack_args > 0) a7 = user_sp[1];
++		if (stack_args > 1) a8 = user_sp[2];
 +	}
 +
 +	dispatch_darwin_syscall(
 +		raw_nr,
-+		(long) regs->rdi,
-+		(long) regs->rsi,
-+		(long) regs->rdx,
-+		(long) regs->r10,
-+		(long) regs->r8,
-+		(long) regs->r9,
-+		a7,
-+		a8,
++		a1, a2, a3, a4, a5, a6, a7, a8,
 +		&ctxt->uc_sigmask,
 +		&regs->rax,
 +		&regs->rdx,

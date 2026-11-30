@@ -200,6 +200,11 @@ static long fake_eight(long a1, long a2, long a3, long a4, long a5, long a6, lon
     g_a7 = a7; g_a8 = a8;
     return 0;
 }}
+/* machdep slot 3 (thread_set_tsd_base) returns void, like the real handler. */
+static volatile long g_tsd_ran, g_tsd_ptr, g_tsd_unk;
+static void fake_set_tsd(void* ptr, int unk) {{
+    g_tsd_ran = 1; g_tsd_ptr = (long)ptr; g_tsd_unk = unk;
+}}
 
 #define sigset_t darwin_sigset_t
 {impl}
@@ -249,8 +254,10 @@ int main(void) {{
     __bsd_syscall_table[26] = (void*)fake_ptrace;
     __bsd_syscall_table[483] = (void*)fake_csrctl;
     __mach_syscall_table[28] = (void*)fake_task_self;
-    __machdep_syscall_table[3] = (void*)fake_machdep;
+    __machdep_syscall_table[3] = (void*)fake_set_tsd;  /* void return, typed adapter */
+    __machdep_syscall_table[5] = (void*)fake_machdep;  /* generic long-returning slot */
     __bsd_syscall_table[2] = (void*)fake_fork;
+    __bsd_syscall_table[40] = (void*)fake_eight; /* 6-arg slot: no stack read */
     __bsd_syscall_table[305] = (void*)fake_eight; /* psynch_cvwait, 8 args */
     __bsd_syscall_table[303] = (void*)fake_eight; /* psynch_cvbroad, 7 args */
     __mach_syscall_table[32] = (void*)fake_eight; /* mach_msg_overwrite_trap, 8 args */
@@ -324,9 +331,16 @@ int main(void) {{
     raw_call(0x0100001cU, 0, 0, 0, 0, 0, 0, &rax, &rdx, &cf);
     assert(cf == 0 && rax == 0x103);
 
-    /* 7. Machdep trap (class 3) */
-    raw_call(0x03000003U, 41, 0, 0, 0, 0, 0, &rax, &rdx, &cf);
+    /* 7. Machdep trap (class 3), generic long-returning slot */
+    raw_call(0x03000005U, 41, 0, 0, 0, 0, 0, &rax, &rdx, &cf);
     assert(cf == 0 && rax == 50);
+
+    /* 7b. Machdep slot 3 (thread_set_tsd_base) returns void: the typed adapter
+     *     must run it and report a defined success (rax == 0), not a leaked
+     *     register value. */
+    g_tsd_ran = 0;
+    raw_call(0x03000003U, 0xbeef, 7, 0, 0, 0, 0, &rax, &rdx, &cf);
+    assert(cf == 0 && rax == 0 && g_tsd_ran == 1 && g_tsd_ptr == 0xbeef && g_tsd_unk == 7);
 
     /* 8. Normal Linux syscall passes straight through without SIGSYS */
     int before = g_sigsys_count;
@@ -359,10 +373,11 @@ int main(void) {{
     sigemptyset(&host);
     assert(sigprocmask(SIG_SETMASK, &host, NULL) == 0);
 
-    /* 11. Raw fork: child sees RDX = 1, parent RDX = 0 and the child PID */
+    /* 11. Raw fork: child sees its own PID in RAX and RDX = 1; parent sees the
+     *     child PID in RAX and RDX = 0. */
     raw_call(0x02000002U, 0, 0, 0, 0, 0, 0, &rax, &rdx, &cf);
     if (cf == 0 && rdx == 1)
-        _exit(42);
+        _exit(rax == getpid() ? 42 : 43);  /* child: RAX must be the child PID */
     assert(cf == 0 && rdx == 0 && rax > 0);
     int st = 0;
     assert(waitpid((pid_t)rax, &st, 0) == (pid_t)rax);
@@ -378,9 +393,28 @@ int main(void) {{
     g_a7 = g_a8 = 0;
     assert(raw8(1, 2, 3, 4, 5, 6, 0x777, 0x888, 0x01000020) == 0);
     assert(g_a7 == 0x777 && g_a8 == 0x888);
-    g_a7 = g_a8 = 0;
-    raw_call(0x02000014U, 1, 2, 3, 4, 5, 6, &rax, &rdx, &cf); /* 6 args: no stack read */
+    /* A six-argument slot must not touch the user stack. Route it through
+     * fake_eight (which copies whatever it was handed into g_a7/g_a8) with live
+     * sentinels on the stack, so an erroneous stack read becomes observable. */
+    g_a7 = 0x1234; g_a8 = 0x5678;
+    assert(raw8(1, 2, 3, 4, 5, 6, 0xdead, 0xbeef, 0x02000028) == 0); /* slot 40 */
     assert(g_a7 == 0 && g_a8 == 0);
+
+    /* 13. Indirect BSD syscall (slot 0) resolves the real number from the first
+     *     argument and reaches the same handler as the direct form. */
+    raw_call(0x02000000U, 20 /* getpid */, 11, 22, 33, 44, 55, &rax, &rdx, &cf);
+    assert(cf == 0 && rax == 12345);
+    assert(g_last_args[0] == 11 && g_last_args[1] == 22 && g_last_args[2] == 33);
+    /* Indirect sigprocmask must reach darwin_raw_sigprocmask, not the plain
+     * handler, so the mask change survives the trap return. */
+    sigemptyset(&host);
+    assert(sigprocmask(SIG_SETMASK, &host, NULL) == 0);
+    darwin_sigset_t iblk = 1u << (SIGUSR1 - 1);
+    raw_call(0x02000000U, 48 /* sigprocmask */, 1 /* SIG_BLOCK */, (long)&iblk, 0, 0, 0, &rax, &rdx, &cf);
+    assert(cf == 0 && rax == 0);
+    assert(sigprocmask(SIG_BLOCK, NULL, &host) == 0 && sigismember(&host, SIGUSR1) == 1);
+    sigemptyset(&host);
+    assert(sigprocmask(SIG_SETMASK, &host, NULL) == 0);
 
     /* 13. A child execs with the opt-out under the inherited filter */
     fflush(stdout);

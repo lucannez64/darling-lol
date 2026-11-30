@@ -648,10 +648,16 @@ index 34e74ad..0d0740b 100644
  	std::list<IOService*> m_registeredServices;
  };
 diff --git a/src/ServiceRegistry.mm b/src/ServiceRegistry.mm
-index aaed046..7a190c3 100644
+index aaed046..bff6394 100644
 --- a/src/ServiceRegistry.mm
 +++ b/src/ServiceRegistry.mm
-@@ -24,6 +24,9 @@
+@@ -19,11 +19,15 @@
+ 
+ #include "iokitd.h"
+ #include "ServiceRegistry.h"
++#include "IOUSBHostDevice.h"
+ #include <IOKit/IOCFUnserialize.h>
+ #include <CoreFoundation/CFString.h>
  #include <IOKit/IOReturn.h>
  #include <os/log.h>
  #include <stdexcept>
@@ -661,7 +667,7 @@ index aaed046..7a190c3 100644
  #include "IOIterator.h"
  
  extern "C" {
-@@ -49,6 +52,16 @@ IOIterator* ServiceRegistry::iteratorForMatchingServices(NSDictionary* criteria)
+@@ -49,6 +53,16 @@ IOIterator* ServiceRegistry::iteratorForMatchingServices(NSDictionary* criteria)
  	return new IOIterator(matching);
  }
  
@@ -678,7 +684,7 @@ index aaed046..7a190c3 100644
  void ServiceRegistry::registerService(IOService* service)
  {
  	m_registeredServices.push_back(service);
-@@ -118,3 +131,91 @@ kern_return_t is_io_service_get_matching_services
+@@ -118,3 +132,95 @@ kern_return_t is_io_service_get_matching_services
      // Old unsupported API
      return kIOReturnUnsupported;
  }
@@ -748,9 +754,13 @@ index aaed046..7a190c3 100644
 +		NSDictionary* criteria = unserializeMatching("io_service_add_notification_bin_64", matching, matchingCnt);
 +		IOIterator* iterator;
 +
-+		// The registry is fixed once iokitd has started, so no service is ever published or
-+		// terminated later. The notification object is the iterator of the services that match
-+		// now (as in IOKit for the publish/matched types); termination types start out empty.
++		// Host USB devices are discovered lazily and may not have been published
++		// when iokitd first came up, so refresh them before taking the snapshot a
++		// subscriber receives. This makes a subscriber that registers before the
++		// host sysfs was visible still see the devices in its initial iterator.
++		// Delivery remains snapshot-based (as in IOKit for the publish/matched
++		// types); termination types start out empty.
++		IOUSBHostDevice::refreshRegistration(ServiceRegistry::instance());
 +		if (!strcmp(notification_type, "IOServicePublish") ||
 +			!strcmp(notification_type, "IOServiceFirstMatch") ||
 +			!strcmp(notification_type, "IOServiceMatched"))
@@ -4752,10 +4762,10 @@ index 0000000..eb97cc0
 +}
 diff --git a/src/HostUSBDevices.h b/src/HostUSBDevices.h
 new file mode 100644
-index 0000000..4fd239c
+index 0000000..e1c5555
 --- /dev/null
 +++ b/src/HostUSBDevices.h
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,235 @@
 +#ifndef DARLING_HOST_USB_DEVICES_H
 +#define DARLING_HOST_USB_DEVICES_H
 +
@@ -4816,7 +4826,29 @@ index 0000000..4fd239c
 +	return true;
 +}
 +
-+inline std::string sanitizeRegistryName(const std::string& raw, uint32_t locationId)
++// Apple's locationID packs one 4-bit nibble per hub port, so a Linux port
++// number above 15 cannot be represented and two such ports would share a
++// locationID (e.g. 1-15 and 1-16). Report whether any port in the sysfs chain
++// overflows the nibble, so the registry name can stay unique in that case.
++inline bool portChainOverflowsNibble(const std::string& sysfsName)
++{
++	size_t dash = sysfsName.find('-');
++	if (dash == std::string::npos)
++		return false;
++	uint32_t port = 0;
++	bool have = false;
++	for (size_t i = dash + 1; i <= sysfsName.size(); ++i)
++	{
++		char c = (i < sysfsName.size()) ? sysfsName[i] : '.';
++		if (c >= '0' && c <= '9') { port = port * 10 + uint32_t(c - '0'); have = true; }
++		else if (c == '.') { if (have && port > 0xf) return true; port = 0; have = false; }
++		else break;
++	}
++	return false;
++}
++
++inline std::string sanitizeRegistryName(const std::string& raw, uint32_t locationId,
++                                        const std::string& sysfsName = std::string())
 +{
 +	std::string clean;
 +	clean.reserve(raw.size());
@@ -4831,7 +4863,18 @@ index 0000000..4fd239c
 +		clean = "IOUSBHostDevice";
 +	char suffix[16];
 +	std::snprintf(suffix, sizeof(suffix), "@%08x", locationId);
-+	return clean + suffix;
++	clean += suffix;
++	// The locationID alone is ambiguous once a port exceeds 15; append the
++	// stable sysfs port chain (which is unique per port and independent of the
++	// USB address) so each device still gets a distinct, stable registry path.
++	if (!sysfsName.empty() && portChainOverflowsNibble(sysfsName))
++	{
++		clean.push_back('-');
++		for (char c : sysfsName)
++			if ((c >= '0' && c <= '9') || c == '-')
++				clean.push_back(c);
++	}
++	return clean;
 +}
 +
 +// Apple's locationID is 0xBBPPPPPP: the bus number in the top byte, then one
@@ -4927,7 +4970,7 @@ index 0000000..4fd239c
 +		info.manufacturer = readTrimmedFile(devDir + "/manufacturer");
 +		info.product = readTrimmedFile(devDir + "/product");
 +		info.serial = readTrimmedFile(devDir + "/serial");
-+		info.registryName = sanitizeRegistryName(info.product, info.locationId);
++		info.registryName = sanitizeRegistryName(info.product, info.locationId, info.sysfsName);
 +		result.push_back(std::move(info));
 +	}
 +	closedir(dir);

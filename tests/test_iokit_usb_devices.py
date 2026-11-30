@@ -146,6 +146,16 @@ int main(int argc, char** argv) {{
     assert(HostUSBDevices::locationIdFromSysfsName("1-12", 1) == 0x01c00000u);
     assert(HostUSBDevices::locationIdFromSysfsName("1-20", 1) == 0x01f00000u);
     assert(HostUSBDevices::locationIdFromSysfsName("3-1.1.1.1.1.1.1", 3) == 0x03111111u);
+
+    // Ports above 15 saturate the locationID nibble (1-15 and 1-16 both give
+    // 0x01f00000), so the registry name must still distinguish them, while a
+    // normal (<=15) port keeps the plain Apple-style name.
+    assert(HostUSBDevices::sanitizeRegistryName("Hub Dev", 0x01300000u, "1-3") == "Hub Dev@01300000");
+    std::string n15 = HostUSBDevices::sanitizeRegistryName("Hub Dev", 0x01f00000u, "1-15");
+    std::string n16 = HostUSBDevices::sanitizeRegistryName("Hub Dev", 0x01f00000u, "1-16");
+    assert(n15 != n16);
+    // Stable: the same port yields the same name regardless of USB address.
+    assert(n16 == HostUSBDevices::sanitizeRegistryName("Hub Dev", 0x01f00000u, "1-16"));
     return 0;
 }}
 ''')
