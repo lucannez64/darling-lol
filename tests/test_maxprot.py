@@ -85,7 +85,8 @@ int main(void)
     __darling_maxprot_forget(lo, 2 * P);               /* COPY drops caps... */
     assert(__darling_maxprot_allows(lo, P, R | W | X));
     __darling_maxprot_load(saved, n);                  /* ...failed change restores them */
-    assert(!__darling_maxprot_allows(lo, P, R | W));       /* page 0 re-capped */
+    assert(!__darling_maxprot_allows(lo, P, R | W));       /* page 0 re-capped... */
+    assert(__darling_maxprot_allows(lo, P, R | X));        /* ...to exactly R|X */
     assert(__darling_maxprot_allows(lo + P, P, R | W | X)); /* page 1 still uncapped */
     __darling_maxprot_forget(0, ~0ul >> 1);
     /* Full maximum records nothing. */
