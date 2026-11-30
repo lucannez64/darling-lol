@@ -49,6 +49,23 @@ jobs:
             arch -x86_64 ./self_view_x86_64 > "self-view-${{ matrix.os }}-x86_64.json"
           fi
 
+      - name: Build memory-semantics probe
+        run: |
+          clang -O2 -Wall -Wextra -arch arm64 -o memory_semantics_arm64 tests/security/probe/memory_semantics.c
+          clang -O2 -Wall -Wextra -arch x86_64 -o memory_semantics_x86_64 tests/security/probe/memory_semantics.c
+
+      - name: Run memory-semantics probe
+        # A crash is a result too: keep what was printed and the exit status.
+        run: |
+          set +e
+          ./memory_semantics_arm64 > "memory-semantics-${{ matrix.os }}-arm64.json"
+          echo $? > "memory-semantics-${{ matrix.os }}-arm64.exit"
+          if arch -x86_64 /usr/bin/true 2> /dev/null; then
+            arch -x86_64 ./memory_semantics_x86_64 > "memory-semantics-${{ matrix.os }}-x86_64.json"
+            echo $? > "memory-semantics-${{ matrix.os }}-x86_64.exit"
+          fi
+          exit 0
+
       - name: sysctl names and values
         # Host name and per-boot identifiers are blanked; the names are kept.
         run: |
@@ -85,5 +102,7 @@ jobs:
           path: |
             ground-truth-*.json
             self-view-*.json
+            memory-semantics-*.json
+            memory-semantics-*.exit
             sysctl-*.txt
             codesign-*.txt
