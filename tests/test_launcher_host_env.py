@@ -360,6 +360,11 @@ class NvidiaVram(HostEnvFixture):
     def test_icd_pin_reads_library_arch_and_keeps_unmarked_manifests(self):
         folder = self.icd_dir(nvidia_icd_a='32', nvidia_icd_b=None)
         self.assertEqual(self.pick(folder), f'{folder}/nvidia_icd_b.json')
+        # JSON allows a newline between the key and the value.
+        split = self.icd_dir(nvidia_icd_a='32', nvidia_icd_b='64')
+        text = Path(split, 'nvidia_icd_a.json').read_text()
+        Path(split, 'nvidia_icd_a.json').write_text(text.replace('"library_arch": ', '"library_arch" :\n\t '))
+        self.assertEqual(self.pick(split), f'{split}/nvidia_icd_b.json')
         plain = self.icd_dir(nvidia_icd=None)
         self.assertEqual(self.pick(plain), f'{plain}/nvidia_icd.json')
 

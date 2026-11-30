@@ -106,7 +106,9 @@ nvidia_64bit_icd() {
   for nvicd in "$icd_dir"/nvidia_icd*.json; do
    [ -r "$nvicd" ] || continue
    case "${nvicd##*/}" in *i686*|*i386*|*x86.json|*32.json) continue;; esac
-   icd_arch=$(sed -n 's/.*"library_arch"[[:space:]]*:[[:space:]]*"\([0-9]*\)".*/\1/p' "$nvicd" 2>/dev/null || true)
+   # Join the lines first: JSON allows newlines between the key and its value.
+   icd_arch=$(awk '{ s = s " " $0 } END { if (match(s, /"library_arch"[[:space:]]*:[[:space:]]*"[0-9]+"/)) {
+     v = substr(s, RSTART, RLENGTH); sub(/^"library_arch"[[:space:]]*:[[:space:]]*"/, "", v); sub(/"$/, "", v); print v } }' "$nvicd" 2>/dev/null || true)
    [ "$icd_arch" = 32 ] && continue
    printf '%s\n' "$nvicd"
    return 0
