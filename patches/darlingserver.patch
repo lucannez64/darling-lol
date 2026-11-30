@@ -133,7 +133,7 @@ index a5ddfc7..607cf17 100644
  void dtape_semaphore_destroy(dtape_semaphore_t* semaphore);
  
 diff --git a/duct-tape/include/darlingserver/duct-tape/hooks.h b/duct-tape/include/darlingserver/duct-tape/hooks.h
-index 1dde8b7..b761e49 100644
+index 1dde8b7..a4d13cf 100644
 --- a/duct-tape/include/darlingserver/duct-tape/hooks.h
 +++ b/duct-tape/include/darlingserver/duct-tape/hooks.h
 @@ -28,6 +28,8 @@ typedef dtape_thread_t* (*dtape_hook_current_thread_f)(void);
@@ -145,31 +145,33 @@ index 1dde8b7..b761e49 100644
  typedef void (*dtape_hook_get_load_info_f)(dtape_load_info_t* load_info);
  
  typedef void (*dtape_hook_thread_suspend_f)(void* thread_context, dtape_thread_continuation_callback_f continuation_callback, void* continuation_contex, libsimple_lock_t* unlock_me);
-@@ -52,9 +54,11 @@ typedef void (*dtape_hook_current_thread_set_bsd_retval_f)(uint32_t retval);
+@@ -52,9 +54,12 @@ typedef void (*dtape_hook_current_thread_set_bsd_retval_f)(uint32_t retval);
  typedef bool (*dtape_hook_task_read_memory_f)(void* task_context, uintptr_t remote_address, void* local_buffer, size_t length);
  typedef bool (*dtape_hook_task_write_memory_f)(void* task_context, uintptr_t remote_address, const void* local_buffer, size_t length);
  typedef dtape_task_t* (*dtape_hook_task_lookup_f)(int id, bool id_is_nsid, bool retain);
 +typedef bool (*dtape_hook_task_allows_debug_f)(void* caller_context, void* target_context, bool name_only);
  typedef dtape_task_t* (*dtape_hook_task_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
  typedef void (*dtape_hook_task_get_memory_info_f)(void* task_context, dtape_memory_info_t* memory_info);
++typedef void (*dtape_hook_task_get_memory_footprint_f)(void* task_context, dtape_memory_footprint_t* footprint);
  typedef bool (*dtape_hook_task_get_memory_region_info_f)(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info);
 +typedef bool (*dtape_hook_task_get_page_info_f)(void* task_context, uintptr_t page_address, dtape_page_info_t* page_info);
  typedef uintptr_t (*dtape_hook_task_allocate_pages_f)(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags);
  typedef int (*dtape_hook_task_free_pages_f)(void* task_context, uintptr_t address, size_t page_count);
  typedef uintptr_t (*dtape_hook_task_map_file_f)(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags);
-@@ -103,9 +107,11 @@ typedef struct dtape_hooks {
+@@ -103,9 +108,12 @@ typedef struct dtape_hooks {
  	dtape_hook_task_read_memory_f task_read_memory;
  	dtape_hook_task_write_memory_f task_write_memory;
  	dtape_hook_task_lookup_f task_lookup;
 +	dtape_hook_task_allows_debug_f task_allows_debug;
  	dtape_hook_task_lookup_eternal_f task_lookup_eternal;
  	dtape_hook_task_get_memory_info_f task_get_memory_info;
++	dtape_hook_task_get_memory_footprint_f task_get_memory_footprint;
  	dtape_hook_task_get_memory_region_info_f task_get_memory_region_info;
 +	dtape_hook_task_get_page_info_f task_get_page_info;
  	dtape_hook_task_allocate_pages_f task_allocate_pages;
  	dtape_hook_task_free_pages_f task_free_pages;
  	dtape_hook_task_map_file_f task_map_file;
-@@ -122,6 +128,8 @@ typedef struct dtape_hooks {
+@@ -122,6 +130,8 @@ typedef struct dtape_hooks {
  	dtape_hook_task_remove_port_set_member_f task_remove_port_set_member;
  	dtape_hook_task_clear_port_set_f task_clear_port_set;
  #endif
@@ -1648,10 +1650,36 @@ index dc1cfa5..f2520e7 100644
  
  bool work_interval_port_type_render_server(mach_port_name_t port_name) {
 diff --git a/duct-tape/src/task.c b/duct-tape/src/task.c
-index a9eb4bc..622e25d 100644
+index a9eb4bc..961cc41 100644
 --- a/duct-tape/src/task.c
 +++ b/duct-tape/src/task.c
-@@ -520,8 +520,24 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
+@@ -472,12 +472,25 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
+ 			info->resident_size_peak = meminfo.resident_size;
+ 			info->virtual_size = meminfo.virtual_size;
+ 
++			// Linux's anonymous and shared memory stand in for macOS's internal (dirty
++			// anonymous) memory, and its swap for the compressor.
++			dtape_memory_footprint_t footprint;
++			dtape_hooks->task_get_memory_footprint(task->context, &footprint);
++			if (footprint.resident_peak > info->resident_size_peak) {
++				info->resident_size_peak = footprint.resident_peak;
++			}
++			info->internal = footprint.internal_size;
++			info->compressed = footprint.swapped_size;
++
+ 			// TODO: fill in other stuff
+ 
+ 			*task_info_count = TASK_VM_INFO_REV0_COUNT;
+ 
+ 			if (orig_info_count >= TASK_VM_INFO_REV1_COUNT) {
+ 
++				// macOS counts a task's footprint as its internal plus compressed memory.
++				info->phys_footprint = info->internal + info->compressed;
++
+ 				*task_info_count = TASK_VM_INFO_REV1_COUNT;
+ 
+ 				if (orig_info_count >= TASK_VM_INFO_REV2_COUNT) {
+@@ -520,8 +533,24 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
  			return KERN_SUCCESS;
  		};
  
@@ -1677,7 +1705,7 @@ index a9eb4bc..622e25d 100644
  	}
  };
  
-@@ -585,7 +601,7 @@ kern_return_t task_restartable_ranges_synchronize(task_t task) {
+@@ -585,7 +614,7 @@ kern_return_t task_restartable_ranges_synchronize(task_t task) {
  };
  
  kern_return_t task_set_exc_guard_behavior(task_t task, task_exc_guard_behavior_t behavior) {
@@ -1686,7 +1714,7 @@ index a9eb4bc..622e25d 100644
  };
  
  kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_info_in, mach_msg_type_number_t task_info_count) {
-@@ -593,7 +609,8 @@ kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_
+@@ -593,7 +622,8 @@ kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_
  };
  
  kern_return_t task_set_phys_footprint_limit(task_t task, int new_limit_mb, int* old_limit_mb) {
@@ -1696,7 +1724,7 @@ index a9eb4bc..622e25d 100644
  };
  
  kern_return_t task_set_state(task_t task, int flavor, thread_state_t state, mach_msg_type_number_t state_count) {
-@@ -629,6 +646,19 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
+@@ -629,6 +659,19 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
  		goto out;
  	}
  
@@ -2462,7 +2490,7 @@ index 708f3f3..0052d2e 100644
  
  		bool sendMany(int socket);
 diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
-index c97be30..9b659de 100644
+index c97be30..a67b751 100644
 --- a/internal-include/darlingserver/process.hpp
 +++ b/internal-include/darlingserver/process.hpp
 @@ -21,6 +21,8 @@
@@ -2482,7 +2510,21 @@ index c97be30..9b659de 100644
  #include <darlingserver/logging.hpp>
  #include <darlingserver/registry.hpp>
  
-@@ -86,6 +89,7 @@ namespace DarlingServer {
+@@ -75,6 +78,13 @@ namespace DarlingServer {
+ 			uint64_t regionCount;
+ 		};
+ 
++		// From /proc/<pid>/status, in bytes; 0 for a field the kernel does not report.
++		struct MemoryFootprint {
++			uint64_t residentPeak; // VmHWM
++			uint64_t internalSize; // RssAnon + RssShmem
++			uint64_t swappedSize; // VmSwap
++		};
++
+ 		struct MemoryRegionInfo {
+ 			uintptr_t startAddress;
+ 			uint64_t pageCount;
+@@ -86,6 +96,7 @@ namespace DarlingServer {
  	private:
  		pid_t _pid;
  		pid_t _nspid;
@@ -2490,7 +2532,7 @@ index c97be30..9b659de 100644
  		EternalID _eid;
  		std::shared_ptr<FD> _pidfd;
  		mutable std::shared_mutex _rwlock;
-@@ -94,6 +98,14 @@ namespace DarlingServer {
+@@ -94,6 +105,14 @@ namespace DarlingServer {
  		std::shared_ptr<FD> _vchrootDescriptor;
  		dtape_task_t* _dtapeTask;
  		std::weak_ptr<Process> _parentProcess;
@@ -2505,7 +2547,7 @@ index c97be30..9b659de 100644
  		bool _startSuspended = false;
  		bool _pendingReplacement = false;
  		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
-@@ -102,6 +114,22 @@ namespace DarlingServer {
+@@ -102,6 +121,22 @@ namespace DarlingServer {
  		Architecture _architecture;
  		std::weak_ptr<Process> _tracerProcess;
  		std::string _executablePath;
@@ -2528,15 +2570,17 @@ index c97be30..9b659de 100644
  		bool _dead = false;
  		std::shared_ptr<Process> _selfReference = nullptr;
  		std::vector<uint32_t> _groups;
-@@ -187,6 +215,7 @@ namespace DarlingServer {
+@@ -186,7 +221,9 @@ namespace DarlingServer {
+ 		Architecture architecture() const;
  
  		MemoryInfo memoryInfo() const;
++		MemoryFootprint memoryFootprint() const;
  		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
 +		bool queryPageInfo(uintptr_t pageAddress, uint64_t& pagemapEntry, bool& pagemapValid, bool& csValid) const;
  
  		std::shared_ptr<Process> tracerProcess() const;
  		bool setTracerProcess(std::shared_ptr<Process> tracerProcess);
-@@ -194,6 +223,22 @@ namespace DarlingServer {
+@@ -194,6 +231,22 @@ namespace DarlingServer {
  		std::string executablePath() const;
  		void setExecutablePath(std::string path);
  
@@ -4451,7 +4495,7 @@ index 414c1d6..8295d69 100644
 +	}
 +};
 diff --git a/src/process.cpp b/src/process.cpp
-index 9cd7b81..925b0f1 100644
+index 9cd7b81..f65b152 100644
 --- a/src/process.cpp
 +++ b/src/process.cpp
 @@ -25,17 +25,34 @@
@@ -4668,11 +4712,36 @@ index 9cd7b81..925b0f1 100644
  			parent->_notifyListeningKqchannels(NOTE_FORK, nsid());
  		}
  	}
-@@ -465,7 +588,106 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
+@@ -465,7 +588,131 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
  	return info;
  };
  
 -static const std::regex memoryRegionEntryRegex("([0-9a-fA-F]+)\\-([0-9a-fA-F]+)\\s+((?:r|w|x|p|s|\\-)+)\\s+([0-9a-fA-F]+)");
++DarlingServer::Process::MemoryFootprint DarlingServer::Process::memoryFootprint() const {
++	if (isDead()) {
++		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call memoryFootprint");
++	}
++
++	MemoryFootprint footprint {};
++	FILE* file = fopen(("/proc/" + std::to_string(_pid) + "/status").c_str(), "re");
++	if (!file) {
++		return footprint;
++	}
++	char line[256];
++	unsigned long long kib;
++	while (fgets(line, sizeof(line), file)) {
++		if (sscanf(line, "VmHWM: %llu kB", &kib) == 1) {
++			footprint.residentPeak = kib * 1024;
++		} else if (sscanf(line, "RssAnon: %llu kB", &kib) == 1 || sscanf(line, "RssShmem: %llu kB", &kib) == 1) {
++			footprint.internalSize += kib * 1024;
++		} else if (sscanf(line, "VmSwap: %llu kB", &kib) == 1) {
++			footprint.swappedSize = kib * 1024;
++		}
++	}
++	fclose(file);
++	return footprint;
++};
++
 +// parses "start-end perms offset ..." from a `/proc/<pid>/maps` line without std::regex (which is extremely slow here)
 +static bool parseMapsLine(const std::string& line, uintptr_t& start, uintptr_t& end, char perms[8], uintptr_t* offset) {
 +	unsigned long long s = 0, e = 0, o = 0;
@@ -4776,7 +4845,7 @@ index 9cd7b81..925b0f1 100644
  
  DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInfo(uintptr_t address) const {
  	if (isDead()) {
-@@ -473,31 +695,55 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
+@@ -473,31 +720,55 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
  	}
  
  	MemoryRegionInfo info;
@@ -4839,7 +4908,7 @@ index 9cd7b81..925b0f1 100644
  
  		info.protection = 0;
  
-@@ -520,6 +766,56 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
+@@ -520,6 +791,56 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
  	throw std::system_error(EFAULT, std::generic_category());
  };
  
@@ -4896,7 +4965,7 @@ index 9cd7b81..925b0f1 100644
  #if DSERVER_EXTENDED_DEBUG
  
  void DarlingServer::Process::_registerName(uint32_t name, uintptr_t pointer) {
-@@ -607,6 +903,126 @@ void DarlingServer::Process::setExecutablePath(std::string path) {
+@@ -607,6 +928,126 @@ void DarlingServer::Process::setExecutablePath(std::string path) {
  	_executablePath = std::move(path);
  };
  
@@ -5023,7 +5092,7 @@ index 9cd7b81..925b0f1 100644
  uintptr_t DarlingServer::Process::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {
  	auto thread = _pickS2CThread();
  
-@@ -657,27 +1073,38 @@ void DarlingServer::Process::syncMemory(uintptr_t address, size_t size, int sync
+@@ -657,27 +1098,38 @@ void DarlingServer::Process::syncMemory(uintptr_t address, size_t size, int sync
  	return thread->syncMemory(address, size, sync_flags);
  };
  
@@ -5070,7 +5139,7 @@ index 9cd7b81..925b0f1 100644
  			continue;
  		}
 diff --git a/src/server.cpp b/src/server.cpp
-index e502e28..8cc3b39 100644
+index e502e28..c3951c8 100644
 --- a/src/server.cpp
 +++ b/src/server.cpp
 @@ -28,10 +28,14 @@
@@ -5207,7 +5276,7 @@ index e502e28..8cc3b39 100644
  	static dtape_task_t* dtape_hook_task_lookup(int id, bool id_is_nsid, bool retain) {
  		auto& registry = DarlingServer::processRegistry();
  		auto maybeProcess = (id_is_nsid) ? registry.lookupEntryByNSID(id) : registry.lookupEntryByID(id);
-@@ -271,11 +362,23 @@ struct DTapeHooks {
+@@ -271,11 +362,37 @@ struct DTapeHooks {
  	};
  
  	static void dtape_hook_task_get_memory_info(void* task_context, dtape_memory_info_t* memory_info) {
@@ -5233,10 +5302,24 @@ index e502e28..8cc3b39 100644
 +			memory_info->page_size = 0;
 +			memory_info->region_count = 0;
 +		}
++	};
++
++	static void dtape_hook_task_get_memory_footprint(void* task_context, dtape_memory_footprint_t* footprint) {
++		// Zeroes for a process that has exited, as in dtape_hook_task_get_memory_info.
++		try {
++			auto info = static_cast<DarlingServer::Process*>(task_context)->memoryFootprint();
++			footprint->resident_peak = info.residentPeak;
++			footprint->internal_size = info.internalSize;
++			footprint->swapped_size = info.swappedSize;
++		} catch (...) {
++			footprint->resident_peak = 0;
++			footprint->internal_size = 0;
++			footprint->swapped_size = 0;
++		}
  	};
  
  	static bool dtape_hook_task_get_memory_region_info(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info) {
-@@ -305,6 +408,22 @@ struct DTapeHooks {
+@@ -305,6 +422,22 @@ struct DTapeHooks {
  		return true;
  	};
  
@@ -5259,7 +5342,7 @@ index e502e28..8cc3b39 100644
  	static uintptr_t dtape_hook_task_allocate_pages(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags) {
  		try {
  			return static_cast<DarlingServer::Process*>(task_context)->allocatePages(page_count, protection, address_hint, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
-@@ -392,6 +511,7 @@ struct DTapeHooks {
+@@ -392,6 +525,7 @@ struct DTapeHooks {
  		.timer_arm = dtape_hook_timer_arm,
  
  		.log = dtape_hook_log,
@@ -5267,19 +5350,20 @@ index e502e28..8cc3b39 100644
  		.get_load_info = dtape_hook_get_load_info,
  
  		.thread_suspend = dtape_hook_thread_suspend,
-@@ -416,9 +536,11 @@ struct DTapeHooks {
+@@ -416,9 +550,12 @@ struct DTapeHooks {
  		.task_read_memory = dtape_hook_task_read_memory,
  		.task_write_memory = dtape_hook_task_write_memory,
  		.task_lookup = dtape_hook_task_lookup,
 +		.task_allows_debug = dtape_hook_task_allows_debug,
  		.task_lookup_eternal = dtape_hook_task_lookup_eternal,
  		.task_get_memory_info = dtape_hook_task_get_memory_info,
++		.task_get_memory_footprint = dtape_hook_task_get_memory_footprint,
  		.task_get_memory_region_info = dtape_hook_task_get_memory_region_info,
 +		.task_get_page_info = dtape_hook_task_get_page_info,
  		.task_allocate_pages = dtape_hook_task_allocate_pages,
  		.task_free_pages = dtape_hook_task_free_pages,
  		.task_map_file = dtape_hook_task_map_file,
-@@ -440,10 +562,35 @@ struct DTapeHooks {
+@@ -440,10 +577,35 @@ struct DTapeHooks {
  
  DarlingServer::Server::Server(std::string prefix):
  	_prefix(prefix),
@@ -5317,7 +5401,7 @@ index e502e28..8cc3b39 100644
  
  	// remove the old socket (if it exists)
  	unlink(_socketPath.c_str());
-@@ -479,21 +626,32 @@ DarlingServer::Server::Server(std::string prefix):
+@@ -479,21 +641,32 @@ DarlingServer::Server::Server(std::string prefix):
  	}
  
  	struct epoll_event settings;
@@ -5355,7 +5439,7 @@ index e502e28..8cc3b39 100644
  		// we don't really have to worry about the eventfd overflowing;
  		// if it does, that means the main loop has been waiting a LONG time for the listener socket to become writable again.
  		// in that case, we don't really care if the eventfd is being incremented; we can't send anything anyways.
-@@ -529,9 +687,34 @@ void DarlingServer::Server::start() {
+@@ -529,9 +702,34 @@ void DarlingServer::Server::start() {
  	// force the kernel process to be created now
  	Process::kernelProcess();
  
@@ -5390,7 +5474,7 @@ index e502e28..8cc3b39 100644
  	while (true) {
  		if (_canRead) {
  			_canRead = _inbox.receiveMany(_listenerSocket);
-@@ -540,25 +723,40 @@ void DarlingServer::Server::start() {
+@@ -540,25 +738,40 @@ void DarlingServer::Server::start() {
  				// TODO: this could be done concurrently
  				auto call = DarlingServer::Call::callFromMessage(std::move(*msg));
  				if (call) {
@@ -5440,7 +5524,7 @@ index e502e28..8cc3b39 100644
  		}
  
  		struct epoll_event events[16];
-@@ -572,66 +770,7 @@ void DarlingServer::Server::start() {
+@@ -572,66 +785,7 @@ void DarlingServer::Server::start() {
  			throw std::system_error(errno, std::generic_category(), "Failed to wait on epoll context");
  		}
  
@@ -5508,7 +5592,7 @@ index e502e28..8cc3b39 100644
  
  		// as our final job on this wakeup, clear the list of monitors waiting to be removed.
  		// this will destroy those references, possibly causing the monitors to be deallocated.
-@@ -653,6 +792,91 @@ void DarlingServer::Server::start() {
+@@ -653,6 +807,91 @@ void DarlingServer::Server::start() {
  	dtape_deinit();
  };
  
@@ -5600,7 +5684,7 @@ index e502e28..8cc3b39 100644
  void DarlingServer::Server::monitorProcess(std::shared_ptr<Process> process) {
  	// the this-capture here is safe because the Server will always out-live everything else
  	std::weak_ptr<Process> weakProcess = process;
-@@ -681,13 +905,287 @@ std::string DarlingServer::Server::prefix() const {
+@@ -681,13 +920,287 @@ std::string DarlingServer::Server::prefix() const {
  };
  
  void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
@@ -5750,8 +5834,8 @@ index e502e28..8cc3b39 100644
 +		sqe->user_data = ringTagSend | i;
 +	}
 +	_ringSendsPending = _ringSends.size();
- };
- 
++};
++
 +void DarlingServer::Server::_ringFinishSends() {
 +	std::deque<Message> retry;
 +	std::vector<std::function<void()>> callbacks;
@@ -5853,8 +5937,8 @@ index e502e28..8cc3b39 100644
 +		}
 +		_ringSendBlocked = false;
 +	}
-+};
-+
+ };
+ 
 +void DarlingServer::Server::_ringPass(const bool* completed) {
 +	_runQueued();
 +	_ringFlushSends();
@@ -5889,7 +5973,7 @@ index e502e28..8cc3b39 100644
  void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
  	bool valid = true;
  
-@@ -815,5 +1313,22 @@ std::shared_ptr<DarlingServer::FD> DarlingServer::Monitor::fd() const {
+@@ -815,5 +1328,22 @@ std::shared_ptr<DarlingServer::FD> DarlingServer::Monitor::fd() const {
  };
  
  void DarlingServer::Server::sendMessage(Message&& message) {
@@ -10423,10 +10507,24 @@ index 0000000..dd52b1a
 +
 +#endif /* DTAPE_KEXT_INFO_STANDALONE */
 diff --git a/duct-tape/include/darlingserver/duct-tape/types.h b/duct-tape/include/darlingserver/duct-tape/types.h
-index b53134d..d1aad40 100644
+index b53134d..0919e6b 100644
 --- a/duct-tape/include/darlingserver/duct-tape/types.h
 +++ b/duct-tape/include/darlingserver/duct-tape/types.h
-@@ -51,6 +51,12 @@ typedef struct dtape_memory_region_info {
+@@ -36,6 +36,13 @@ typedef struct dtape_memory_info {
+ 	uint64_t region_count;
+ } dtape_memory_info_t;
+ 
++// What task_info(TASK_VM_INFO) reports beyond dtape_memory_info_t; 0 when unknown.
++typedef struct dtape_memory_footprint {
++	uint64_t resident_peak;
++	uint64_t internal_size;
++	uint64_t swapped_size;
++} dtape_memory_footprint_t;
++
+ typedef enum dtape_memory_protection {
+ 	dtape_memory_protection_none = 0,
+ 	dtape_memory_protection_read = 1 << 0,
+@@ -51,6 +58,12 @@ typedef struct dtape_memory_region_info {
  	bool shared;
  } dtape_memory_region_info_t;
  
