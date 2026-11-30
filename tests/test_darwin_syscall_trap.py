@@ -225,10 +225,10 @@ __asm__(
     "  syscall\\n"
     "  ret\\n");
 
-/* raw_on_stack(nr, sp): issue a raw syscall with RSP switched to `sp`, so the
- * spilled arguments at sp+8 can sit on an unmapped page. Returns RAX, negated
- * when the carry flag reports an error. */
-long raw_on_stack(long nr, long sp);
+/* raw_on_stack(nr, sp, a1): issue a raw syscall with RDI = a1 and RSP switched
+ * to `sp`, so the spilled arguments at sp+8 can sit on an unmapped page.
+ * Returns RAX, negated when the carry flag reports an error. */
+long raw_on_stack(long nr, long sp, long a1);
 __asm__(
     ".text\\n"
     ".globl raw_on_stack\\n"
@@ -236,8 +236,8 @@ __asm__(
     "  pushq %rbx\\n"
     "  movq %rsp, %rbx\\n"
     "  movq %rdi, %rax\\n"
+    "  movq %rdx, %rdi\\n"
     "  movq %rsi, %rsp\\n"
-    "  xorl %edi, %edi\\n"
     "  xorl %esi, %esi\\n"
     "  xorl %edx, %edx\\n"
     "  xorl %r10d, %r10d\\n"
@@ -484,9 +484,48 @@ int main(void) {{
         assert(m != MAP_FAILED);
         assert(mprotect(m + pg, pg, PROT_NONE) == 0);
         g_a7 = 0x4242;
-        assert(raw_on_stack(0x02000171L, (long)(m + pg - 8)) == -14);
+        long edge = (long)(m + pg - 8);  /* sp+8 is the first PROT_NONE byte */
+        assert(raw_on_stack(0x02000171L, edge, 0) == -14);
         assert(g_a7 == 0x4242);
+
+        /* Invalid indirect targets are rejected (ENOSYS) without reading the
+         * stack, so an unreadable spill area must not turn them into EFAULT. */
+        assert(raw_on_stack(0x02000000L, edge, 0x02000014L) == -78);
+        assert(raw_on_stack(0x02000000L, edge, 0) == -78);
+        /* A short indirect call (getpid takes no arguments) reads nothing
+         * from the stack either. */
+        assert(raw_on_stack(0x02000000L, edge, 20 /* getpid */) == 12345);
+
+        /* A readable set with an unwritable oldset: the mask change still
+         * applies and the failed copyout is ignored, as in XNU. */
+        assert(mprotect(m, pg, PROT_READ) == 0);
+        sigemptyset(&host);
+        assert(sigprocmask(SIG_SETMASK, &host, NULL) == 0);
+        darwin_sigset_t wblk = 1u << (SIGUSR1 - 1);
+        raw_call(0x02000030U, 1 /* SIG_BLOCK */, (long)&wblk, (long)m, 0, 0, 0, &rax, &rdx, &cf);
+        assert(cf == 0 && rax == 0);
+        assert(sigprocmask(SIG_BLOCK, NULL, &host) == 0 && sigismember(&host, SIGUSR1) == 1);
+        sigemptyset(&host);
+        assert(sigprocmask(SIG_SETMASK, &host, NULL) == 0);
         munmap(m, 2 * pg);
+    }}
+
+    /* 16. The /proc/self/maps fallback used when process_vm_readv/writev are
+     *     denied: decides accessibility without touching the pointer. */
+    {{
+        long pg = sysconf(_SC_PAGESIZE);
+        char* m = mmap(NULL, 3 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(m != MAP_FAILED);
+        assert(mprotect(m + pg, pg, PROT_READ) == 0);
+        assert(mprotect(m + 2 * pg, pg, PROT_NONE) == 0);
+        assert(darwin_range_accessible((uintptr_t)m, 8, 1) == 1);          /* rw */
+        assert(darwin_range_accessible((uintptr_t)(m + pg), 8, 0) == 1);   /* r */
+        assert(darwin_range_accessible((uintptr_t)(m + pg), 8, 1) == 0);   /* r, need w */
+        assert(darwin_range_accessible((uintptr_t)(m + 2 * pg), 8, 0) == 0); /* none */
+        assert(darwin_range_accessible((uintptr_t)(m + pg - 4), 8, 0) == 1); /* spans rw->r */
+        assert(darwin_range_accessible((uintptr_t)(m + 2 * pg - 4), 8, 0) == 0); /* into none */
+        assert(darwin_range_accessible(8, 4, 0) == 0);                       /* unmapped */
+        munmap(m, 3 * pg);
     }}
 
     /* 13. A child execs with the opt-out under the inherited filter */

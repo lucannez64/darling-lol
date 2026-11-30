@@ -5036,10 +5036,10 @@ index 0000000..6eebbfa
 +#endif
 diff --git a/src/IOUSBHostDevice.mm b/src/IOUSBHostDevice.mm
 new file mode 100644
-index 0000000..1090df0
+index 0000000..0b1f326
 --- /dev/null
 +++ b/src/IOUSBHostDevice.mm
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,106 @@
 +#include "IOUSBHostDevice.h"
 +#import <Foundation/NSArray.h>
 +#import <Foundation/NSDictionary.h>
@@ -5070,9 +5070,20 @@ index 0000000..1090df0
 +
 +NSDictionary* IOUSBHostDevice::matchingDictionary()
 +{
++	// IOService::matches() only consults this dictionary, so the descriptor
++	// fields must be here for descriptor-qualified queries (e.g. IOUSBDevice
++	// with idVendor/idProduct) to match. A query that names only the class
++	// still matches; one whose IDs differ from the device is rejected.
 +	return @{
 +		@"IOProviderClass": @[ @"IOUSBHostDevice", @"IOUSBDevice" ],
 +		@"IOClass": @"IOUSBHostDevice",
++		@"idVendor": @(m_info.vendorId),
++		@"idProduct": @(m_info.productId),
++		@"bcdDevice": @(m_info.bcdDevice),
++		@"bDeviceClass": @(m_info.deviceClass),
++		@"bDeviceSubClass": @(m_info.deviceSubClass),
++		@"bDeviceProtocol": @(m_info.deviceProtocol),
++		@"locationID": @(m_info.locationId),
 +	};
 +}
 +
@@ -5114,12 +5125,16 @@ index 0000000..1090df0
 +	std::vector<HostUSBDevices::DeviceInfo> devices = HostUSBDevices::discover();
 +	for (const auto& info : devices)
 +	{
-+		if (!registeredPorts.insert(info.sysfsName).second)
++		if (registeredPorts.count(info.sysfsName))
 +			continue;
 +		IOUSBHostDevice* device = new IOUSBHostDevice(info);
 +		targetServiceRegistry->registerService(device);
 +		device->registerInPlane(kIOServicePlane, info.registryName.c_str(), IORegistryEntry::root());
 +		device->registerInPlane(kIOUSBPlane, info.registryName.c_str(), IORegistryEntry::root());
++		// Record the port only once it is published, so a publication that
++		// throws (e.g. allocation failure) is retried on the next scan and is
++		// not counted as registered.
++		registeredPorts.insert(info.sysfsName);
 +	}
 +	if (registeredPorts.size() != before)
 +		os_log(OS_LOG_DEFAULT, "iokitd: host USB devices registered: %zu (scan saw %zu)",

@@ -43,6 +43,18 @@ class IokitUsbDevicesTests(unittest.TestCase):
         self.assertIn('refreshRegistration', mm)
         self.assertIn('registeredPorts.insert(info.sysfsName)', mm)
         self.assertNotIn('registeredLocations', mm)
+        # The port is recorded only after the device is published, so a failed
+        # publication is retried on the next scan.
+        loop = mm[mm.index('if (registeredPorts.count(info.sysfsName))'):]
+        self.assertLess(loop.index('registerInPlane(kIOUSBPlane'),
+                        loop.index('registeredPorts.insert(info.sysfsName)'))
+        # IOService::matches() reads only matchingDictionary(), so descriptor-
+        # qualified queries need the descriptor fields there.
+        matching = mm[mm.index('NSDictionary* IOUSBHostDevice::matchingDictionary()'):]
+        matching = matching[:matching.index('\n}\n')]
+        for key in ('@"idVendor": @(m_info.vendorId)', '@"idProduct": @(m_info.productId)',
+                    '@"locationID": @(m_info.locationId)', '@"IOProviderClass"'):
+            self.assertIn(key, matching)
         self.assertIn('+	scheduleUsbRediscovery(queue);\n', iokitd)
         self.assertIn('dispatch_source_cancel(timer)', iokitd)
         self.assertIn('IOUSBHostDevice::refreshRegistration(ServiceRegistry::instance())', iokitd)
