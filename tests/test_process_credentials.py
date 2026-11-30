@@ -68,7 +68,10 @@ int main(void) {
         rpc = self.patched('darlingserver', 'scripts/generate-rpc-wrappers.py')
         calls = rpc.split('\ncalls = [', 1)[1].split('\n]\n', 1)[0]
         names = re.findall(r"^\t\('(\w+)',", calls, re.M)
-        self.assertEqual(names[-1], 'process_uidgid', 'append new calls to keep numbering stable')
+        # Appended after the last upstream-era call: later calls may follow,
+        # but nothing may be inserted before it (call numbers must not shift).
+        self.assertEqual(names.index('process_uidgid'), names.index('trustcache_contains') + 1,
+                         'append new calls to keep numbering stable')
         self.assertEqual(names.count('process_uidgid'), 1)
 
         call = self.patched('darlingserver', 'src/call.cpp')

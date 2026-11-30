@@ -1648,10 +1648,18 @@ index dc1cfa5..f2520e7 100644
  
  bool work_interval_port_type_render_server(mach_port_name_t port_name) {
 diff --git a/duct-tape/src/task.c b/duct-tape/src/task.c
-index a9eb4bc..622e25d 100644
+index a9eb4bc..2535fef 100644
 --- a/duct-tape/src/task.c
 +++ b/duct-tape/src/task.c
-@@ -520,8 +520,24 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
+@@ -18,6 +18,7 @@
+ #include <mach/mach_traps.h>
+ #include <mach/mach_port.h>
+ #include <ipc/ipc_hash.h>
++#include <sys/errno.h>
+ 
+ #include <stdlib.h>
+ 
+@@ -520,8 +521,24 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
  			return KERN_SUCCESS;
  		};
  
@@ -1677,7 +1685,7 @@ index a9eb4bc..622e25d 100644
  	}
  };
  
-@@ -585,7 +601,7 @@ kern_return_t task_restartable_ranges_synchronize(task_t task) {
+@@ -585,7 +602,7 @@ kern_return_t task_restartable_ranges_synchronize(task_t task) {
  };
  
  kern_return_t task_set_exc_guard_behavior(task_t task, task_exc_guard_behavior_t behavior) {
@@ -1686,7 +1694,7 @@ index a9eb4bc..622e25d 100644
  };
  
  kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_info_in, mach_msg_type_number_t task_info_count) {
-@@ -593,7 +609,8 @@ kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_
+@@ -593,7 +610,8 @@ kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_
  };
  
  kern_return_t task_set_phys_footprint_limit(task_t task, int new_limit_mb, int* old_limit_mb) {
@@ -1696,7 +1704,7 @@ index a9eb4bc..622e25d 100644
  };
  
  kern_return_t task_set_state(task_t task, int flavor, thread_state_t state, mach_msg_type_number_t state_count) {
-@@ -629,6 +646,19 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
+@@ -629,6 +647,19 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
  		goto out;
  	}
  
@@ -1716,6 +1724,100 @@ index a9eb4bc..622e25d 100644
  	if (task_name) {
  		right = convert_task_name_to_port(&looked_up_task->xnu_task);
  	} else {
+@@ -688,6 +719,93 @@ kern_return_t task_name_for_pid(struct task_name_for_pid_args* args) {
+ 	return task_for_pid_internal(args->target_tport, args->pid, args->t, true);
+ };
+ 
++/*
++ * darling-lol: BSD task_read_for_pid (539) / task_inspect_for_pid (538), as in
++ * XNU bsd/vm/vm_unix.c. They return an errno (not a kern_return_t), always copy
++ * out a port name (MACH_PORT_NULL on failure) and use the POSIX check: root, the
++ * caller itself, or a target with the caller's uid. Darling's signing gate then
++ * applies as for task_for_pid: a read port can read memory, so it needs what a
++ * control port needs; an inspect port only what a name port needs.
++ */
++static int task_flavor_for_pid_internal(mach_port_name_t target_tport, int pid, uintptr_t t, mach_task_flavor_t flavor) {
++	int error = 0;
++	task_t receiving_task = TASK_NULL;
++	dtape_task_t* looked_up_task = NULL;
++	ipc_port_t right = IPC_PORT_NULL;
++	mach_port_name_t out_name = MACH_PORT_NULL;
++
++	if (pid == 0) {
++		error = EPERM;
++		goto out;
++	}
++
++	receiving_task = port_name_to_task(target_tport);
++	if (receiving_task == TASK_NULL) {
++		error = EINVAL;
++		goto out;
++	}
++
++	looked_up_task = dtape_hooks->task_lookup(pid, true, true);
++	if (!looked_up_task) {
++		error = ESRCH;
++		goto out;
++	}
++
++	{
++		dtape_task_t* caller_task = (dtape_hooks->current_task)();
++		if (caller_task && caller_task != looked_up_task) {
++			uint32_t caller_uid = caller_task->xnu_task.audit_token.val[1];
++			uint32_t target_uid = looked_up_task->xnu_task.audit_token.val[1];
++			if (caller_uid != 0 && caller_uid != target_uid) {
++				error = EPERM;
++				goto out;
++			}
++			if (caller_task->context && looked_up_task->context &&
++			    !dtape_hooks->task_allows_debug(caller_task->context, looked_up_task->context,
++			                                    flavor == TASK_FLAVOR_INSPECT)) {
++				error = EPERM;
++				goto out;
++			}
++		}
++	}
++
++	// consume the lookup reference
++	if (flavor == TASK_FLAVOR_READ) {
++		right = convert_task_read_to_port(&looked_up_task->xnu_task);
++	} else {
++		right = convert_task_inspect_to_port(&looked_up_task->xnu_task);
++	}
++	looked_up_task = NULL;
++
++	if (right != IPC_PORT_NULL) {
++		// consumes the send right
++		out_name = ipc_port_copyout_send(right, receiving_task->itk_space);
++		right = IPC_PORT_NULL;
++		if (!MACH_PORT_VALID(out_name)) {
++			out_name = MACH_PORT_NULL;
++		}
++	}
++
++out:
++	// XNU ignores this copyout's result and always writes the name.
++	(void) copyout(&out_name, t, sizeof(out_name));
++	if (looked_up_task) {
++		dtape_task_release(looked_up_task);
++	}
++	if (receiving_task != TASK_NULL) {
++		task_deallocate(receiving_task);
++	}
++	return error;
++};
++
++int dtape_task_read_for_pid(uint32_t target_tport, int32_t pid, uint64_t t) {
++	return task_flavor_for_pid_internal(target_tport, pid, (uintptr_t) t, TASK_FLAVOR_READ);
++};
++
++int dtape_task_inspect_for_pid(uint32_t target_tport, int32_t pid, uint64_t t) {
++	return task_flavor_for_pid_internal(target_tport, pid, (uintptr_t) t, TASK_FLAVOR_INSPECT);
++};
++
+ kern_return_t pid_for_task(struct pid_for_task_args* args) {
+ 	kern_return_t kr = KERN_FAILURE;
+ 	task_t converted_task = TASK_NULL;
 diff --git a/duct-tape/src/thread.c b/duct-tape/src/thread.c
 index f4ce909..0d26e97 100644
 --- a/duct-tape/src/thread.c
@@ -2671,7 +2773,7 @@ index 57117f2..837a4ad 100644
  		void doWork();
  
 diff --git a/scripts/generate-rpc-wrappers.py b/scripts/generate-rpc-wrappers.py
-index e35221c..00b8bbd 100755
+index e35221c..e0528f9 100755
 --- a/scripts/generate-rpc-wrappers.py
 +++ b/scripts/generate-rpc-wrappers.py
 @@ -268,6 +268,22 @@ calls = [
@@ -2697,7 +2799,7 @@ index e35221c..00b8bbd 100755
  	#
  	# pthread cancelation
  	#
-@@ -643,6 +659,75 @@ calls = [
+@@ -643,6 +659,89 @@ calls = [
  		('message_count', 'uint64_t'),
  		('fd', '@fd'),
  	], UNMANAGED_CALL),
@@ -2770,6 +2872,20 @@ index e35221c..00b8bbd 100755
 +		('uid', 'int32_t'),
 +		('gid', 'int32_t'),
 +	]),
++
++	# darling-lol: BSD task_read_for_pid (539) / task_inspect_for_pid (538).
++	# They return an errno; the duct-tape handlers live in duct-tape/src/task.c.
++	('task_read_for_pid', [
++		('target_tport', 'uint32_t'),
++		('pid', 'int32_t'),
++		('t', 'uint32_t*', 'uint64_t'),
++	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF),
++
++	('task_inspect_for_pid', [
++		('target_tport', 'uint32_t'),
++		('pid', 'int32_t'),
++		('t', 'uint32_t*', 'uint64_t'),
++	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF),
  ]
  
  ALLOWED_PRIVATE_TYPES = [
