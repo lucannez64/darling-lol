@@ -164,7 +164,7 @@
       "revision": "63f667cf06d7ed59553adebb0c8d70a117135ac9",
       "repository": "https://github.com/darlinghq/darling-dyld.git",
       "patch": "patches/dyld.patch",
-      "modified_files": 9,
+      "modified_files": 11,
       "new_files": [
         "src/dc_image_snapshot.h"
       ]
@@ -357,7 +357,7 @@
       "revision": "fa29287aa2f0115271e091f1031f53c9e024005d",
       "repository": "https://github.com/darlinghq/darling-xnu.git",
       "patch": "patches/xnu.patch",
-      "modified_files": 113,
+      "modified_files": 114,
       "new_files": [
         "darling/src/libsystem_kernel/emulation/include/common/cpu_topology.h",
         "darling/src/libsystem_kernel/emulation/include/common/private_mutex.h",

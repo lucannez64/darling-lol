@@ -786,18 +786,21 @@ index 69bdf24..634b437 100644
  
  	libsimple_lock_lock(&mutex->dtape_queue_lock);
 diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
-index 3114947..132ff61 100644
+index 3114947..4f3bba7 100644
 --- a/duct-tape/src/memory.c
 +++ b/duct-tape/src/memory.c
-@@ -11,6 +11,7 @@
+@@ -11,8 +11,10 @@
  
  #include <stdlib.h>
  
 +
  #include <mach_debug/mach_debug.h>
  
++
  struct zone {
-@@ -52,6 +53,26 @@ int ftruncate(int fd, off_t length);
+ 	const char* name;
+ 	vm_size_t size;
+@@ -52,6 +54,26 @@ int ftruncate(int fd, off_t length);
  
  #define MFD_CLOEXEC 0x1
  
@@ -824,7 +827,7 @@ index 3114947..132ff61 100644
  void dtape_memory_init(void) {
  
  };
-@@ -107,6 +128,12 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
+@@ -107,6 +129,12 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
  	desc->memfd = memfd;
  	desc->size = size;
  
@@ -837,7 +840,7 @@ index 3114947..132ff61 100644
  	return desc;
  };
  
-@@ -121,6 +148,7 @@ static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* d
+@@ -121,6 +149,7 @@ static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* d
  
  	close(desc->memfd);
  	free(desc);
@@ -845,7 +848,7 @@ index 3114947..132ff61 100644
  };
  
  static dtape_map_shared_entry_t* dtape_map_shared_entry_create(uint64_t address, uint64_t size, uint64_t page_offset, dtape_map_shared_descriptor_t* descriptor) {
-@@ -341,7 +369,14 @@ kern_return_t copyoutmap(vm_map_t map, void* fromdata, vm_map_address_t toaddr,
+@@ -341,7 +370,14 @@ kern_return_t copyoutmap(vm_map_t map, void* fromdata, vm_map_address_t toaddr,
  		memmove((void*)toaddr, fromdata, length);
  		return KERN_SUCCESS;
  	} else {
@@ -861,7 +864,7 @@ index 3114947..132ff61 100644
  	}
  };
  
-@@ -526,20 +561,218 @@ kern_return_t mach_vm_allocate_kernel(vm_map_t map, mach_vm_offset_t* addr, mach
+@@ -526,20 +562,218 @@ kern_return_t mach_vm_allocate_kernel(vm_map_t map, mach_vm_offset_t* addr, mach
  	}
  };
  
@@ -1084,7 +1087,7 @@ index 3114947..132ff61 100644
  };
  
  kern_return_t mach_memory_info(host_priv_t host, mach_zone_name_array_t* namesp, mach_msg_type_number_t* namesCntp, mach_zone_info_array_t* infop, mach_msg_type_number_t* infoCntp, mach_memory_info_array_t* memoryInfop, mach_msg_type_number_t* memoryInfoCntp) {
-@@ -591,8 +824,115 @@ kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t addr, ma
+@@ -591,8 +825,115 @@ kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t addr, ma
  };
  
  kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance) {
@@ -1202,7 +1205,7 @@ index 3114947..132ff61 100644
  };
  
  kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size_t size, vm_sync_t sync_flags) {
-@@ -619,16 +959,193 @@ kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size
+@@ -619,16 +960,193 @@ kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size
  	return KERN_SUCCESS;
  };
  
@@ -1399,7 +1402,7 @@ index 3114947..132ff61 100644
  };
  
  kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection) {
-@@ -756,7 +1273,8 @@ region_info_out:
+@@ -756,7 +1274,8 @@ region_info_out:
  			return kr;
  		};
  		default:
@@ -1409,7 +1412,7 @@ index 3114947..132ff61 100644
  	}
  };
  
-@@ -764,6 +1282,19 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
+@@ -764,6 +1283,19 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
  	kern_return_t kr = KERN_FAILURE;
  	dtape_memory_region_info_t region_info;
  
@@ -1429,7 +1432,7 @@ index 3114947..132ff61 100644
  	if (depth != NULL) {
  		*depth = 0;
  	}
-@@ -773,7 +1304,7 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
+@@ -773,7 +1305,7 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
  	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, addr_to_check, &region_info)) {
  		addr_to_check = dtape_hooks->task_get_next_region(map->dtape_task->context, addr_to_check);
  		if (addr_to_check == 0) {
@@ -1438,7 +1441,7 @@ index 3114947..132ff61 100644
  			goto out;
  		}
  		if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, addr_to_check, &region_info)) {
-@@ -785,29 +1316,49 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
+@@ -785,29 +1317,49 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
  	*address = region_info.start_address;
  	*size = region_info.page_count * sysconf(_SC_PAGESIZE);
  
@@ -1510,7 +1513,7 @@ index 3114947..132ff61 100644
  	}
  
  	kr = KERN_SUCCESS;
-@@ -856,7 +1407,7 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
+@@ -856,7 +1408,7 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
  
  	src_existing_entry_count = dtape_map_find_shared_entries_locked(src_map, start_memaddr, map_size, src_existing_entries, sizeof(src_existing_entries) / sizeof(*src_existing_entries));
  
@@ -1519,7 +1522,55 @@ index 3114947..132ff61 100644
  		// special case for what LLDB does with dyld info
  		dtape_map_shared_descriptor_retain(src_existing_entries[0]->descriptor);
  		descriptor = src_existing_entries[0]->descriptor;
-@@ -1441,6 +1992,10 @@ mach_destroy_memory_entry(
+@@ -1018,11 +1570,42 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
+ 	// a successful copy-out consumes the copy
+ 	mem_copy = NULL;
+ 
+-	dtape_stub_safe("Determine correct protections for copied memory");
+-	*max_protection = VM_PROT_ALL;
+-	// LLDB doesn't like it when we tell it that memory is executable;
+-	// so don't tell it that it's executable, even if it is
+-	*cur_protection = VM_PROT_READ | VM_PROT_WRITE;
++	// darling-lol: XNU's copy keeps each source entry's current protection
++	// and reports the intersection as cur_protection, with the full maximum
++	// (measured on macOS 15: a copy of r-x __TEXT comes back cur r-x, max
++	// rwx). The copy was allocated rwx so the data could be written; give
++	// each part the protection of the source region it came from. libobjc's
++	// block trampolines copy an r-x template and only execute it, so r-x is
++	// what they need. If the source regions cannot be read, keep the old
++	// behaviour (rwx mapping, reported as rw).
++	{
++		const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
++		uintptr_t src_start = (uintptr_t) memory_address & ~(page - 1);
++		uintptr_t src_end = ((uintptr_t) memory_address + size + page - 1) & ~(page - 1);
++		uintptr_t at = src_start;
++		vm_prot_t cur_all = VM_PROT_ALL;
++		bool covered = true;
++		while (at < src_end) {
++			dtape_memory_region_info_t region;
++			if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, at, &region) ||
++			    region.start_address > at) {
++				covered = false;
++				break;
++			}
++			uintptr_t region_end = region.start_address + region.page_count * page;
++			uintptr_t hi = region_end < src_end ? region_end : src_end;
++			vm_prot_t p = dtape_prot_from_region(region.protection);
++			int linux_prot = ((p & VM_PROT_READ) ? PROT_READ : 0) | ((p & VM_PROT_WRITE) ? PROT_WRITE : 0) |
++			    ((p & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
++			if (linux_prot != (PROT_READ | PROT_WRITE | PROT_EXEC))
++				dtape_hooks->task_change_protection(target_map->dtape_task->context, addr + (at - src_start),
++				    (hi - at) / page, linux_prot);
++			cur_all &= p;
++			at = hi;
++		}
++		*max_protection = VM_PROT_ALL;
++		*cur_protection = covered ? cur_all : (VM_PROT_READ | VM_PROT_WRITE);
++	}
+ 	*address = addr;
+ 
+ out:
+@@ -1441,6 +2024,10 @@ mach_destroy_memory_entry(
  	named_entry->ref_count -= 1;
  
  	if (named_entry->ref_count == 0) {
@@ -1530,7 +1581,7 @@ index 3114947..132ff61 100644
  		if (named_entry->is_sub_map) {
  			vm_map_deallocate(named_entry->backing.map);
  		} else if (named_entry->is_copy) {
-@@ -1456,6 +2011,9 @@ mach_destroy_memory_entry(
+@@ -1456,6 +2043,9 @@ mach_destroy_memory_entry(
  
  		named_entry_unlock(named_entry);
  		named_entry_lock_destroy(named_entry);
@@ -1819,7 +1870,7 @@ index a9eb4bc..2535fef 100644
  	kern_return_t kr = KERN_FAILURE;
  	task_t converted_task = TASK_NULL;
 diff --git a/duct-tape/src/thread.c b/duct-tape/src/thread.c
-index f4ce909..0d26e97 100644
+index f4ce909..771a269 100644
 --- a/duct-tape/src/thread.c
 +++ b/duct-tape/src/thread.c
 @@ -53,6 +53,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
@@ -1918,7 +1969,58 @@ index f4ce909..0d26e97 100644
  						x86_DEBUG_STATE64_COUNT);
  			}
  			case x86_DEBUG_STATE64:
-@@ -1293,7 +1332,7 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
+@@ -841,9 +880,26 @@ thread_set_state(
+ 
+ 				return KERN_SUCCESS;
+ #else
+-				// TODO
+-				dtape_stub("debug state");
+-				return KERN_NOT_SUPPORTED;
++				if (state_count < x86_DEBUG_STATE64_COUNT)
++					return KERN_INVALID_ARGUMENT;
++				if (dtask->architecture != dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++
++				const x86_debug_state64_t* s = (x86_debug_state64_t*) state;
++
++				// darling-lol: XNU never accepts the global-enable bits.
++				if (s->dr7 & 0xaa)
++					return KERN_INVALID_ARGUMENT;
++
++				// Clearing the debug state matches XNU: no Mach breakpoints
++				// are armed, so there is nothing to undo. Arming one would
++				// need a real per-thread hardware breakpoint, which this
++				// path cannot provide yet.
++				if (s->dr7 & 0x55) {
++					dtape_stub("debug state");
++					return KERN_NOT_SUPPORTED;
++				}
++				return KERN_SUCCESS;
+ #endif
+ 			}
+ 			default:
+@@ -1094,8 +1150,18 @@ thread_get_state_internal(
+ 
+ 				return KERN_SUCCESS;
+ #else
+-				// TODO
+-				return KERN_NOT_SUPPORTED;
++				if (*state_count < x86_DEBUG_STATE64_COUNT)
++					return KERN_INVALID_ARGUMENT;
++				if (dtask->architecture != dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++
++				// darling-lol: match XNU get_debug_state64() for a thread with
++				// no Mach debug state (pcb->ids == NULL): zeroed, KERN_SUCCESS.
++				// thread_set_state never arms a breakpoint here, so this is
++				// always the thread's Mach-visible debug state.
++				memset(state, 0, sizeof(x86_debug_state64_t));
++				*state_count = x86_DEBUG_STATE64_COUNT;
++				return KERN_SUCCESS;
+ #endif
+ 			}
+ 			default:
+@@ -1293,7 +1359,7 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
  		};
  
  		default:
@@ -1927,7 +2029,7 @@ index f4ce909..0d26e97 100644
  	}
  };
  
-@@ -1324,11 +1363,11 @@ kern_return_t thread_wire(host_priv_t host_priv, thread_t thread, boolean_t wire
+@@ -1324,11 +1390,11 @@ kern_return_t thread_wire(host_priv_t host_priv, thread_t thread, boolean_t wire
  };
  
  kern_return_t thread_getstatus_to_user(thread_t thread, int flavor, thread_state_t tstate, mach_msg_type_number_t* count) {
