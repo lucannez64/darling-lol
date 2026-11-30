@@ -14276,10 +14276,10 @@ index 00000000..97c63703
 +#endif // _RCLOL_DARWIN_SYSCALL_TRAP_H
 diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c
 new file mode 100644
-index 00000000..89c940b2
+index 00000000..c512444a
 --- /dev/null
 +++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c
-@@ -0,0 +1,718 @@
+@@ -0,0 +1,747 @@
 +// darling-lol: seccomp(SECCOMP_RET_TRAP) dispatcher for raw inline x86-64
 +// Darwin `syscall` (0f 05) instructions. See darwin_syscall_trap.h.
 +
@@ -14336,6 +14336,7 @@ index 00000000..89c940b2
 +#define RCLOL_BSD_EFAULT                   14L
 +#define RCLOL_MACH_KERN_INVALID_ARGUMENT   4L
 +#define RCLOL_LINUX_EFAULT                 14L
++#define RCLOL_LINUX_O_CLOEXEC              02000000
 +#define RCLOL_DARWIN_SIG_BLOCK        1
 +#define RCLOL_DARWIN_SIG_UNBLOCK      2
 +#define RCLOL_DARWIN_SIG_SETMASK      3
@@ -14539,13 +14540,35 @@ index 00000000..89c940b2
 +	return cursor >= end;
 +}
 +
++// Copy len bytes from src to dst through a pipe. The kernel performs both
++// user accesses (write() reads src, read() fills dst), so a bad address on
++// either side returns EFAULT instead of raising SIGSEGV, and there is no
++// window between a check and the access. len is at most a few words, well
++// under PIPE_BUF, so the write is atomic and never blocks. Returns 0 on
++// success, -1 on a fault, -2 if no pipe could be created.
++static int darwin_copy_via_pipe(void* dst, const void* src, size_t len)
++{
++	int fds[2];
++	if (LINUX_SYSCALL(__NR_pipe2, fds, RCLOL_LINUX_O_CLOEXEC) < 0)
++		return -2;
++	int rc = -1;
++	if (LINUX_SYSCALL(__NR_write, fds[1], src, len) == (long) len &&
++	    LINUX_SYSCALL(__NR_read, fds[0], dst, len) == (long) len)
++		rc = 0;
++	LINUX_SYSCALL(__NR_close, fds[0]);
++	LINUX_SYSCALL(__NR_close, fds[1]);
++	return rc;
++}
++
 +// Fault-reporting copies to and from this process's own memory, the
 +// SIGSYS-handler equivalent of XNU's copyin/copyout: process_vm_readv/writev
 +// on our own pid return EFAULT for an inaccessible address instead of raising
 +// SIGSEGV inside the handler. If the host denies those syscalls (ENOSYS, or
-+// EPERM under a restrictive sandbox), the access is made directly only when
-+// /proc/self/maps shows the range mapped with the needed permission, and is
-+// reported as a fault otherwise. Returns 0 on success, -1 on a fault.
++// EPERM under a restrictive sandbox), the copy goes through a pipe, which is
++// just as fault-reporting and race-free. Only if no pipe can be created
++// either (fd exhaustion) is the access made directly, and then only when
++// /proc/self/maps shows the range mapped with the needed permission.
++// Returns 0 on success, -1 on a fault.
 +static int darwin_copy_from_self(void* dst, uintptr_t src, size_t len)
 +{
 +	struct rclol_iovec local = { dst, len };
@@ -14556,6 +14579,9 @@ index 00000000..89c940b2
 +		return 0;
 +	if (r == -RCLOL_LINUX_EFAULT || (r >= 0 && r < (long) len))
 +		return -1;
++	int p = darwin_copy_via_pipe(dst, (const void*) src, len);
++	if (p != -2)
++		return p;
 +	if (!darwin_range_accessible(src, len, 0))
 +		return -1;
 +	const volatile unsigned char* s = (const volatile unsigned char*) src;
@@ -14575,6 +14601,9 @@ index 00000000..89c940b2
 +		return 0;
 +	if (r == -RCLOL_LINUX_EFAULT || (r >= 0 && r < (long) len))
 +		return -1;
++	int p = darwin_copy_via_pipe((void*) dst, src, len);
++	if (p != -2)
++		return p;
 +	if (!darwin_range_accessible(dst, len, 1))
 +		return -1;
 +	volatile unsigned char* d = (volatile unsigned char*) dst;

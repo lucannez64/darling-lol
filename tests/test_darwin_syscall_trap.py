@@ -119,6 +119,7 @@ int main(void)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -250,6 +251,19 @@ __asm__(
     "  movq %rbx, %rsp\\n"
     "  popq %rbx\\n"
     "  ret\\n");
+
+/* Repeatedly unmaps and remaps one page so a copy fallback that checks a
+ * mapping and then dereferences it would eventually fault. */
+static char* volatile g_race_page;
+static volatile int g_race_stop;
+static void* race_remap(void* arg) {{
+    long pg = (long)arg;
+    while (!g_race_stop) {{
+        munmap(g_race_page, pg);
+        mmap(g_race_page, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    }}
+    return NULL;
+}}
 
 static void sigsys_handler(int sig, siginfo_t* info, void* uctx) {{
     (void)sig;
@@ -551,6 +565,21 @@ int main(void) {{
             char* g = mmap(NULL, 2 * pg2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (g == MAP_FAILED || mprotect(g + pg2, pg2, PROT_NONE) != 0) _exit(14);
             if (raw_on_stack(0x02000171L, (long)(g + pg2 - 8), 0) != -14) _exit(15);
+
+            /* The fallback must have no check-then-access window: while
+             * another thread keeps unmapping and remapping the page that
+             * holds `set`, every call returns success or EFAULT, never a
+             * fault inside the handler (which would kill this child). */
+            g_race_page = mmap(NULL, pg2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (g_race_page == MAP_FAILED) _exit(16);
+            pthread_t rt;
+            if (pthread_create(&rt, NULL, race_remap, (void*)pg2) != 0) _exit(17);
+            for (int i = 0; i < 20000; i++) {{
+                raw_call(0x02000030U, 1 /* SIG_BLOCK */, (long)g_race_page, 0, 0, 0, 0, &x, &y, &c);
+                if (!((c == 0 && x == 0) || (c == 1 && x == 14))) _exit(18);
+            }}
+            g_race_stop = 1;
+            pthread_join(rt, NULL);
             _exit(0);
         }}
         int dst = 0;
