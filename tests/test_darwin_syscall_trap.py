@@ -510,6 +510,54 @@ int main(void) {{
         munmap(m, 2 * pg);
     }}
 
+    /* 17. End to end with process_vm_readv/writev denied (EPERM), as under a
+     *     container seccomp profile: a forked child stacks a filter that fails
+     *     both, then the unreadable-argument cases must still return EFAULT
+     *     (via the /proc/self/maps fallback) instead of faulting. */
+    {{
+        fflush(stdout);
+        pid_t dc = fork();
+        if (dc == 0) {{
+            struct rclol_sock_filter deny[] = {{
+                {{ RCLOL_BPF_LD | RCLOL_BPF_W | RCLOL_BPF_ABS, 0, 0, 0 }},
+                {{ RCLOL_BPF_JMP | RCLOL_BPF_JEQ | RCLOL_BPF_K, 2, 0, __NR_process_vm_readv }},
+                {{ RCLOL_BPF_JMP | RCLOL_BPF_JEQ | RCLOL_BPF_K, 1, 0, __NR_process_vm_writev }},
+                {{ RCLOL_BPF_RET | RCLOL_BPF_K, 0, 0, RCLOL_SECCOMP_RET_ALLOW }},
+                {{ RCLOL_BPF_RET | RCLOL_BPF_K, 0, 0, 0x00050000U | EPERM }},
+            }};
+            struct rclol_sock_fprog dprog;
+            dprog.len = (uint16_t) (sizeof(deny) / sizeof(deny[0]));
+            dprog.filter = deny;
+            if (syscall(__NR_seccomp, RCLOL_SECCOMP_SET_MODE_FILTER, 0, &dprog) != 0)
+                _exit(77); /* cannot stack a filter here; nothing to check */
+            /* confirm the denial is in effect */
+            char s1[4] = "ab", d1[4];
+            struct rclol_iovec l1, r1;
+            l1.base = d1; l1.len = 1; r1.base = s1; r1.len = 1;
+            if (syscall(__NR_process_vm_readv, getpid(), &l1, 1, &r1, 1, 0) != -1 || errno != EPERM)
+                _exit(10);
+            sigset_t h;
+            sigemptyset(&h);
+            sigprocmask(SIG_SETMASK, &h, NULL);
+            long x, y; uint8_t c;
+            darwin_sigset_t om = 0x5a5a, vb = 1u << (SIGUSR1 - 1);
+            raw_call(0x02000030U, 1, 8 /* unmapped */, (long)&om, 0, 0, 0, &x, &y, &c);
+            if (!(c == 1 && x == 14 && om == 0x5a5a)) _exit(11);
+            raw_call(0x02000030U, 1, (long)&vb, (long)&om, 0, 0, 0, &x, &y, &c);
+            if (!(c == 0 && x == 0 && om == 0)) _exit(12);  /* valid call still works */
+            sigprocmask(SIG_BLOCK, NULL, &h);
+            if (sigismember(&h, SIGUSR1) != 1) _exit(13);
+            long pg2 = sysconf(_SC_PAGESIZE);
+            char* g = mmap(NULL, 2 * pg2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (g == MAP_FAILED || mprotect(g + pg2, pg2, PROT_NONE) != 0) _exit(14);
+            if (raw_on_stack(0x02000171L, (long)(g + pg2 - 8), 0) != -14) _exit(15);
+            _exit(0);
+        }}
+        int dst = 0;
+        assert(waitpid(dc, &dst, 0) == dc);
+        assert(WIFEXITED(dst) && (WEXITSTATUS(dst) == 0 || WEXITSTATUS(dst) == 77));
+    }}
+
     /* 16. The /proc/self/maps fallback used when process_vm_readv/writev are
      *     denied: decides accessibility without touching the pointer. */
     {{
