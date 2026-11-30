@@ -18,6 +18,11 @@ DOC = 'docs/NIX.md, "NVIDIA on other distributions"'
 def manifest_dirs(env):
     dirs = ['/usr/share/vulkan/icd.d', '/usr/local/share/vulkan/icd.d',
             '/etc/vulkan/icd.d', '/run/opengl-driver/share/vulkan/icd.d']
+    home = env.get('HOME', '')
+    for name, default in (('XDG_CONFIG_HOME', '.config'), ('XDG_DATA_HOME', '.local/share')):
+        base = env.get(name) or (os.path.join(home, default) if home else '')
+        if base:
+            dirs.append(os.path.join(base, 'vulkan/icd.d'))
     for value in env.get('XDG_DATA_DIRS', '').split(':'):
         if value:
             dirs.append(os.path.join(value, 'vulkan/icd.d'))
@@ -40,7 +45,8 @@ def manifests(env):
                 candidates += sorted(str(p) for p in Path(directory).glob('*.json'))
             except OSError:
                 continue
-    candidates += [v for v in env.get('VK_ADD_DRIVER_FILES', '').split(':') if v]
+        # The loader ignores the additions while an override is set.
+        candidates += [v for v in env.get('VK_ADD_DRIVER_FILES', '').split(':') if v]
     for item in candidates:
         path = Path(item)
         if path.is_dir():

@@ -54,6 +54,26 @@ class NixGpuCheckTests(unittest.TestCase):
         self.assertIsNone(self.warning(VK_ICD_FILENAMES=str(icd)))
         self.assertIsNone(self.warning(VK_DRIVER_FILES=str(other)))
 
+    def test_user_manifest_directories_are_searched(self):
+        data = self.root / 'data'
+        (data / 'vulkan/icd.d').mkdir(parents=True)
+        self.manifest('nvidia_icd.json', 'libGLX_nvidia.so.0', data / 'vulkan/icd.d')
+        self.assertIsNone(self.warning(XDG_DATA_HOME=str(data)))
+        home = self.root / 'home'
+        (home / '.config/vulkan/icd.d').mkdir(parents=True)
+        self.manifest('nvidia_icd.json', 'libGLX_nvidia.so.0', home / '.config/vulkan/icd.d')
+        self.assertIsNone(self.warning(HOME=str(home)))
+
+    def test_additions_are_ignored_while_an_override_is_set(self):
+        if any(check.is_nvidia(p) for p in check.manifests({})):
+            self.skipTest('this host exposes an NVIDIA manifest in a fixed path')
+        extra = self.root / 'extra'
+        extra.mkdir()
+        nvidia = self.manifest('nvidia_icd.json', 'libGLX_nvidia.so.0', extra)
+        lvp = self.icd / 'lvp_icd.x86_64.json'
+        self.assertIsNone(self.warning(VK_ADD_DRIVER_FILES=str(nvidia)))
+        self.assertIsNotNone(self.warning(VK_ICD_FILENAMES=str(lvp), VK_ADD_DRIVER_FILES=str(nvidia)))
+
     def test_explicit_cpu_driver_still_warns(self):
         if any(check.is_nvidia(p) for p in check.manifests({})):
             self.skipTest('this host exposes an NVIDIA manifest in a fixed path')
