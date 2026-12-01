@@ -10,6 +10,7 @@ tools/build-riot-cxx-runtime.py recompiles those objects for the -O3 overlay.
 """
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -101,6 +102,37 @@ class OverlayBuilder(unittest.TestCase):
     def test_main_builds_the_filesystem_objects(self):
         text = (ROOT / 'tools/build-riot-cxx-runtime.py').read_text()
         self.assertIn('build("libcxx", ("cxx_obj.dir", "cxx_fs_obj.dir"), "cxx.dir", "riot-libc++.1.dylib")', text)
+
+    def test_reuses_cmake_o3_artifact_when_requested_and_flags_match(self):
+        builder = load_builder()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            folder = root / 'build/darling-src/build/src/external/libcxx'
+            for object_dir in ('cxx_obj.dir', 'cxx_fs_obj.dir'):
+                (folder / 'CMakeFiles' / object_dir).mkdir(parents=True)
+                (folder / 'CMakeFiles' / object_dir / 'flags.make').write_text(
+                    'CXX_DEFINES = -DX=1\nCXX_INCLUDES = -Iinclude\n'
+                    'CXX_FLAGS = -O3 -march=native -mtune=generic -std=c++11\n')
+            (folder / 'CMakeFiles/cxx.dir').mkdir()
+            (folder / 'CMakeFiles/cxx.dir/link.txt').write_text(
+                'clang++ -dynamiclib -o libc++.1.dylib CMakeFiles/cxx_obj.dir/src/vector.cpp.o\n')
+            cmake_out = folder / 'libc++.1.dylib'
+            cmake_out.write_bytes(b'cmake-o3-dylib')
+
+            with mock.patch.object(builder, 'root', root), \
+                    mock.patch.object(builder.subprocess, 'run') as run_mock, \
+                    mock.patch.dict(os.environ, {'RCLOL_REUSE_CMAKE_CXX': '1'}):
+                builder.build('libcxx', ('cxx_obj.dir', 'cxx_fs_obj.dir'), 'cxx.dir', 'riot-libc++.1.dylib')
+
+            run_mock.assert_not_called()
+            self.assertEqual((root / 'build/riot-libc++.1.dylib').read_bytes(), b'cmake-o3-dylib')
+
+            # Trailing -O0 overrides -O3 and must not reuse the CMake output.
+            (folder / 'CMakeFiles/cxx_obj.dir/flags.make').write_text(
+                'CXX_FLAGS = -O3 -march=native -mtune=generic -O0\n')
+            self.assertFalse(builder.cmake_optimized_ready(
+                {d: builder.read_flags(folder, d) for d in ('cxx_obj.dir', 'cxx_fs_obj.dir')},
+                cmake_out))
 
 
 if __name__ == '__main__':

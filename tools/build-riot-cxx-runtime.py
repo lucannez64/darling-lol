@@ -18,6 +18,7 @@ from pathlib import Path
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -44,6 +45,20 @@ def read_flags(folder, object_dir):
     return flags
 
 
+def cmake_optimized_ready(flags_by_dir, cmake_artifact):
+    """True when cmake --build already produced this library at -O3 -march=native -mtune=generic."""
+    if os.environ.get("RCLOL_REUSE_CMAKE_CXX") != "1" or not cmake_artifact.is_file():
+        return False
+    for flags in flags_by_dir.values():
+        cxx_flags = flags.get("CXX_FLAGS", [])
+        if "-march=native" not in cxx_flags or "-mtune=generic" not in cxx_flags:
+            return False
+        opt_flags = [f for f in cxx_flags if f in ("-O0", "-O1", "-O2", "-O3", "-Os", "-Oz")]
+        if not opt_flags or opt_flags[-1] != "-O3":
+            return False
+    return True
+
+
 def build(library, object_dirs, link_dir, output):
     """Recompile every object of object_dirs on the link line, each with its own target's flags.
 
@@ -55,6 +70,16 @@ def build(library, object_dirs, link_dir, output):
     flags_by_dir = {object_dir: read_flags(folder, object_dir) for object_dir in object_dirs}
     link_text = (folder / ("CMakeFiles/%s/link.txt" % link_dir)).read_text()
     link = shlex.split(link_text)
+    if "-o" in link:
+        cmake_artifact = (folder / link[link.index("-o") + 1]).resolve()
+        if cmake_optimized_ready(flags_by_dir, cmake_artifact):
+            target = root / "build" / output
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staged = target.with_name(target.name + ".next")
+            shutil.copy2(cmake_artifact, staged)
+            os.replace(staged, target)
+            print(library, "already built at -O3 by cmake; reusing", cmake_artifact.name, flush=True)
+            return
     jobs = []
     for index, argument in enumerate(link):
         for object_dir in object_dirs:
