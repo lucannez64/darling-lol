@@ -62,6 +62,7 @@ LOCALE_EXPLICIT=0
 BG_PID=''
 SUDO_PID=''
 DIGEST_CACHE=''
+WORKER_PIDS=()
 
 # Distrobox comes first: its init also creates /run/.toolboxenv, so only
 # CONTAINER_ID (set by distrobox create/enter) tells the two apart.
@@ -130,6 +131,14 @@ cleanup() {
   fi
   if [[ -n $SUDO_PID ]]; then
     kill "$SUDO_PID" 2>/dev/null || true
+  fi
+  if (( ${#WORKER_PIDS[@]} )); then
+    local worker_pid
+    for worker_pid in "${WORKER_PIDS[@]}"; do
+      kill_tree "$worker_pid"
+      wait "$worker_pid" 2>/dev/null || true
+    done
+    WORKER_PIDS=()
   fi
   if [[ -n $DIGEST_CACHE ]]; then
     rm -f -- "$DIGEST_CACHE" 2>/dev/null || true
@@ -1124,10 +1133,14 @@ prepare_host_tools() {
   local py_pid sign_pid py_rc=0
   prepare_python_env &
   py_pid=$!
+  WORKER_PIDS=("$py_pid")
   prepare_signing_tools &
   sign_pid=$!
+  WORKER_PIDS=("$py_pid" "$sign_pid")
   wait "$py_pid" || py_rc=$?
+  WORKER_PIDS=("$sign_pid")
   wait "$sign_pid" || true
+  WORKER_PIDS=()
   return "$py_rc"
 }
 

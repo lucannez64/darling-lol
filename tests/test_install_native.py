@@ -3,8 +3,10 @@ import json
 import os
 import pty
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -2086,14 +2088,70 @@ TARGET_DIR="{root}"
 prepare_python_env() {{ echo "py" >> "{log}"; return "${{PY_FAIL:-0}}"; }}
 prepare_signing_tools() {{ echo "sign" >> "{log}"; return 1; }}
 prepare_host_tools
-echo "OK=$?"
-PY_FAIL=2 prepare_host_tools || echo "FAIL=$?"
+echo "OK=$? LEFT=${{#WORKER_PIDS[@]}}"
+PY_FAIL=2 prepare_host_tools || echo "FAIL=$? LEFT=${{#WORKER_PIDS[@]}}"
 '''
             result = run_sourced(snippet)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('OK=0', result.stdout)
-            self.assertIn('FAIL=2', result.stdout)
+            self.assertIn('OK=0 LEFT=0', result.stdout)
+            self.assertIn('FAIL=2 LEFT=0', result.stdout)
             self.assertEqual(sorted(log.read_text().splitlines()), ['py', 'py', 'sign', 'sign'])
+
+    def test_prepare_host_tools_cleans_up_both_workers_on_term(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-term ') as folder:
+            root = Path(folder)
+            py_pid_file = root / 'py.pid'
+            sign_pid_file = root / 'sign.pid'
+            snippet = f'''
+source "$INSTALLER"
+trap cleanup EXIT
+trap 'exit 143' TERM
+VERBOSE=1
+prepare_python_env() {{ sleep 30 & echo $! > "{py_pid_file}"; wait; }}
+prepare_signing_tools() {{ sleep 30 & echo $! > "{sign_pid_file}"; wait; }}
+run 'Preparing Python and signing tools' prepare_host_tools
+'''
+            proc = subprocess.Popen(
+                ['bash', '-c', snippet],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, env=installer_env(),
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if (py_pid_file.is_file() and py_pid_file.read_text().strip()
+                            and sign_pid_file.is_file() and sign_pid_file.read_text().strip()):
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail('workers did not start in time')
+                # Allow parent shell to finish registering sign_pid before TERM arrives.
+                time.sleep(0.05)
+                child_pids = [int(py_pid_file.read_text().strip()),
+                              int(sign_pid_file.read_text().strip())]
+                proc.send_signal(signal.SIGTERM)
+                rc = proc.wait(timeout=5)
+                self.assertEqual(rc, 143)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    alive = []
+                    for pid in child_pids:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            continue
+                        status_path = Path(f'/proc/{pid}/status')
+                        if status_path.is_file() and '\nState:\tZ' in status_path.read_text():
+                            continue
+                        alive.append(pid)
+                    if not alive:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(alive, [], f'surviving worker children: {alive}')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
 
     def test_prepare_signing_tools_warns_and_succeeds_when_helpers_fail(self):
         with tempfile.TemporaryDirectory(prefix='install-native-sign-prep ') as folder:
