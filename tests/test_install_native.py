@@ -2188,18 +2188,21 @@ install_packages
             self.assertEqual(lines[1], 'dnf install -y --setopt=install_weak_deps=False pkgA pkgB')
             self.assertEqual(lines[2], 'dnf install -y pkgA pkgB')
 
-            for family in ('fedora', 'debian'):
+            for family, content in (
+                ('fedora', 'ID=fedora\nVERSION_ID=44\n'),
+                ('debian', 'ID=debian\nVERSION_ID=14\n'),
+            ):
+                os_release = Path(folder) / f'os-release-{family}'
+                os_release.write_text(content)
                 pkg_result = run_sourced(
                     f'source "$INSTALLER"\nCONTAINER_INSTALL=0\n'
-                    f'DARLING_OS_RELEASE=/dev/null\n'
-                    f'FAMILY={family}\n'
-                    f'case {family} in fedora) os="ID=fedora\\nVERSION_ID=44\\n" ;; '
-                    f'debian) os="ID=debian\\nVERSION_ID=14\\n" ;; esac\n'
-                    f'DARLING_OS_RELEASE=<(printf "%b" "$os")\n'
-                    f'detect_distribution\nprintf "%s\\n" "${{PACKAGES[@]}}"\n'
+                    f'DARLING_OS_RELEASE="{os_release}" detect_distribution\n'
+                    f'printf "%s\\n" "${{PACKAGES[@]}}"\n'
                 )
                 self.assertEqual(pkg_result.returncode, 0, pkg_result.stderr)
-                self.assertNotIn('ninja-build', pkg_result.stdout.splitlines(), family)
+                packages = pkg_result.stdout.splitlines()
+                self.assertTrue(packages, family)
+                self.assertNotIn('ninja-build', packages, family)
 
     def test_build_sh_skips_configure_only_when_requested_and_rendered(self):
         with tempfile.TemporaryDirectory(prefix='build-skip-cfg ') as folder:
