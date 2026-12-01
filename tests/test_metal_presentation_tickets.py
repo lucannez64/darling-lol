@@ -29,6 +29,11 @@ def method(source, signature):
 def translate(body):
     replacements = (
         ('dispatch_async(dispatch_get_main_queue(), ^{', 'dispatch_async([=]{'),
+        # Present admission: the block is named, then queued now or at its display tick.
+        ('void (^presentBlock)(void) = ^{', 'auto presentBlock = [=]{'),
+        ('dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) waitNS), dispatch_get_main_queue(), presentBlock)',
+         'dispatch_after(waitNS, presentBlock)'),
+        ('dispatch_async(dispatch_get_main_queue(), presentBlock)', 'dispatch_async(presentBlock)'),
         ('[self->_drawableCondition lock]', '_drawableCondition->lock()'),
         ('[self->_drawableCondition unlock]', '_drawableCondition->unlock()'),
         ('[self retireSwappedPresentation]', 'retireSwappedPresentation()'),
@@ -88,7 +93,7 @@ class MetalPresentationTicketChecks(unittest.TestCase):
             'void prepareRenderForFrame(uint64_t frame, Context* context)':
                 '- (void)prepareRenderForFrame:',
         }
-        definitions = ''
+        definitions = sources.function(layer, 'rclolAdmitPresent') + sources.function(layer, 'rclolPresentTickServed')
         for owner, source, methods in (('Context', context, context_methods), ('Layer', layer, layer_methods)):
             for declaration, signature in methods.items():
                 result, name = declaration.split(' ', 1)
@@ -156,6 +161,9 @@ class MetalPresentationTicketChecks(unittest.TestCase):
     def test_drop_handler_can_install_a_new_callback(self):
         self.check_scenario('drop-handler')
 
+    def test_client_presents_are_admitted_once_per_display_tick(self):
+        self.check_scenario('admission')
+
 
 FIXTURE = r'''
 #include <algorithm>
@@ -214,7 +222,10 @@ static Condition* submittingCondition;
 static bool failAttach=false, failSwap=false;
 static int current=2, swaps=0;
 static double CACurrentMediaTime(){ return 1; }
-static double presentIntervalNow(){ return 1; }
+// Present admission: 0 models the game, which is exempt. clockNS is the steady clock.
+static uint64_t admissionIntervalNS=0, clockNS=1;
+static uint64_t rclolMetalPresentIntervalNS(){ return admissionIntervalNS; }
+static double presentIntervalNow(){ return (double)clockNS; }
 struct Sample { std::atomic<double> renderStart{0}, renderDone{0}, flushDone{0}; };
 static Sample* beginPresentIntervalSample(){ return nullptr; }
 static void darlingMetalTrace(const char*,long,long){}
@@ -229,6 +240,16 @@ static void dispatch_async(std::function<void()> callback){
 static void runCallback(){
  assert(!callbacks.empty()); auto callback=std::move(callbacks.front());
  callbacks.pop_front(); callback();
+}
+// Blocks queued for a later display tick, with the time they are due.
+static std::deque<std::pair<uint64_t,std::function<void()>>> delayed;
+static void dispatch_after(uint64_t waitNS,std::function<void()> callback){
+ assert(submittingCondition && submittingCondition->locked && waitNS);
+ delayed.emplace_back(clockNS+waitNS,std::move(callback));
+}
+static void runDelayed(){
+ assert(!delayed.empty()); auto entry=std::move(delayed.front());
+ delayed.pop_front(); clockNS=entry.first; entry.second();
 }
 static int CGLGetCurrentContext(){ return current; }
 static int CGLSetCurrentContext(int value){ current=value; return 0; }
@@ -315,6 +336,7 @@ struct Layer {
  std::shared_ptr<CAMetalDrawableActual> _lastPresentedDrawable;
  uint8_t _usableDrawablesBitmap=0;
  uint64_t _issuedPresentation=0, _retiredPresentation=0, _preparedPresentation=0, _preparedFrame=0;
+ uint64_t _nextPresentDeadlineNS=0;
  bool _allowsNextDrawableTimeout=true;
  Layer(Context& context):_context(&context){
   context.layers.push_back(this); if(!context._layer)context._layer=this;
@@ -471,8 +493,25 @@ int main(int argc,char** argv){
   old->didDrop(); assert(drops==1 && old->_texture->releases==1 && old->_presentedTime==0);
   old->didDrop(); old->didDrop();
   assert(drops==2 && old->_texture->releases==1);
+ }else if(scenario=="admission"){
+  // A client: presents are admitted once per 1000 ns tick.
+  admissionIntervalNS=1000; clockNS=5000;
+  assert(layer.submit(2)); // nothing pending: queued for the main thread at once
+  assert(callbacks.size()==1 && delayed.empty());
+  runCallback(); assert(c.renderer.renders==1);
+  clockNS=5100; assert(layer.submit(0)); // before the tick: waits for it
+  assert(callbacks.empty() && delayed.size()==1 && delayed.front().first==6000);
+  runDelayed(); assert(c.renderer.renders==2);
+  clockNS=6001; assert(layer.submit(1)); // the waited present armed the next tick
+  assert(callbacks.empty() && delayed.size()==1 && delayed.front().first==7000);
+  runDelayed(); assert(c.renderer.renders==3);
+  assert((c.renderer.textures==std::vector<size_t>{2,0,1}));
+  // A pool reset forgets the pending tick.
+  assert(layer._nextPresentDeadlineNS==8000);
+  layer.recreateDrawables();
+  assert(layer._nextPresentDeadlineNS==0);
  }else{ assert(false); }
- assert(callbacks.empty());
+ assert(callbacks.empty() && delayed.empty());
  assert(!layer.condition.locked);
  puts("PASS");
 }
