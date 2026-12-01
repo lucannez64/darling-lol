@@ -103,6 +103,7 @@ static CGLContextObj setCurrent_history[8];
 static int retain_calls = 0, release_calls = 0;
 
 #define kCGLNoError 0
+static pthread_key_t get_current_context_key(void) { static pthread_key_t key; return key; }
 static CGLContextObj CGLGetCurrentContext(void) { return current_context; }
 static CGLContextObj CGLRetainContext(CGLContextObj c) { ++retain_calls; return c; }
 static void CGLReleaseContext(CGLContextObj c) { if (c) ++release_calls; }

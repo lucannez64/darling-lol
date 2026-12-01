@@ -356,7 +356,15 @@ static size_t IOSurfaceGetWidth(IOSurfaceRef s) { (void)s; return 1280; }
 static size_t IOSurfaceGetHeight(IOSurfaceRef s) { (void)s; return 720; }
 static IOSurfaceID IOSurfaceGetID(IOSurfaceRef s) { (void)s; return 1; }
 static CGLContextObj CGLGetCurrentContext(void) { return mock_current_ctx; }
-static int CGLSetCurrentContext(CGLContextObj ctx) { mock_current_ctx = ctx; return kCGLNoError; }
+static int mock_set_current_calls = 0;
+static int mock_fail_set_current = 0; /* binding a context fails; releasing one still works */
+static int CGLSetCurrentContext(CGLContextObj ctx) {
+    ++mock_set_current_calls;
+    if (ctx && mock_fail_set_current) return 10004;
+    mock_current_ctx = ctx;
+    return kCGLNoError;
+}
+static pthread_key_t get_current_context_key(void) { static pthread_key_t key; return key; }
 static CGLContextObj CGLRetainContext(CGLContextObj c) { if (c) ++c->retain_count; return c; }
 static void CGLReleaseContext(CGLContextObj c) { if (c) --c->retain_count; }
 static uint64_t nativeMonotonicNS(void) { return mock_now_ns; }
@@ -426,12 +434,16 @@ static EGLBoolean p_eglQuerySurface(EGLDisplay d, EGLSurface s, EGLint attr, EGL
     *val = (attr == EGL_WIDTH) ? 1280 : 720;
     return EGL_TRUE;
 }
+static int mock_make_current_calls = 0;
+static int mock_fail_make_current_call = 0; /* the nth eglMakeCurrent from now fails; 0 = none */
 static EGLBoolean p_eglMakeCurrent(EGLDisplay d, EGLSurface dr, EGLSurface rd, EGLContext c) {
-    (void)d; (void)dr; (void)rd; (void)c; return EGL_TRUE;
+    (void)d; (void)dr; (void)rd; (void)c;
+    return ++mock_make_current_calls != mock_fail_make_current_call;
 }
+static GLsync mock_fence = NULL;
 static EGLBoolean p_eglSwapInterval(EGLDisplay d, EGLint v) { (void)d; (void)v; return EGL_TRUE; }
 static EGLBoolean p_eglSwapBuffers(EGLDisplay d, EGLSurface s) { (void)d; (void)s; return EGL_TRUE; }
-static GLsync glFenceSync(GLenum cond, GLuint flags) { (void)cond; (void)flags; return NULL; }
+static GLsync glFenceSync(GLenum cond, GLuint flags) { (void)cond; (void)flags; return mock_fence; }
 static void glWaitSync(GLsync s, GLuint flags, uint64_t timeout) { (void)s; (void)flags; (void)timeout; }
 static void glDeleteSync(GLsync s) { (void)s; }
 static void glFlush(void) {}
@@ -450,7 +462,8 @@ static void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1,
     (void)sx0; (void)sy0; (void)sx1; (void)sy1; (void)dx0; (void)dy0; (void)dx1; (void)dy1; (void)m; (void)f;
 }
 static void glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum t, void *p) {
-    (void)x; (void)y; (void)w; (void)h; (void)f; (void)t; (void)p;
+    (void)x; (void)y; (void)f; (void)t;
+    memset(p, 0, (size_t)w * (size_t)h * 4);
 }
 static GLenum glGetError(void) { return GL_NO_ERROR; }
 '''
@@ -540,6 +553,65 @@ int main(void) {
     assert(CGLPresentIOSurface((IOSurfaceRef)(uintptr_t)0x3) == 1);
     assert(ctx.native_present_window == 0x5600007u);
     assert(mock_enqueue_calls == 3);
+    assert(ctx.retain_count == 1);
+
+    /* 6. A thread with another context current gets it back on the failure exit and
+     *    on the retry back-off exit that follows it. */
+    struct _CGLContextObj other;
+    memset(&other, 0, sizeof(other));
+    mock_current_ctx = &other;
+    target.target = 0x5600008u;
+    mock_fail_surface = 1;
+    assert(CGLPresentIOSurface((IOSurfaceRef)(uintptr_t)0x3) == 0);
+    assert(mock_current_ctx == &other);
+    mock_now_ns += 10000000ull;
+    mock_fail_surface = 0;
+    int surfaces_before = mock_create_surface_calls;
+    assert(CGLPresentIOSurface((IOSurfaceRef)(uintptr_t)0x3) == 0);
+    assert(mock_create_surface_calls == surfaces_before);
+    assert(mock_current_ctx == &other);
+
+    /* 7. Synchronous present whose rebind to the producer context fails: EGL no longer
+     *    holds ctx, so the function must not leave CGL naming it without binding it again. */
+    assert(unsetenv("RCLOL_GPU_DIRECT_ASYNC") == 0);
+    mock_fence = (GLsync)(uintptr_t)0x9;
+    mock_now_ns += 250000000ull;
+    mock_current_ctx = &ctx;
+    target.ready = 3;
+    mock_make_current_calls = 0;
+    mock_fail_make_current_call = 2;
+    mock_set_current_calls = 0;
+    assert(CGLPresentIOSurface((IOSurfaceRef)(uintptr_t)0x3) == 0);
+    assert(mock_make_current_calls == 2);
+    assert(mock_set_current_calls == 2); /* released, then bound again for real */
+    assert(mock_current_ctx == &ctx);
+    assert(target.ready == 0);
+
+    /* 8. Same failure and the context cannot be bound again: CGL reports no context,
+     *    so the readback fallback binds its own instead of trusting a stale one. */
+    target.ready = 3;
+    mock_make_current_calls = 0;
+    mock_fail_set_current = 1;
+    assert(CGLPresentIOSurface((IOSurfaceRef)(uintptr_t)0x3) == 0);
+    assert(mock_current_ctx == NULL);
+    mock_fail_set_current = 0;
+
+    /* 9. Same failure on a thread with another context current: it gets its own back. */
+    mock_current_ctx = &other;
+    target.ready = 3;
+    mock_make_current_calls = 0;
+    assert(CGLPresentIOSurface((IOSurfaceRef)(uintptr_t)0x3) == 0);
+    assert(mock_current_ctx == &other);
+
+    /* 10. With a working rebind the present succeeds and the context is untouched. */
+    mock_current_ctx = &ctx;
+    target.ready = 3;
+    mock_fail_make_current_call = 0;
+    mock_set_current_calls = 0;
+    assert(CGLPresentIOSurface((IOSurfaceRef)(uintptr_t)0x3) == 1);
+    assert(mock_set_current_calls == 0);
+    assert(mock_current_ctx == &ctx);
+    assert(target.ready == 3);
     assert(ctx.retain_count == 1);
     return 0;
 }

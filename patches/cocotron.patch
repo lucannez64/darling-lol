@@ -15583,10 +15583,10 @@ index d6f86b31..53b94d82 100644
  
  static void glDebugCallback(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar* message, const void* context) {
 diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
-index b81e2e141..f14f7463b 100644
+index b81e2e141..69ee99084 100644
 --- a/QuartzCore/CAMetalLayer.mm
 +++ b/QuartzCore/CAMetalLayer.mm
-@@ -25,7 +25,119 @@
+@@ -25,7 +25,152 @@
  #import <QuartzCore/CALayerContext.h>
  #import <Metal/stubs.h>
  
@@ -15611,9 +15611,10 @@ index b81e2e141..f14f7463b 100644
 + * immediately, so a client without a vsync source free-runs (measured ~400 presents/s and
 + * half a core in the Riot Client's compositor thread). After a present, later present blocks
 + * for this layer wait for the next software display tick before rendering; bursts coalesce
-+ * into the pending tick. RCLOL_REFRESH_HZ sets the tick (the launcher detects the display
-+ * rate, 60 Hz period otherwise), and the League game process is exempt entirely, like in
-+ * CVDisplayLink's gate: its own loop must not be capped. */
++ * into the pending tick. The tick is RCLOL_CLIENT_REFRESH_HZ when set, else RCLOL_REFRESH_HZ
++ * (the launcher detects the display rate), else a 60 Hz period. The League game process is
++ * exempt entirely: its own loop must not be capped. RCLOL_METAL_PRESENT_PACING=0 turns the
++ * admission off for every process. */
 +static uint64_t rclolMetalPresentIntervalNS(void)
 +{
 +	static int resolved; /* 0 unknown, 1 exempt, 2 paced */
@@ -15632,15 +15633,47 @@ index b81e2e141..f14f7463b 100644
 +			if (strstr(buffer, "/Game/LeagueOfLegends.app/Contents/MacOS/"))
 +				resolved = 1;
 +		}
++		const char *pacing = getenv("RCLOL_METAL_PRESENT_PACING");
++		if (pacing && pacing[0] == '0' && !pacing[1])
++			resolved = 1;
 +		if (resolved != 1) {
-+			const char *hz = getenv("RCLOL_REFRESH_HZ");
-+			long rate = hz ? strtol(hz, NULL, 10) : 0;
-+			interval = (rate > 0 && rate <= 1000) ?
-+				1000000000ull / (uint64_t) rate : (1000000000ull / 60ull);
++			/* The clients' own rate first, then the session's display rate. */
++			static const char *const names[2] = { "RCLOL_CLIENT_REFRESH_HZ", "RCLOL_REFRESH_HZ" };
++			long rate = 0;
++			for (int i = 0; i < 2 && !rate; i++) {
++				const char *hz = getenv(names[i]);
++				rate = hz ? strtol(hz, NULL, 10) : 0;
++				if (rate <= 0 || rate > 1000)
++					rate = 0;
++			}
++			interval = rate ? 1000000000ull / (uint64_t) rate : (1000000000ull / 60ull);
 +			resolved = 2;
 +		}
 +	}
 +	return resolved == 2 ? interval : 0;
++}
++
++/* Admits one present. Returns the tick it must wait for, or 0 to run now. *deadlineNS is the
++ * layer's pending tick and intervalNS the tick period (0 = no admission). A present with no
++ * tick ahead of it runs now and arms the next tick; one that arrives before the pending tick
++ * waits for it. */
++static uint64_t rclolAdmitPresent(uint64_t *deadlineNS, uint64_t nowNS, uint64_t intervalNS)
++{
++	if (!intervalNS)
++		return 0;
++	if (*deadlineNS > nowNS)
++		return *deadlineNS;
++	*deadlineNS = nowNS + intervalNS;
++	return 0;
++}
++
++/* Called when a present that waited for the tick dueNS runs. The first one of that tick arms
++ * the tick after it, so a steady producer keeps one present per tick. Clearing the deadline
++ * instead would let the next present run at once: two presents per tick. */
++static void rclolPresentTickServed(uint64_t *deadlineNS, uint64_t dueNS, uint64_t intervalNS)
++{
++	if (dueNS && *deadlineNS == dueNS)
++		*deadlineNS = dueNS + intervalNS;
 +}
 +
 +// Diagnostics are off unless /tmp/metal-debug-trace exists when the process starts.
@@ -15706,7 +15739,7 @@ index b81e2e141..f14f7463b 100644
  
  #import "CALayerInternal.h"
  
-@@ -205,6 +317,69 @@ static void reportGLErrors(void) {
+@@ -205,6 +350,69 @@ static void reportGLErrors(void) {
  
  @end
  
@@ -15776,7 +15809,7 @@ index b81e2e141..f14f7463b 100644
  @implementation CAMetalLayerInternal
  
  #if DARLING_METAL_ENABLED
-@@ -363,23 +538,64 @@ static void reportGLErrors(void) {
+@@ -363,23 +571,64 @@ static void reportGLErrors(void) {
  - (id<CAMetalDrawable>)nextDrawable
  {
  	std::shared_ptr<CAMetalDrawableActual> drawable = nullptr;
@@ -15844,7 +15877,7 @@ index b81e2e141..f14f7463b 100644
  		[_drawableCondition unlock];
  		return nil;
  	}
-@@ -400,6 +616,8 @@ static void reportGLErrors(void) {
+@@ -400,6 +649,8 @@ static void reportGLErrors(void) {
  	}
  
  	_usableDrawablesBitmap &= ~(1u << drawableID);
@@ -15853,7 +15886,7 @@ index b81e2e141..f14f7463b 100644
  
  	drawable = _drawables[drawableID];
  
-@@ -408,25 +626,98 @@ static void reportGLErrors(void) {
+@@ -408,25 +659,92 @@ static void reportGLErrors(void) {
  	return [[[CAMetalDrawableInternal alloc] initWithLayer: self drawable: drawable] autorelease];
  }
  
@@ -15899,22 +15932,16 @@ index b81e2e141..f14f7463b 100644
 +    // darling-lol: admission. The first present after an idle period runs
 +    // immediately (no added latency); presents arriving before its display tick
 +    // coalesce into that tick, so a producer without a vsync source renders at
-+    // most once per tick. The block clears the tick once it is due.
++    // most once per tick.
 +    const uint64_t admissionNS = rclolMetalPresentIntervalNS();
-+    uint64_t waitNS = 0;
-+    if (admissionNS > 0) {
-+        const uint64_t nowNS = (uint64_t) presentIntervalNow();
-+        if (_nextPresentDeadlineNS > nowNS)
-+            waitNS = _nextPresentDeadlineNS - nowNS; /* coalesce into the pending tick */
-+        else
-+            _nextPresentDeadlineNS = nowNS + admissionNS; /* present now, arm the next tick */
-+    }
++    const uint64_t nowNS = admissionNS ? (uint64_t) presentIntervalNow() : 0;
++    const uint64_t dueNS = rclolAdmitPresent(&_nextPresentDeadlineNS, nowNS, admissionNS);
++    const uint64_t waitNS = dueNS ? dueNS - nowNS : 0;
 +    void (^presentBlock)(void) = ^{
 +        [self->_drawableCondition lock];
 +        [self retireSwappedPresentation];
 +        BOOL served = ticket <= self->_retiredPresentation;
-+        if (self->_nextPresentDeadlineNS && (uint64_t) presentIntervalNow() >= self->_nextPresentDeadlineNS)
-+            self->_nextPresentDeadlineNS = 0; /* the tick is served; a new present starts a fresh one */
++        rclolPresentTickServed(&self->_nextPresentDeadlineNS, dueNS, admissionNS);
 +        [self->_drawableCondition unlock];
 +        if (served) return;
 +
@@ -15956,7 +15983,7 @@ index b81e2e141..f14f7463b 100644
  	[_drawableCondition unlock];
  }
  
-@@ -445,6 +736,9 @@ static void reportGLErrors(void) {
+@@ -445,6 +763,9 @@ static void reportGLErrors(void) {
  		drawable->didDrop();
  	}
  	_queuedDrawableCount = 0;
@@ -15966,7 +15993,7 @@ index b81e2e141..f14f7463b 100644
  
  	// clear the drawable array (and disown them so they don't try to queue with us anymore)
  	for (auto& drawable: _drawables) {
-@@ -455,9 +749,21 @@ static void reportGLErrors(void) {
+@@ -455,9 +776,21 @@ static void reportGLErrors(void) {
  	}
  	_usableDrawablesBitmap = 0;
  
@@ -15989,7 +16016,7 @@ index b81e2e141..f14f7463b 100644
  		return;
  	}
  
-@@ -493,6 +799,11 @@ static void reportGLErrors(void) {
+@@ -493,6 +826,11 @@ static void reportGLErrors(void) {
  	[_drawableCondition unlock];
  
  	@synchronized(self) {
@@ -16001,7 +16028,7 @@ index b81e2e141..f14f7463b 100644
  		// resize the render texture
  		if (_tex != 0) {
  			reportGLErrors();
-@@ -506,6 +817,10 @@ static void reportGLErrors(void) {
+@@ -506,6 +844,10 @@ static void reportGLErrors(void) {
  			glTextureParameteri(_tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
  			glTextureParameteri(_tex, GL_TEXTURE_WRAP_S, GL_REPEAT);
  			glTextureParameteri(_tex, GL_TEXTURE_WRAP_T, GL_REPEAT);
@@ -16012,7 +16039,7 @@ index b81e2e141..f14f7463b 100644
  			reportGLErrors();
  		}
  	}
-@@ -514,13 +829,27 @@ static void reportGLErrors(void) {
+@@ -514,13 +856,27 @@ static void reportGLErrors(void) {
  }
  
  - (void)prepareRender
@@ -16040,7 +16067,7 @@ index b81e2e141..f14f7463b 100644
  		std::copy(_queuedDrawables.begin() + 1, _queuedDrawables.end(), _queuedDrawables.begin());
  	}
  	[_drawableCondition unlock];
-@@ -528,27 +857,84 @@ static void reportGLErrors(void) {
+@@ -528,27 +884,84 @@ static void reportGLErrors(void) {
  	if (drawable) {
  		// wait for the drawable to be fully rendered before copying it to the render texture
  		// (this is a GPU-side wait)
@@ -16074,7 +16101,8 @@ index b81e2e141..f14f7463b 100644
 +				}
 +				darlingMetalTrace("source-stats", (long) lit, (long) (total / (width * height)));
 +			}
-+		}
+ 		}
+-		_lastPresentedDrawable = drawable;
 +		// Diagnostic: every 150th presented frame, log pixel statistics of what is about to be shown
 +		// and save a few of them as /tmp/metal-frame-<n>.ppm.
 +		static unsigned long frameCounter = 0;
@@ -16105,8 +16133,7 @@ index b81e2e141..f14f7463b 100644
 +					fclose(out);
 +				}
 +			}
- 		}
--		_lastPresentedDrawable = drawable;
++		}
 +
 +		// CARenderer samples drawable->texture()->glTexture() directly once rotated below.
 +        // A presented handler may synchronously render this layer again. Select
@@ -16137,7 +16164,7 @@ index b81e2e141..f14f7463b 100644
  }
  
  //
-@@ -575,6 +961,11 @@ static void reportGLErrors(void) {
+@@ -575,6 +988,11 @@ static void reportGLErrors(void) {
  {
  	[super _setContext: context];
  
@@ -16149,7 +16176,7 @@ index b81e2e141..f14f7463b 100644
  	if (_tex == 0) {
  		// create our textures now using the context's CGLContext
  		CGLContextObj prev = CGLGetCurrentContext();
-@@ -589,10 +980,15 @@ static void reportGLErrors(void) {
+@@ -589,10 +1007,15 @@ static void reportGLErrors(void) {
  		glTextureParameteri(_tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
  		glTextureParameteri(_tex, GL_TEXTURE_WRAP_S, GL_REPEAT);
  		glTextureParameteri(_tex, GL_TEXTURE_WRAP_T, GL_REPEAT);
