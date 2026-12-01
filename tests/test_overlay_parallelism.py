@@ -47,8 +47,12 @@ class BuilderWorkerCountTests(unittest.TestCase):
     BUILDERS = (
         'tools/build-riot-libc-runtime.py',
         'tools/build-riot-platform-strings.py',
+        'tools/build-riot-objc-runtime.py',
+        'tools/build-riot-corefoundation-runtime.py',
         'build/runtime/tools/build-riot-libc-runtime.py',
         'build/runtime/tools/build-riot-platform-strings.py',
+        'build/runtime/tools/build-riot-objc-runtime.py',
+        'build/runtime/tools/build-riot-corefoundation-runtime.py',
     )
 
     def test_worker_count_scales_with_cpu_and_respects_overrides(self):
@@ -75,6 +79,40 @@ class BuilderWorkerCountTests(unittest.TestCase):
                 with patch.dict(os.environ, {'RCLOL_PARALLEL_JOBS': 'bad', 'JOBS': '-1'}):
                     with patch.object(os, 'cpu_count', return_value=12):
                         self.assertEqual(worker_count(), 12)
+
+
+class ProbeSkipTests(unittest.TestCase):
+    PROBE_BUILDERS = (
+        'build-m58f333-iosurface.py',
+        'build-m58f327-opengl.py',
+        'build-m58f341-corevideo.py',
+        'build-riot-x11-runtime.py',
+        'build-riot-appkit-runtime.py',
+        'build-riot-coretext-runtime.py',
+        'build-riot-carboncore-runtime.py',
+        'build-riot-kqueue-runtime.py',
+        'build-riot-malloc-runtime.py',
+        'build-riot-pthread-runtime.py',
+        'build-riot-audio-runtime.py',
+        'build-riot-objc-runtime.py',
+        'build-riot-cxxabi-runtime.py',
+        'build-riot-metal-runtime.py',
+    )
+
+    def test_gpu_runtime_installer_skips_probes_by_default(self):
+        script = (ROOT / 'tools/install-riot-gpu-runtime.sh').read_text()
+        self.assertIn('RCLOL_SKIP_PROBES=${RCLOL_SKIP_PROBES:-1}', script)
+        self.assertIn('export RCLOL_CLANG_CACHE_SHIMS PATH RCLOL_SKIP_PROBES', script)
+
+    def test_probe_builders_honour_skip_probes(self):
+        for name in self.PROBE_BUILDERS:
+            with self.subTest(builder=name):
+                text = (ROOT / 'tools' / name).read_text()
+                self.assertIn('RCLOL_SKIP_PROBES', text)
+        # build-riot-server-runtime.py builds riot-host-message-check, which
+        # install-riot-gpu-runtime.sh executes directly.
+        server = (ROOT / 'tools/build-riot-server-runtime.py').read_text()
+        self.assertNotIn('RCLOL_SKIP_PROBES', server)
 
 
 if __name__ == '__main__':
