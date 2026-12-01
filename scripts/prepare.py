@@ -40,13 +40,17 @@ LFS_URL='lfs.url=https://github.com/darlinghq/darling-swift.git/info/lfs'
 LFS_FILTERS=['-c','filter.lfs.required=true','-c','filter.lfs.smudge=git-lfs smudge -- %f',
              '-c','filter.lfs.process=git-lfs filter-process','-c','filter.lfs.clean=git-lfs clean -- %f']
 LFS_POINTER=b'version https://git-lfs.github.com/spec/v1\n'
-# Submodules no CMake target ever references (every add_subdirectory that would
-# use them is commented out upstream): fetching them costs download time and a
-# multi-GB checkout for nothing. mDNSResponder stays in the fetch because the
-# generated SDK symlinks usr/include/dns_sd.h into it for libresolv. Set
-# RCLOL_FETCH_ALL_SUBMODULES=1 to restore a full fetch.
+# Submodules no CMake target ever references under COMPONENTS=stock (WebCore,
+# xcbuild, OpenAL, TextEdit and glut are commented out upstream; JavaScriptCore,
+# WTF, bmalloc and gnutar are gated behind optional components we never enable):
+# fetching them costs download time and a multi-GB checkout for nothing.
+# mDNSResponder stays in the fetch because the generated SDK symlinks
+# usr/include/dns_sd.h into it for libresolv. Set RCLOL_FETCH_ALL_SUBMODULES=1
+# to restore a full fetch.
 SUBMODULE_SKIP_FETCH=('src/external/WebCore','src/external/xcbuild',
-                      'src/external/OpenAL','src/external/TextEdit','src/external/glut')
+                      'src/external/OpenAL','src/external/TextEdit','src/external/glut',
+                      'src/external/JavaScriptCore','src/external/WTF',
+                      'src/external/bmalloc','src/external/gnutar')
 def fetch_pathspecs(checkout):
     """Positive pathspecs limiting `submodule update --init` to used submodules."""
     result=git_run(['git','-C',str(checkout),'config','--file','.gitmodules','--get-regexp',
@@ -69,6 +73,13 @@ def submodules(checkout):
         # A submodule that was not fetched has no .git; inspecting it would crash.
         if (repo/'.git').exists():found.append(repo)
     return found
+def uses_lfs(repo):
+    """Whether repo declares Git LFS filters or config (fail-closed on git error)."""
+    if (Path(repo)/'.lfsconfig').exists():return True
+    result=git_run(['git','-C',str(repo),'grep','-q','filter=lfs','--','*.gitattributes'],
+                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    # Exit 0: LFS attribute present; exit 1: none found; anything else: fail closed.
+    return result.returncode!=1
 def pointers(repo):
     """Tracked files still checked out as LFS pointer text instead of their real content.
 
@@ -95,7 +106,7 @@ def repair(checkout,repos=None):
                                              capture_output=True,check=True).stdout.strip():
             print(f'Repairing the interrupted checkout of {name}',flush=True)
             run(['git','-C',str(repo),'checkout','-f','HEAD'],stdout=subprocess.DEVNULL)
-        if pointers(repo):
+        if uses_lfs(repo) and pointers(repo):
             print(f'Fetching the Git LFS objects of {name} (pointer text is not a library)',flush=True)
             run(['git','-C',str(repo),'lfs','install','--local'],stdout=subprocess.DEVNULL)
             run(['git','-C',str(repo),*(['-c',LFS_URL] if 'swift' in name.parts else []),'lfs','pull'],
