@@ -27,7 +27,7 @@ def load_prepare(*names, **extra):
 @unittest.skipUnless(shutil.which('git'), 'Git required')
 class PreparationInspectionTests(unittest.TestCase):
     def setUp(self):
-        self.namespace = load_prepare('submodules', 'pointers', 'repair')
+        self.namespace = load_prepare('submodules', 'uses_lfs', 'pointers', 'repair')
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -43,9 +43,78 @@ class PreparationInspectionTests(unittest.TestCase):
     def test_failed_status_inspection_stops_repair(self):
         child = self.root / 'child'
         child.mkdir()
-        self.namespace.update(submodules=lambda _root: [child], pointers=lambda _repo: [])
+        self.namespace.update(submodules=lambda _root: [child], uses_lfs=lambda _repo: False,
+                              pointers=lambda _repo: [])
         with self.assertRaises(subprocess.CalledProcessError):
             self.namespace['repair'](self.root)
+
+    def test_repair_skips_pointers_when_repo_has_no_lfs(self):
+        called = []
+        self.namespace.update(
+            submodules=lambda _root: [],
+            uses_lfs=lambda _repo: False,
+            pointers=lambda repo: called.append(repo) or [],
+        )
+        self.namespace['repair'](self.root, repos=[self.root])
+        self.assertEqual(called, [])
+
+    def test_uses_lfs_detects_gitattributes_lfsconfig_and_fails_closed(self):
+        uses_lfs = self.namespace['uses_lfs']
+        # Non-git directory fails closed (True) so pointers() still surfaces errors.
+        self.assertTrue(uses_lfs(self.root))
+
+        repo = self.root / 'repo'
+        repo.mkdir()
+        # The scrubbed environment uses_lfs reads with: an inherited GIT_INDEX_FILE
+        # (a hook runs the suite) would stage the fixture into the caller's index.
+        env = self.namespace['git_environment']()
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=env)
+        self.assertFalse(uses_lfs(repo))
+
+        (repo / 'sub').mkdir()
+        (repo / 'sub/.gitattributes').write_text('*.dylib filter=lfs diff=lfs merge=lfs -text\n')
+        subprocess.run(['git', '-C', str(repo), 'add', 'sub/.gitattributes'], check=True, env=env)
+        self.assertTrue(uses_lfs(repo))
+
+        repo2 = self.root / 'repo2'
+        repo2.mkdir()
+        (repo2 / '.lfsconfig').write_text('[lfs]\n')
+        self.assertTrue(uses_lfs(repo2))
+
+
+class FetchPathspecsTests(unittest.TestCase):
+    def setUp(self):
+        tree = ast.parse((Path(__file__).resolve().parents[1] / 'scripts/prepare.py').read_text())
+        names = ('fetch_pathspecs', 'git_environment', 'git_run')
+        body = [node for node in tree.body
+                if (isinstance(node, ast.FunctionDef) and node.name in names)
+                or (isinstance(node, ast.Assign)
+                    and any(getattr(target, 'id', '') == 'SUBMODULE_SKIP_FETCH'
+                            for target in node.targets))]
+        self.namespace = {'subprocess': subprocess, 'os': os}
+        exec(compile(ast.Module(body=body, type_ignores=[]), 'prepare.py', 'exec'), self.namespace)
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.checkout = Path(self.temporary.name)
+        (self.checkout / '.gitmodules').write_text(
+            '[submodule "src/external/xnu"]\n\tpath = src/external/xnu\n'
+            '[submodule "src/external/JavaScriptCore"]\n\tpath = src/external/JavaScriptCore\n'
+            '[submodule "src/external/WTF"]\n\tpath = src/external/WTF\n'
+            '[submodule "src/external/bmalloc"]\n\tpath = src/external/bmalloc\n'
+            '[submodule "src/external/gnutar"]\n\tpath = src/external/gnutar\n'
+        )
+
+    def test_unused_optional_submodules_are_skipped_unless_restored(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('RCLOL_FETCH_ALL_SUBMODULES', None)
+            self.assertEqual(self.namespace['fetch_pathspecs'](self.checkout),
+                             ['src/external/xnu'])
+        with patch.dict(os.environ, {'RCLOL_FETCH_ALL_SUBMODULES': '1'}):
+            self.assertEqual(
+                self.namespace['fetch_pathspecs'](self.checkout),
+                ['src/external/xnu', 'src/external/JavaScriptCore',
+                 'src/external/WTF', 'src/external/bmalloc', 'src/external/gnutar'],
+            )
 
 
 @unittest.skipUnless(shutil.which('git') and shutil.which('git-lfs'),
