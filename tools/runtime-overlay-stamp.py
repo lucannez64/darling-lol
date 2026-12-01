@@ -307,6 +307,7 @@ def overlay_roots(prefix, guest_home):
         guest_home / 'libDarlingWayland.dylib',
         prefix / 'usr/lib',
         prefix / 'System/Library/Frameworks',
+        prefix / 'System/Library/Components',
     )
 
 
