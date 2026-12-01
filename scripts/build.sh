@@ -9,7 +9,9 @@ cd -P "$repo"
 # Refuse before the long fetch and build when the host cannot build or run the result.
 # Runs before configure.py so an old interpreter gets this message, not a traceback.
 [ "${RCLOL_SKIP_PREFLIGHT:-0}" = 1 ] || python3 scripts/preflight.py
-python3 scripts/configure.py
+if [ "${RCLOL_SKIP_CONFIGURE:-0}" != 1 ] || [ ! -f build/runtime/tools/runtime-paths.sh ]; then
+  python3 scripts/configure.py
+fi
 if [ -d build/venv/bin ]; then PATH="$repo/build/venv/bin:$PATH"; export PATH; fi
 # Cap the submodule fetch jobs: more saturates the disk/network and GitHub
 # refuses many simultaneous connections. Positive values pass through; 0, an
