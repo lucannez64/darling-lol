@@ -102,19 +102,46 @@ class FetchPathspecsTests(unittest.TestCase):
             '[submodule "src/external/WTF"]\n\tpath = src/external/WTF\n'
             '[submodule "src/external/bmalloc"]\n\tpath = src/external/bmalloc\n'
             '[submodule "src/external/gnutar"]\n\tpath = src/external/gnutar\n'
+            '[submodule "src/external/python"]\n\tpath = src/external/python\n'
+            '[submodule "src/external/python_modules"]\n\tpath = src/external/python_modules\n'
+            '[submodule "src/external/pyobjc"]\n\tpath = src/external/pyobjc\n'
+            '[submodule "src/external/ruby"]\n\tpath = src/external/ruby\n'
+            '[submodule "src/external/perl"]\n\tpath = src/external/perl\n'
+            '[submodule "src/external/libffi"]\n\tpath = src/external/libffi\n'
+            '[submodule "src/external/libressl-2.2.9"]\n\tpath = src/external/libressl-2.2.9\n'
+            '[submodule "src/external/libressl-2.5.5"]\n\tpath = src/external/libressl-2.5.5\n'
+            '[submodule "src/external/libressl-2.6.5"]\n\tpath = src/external/libressl-2.6.5\n'
+            '[submodule "src/external/openjdk"]\n\tpath = src/external/openjdk\n'
         )
 
     def test_unused_optional_submodules_are_skipped_unless_restored(self):
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop('RCLOL_FETCH_ALL_SUBMODULES', None)
+        clean = {
+            'RCLOL_FETCH_ALL_SUBMODULES': '',
+            'RCLOL_DARLING_COMPONENTS': '',
+            'RCLOL_SKIP_LEGACY_LIBRESSL': '',
+            'RCLOL_SKIP_OPENJDK': '',
+        }
+        with patch.dict(os.environ, clean, clear=False):
             self.assertEqual(self.namespace['fetch_pathspecs'](self.checkout),
                              ['src/external/xnu'])
-        with patch.dict(os.environ, {'RCLOL_FETCH_ALL_SUBMODULES': '1'}):
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'stock'}):
             self.assertEqual(
                 self.namespace['fetch_pathspecs'](self.checkout),
-                ['src/external/xnu', 'src/external/JavaScriptCore',
-                 'src/external/WTF', 'src/external/bmalloc', 'src/external/gnutar'],
+                ['src/external/xnu', 'src/external/python',
+                 'src/external/python_modules', 'src/external/pyobjc',
+                 'src/external/ruby', 'src/external/perl', 'src/external/libffi'],
             )
+        with patch.dict(os.environ, {**clean,
+                                     'RCLOL_SKIP_LEGACY_LIBRESSL': 'OFF',
+                                     'RCLOL_SKIP_OPENJDK': 'OFF'}):
+            self.assertEqual(
+                self.namespace['fetch_pathspecs'](self.checkout),
+                ['src/external/xnu', 'src/external/libressl-2.2.9',
+                 'src/external/libressl-2.5.5', 'src/external/libressl-2.6.5',
+                 'src/external/openjdk'],
+            )
+        with patch.dict(os.environ, {'RCLOL_FETCH_ALL_SUBMODULES': '1'}):
+            self.assertEqual(len(self.namespace['fetch_pathspecs'](self.checkout)), 15)
 
 
 @unittest.skipUnless(shutil.which('git') and shutil.which('git-lfs'),

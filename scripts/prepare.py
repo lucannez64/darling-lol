@@ -62,7 +62,22 @@ def fetch_pathspecs(checkout):
         fields=line.split(None,1)
         if len(fields)==2:paths.append(fields[1].strip())
     if os.environ.get('RCLOL_FETCH_ALL_SUBMODULES')=='1' or not paths:return paths
-    return [path for path in paths if path not in SUBMODULE_SKIP_FETCH]
+    skip=set(SUBMODULE_SKIP_FETCH)
+    raw_components=os.environ.get('RCLOL_DARLING_COMPONENTS') or 'cli,gui_frameworks,gui_stubs'
+    tokens={item.strip().lower() for item in raw_components.split(',') if item.strip()}
+    if not ({'stock','all','python','cli_dev'}&tokens):
+        skip.update(('src/external/python','src/external/python_modules','src/external/pyobjc'))
+    if not ({'stock','all','ruby','cli_dev'}&tokens):
+        skip.add('src/external/ruby')
+    if not ({'stock','all','perl','cli_dev'}&tokens):
+        skip.add('src/external/perl')
+    if not ({'stock','all','python','ruby','cli_dev'}&tokens):
+        skip.add('src/external/libffi')
+    if (os.environ.get('RCLOL_SKIP_LEGACY_LIBRESSL') or 'ON').strip().lower() not in ('0','off','false','no'):
+        skip.update(('src/external/libressl-2.2.9','src/external/libressl-2.5.5','src/external/libressl-2.6.5'))
+    if (os.environ.get('RCLOL_SKIP_OPENJDK') or 'ON').strip().lower() not in ('0','off','false','no'):
+        skip.add('src/external/openjdk')
+    return [path for path in paths if path not in skip]
 def submodules(checkout):
     out=git_run(['git','-C',str(checkout),'submodule','status','--recursive'],text=True,capture_output=True,check=True).stdout
     found=[]
