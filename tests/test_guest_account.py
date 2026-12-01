@@ -3,9 +3,13 @@
 Darling wrote passwd, master.passwd and group once, when it created a prefix:
 the Linux uid/gid, "Darling User" as the full name and /bin/bash as the shell.
 macOS records the user's full name and zsh, and darling now rewrites the files
-each time the container starts so existing prefixes follow.
+each time the container starts so existing prefixes follow. The group file
+lists the groups macOS has, with the user in the ones Setup Assistant gives
+the first account, and shellspawn gives each session those groups instead of
+the Linux account's.
 """
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import unittest
@@ -15,6 +19,11 @@ import test_runtime_compatibility as compat
 function = compat.function
 
 DARLING_C = 'src/startup/darling.c'
+SHELLSPAWN_C = 'src/shellspawn/shellspawn.c'
+
+# `id -G` of the first account on macOS 15.5, without the groups that
+# Sharing settings add (com.apple.access_*, sharepoint).
+MACOS_USER_GROUPS = {20, 12, 61, 79, 80, 81, 98, 33, 100, 204, 250}
 
 
 @unittest.skipUnless(shutil.which('cc') and shutil.which('patch'), 'C compiler and patch required')
@@ -27,13 +36,16 @@ class GuestAccountTests(unittest.TestCase):
 
     def formatters(self):
         source = self.source()
-        return ''.join(function(source, name) for name in
-                       ('accountRealName', 'formatPasswd', 'formatGroup'))
+        table = re.search(r'^static const struct\n\{.*?^\} macosGroups\[\] = \{.*?^\};\n',
+                          source, re.M | re.S).group(0)
+        return table + ''.join(function(source, name) for name in
+                               ('accountRealName', 'formatPasswd', 'formatGroup'))
 
     def run_formatters(self, checks):
         self.run_c('''
 #include <assert.h>
 #include <pwd.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #define GUEST_LOGIN_SHELL "/bin/zsh"
@@ -83,6 +95,91 @@ int main(void) {
 	pw = account("lol", "0123456789");
 	accountRealName(&pw, name, 5);
 	assert(strcmp(name, "0123") == 0);
+''')
+
+    def group_file(self, gid):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'group'
+            self.run_formatters(r'''
+	struct passwd pw = account("pedro", "");
+	int n = formatGroup(buf, sizeof(buf), &pw, %d);
+	assert(n == (int) strlen(buf));
+	FILE* f = fopen("%s", "w");
+	fputs(buf, f);
+	fclose(f);
+''' % (gid, out))
+            return [line.split(':') for line in out.read_text().splitlines()]
+
+    def test_group_file_has_the_macos_groups_and_membership(self):
+        groups = self.group_file(1000)
+        by_gid = {int(gid): (name, members.split(',') if members else [])
+                  for name, _, gid, members in groups}
+        self.assertEqual(by_gid[20], ('staff', ['root', 'pedro']))
+        self.assertEqual(by_gid[80], ('admin', ['root', 'pedro']))
+        self.assertEqual(by_gid[0], ('wheel', ['root']))
+        self.assertEqual(by_gid[-2], ('nobody', []))
+        member_of = {gid for gid, (_, members) in by_gid.items() if 'pedro' in members}
+        # The Linux primary gid keeps a group named after the user until the
+        # account takes macOS's staff group.
+        self.assertEqual(member_of, MACOS_USER_GROUPS | {1000})
+        self.assertEqual(groups[-1], ['pedro', '*', '1000', 'pedro'])
+
+    def test_a_macos_primary_gid_gets_no_extra_group(self):
+        groups = self.group_file(20)
+        self.assertNotIn('pedro', [name for name, *_ in groups])
+        self.assertEqual(len(groups), len({gid for _, _, gid, _ in groups}))
+
+    def test_session_takes_the_guest_groups_before_dropping_root(self):
+        source = self.patched('darling', SHELLSPAWN_C)
+        helper = function(source, 'setupSessionGroups')
+        self.assertIn('getgrouplist(pw->pw_name, (int) gid, found, &count)', helper)
+        self.assertIn('setgroups(unique, groups);', helper)
+        case = source.split('case SHELLSPAWN_SETUIDGID:', 1)[1].split('case SHELLSPAWN_SETEXEC:', 1)[0]
+        self.assertLess(case.index('setupSessionGroups(ids[0], ids[1]);'), case.index('setuid(ids[0]);'))
+
+    def test_session_groups_are_deduplicated_and_capped(self):
+        helper = function(self.patched('darling', SHELLSPAWN_C), 'setupSessionGroups')
+        self.run_c(r'''
+#include <assert.h>
+#define NGROUPS_MAX 16 /* Darwin */
+#include <stdbool.h>
+#include <string.h>
+#include <sys/types.h>
+struct passwd { char* pw_name; };
+static struct passwd pw = { .pw_name = "pedro" };
+static int set_count = -1;
+static gid_t set_groups[64];
+static int list[40];
+static int list_count;
+static struct passwd* getpwuid(uid_t uid) { return uid == 501 ? &pw : 0; }
+static int getgrouplist(const char* name, int base, int* groups, int* count) {
+	int n = list_count < *count ? list_count : *count;
+	memcpy(groups, list, n * sizeof(int));
+	int full = list_count <= *count;
+	*count = list_count;
+	return full ? 0 : -1;
+}
+static int setgroups(int n, const gid_t* groups) {
+	set_count = n;
+	memcpy(set_groups, groups, n * sizeof(gid_t));
+	return 0;
+}
+''' + helper + r'''
+int main(void) {
+	int a[] = { 20, 12, 20, 61, 80, 12 };
+	memcpy(list, a, sizeof(a)); list_count = 6;
+	setupSessionGroups(501, 20);
+	assert(set_count == 4);
+	assert(set_groups[0] == 20 && set_groups[1] == 12 && set_groups[2] == 61 && set_groups[3] == 80);
+	for (int i = 0; i < 40; i++) list[i] = 100 + i;
+	list_count = 40;
+	setupSessionGroups(501, 20);
+	assert(set_count == NGROUPS_MAX);
+	set_count = -1;
+	setupSessionGroups(1000, 20);
+	assert(set_count == -1);
+	return 0;
+}
 ''')
 
     def test_files_are_refreshed_when_the_container_starts(self):
