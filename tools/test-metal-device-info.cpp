@@ -121,6 +121,18 @@ int main() {
 	const MTLDeviceInfo::Heap huge[] = {{UINT64_MAX, true}, {UINT64_MAX, true}};
 	expectBytes("saturating sum", MTLDeviceInfo::workingSetBytes(huge, 2, false), UINT64_MAX);
 
+	// DARLING_METAL_VRAM_MB is the 5500M's VRAM; the UHD 630 reports its own shared memory.
+	expectBytes("5500M takes the VRAM override",
+		MTLDeviceInfo::reportedWorkingSet("AMD Radeon Pro 5500M", 4096 * MiB, 512 * MiB), 4096 * MiB);
+	expectBytes("UHD 630 ignores the VRAM override",
+		MTLDeviceInfo::reportedWorkingSet("Intel UHD Graphics 630", 4096 * MiB, 15512 * MiB), 1536 * MiB);
+	expectBytes("UHD 630 without override",
+		MTLDeviceInfo::reportedWorkingSet("Intel UHD Graphics 630", 0, 15512 * MiB), 1536 * MiB);
+	expectBytes("host name takes the VRAM override",
+		MTLDeviceInfo::reportedWorkingSet(nullptr, 4096 * MiB, 15512 * MiB), 4096 * MiB);
+	expectBytes("host name without override",
+		MTLDeviceInfo::reportedWorkingSet(nullptr, 0, 15512 * MiB), 15512 * MiB);
+
 	// -[MTLDevice supportsFamily:]: x86-64 Mac GPU families only (never Apple Silicon).
 	{
 		bool ok = MTLDeviceInfo::supportsFamily(2001)  // Mac1

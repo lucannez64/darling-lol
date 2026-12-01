@@ -19,6 +19,7 @@ Output: build/riot-libsystem_c.dylib.
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
+import os
 import re
 import shlex
 import subprocess
@@ -112,6 +113,19 @@ def compile_command(target_folder, source, object_path):
     return None
 
 
+def _worker_count():
+    for name in ("RCLOL_PARALLEL_JOBS", "JOBS"):
+        raw = os.environ.get(name, "")
+        if raw:
+            try:
+                value = int(raw)
+                if value > 0:
+                    return value
+            except ValueError:
+                pass
+    return max(1, os.cpu_count() or 6)
+
+
 def build():
     link_text = (folder / "CMakeFiles/system_c.dir/link.txt").read_text()
     link = shlex.split(link_text)
@@ -190,7 +204,7 @@ def build():
         if not obj.is_file():
             raise SystemExit("no object produced for " + str(obj))
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=_worker_count()) as pool:
         list(pool.map(compile_one, jobs))
 
     rsp = root / "build/riot-libc-objects.rsp"
