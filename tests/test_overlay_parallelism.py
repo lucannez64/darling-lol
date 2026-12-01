@@ -55,6 +55,9 @@ class BuilderWorkerCountTests(unittest.TestCase):
         for rel in self.BUILDERS:
             path = ROOT / rel
             if not path.is_file():
+                # configure.py renders build/runtime/tools; a fresh clone has none yet.
+                if rel.startswith('build/'):
+                    continue
                 self.fail(f'Missing builder {rel}')
             worker_count = load_worker_count(path)
             with self.subTest(builder=rel):

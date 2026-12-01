@@ -2227,6 +2227,8 @@ INSIDE_TOOLBOX=1
 PACKAGES=(pkgA pkgB)
 sudo() {{ printf "%s\\n" "$*" >> "{log}"; }}
 git() {{ :; }}
+# Stock Fedora: no RPM Fusion ffmpeg-libs, whatever the host has installed.
+rpm() {{ return 1; }}
 check_repo_ffmpeg
 install_packages
 INSIDE_TOOLBOX=0
