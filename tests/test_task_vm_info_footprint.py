@@ -96,13 +96,20 @@ static unsigned long long field(pid_t pid, const char* name) {
 	return value;
 }
 
+// Two samples of a live counter agree to within 8 MiB, far less than the 64 MiB block.
+static bool near(unsigned long long a, unsigned long long b) {
+	return (a > b ? a - b : b - a) <= (8ull << 20);
+}
+
 int main() {
 	Process self { getpid(), false };
 	std::string block(64 << 20, 'x'); // dirty anonymous memory
 	Process::MemoryFootprint footprint = self.memoryFootprint();
-	if (footprint.residentPeak == 0 || footprint.internalSize < (64ull << 20)) return 1;
-	if (footprint.internalSize != field(self._pid, "RssAnon") + field(self._pid, "RssShmem")) return 2;
-	if (footprint.swappedSize != field(self._pid, "VmSwap")) return 3;
+	// The block is resident or, on a host under memory pressure, already swapped out.
+	if (footprint.residentPeak == 0 || footprint.internalSize + footprint.swappedSize < (64ull << 20)) return 1;
+	// field() reads /proc again: a later sample, so the kernel's counters may have moved a little.
+	if (!near(footprint.internalSize, field(self._pid, "RssAnon") + field(self._pid, "RssShmem"))) return 2;
+	if (!near(footprint.swappedSize, field(self._pid, "VmSwap"))) return 3;
 	if (block[12345] != 'x') return 4;
 
 	Process gone { getpid(), true };
