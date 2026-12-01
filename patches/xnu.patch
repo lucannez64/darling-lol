@@ -3765,7 +3765,7 @@ index 8c6d5d9..6fd1acf 100644
  }
  
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
-index 7d5ef80..c8672bb 100644
+index 7d5ef80e..207ce1c7 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
 @@ -24,6 +24,7 @@
@@ -3808,7 +3808,7 @@ index 7d5ef80..c8672bb 100644
  	[461] = sys_getattrlistbulk,
  	[462] = sys_clonefileat,
  	[463] = sys_openat,
-@@ -479,10 +484,12 @@ void* __bsd_syscall_table[600] = {
+@@ -479,11 +484,15 @@ void* __bsd_syscall_table[600] = {
  	[475] = sys_mkdirat,
  	[476] = sys_getattrlistat,
  	[478] = sys_bsdthread_ctl,
@@ -3821,6 +3821,9 @@ index 7d5ef80..c8672bb 100644
  	[517] = sys_fclonefileat,
  	[521] = sys_abort_with_payload,
  	[524] = sys_setattrlistat,
++	[538] = sys_task_inspect_for_pid,
++	[539] = sys_task_read_for_pid,
+ };
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
 index f273989..c4fbb42 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
@@ -7105,7 +7108,7 @@ index 0000000..dec5552
 +	return -ENOSYS;
 +}
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
-index c2f70fbb..a8291c05 100644
+index c2f70fbb..cfc610e9 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
 @@ -7,6 +7,7 @@
@@ -7127,7 +7130,33 @@ index c2f70fbb..a8291c05 100644
  
  extern __SIZE_TYPE__ strlen(const char *s);
  extern void *memset(void *s, int c, __SIZE_TYPE__ n);
-@@ -83,7 +88,40 @@ long sys_proc_info(uint32_t callnum, int32_t pid, uint32_t flavor,
+@@ -44,6 +49,25 @@ extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
+ extern int strncmp (const char * str1, const char * str2, __SIZE_TYPE__ num);
+ extern char *strchr(char *str, int character);
+ 
++static long task_flavor_for_pid_result(int code)
++{
++	// darlingserver returns the XNU errno (positive); a negative code is an
++	// internal RPC failure with a Linux errno.
++	if (code < 0)
++		return errno_linux_to_bsd(code);
++	return code ? -code : 0;
++}
++
++long sys_task_read_for_pid(uint32_t target_tport, int32_t pid, uint32_t* t)
++{
++	return task_flavor_for_pid_result(dserver_rpc_task_read_for_pid(target_tport, pid, t));
++}
++
++long sys_task_inspect_for_pid(uint32_t target_tport, int32_t pid, uint32_t* t)
++{
++	return task_flavor_for_pid_result(dserver_rpc_task_inspect_for_pid(target_tport, pid, t));
++}
++
+ long sys_proc_info(uint32_t callnum, int32_t pid, uint32_t flavor,
+ 		uint64_t arg, void* buffer, int32_t bufsize)
+ {
+@@ -83,7 +107,40 @@ long sys_proc_info(uint32_t callnum, int32_t pid, uint32_t flavor,
  		case 2: // proc_pidinfo
  			return _proc_pidinfo(pid, flavor, arg, buffer, bufsize);
  		case 3: // proc_pidfdinfo
@@ -7169,7 +7198,7 @@ index c2f70fbb..a8291c05 100644
  		default:
  			__simple_printf("sys_proc_info(): Unsupported callnum: %d\n",
  					callnum);
-@@ -91,6 +129,94 @@ long sys_proc_info(uint32_t callnum, int32_t pid, uint32_t flavor,
+@@ -91,6 +148,94 @@ long sys_proc_info(uint32_t callnum, int32_t pid, uint32_t flavor,
  	}
  }
  
@@ -7264,7 +7293,7 @@ index c2f70fbb..a8291c05 100644
  static bool parse_smaps_firstline(
  	const char* line,
  	uint64_t* pri_address,
-@@ -102,7 +228,7 @@ static bool parse_smaps_firstline(
+@@ -102,7 +247,7 @@ static bool parse_smaps_firstline(
  	uint64_t* vst_ino,
  	char* vip_path
  );
@@ -7273,7 +7302,7 @@ index c2f70fbb..a8291c05 100644
  static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsize);
  static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize);
  static long _proc_pidinfo_tbsdinfo(int32_t pid, void* buffer, int32_t bufsize);
-@@ -112,18 +238,27 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
+@@ -112,18 +257,27 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
  static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t bufsize);
  static long _proc_pidinfo_taskallinfo(int32_t pid, void* buffer, int32_t bufsize);
  static long _proc_pidinfo_listthreads(int32_t pid, void* buffer, int32_t bufsize);
@@ -7302,7 +7331,7 @@ index c2f70fbb..a8291c05 100644
  		}
  		case PROC_PIDT_SHORTBSDINFO:
  		{
-@@ -170,7 +305,145 @@ long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int
+@@ -170,7 +324,145 @@ long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int
  	}
  }
  
@@ -7449,7 +7478,7 @@ index c2f70fbb..a8291c05 100644
  
  static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize)
  {
-@@ -183,13 +456,14 @@ static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize)
+@@ -183,13 +475,14 @@ static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize)
  
  	struct proc_uniqidentifierinfo* info = (struct proc_uniqidentifierinfo*) buffer;
  
@@ -7468,7 +7497,7 @@ index c2f70fbb..a8291c05 100644
  
  	//////////////////////////
  	// Read info for pid    //
-@@ -222,23 +496,24 @@ static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize)
+@@ -222,23 +515,24 @@ static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize)
  	// Read info for ppid   //
  	//////////////////////////
  
@@ -7508,7 +7537,7 @@ index c2f70fbb..a8291c05 100644
  }
  
  // glibc bits/confname.h
-@@ -328,6 +603,8 @@ static long _proc_pidinfo_tbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
+@@ -328,6 +622,8 @@ static long _proc_pidinfo_tbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
  	info->pbi_start_tvusec = starttime_usecs;
  
  	memcpy(info->pbi_comm, shortinfo.pbsi_comm, sizeof(info->pbi_comm));
@@ -7517,7 +7546,7 @@ index c2f70fbb..a8291c05 100644
  
  	return sizeof(struct proc_bsdinfo);
  reterr:
-@@ -342,10 +619,12 @@ static long _proc_pidinfo_pidthreadinfo(int32_t pid, uint64_t thread_handle, voi
+@@ -342,10 +638,12 @@ static long _proc_pidinfo_pidthreadinfo(int32_t pid, uint64_t thread_handle, voi
  	// __simple_printf("Asking for pid/tid %d/%d\n", pid, tid);
  
  	struct proc_threadinfo* info = (struct proc_threadinfo*) buffer;
@@ -7532,7 +7561,7 @@ index c2f70fbb..a8291c05 100644
  
  	__simple_sprintf(path, "/proc/%d/task/%d/comm", pid, tid);
  	// __simple_printf("Reading thread name from %s\n", path);
-@@ -360,7 +639,7 @@ static long _proc_pidinfo_pidthreadinfo(int32_t pid, uint64_t thread_handle, voi
+@@ -360,7 +658,7 @@ static long _proc_pidinfo_pidthreadinfo(int32_t pid, uint64_t thread_handle, voi
  	}
  
  	// TODO: Other proc_threadinfo fields
@@ -7541,7 +7570,17 @@ index c2f70fbb..a8291c05 100644
  }
  
  static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
-@@ -390,7 +669,9 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
+@@ -368,8 +666,7 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
+ 	char path[64], stat[1024];
+ 	char *statptr;
+ 	const char* elem;
+-	static int uid = -1;
+-	static int gid = -1;
++	int uid, gid;
+ 
+ 	struct proc_bsdshortinfo* info = (struct proc_bsdshortinfo*) buffer;
+ 	if (bufsize < sizeof(*info))
+@@ -390,7 +687,9 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
  
  	// comm
  	READELEM();
@@ -7552,7 +7591,20 @@ index c2f70fbb..a8291c05 100644
  
  	// process state
  	READELEM();
-@@ -437,7 +718,8 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
+@@ -421,11 +720,7 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
+ 	READELEM();
+ 	info->pbsi_pgid = __simple_atoi(elem, NULL);
+ 
+-	if (uid == -1)
+-	{
+-		uid = sys_getuid();
+-		gid = sys_getgid();
+-	}
++	darling_process_uidgid(pid, &uid, &gid);
+ 	info->pbsi_uid = info->pbsi_ruid = info->pbsi_svuid = uid;
+ 	info->pbsi_gid = info->pbsi_rgid = info->pbsi_svgid = gid;
+ 
+@@ -437,7 +732,8 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
  	if (is_64_bit)
  		info->pbsi_flags |= P_LP64;
  
@@ -7562,7 +7614,7 @@ index c2f70fbb..a8291c05 100644
  reterr:
  	return -EINVAL;
  }
-@@ -455,7 +737,56 @@ static long _proc_pidinfo_regionpath_setup(int32_t pid, struct rdline_buffer* bu
+@@ -455,7 +751,56 @@ static long _proc_pidinfo_regionpath_setup(int32_t pid, struct rdline_buffer* bu
  	return fd;
  };
  
@@ -7620,7 +7672,7 @@ index c2f70fbb..a8291c05 100644
  {
  	struct rdline_buffer buf;
  	int fd;
-@@ -465,51 +796,60 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
+@@ -465,51 +810,60 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
  
  	if (!buffer)
  		return -EFAULT;
@@ -7707,7 +7759,7 @@ index c2f70fbb..a8291c05 100644
  }
  
  static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, int32_t buffer_size) {
-@@ -526,9 +866,11 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
+@@ -526,9 +880,11 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
  
  	if (!buffer)
  		return -EFAULT;
@@ -7720,7 +7772,7 @@ index c2f70fbb..a8291c05 100644
  	fd = _proc_pidinfo_regionpath_setup(pid, &readline_buffer);
  	if (fd < 0)
  		return fd;
-@@ -545,7 +887,7 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
+@@ -545,7 +901,7 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
  			NULL,
  			my_rp.prpo_path
  		)) {
@@ -7729,7 +7781,7 @@ index c2f70fbb..a8291c05 100644
  				found = true;
  				break;
  			}
-@@ -554,8 +896,12 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
+@@ -554,8 +910,12 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
  
  	close_internal(fd);
  
@@ -7743,7 +7795,7 @@ index c2f70fbb..a8291c05 100644
  };
  
  // Parses line such as:
-@@ -643,8 +989,14 @@ static bool parse_smaps_firstline(
+@@ -643,8 +1003,14 @@ static bool parse_smaps_firstline(
  	// Read file name (may be empty)
  	while (*p == ' ')
  		p++;
@@ -7760,7 +7812,7 @@ index c2f70fbb..a8291c05 100644
  
  	return true;
  }
-@@ -727,7 +1079,7 @@ static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t bufsize)
+@@ -727,7 +1093,7 @@ static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t bufsize)
  	uint64_t rss = __simple_atoi(elem, NULL);
  
  	ti->pti_virtual_size = vsize;
@@ -7769,7 +7821,7 @@ index c2f70fbb..a8291c05 100644
  	ti->pti_total_user = utime;
  	ti->pti_total_system = stime;
  	// ti->pti_threads_user
-@@ -827,3 +1179,88 @@ bail:
+@@ -827,3 +1193,88 @@ bail:
  	close_internal(fd);
  	return count * sizeof(uint64_t);
  }
@@ -8132,7 +8184,7 @@ index 927ccbb..ae353d3 100644
  	if (ret < 0)
  		ret = errno_linux_to_bsd(ret);
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
-index 76b6f53..a6c24ff 100644
+index 76b6f53e..f3aac40b 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
 @@ -4,6 +4,7 @@
@@ -8173,7 +8225,7 @@ index 76b6f53..a6c24ff 100644
  	else if (ret == 0)
  	{
  		// in the child
-@@ -39,6 +43,11 @@ long sys_fork(void)
+@@ -39,6 +43,16 @@ long sys_fork(void)
  		// that should also take care of closing descriptors for any other threads.
  		guard_table_postfork_child();
  
@@ -8181,6 +8233,11 @@ index 76b6f53..a6c24ff 100644
 +		 * so local Mach semaphores inherited from the parent must not be served in the child. */
 +		extern void __darling_local_semaphores_after_fork(void);
 +		__darling_local_semaphores_after_fork();
++
++		/* release the maximum-protection table lock if another, now-gone
++		 * thread held it when we forked (see mman.c). */
++		extern void __darling_maxprot_after_fork(void);
++		__darling_maxprot_after_fork();
 +
  		// create a new dserver RPC socket
  		__dserver_per_thread_socket_refresh();
@@ -9696,15 +9753,16 @@ index c1b2d50..fa6f707 100644
  	return ret;
  }
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
-index b998456..7e0e171 100644
+index b998456f..299ce7ae 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
-@@ -12,9 +12,29 @@
+@@ -12,9 +12,30 @@
  #include <darling/emulation/linux_premigration/ext/mremap.h>
  #include <darling/emulation/common/simple.h>
  #include <darling/emulation/conversion/duct_errno.h>
 +#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 +#include <darling/emulation/xnu_syscall/bsd/impl/misc/csops.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
  
  #include <darlingserver/rpc.h>
  
@@ -9729,7 +9787,7 @@ index b998456..7e0e171 100644
  #define UNIMPLEMENTED_TRAP() { char msg[] = "Called unimplemented Mach trap: "; write(2, msg, sizeof(msg)-1); write(2, __FUNCTION__, sizeof(__FUNCTION__)-1); write(2, "\n", 1); }
  
  mach_port_name_t mach_reply_port_impl(void)
-@@ -44,6 +64,8 @@ mach_port_name_t host_self_trap_impl(void)
+@@ -44,6 +65,8 @@ mach_port_name_t host_self_trap_impl(void)
  	return port_name;
  }
  
@@ -9738,7 +9796,7 @@ index b998456..7e0e171 100644
  mach_msg_return_t mach_msg_trap_impl(
  				mach_msg_header_t *msg,
  				mach_msg_option_t option,
-@@ -72,8 +94,12 @@ mach_msg_return_t mach_msg_overwrite_trap_impl(
+@@ -72,8 +95,12 @@ mach_msg_return_t mach_msg_overwrite_trap_impl(
  {
  	int code;
  
@@ -9752,7 +9810,7 @@ index b998456..7e0e171 100644
  
  	if (code < 0) {
  		if (code == -LINUX_EINTR) {
-@@ -92,33 +118,934 @@ retry:
+@@ -92,33 +119,934 @@ retry:
  			}
  		}
  		__simple_printf("mach_msg_overwrite failed (internally): %d\n", code);
@@ -10690,7 +10748,7 @@ index b998456..7e0e171 100644
  	}
  
  	return code;
-@@ -128,21 +1055,33 @@ kern_return_t semaphore_signal_thread_trap_impl(
+@@ -128,21 +1056,33 @@ kern_return_t semaphore_signal_thread_trap_impl(
  				mach_port_name_t signal_name,
  				mach_port_name_t thread_name)
  {
@@ -10725,7 +10783,7 @@ index b998456..7e0e171 100644
  	}
  
  	return code;
-@@ -152,14 +1091,33 @@ kern_return_t semaphore_wait_signal_trap_impl(
+@@ -152,14 +1092,33 @@ kern_return_t semaphore_wait_signal_trap_impl(
  				mach_port_name_t wait_name,
  				mach_port_name_t signal_name)
  {
@@ -10760,7 +10818,7 @@ index b998456..7e0e171 100644
  	}
  
  	return code;
-@@ -170,14 +1128,24 @@ kern_return_t semaphore_timedwait_trap_impl(
+@@ -170,14 +1129,24 @@ kern_return_t semaphore_timedwait_trap_impl(
  				unsigned int sec,
  				clock_res_t nsec)
  {
@@ -10786,7 +10844,7 @@ index b998456..7e0e171 100644
  	}
  
  	return code;
-@@ -189,14 +1157,32 @@ kern_return_t semaphore_timedwait_signal_trap_impl(
+@@ -189,14 +1158,32 @@ kern_return_t semaphore_timedwait_signal_trap_impl(
  				unsigned int sec,
  				clock_res_t nsec)
  {
@@ -10820,7 +10878,69 @@ index b998456..7e0e171 100644
  	}
  
  	return code;
-@@ -514,6 +1500,12 @@ kern_return_t _kernelrpc_mach_port_construct_trap_impl(
+@@ -293,6 +1280,42 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
+ 	if (target != 0 && target != mach_task_self())
+ 		return MACH_SEND_INVALID_DEST;
+ 
++	/* darling-lol: XNU vm_map_protect semantics for the maximum protection
++	 * (see mman.c). set_maximum used to be ignored: the requested value was
++	 * applied as the current protection and no maximum was kept. */
++	if (set_maximum) {
++		if (new_protection & VM_PROT_COPY)
++			return KERN_INVALID_ARGUMENT;
++		if (size == 0)
++			return KERN_SUCCESS;
++		if (__darling_maxprot_lower(address, size, new_protection & VM_PROT_ALL) != 0)
++			return KERN_PROTECTION_FAILURE;
++		/* the current protection is lowered to fit the new maximum */
++		__darling_maxprot_clamp_current(address, size, new_protection & VM_PROT_ALL);
++		return KERN_SUCCESS;
++	}
++
++	/* VM_PROT_COPY asks for a private copy, so the range's maximum becomes
++	 * everything again and the new protection may exceed the old maximum. The
++	 * cap is dropped before the change (mprotect itself enforces the cap), but
++	 * saved first and restored if the change fails, so a failed request keeps
++	 * its cap. A plain request must stay within the maximum.
++	 * (This does not make the mapping copy-on-write the way XNU does; without
++	 * that, VM_PROT_COPY on a read-only shared mapping still differs.) */
++	bool copy = (new_protection & VM_PROT_COPY) != 0;
++	struct dc_maxprot_save saved_entries[8];
++	int saved_count = 0; /* >=0: entries in saved_entries; -1: too many, use saved_max */
++	int saved_max = 0;
++	if (copy) {
++		saved_count = __darling_maxprot_save(address, size, saved_entries,
++		    (int)(sizeof(saved_entries) / sizeof(saved_entries[0])));
++		if (saved_count < 0)
++			saved_max = __darling_maxprot_get(address, size); /* >8 caps: fall back to the intersection */
++		__darling_maxprot_forget(address, size);
++	} else if (!__darling_maxprot_allows(address, size, new_protection & VM_PROT_ALL)) {
++		return KERN_PROTECTION_FAILURE;
++	}
++
+ 	if (new_protection & VM_PROT_READ)
+ 		prot |= PROT_READ;
+ 	if (new_protection & VM_PROT_WRITE)
+@@ -301,8 +1324,17 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
+ 		prot |= PROT_EXEC;
+ 
+ 	ret = mprotect((void*)address, size, prot);
+-	if (ret == -1)
++	if (ret == -1) {
++		if (copy) {
++			/* restore each subrange's original cap, so a failed COPY leaves
++			 * the table exactly as it was */
++			if (saved_count >= 0)
++				__darling_maxprot_load(saved_entries, saved_count);
++			else
++				__darling_maxprot_record(address, size, saved_max);
++		}
+ 		return KERN_FAILURE;
++	}
+ 
+ 	return KERN_SUCCESS;
+ }
+@@ -514,6 +1546,12 @@ kern_return_t _kernelrpc_mach_port_construct_trap_impl(
  		__simple_printf("mach_port_construct failed (internally): %d\n", code);
  		__simple_abort();
  	}
@@ -10833,7 +10953,7 @@ index b998456..7e0e171 100644
  
  	return code;
  }
-@@ -673,16 +1665,16 @@ kern_return_t macx_backing_store_recovery_impl(
+@@ -673,16 +1711,16 @@ kern_return_t macx_backing_store_recovery_impl(
  	return KERN_FAILURE;
  }
  
@@ -10853,7 +10973,7 @@ index b998456..7e0e171 100644
  	return 0;
  }
  
-@@ -692,12 +1684,53 @@ kern_return_t syscall_thread_switch_impl(
+@@ -692,12 +1730,53 @@ kern_return_t syscall_thread_switch_impl(
  				int option,
  				mach_msg_timeout_t option_time)
  {
@@ -10911,7 +11031,7 @@ index b998456..7e0e171 100644
  
  	// TODO: we could implement this with yield_to() in LKM
  	return KERN_SUCCESS;
-@@ -721,7 +1754,11 @@ kern_return_t task_for_pid_impl(
+@@ -721,7 +1800,11 @@ kern_return_t task_for_pid_impl(
  				int pid,
  				mach_port_name_t *t)
  {
@@ -12247,10 +12367,10 @@ index 0000000..983fb6c
 +    return dc_sip_check_write(host_path);
 +}
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
-index 282a5a1..f1e46a0 100644
+index 282a5a19..8a8f0d2f 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
-@@ -1,4 +1,9 @@
+@@ -1,10 +1,363 @@
  #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
 +#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
 +
@@ -12260,7 +12380,361 @@ index 282a5a1..f1e46a0 100644
  
  #include <darling/emulation/conversion/mman/duct_mman.h>
  #include <darling/emulation/conversion/errno.h>
-@@ -27,6 +32,12 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
++#include <darling/emulation/conversion/duct_errno.h>
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
++/* darling-lol: maximum protection, as XNU keeps it per map entry.
++ *
++ * Linux has no maximum protection, so before this every mprotect() and
++ * mach_vm_protect() was allowed whatever an earlier mach_vm_protect(set_maximum)
++ * or the main executable's segment maxprot said. Measured on macOS 15 (x86_64,
++ * tests/security/probe/memory_semantics.c): after lowering the maximum to
++ * read-only, asking for write fails (EACCES / KERN_PROTECTION_FAILURE) and so
++ * does raising the maximum again; the main executable's __TEXT (maxprot r-x)
++ * cannot be made writable; a dyld-loaded dylib's __TEXT can; VM_PROT_COPY
++ * gives a private copy whose maximum is everything again.
++ *
++ * Only capped ranges are recorded: a range with no entry has the full
++ * maximum. One table per process, shared by dyld's static copy of this file
++ * and by libsystem_kernel.dylib's: dyld owns the storage and the dylib looks
++ * it up through dyld_func_lookup("__dyld_get_maxprot_table"). With an older
++ * dyld that has no such entry the dylib finds no table and enforces nothing,
++ * as before. A fork child inherits it with the rest of the address space. */
++#define DC_MAXPROT_ALL 7 /* VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE */
++#define DC_MAXPROT_CAP 4096
++struct dc_maxprot_entry {
++	unsigned long start, end; /* page aligned, [start, end) */
++	int max;
++};
++struct dc_maxprot_table {
++	int lock;
++	int count; /* entries sorted by start, not overlapping */
++	int overflow; /* set when an entry could not be recorded (fails open) */
++	struct dc_maxprot_entry e[DC_MAXPROT_CAP];
++};
++
++#ifdef VARIANT_DYLD
++static struct dc_maxprot_table dc_maxprot_storage;
++void* __darling_maxprot_table_pointer(void)
++{
++	return &dc_maxprot_storage;
++}
++static struct dc_maxprot_table* dc_maxprot_table(void)
++{
++	return &dc_maxprot_storage;
++}
++#else
++#include <_libkernel_init.h>
++extern _libkernel_functions_t _libkernel_functions;
++static struct dc_maxprot_table* dc_maxprot_shared;
++static int dc_maxprot_looked_up;
++/* Used when dyld has no table to share (an older dyld): the guest's own
++ * mprotect / mach_vm_protect calls are still checked, only the main
++ * executable's segment maxprot (recorded by dyld) is then missing. */
++static struct dc_maxprot_table dc_maxprot_own;
++static struct dc_maxprot_table* dc_maxprot_table(void)
++{
++	if (__atomic_load_n(&dc_maxprot_looked_up, __ATOMIC_ACQUIRE))
++		return dc_maxprot_shared;
++	if (_libkernel_functions == NULL || _libkernel_functions->dyld_func_lookup == NULL)
++		return NULL; /* too early: try again on the next call */
++	void* (*get)(void) = NULL;
++	_libkernel_functions->dyld_func_lookup("__dyld_get_maxprot_table", (void**)&get);
++	struct dc_maxprot_table* shared = get ? (struct dc_maxprot_table*) get() : NULL;
++	dc_maxprot_shared = shared ? shared : &dc_maxprot_own;
++	__atomic_store_n(&dc_maxprot_looked_up, 1, __ATOMIC_RELEASE);
++	return dc_maxprot_shared;
++}
++#endif
++
++static void dc_maxprot_lock(struct dc_maxprot_table* t)
++{
++	while (__atomic_exchange_n(&t->lock, 1, __ATOMIC_ACQUIRE))
++		__builtin_ia32_pause();
++}
++
++/* darling-lol: after a host fork, only the forking thread survives. If another
++ * thread held the table lock when fork() ran, the child inherits it held and
++ * would spin forever on its next table call. The forking thread is never
++ * itself inside a table call here, so clearing the lock in the child releases
++ * it safely. sys_fork calls this in the child. */
++void __darling_maxprot_after_fork(void)
++{
++	struct dc_maxprot_table* t = dc_maxprot_table();
++	if (t != NULL)
++		__atomic_store_n(&t->lock, 0, __ATOMIC_RELEASE);
++}
++
++static void dc_maxprot_unlock(struct dc_maxprot_table* t)
++{
++	__atomic_store_n(&t->lock, 0, __ATOMIC_RELEASE);
++}
++
++static unsigned long dc_page_size(void)
++{
++	return 4096; /* x86 guests; the table only needs consistent rounding */
++}
++
++/* The intersection of the maxima over [start, end); DC_MAXPROT_ALL where no
++ * entry covers. Caller holds the lock. */
++static int dc_maxprot_min_locked(struct dc_maxprot_table* t, unsigned long start, unsigned long end)
++{
++	int max = DC_MAXPROT_ALL;
++	for (int i = 0; i < t->count; i++) {
++		if (t->e[i].start >= end)
++			break;
++		if (t->e[i].end > start)
++			max &= t->e[i].max;
++	}
++	return max;
++}
++
++/* Remove [start, end) from the table, splitting an entry that straddles it.
++ * Caller holds the lock. Returns 0, or -1 if a split had no free slot (the
++ * straddling entry is then dropped whole: fail open, never fail closed). */
++static int dc_maxprot_clear_locked(struct dc_maxprot_table* t, unsigned long start, unsigned long end)
++{
++	int rc = 0;
++	for (int i = 0; i < t->count; i++) {
++		struct dc_maxprot_entry* e = &t->e[i];
++		if (e->start >= end)
++			break;
++		if (e->end <= start)
++			continue;
++		if (e->start < start && e->end > end) {
++			/* split into [e->start, start) and [end, e->end) */
++			if (t->count >= DC_MAXPROT_CAP) {
++				t->overflow = 1;
++				rc = -1;
++				goto drop;
++			}
++			for (int j = t->count; j > i + 1; j--)
++				t->e[j] = t->e[j - 1];
++			t->e[i + 1].start = end;
++			t->e[i + 1].end = e->end;
++			t->e[i + 1].max = e->max;
++			e->end = start;
++			t->count++;
++			return 0;
++		}
++		if (e->start < start) {
++			e->end = start;
++			continue;
++		}
++		if (e->end > end) {
++			e->start = end;
++			break;
++		}
++drop:
++		for (int j = i; j < t->count - 1; j++)
++			t->e[j] = t->e[j + 1];
++		t->count--;
++		i--;
++	}
++	return rc;
++}
++
++/* Record [start, end) as capped at max (replacing what was there). */
++static void dc_maxprot_set_locked(struct dc_maxprot_table* t, unsigned long start, unsigned long end, int max)
++{
++	dc_maxprot_clear_locked(t, start, end);
++	if ((max & DC_MAXPROT_ALL) == DC_MAXPROT_ALL)
++		return;
++	if (t->count >= DC_MAXPROT_CAP) {
++		t->overflow = 1;
++		return;
++	}
++	int i = 0;
++	while (i < t->count && t->e[i].start < start)
++		i++;
++	for (int j = t->count; j > i; j--)
++		t->e[j] = t->e[j - 1];
++	t->e[i].start = start;
++	t->e[i].end = end;
++	t->e[i].max = max & DC_MAXPROT_ALL;
++	t->count++;
++}
++
++static void dc_round(unsigned long addr, unsigned long len, unsigned long* start, unsigned long* end)
++{
++	unsigned long page = dc_page_size();
++	*start = addr & ~(page - 1);
++	*end = (addr + len + page - 1) & ~(page - 1);
++	if (*end < *start)
++		*end = ~0UL & ~(page - 1);
++}
++
++/* 1 if prot (VM_PROT_* bits) fits the maximum everywhere in the range. */
++int __darling_maxprot_allows(unsigned long addr, unsigned long len, int prot)
++{
++	struct dc_maxprot_table* t = dc_maxprot_table();
++	if (t == NULL || __atomic_load_n(&t->count, __ATOMIC_ACQUIRE) == 0 || len == 0)
++		return 1;
++	unsigned long start, end;
++	dc_round(addr, len, &start, &end);
++	dc_maxprot_lock(t);
++	int max = dc_maxprot_min_locked(t, start, end);
++	dc_maxprot_unlock(t);
++	return (prot & DC_MAXPROT_ALL & ~max) == 0;
++}
++
++/* The intersection of the maxima over [addr, addr+len), as VM_PROT_* bits
++ * (DC_MAXPROT_ALL where no entry caps). Lets a caller save a cap before
++ * clearing it and put it back if its own change fails. */
++int __darling_maxprot_get(unsigned long addr, unsigned long len)
++{
++	struct dc_maxprot_table* t = dc_maxprot_table();
++	if (t == NULL || __atomic_load_n(&t->count, __ATOMIC_ACQUIRE) == 0 || len == 0)
++		return DC_MAXPROT_ALL;
++	unsigned long start, end;
++	dc_round(addr, len, &start, &end);
++	dc_maxprot_lock(t);
++	int max = dc_maxprot_min_locked(t, start, end);
++	dc_maxprot_unlock(t);
++	return max;
++}
++
++/* Snapshot the caps overlapping [addr, addr+len), clipped to the range, into
++ * out (up to cap). Returns the count, or -1 if more than cap entries overlap.
++ * Lets a VM_PROT_COPY that clears the caps restore exactly the originals,
++ * per subrange, if its own change then fails. */
++int __darling_maxprot_save(unsigned long addr, unsigned long len, struct dc_maxprot_save* out, int cap)
++{
++	struct dc_maxprot_table* t = dc_maxprot_table();
++	if (t == NULL || len == 0)
++		return 0;
++	unsigned long start, end;
++	dc_round(addr, len, &start, &end);
++	dc_maxprot_lock(t);
++	int n = 0;
++	for (int i = 0; i < t->count; i++) {
++		if (t->e[i].start >= end)
++			break;
++		if (t->e[i].end <= start)
++			continue;
++		if (n >= cap) {
++			dc_maxprot_unlock(t);
++			return -1;
++		}
++		out[n].start = t->e[i].start < start ? start : t->e[i].start;
++		out[n].end = t->e[i].end > end ? end : t->e[i].end;
++		out[n].max = t->e[i].max;
++		n++;
++	}
++	dc_maxprot_unlock(t);
++	return n;
++}
++
++/* Re-record saved caps (after __darling_maxprot_save + a failed change). */
++void __darling_maxprot_load(const struct dc_maxprot_save* in, int count)
++{
++	struct dc_maxprot_table* t = dc_maxprot_table();
++	if (t == NULL)
++		return;
++	dc_maxprot_lock(t);
++	for (int i = 0; i < count; i++)
++		dc_maxprot_set_locked(t, in[i].start, in[i].end, in[i].max);
++	dc_maxprot_unlock(t);
++}
++
++/* The range was unmapped, replaced, or copied (VM_PROT_COPY): its maximum is
++ * everything again. */
++void __darling_maxprot_forget(unsigned long addr, unsigned long len)
++{
++	struct dc_maxprot_table* t = dc_maxprot_table();
++	if (t == NULL || __atomic_load_n(&t->count, __ATOMIC_ACQUIRE) == 0 || len == 0)
++		return;
++	unsigned long start, end;
++	dc_round(addr, len, &start, &end);
++	dc_maxprot_lock(t);
++	dc_maxprot_clear_locked(t, start, end);
++	dc_maxprot_unlock(t);
++}
++
++/* Record a mapping's maximum as the loader sets it (the main executable's
++ * segment maxprot). No check: this is how the range starts out. */
++void __darling_maxprot_record(unsigned long addr, unsigned long len, int max)
++{
++	struct dc_maxprot_table* t = dc_maxprot_table();
++	if (t == NULL || len == 0)
++		return;
++	unsigned long start, end;
++	dc_round(addr, len, &start, &end);
++	dc_maxprot_lock(t);
++	dc_maxprot_set_locked(t, start, end, max);
++	dc_maxprot_unlock(t);
++}
++
++/* mach_vm_protect(set_maximum = TRUE): the new maximum must not add any bit
++ * to the current one anywhere in the range (XNU vm_map_protect). Returns 0
++ * on success, -1 if it would raise the maximum. */
++int __darling_maxprot_lower(unsigned long addr, unsigned long len, int new_max)
++{
++	struct dc_maxprot_table* t = dc_maxprot_table();
++	if (t == NULL || len == 0)
++		return 0;
++	unsigned long start, end;
++	dc_round(addr, len, &start, &end);
++	dc_maxprot_lock(t);
++	int max = dc_maxprot_min_locked(t, start, end);
++	if ((new_max & DC_MAXPROT_ALL & ~max) != 0) {
++		dc_maxprot_unlock(t);
++		return -1;
++	}
++	dc_maxprot_set_locked(t, start, end, new_max);
++	dc_maxprot_unlock(t);
++	return 0;
++}
++
++/* After the maximum is lowered, XNU lowers the current protection of every
++ * entry in the range to fit it (current &= max). The current protection of
++ * each Linux VMA comes from PROCMAP_QUERY on /proc/self/maps (Linux 6.11+);
++ * on an older kernel the current protection is left as it is. */
++struct dc_procmap_query {
++	unsigned long long size, query_flags, query_addr, vma_start, vma_end, vma_flags, vma_page_size, vma_offset, inode;
++	unsigned int dev_major, dev_minor, vma_name_size, build_id_size;
++	unsigned long long vma_name_addr, build_id_addr;
++};
++_Static_assert(sizeof(struct dc_procmap_query) == 104, "PROCMAP_QUERY ABI");
++#define DC_PROCMAP_QUERY 0xC0686611ul
++#define DC_PROCMAP_COVERING_OR_NEXT 0x10
++
++static int prot_bsd_to_linux(int prot);
++
++void __darling_maxprot_clamp_current(unsigned long addr, unsigned long len, int max)
++{
++	unsigned long start, end;
++	if (len == 0)
++		return;
++	dc_round(addr, len, &start, &end);
++	long fd = LINUX_SYSCALL(__NR_open, "/proc/self/maps", 02000000 /* O_RDONLY | O_CLOEXEC */, 0);
++	if (fd < 0)
++		return;
++	unsigned long at = start;
++	while (at < end) {
++		struct dc_procmap_query q;
++		__builtin_memset(&q, 0, sizeof(q));
++		q.size = sizeof(q);
++		q.query_flags = DC_PROCMAP_COVERING_OR_NEXT;
++		q.query_addr = at;
++		if (LINUX_SYSCALL(__NR_ioctl, fd, DC_PROCMAP_QUERY, &q) < 0 || q.vma_start >= end)
++			break;
++		unsigned long lo = q.vma_start > start ? q.vma_start : start;
++		unsigned long hi = q.vma_end < end ? q.vma_end : end;
++		int cur = (int) (q.vma_flags & 7); /* readable/writable/executable = VM_PROT bits */
++		int lowered = cur & max;
++		if (lowered != cur)
++			LINUX_SYSCALL3(__NR_mprotect, lo, hi - lo, prot_bsd_to_linux(lowered));
++		at = q.vma_end;
++	}
++	LINUX_SYSCALL(__NR_close, fd);
++}
++
+ static int prot_bsd_to_linux(int prot)
+ {
+ 	int linux_prot = 0;
+@@ -27,6 +380,12 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
  
  	linux_prot = prot_bsd_to_linux(prot);
  
@@ -12273,7 +12747,22 @@ index 282a5a1..f1e46a0 100644
  	// if (flags & MAP_32BIT)
  	// 	linux_flags |= LINUX_MAP_32BIT;
  	if (flags & MAP_ANON)
-@@ -66,6 +77,34 @@ long sys_munmap(void* addr, unsigned long len)
+@@ -51,6 +410,8 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
+ 
+ 	if ((unsigned long)ret > (unsigned long) -4096)
+ 		ret = (void*)(long) errno_linux_to_bsd((int) ret);
++	else
++		__darling_maxprot_forget((unsigned long) ret, len); /* a new mapping has the full maximum */
+ 
+ 	return ret;
+ }
+@@ -62,14 +423,49 @@ long sys_munmap(void* addr, unsigned long len)
+ 	ret = LINUX_SYSCALL2(__NR_munmap, addr, len);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
++	else
++		__darling_maxprot_forget((unsigned long) addr, len);
+ 
  	return ret;
  }
  
@@ -12308,6 +12797,44 @@ index 282a5a1..f1e46a0 100644
  long sys_mprotect(void* addr, unsigned long len, int prot)
  {
  	int linux_prot, ret;
+ 
++	/* XNU mprotect: a protection above the range's maximum is EACCES and
++	 * nothing changes (vm_map_protect -> KERN_PROTECTION_FAILURE). */
++	if (!__darling_maxprot_allows((unsigned long) addr, len, prot & (PROT_READ | PROT_WRITE | PROT_EXEC)))
++		return -EACCES;
++
+ 	linux_prot = prot_bsd_to_linux(prot);
+ 
+ 	ret = LINUX_SYSCALL3(__NR_mprotect, addr, len, linux_prot);
+@@ -90,11 +486,28 @@ long sys_mincore(void* addr, unsigned long len, unsigned char* vec)
+ 	return ret;
+ }
+ 
++#ifndef __NR_mlock2
++#ifdef __x86_64__
++#define __NR_mlock2 325
++#else
++#define __NR_mlock2 376
++#endif
++#endif
++#define LINUX_MLOCK_ONFAULT 1
++
+ long sys_mlock(void* addr, unsigned long len)
+ {
+ 	int ret;
+ 
+ 	ret = LINUX_SYSCALL2(__NR_mlock, addr, len);
++	/* darling-lol: Linux mlock() populates the range and fails with ENOMEM
++	 * on pages it cannot fault in, such as PROT_NONE pages or a guard page
++	 * in the span; macOS 15 locks such a range (memory_semantics probe:
++	 * mlock_on_prot_none, mlock_span_with_guard_page). Lock-on-fault locks the
++	 * same range without populating it. An unmapped range and the
++	 * RLIMIT_MEMLOCK limit still fail with ENOMEM through mlock2 as well. */
++	if (ret == -LINUX_ENOMEM)
++		ret = LINUX_SYSCALL3(__NR_mlock2, addr, len, LINUX_MLOCK_ONFAULT);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkdirat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkdirat.c
 index e16d09f..e68c212 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkdirat.c
@@ -13428,7 +13955,7 @@ index a1b55f5..e6540d8 100644
  host_statistics64(
  #endif
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
-index 6600da78..ce8ec1c6 100644
+index 6600da78..0e940e85 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
 @@ -43,15 +43,17 @@ extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
@@ -13560,7 +14087,37 @@ index 6600da78..ce8ec1c6 100644
  bool read_string(const char* path, char* dst, int maxlen)
  {
  	int fd, rd;
-@@ -215,7 +271,10 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
+@@ -182,6 +238,20 @@ void skip_stat_elems(char** buf, int count)
+ 		next_stat_elem(buf);
+ }
+ 
++void darling_process_uidgid(int pid, int* uid, int* gid)
++{
++	int32_t target_uid = -1, target_gid = -1;
++
++	if (dserver_rpc_process_uidgid(pid, &target_uid, &target_gid) == 0 &&
++			target_uid >= 0 && target_gid >= 0) {
++		*uid = target_uid;
++		*gid = target_gid;
++		return;
++	}
++	*uid = sys_getuid();
++	*gid = sys_getgid();
++}
++
+ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
+ {
+ 	char path[56];
+@@ -189,7 +259,7 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
+ 	char *statptr;
+ 	const char* elem;
+ 	struct kinfo_proc_chain* kinfo;
+-	static int uid = -1, gid = -1;
++	int uid, gid;
+ 
+ 	__simple_sprintf(path, "/proc/%s/stat", name);
+ 
+@@ -215,7 +285,10 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
  
  	// comm
  	READELEM();
@@ -13572,11 +14129,27 @@ index 6600da78..ce8ec1c6 100644
  
  	// process state
  	READELEM();
+@@ -269,12 +342,9 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
+ 	READELEM();
+ 	kinfo->kinfo.kp_proc.p_nice = __simple_atoi(elem, NULL);
+ 
+-	// In the container, everything is owned by us
+-	if (uid == -1 || gid == -1)
+-	{
+-		uid = sys_getuid();
+-		gid = sys_getgid();
+-	}
++	// Each process's own guest credentials: launchd and the daemons it starts
++	// run as root unless their job sets UserName, like on macOS.
++	darling_process_uidgid(kinfo->kinfo.kp_proc.p_pid, &uid, &gid);
+ 
+ 	kinfo->kinfo.kp_eproc.e_pcred.p_ruid = uid;
+ 	kinfo->kinfo.kp_eproc.e_pcred.p_svuid = uid;
 diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
-index 407996e..4bcdfa8 100644
+index 407996e7..152fcabb 100644
 --- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
 +++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
-@@ -8,4 +8,10 @@ bool read_string(const char* path, char* dst, int maxlen);
+@@ -8,4 +8,15 @@ bool read_string(const char* path, char* dst, int maxlen);
  const char* next_stat_elem(char** buf);
  void skip_stat_elems(char** buf, int count);
  
@@ -13585,6 +14158,11 @@ index 407996e..4bcdfa8 100644
 +// process, which macOS never reports. Returns false for processes darlingserver
 +// does not know (host processes) so KERN_PROC_* omits them.
 +bool darling_process_name(int pid, char* out, unsigned long size);
++
++// The guest credentials of `pid` (its audit-token uid/gid, set by launchd or
++// setuid), as XNU reports them per process. Falls back to the caller's own
++// uid/gid when darlingserver does not know the process.
++void darling_process_uidgid(int pid, int* uid, int* gid);
 +
  #endif // _SYSCTL_PROC_H
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/gethostuuid.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/gethostuuid.c
@@ -15047,3 +15625,40 @@ index 4b6d175a..74252816 100644
  		sa.sa_flags = sigflags_bsd_to_linux(nsa->sa_flags) | LINUX_SA_RESTORER;
  		sa.sa_restorer = sig_restorer;
  
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/proc_info.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/proc_info.h
+index acd83d8a..d82a48a3 100644
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/proc_info.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/proc_info.h
+@@ -6,4 +6,9 @@
+ long sys_proc_info(uint32_t callnum, int32_t pid, uint32_t flavor,
+ 		uint64_t arg, void* buffer, int32_t bufsize);
+ 
++// BSD task_read_for_pid (539) and task_inspect_for_pid (538): 0 or -errno,
++// and *t always receives a port name (MACH_PORT_NULL on failure).
++long sys_task_read_for_pid(uint32_t target_tport, int32_t pid, uint32_t* t);
++long sys_task_inspect_for_pid(uint32_t target_tport, int32_t pid, uint32_t* t);
++
+ #endif // LINUX_PROC_INFO_H
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/mman/mman.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/mman/mman.h
+index 12f30c57..6e8e92bf 100644
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/mman/mman.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/mman/mman.h
+@@ -8,4 +8,18 @@ long sys_mincore(void* addr, unsigned long len, unsigned char* vec);
+ long sys_mlock(void* addr, unsigned long len);
+ long sys_munlock(void* addr, unsigned long len);
+ 
++/* darling-lol: maximum protection kept per range, XNU-style (see mman.c).
++ * Protections are VM_PROT_* bits (READ 1, WRITE 2, EXECUTE 4). */
++int __darling_maxprot_allows(unsigned long addr, unsigned long len, int prot);
++int __darling_maxprot_get(unsigned long addr, unsigned long len);
++/* One saved cap entry (see __darling_maxprot_save/load). */
++struct dc_maxprot_save { unsigned long start, end; int max; };
++int __darling_maxprot_save(unsigned long addr, unsigned long len, struct dc_maxprot_save* out, int cap);
++void __darling_maxprot_load(const struct dc_maxprot_save* in, int count);
++void __darling_maxprot_forget(unsigned long addr, unsigned long len);
++void __darling_maxprot_record(unsigned long addr, unsigned long len, int max);
++int __darling_maxprot_lower(unsigned long addr, unsigned long len, int new_max);
++void __darling_maxprot_clamp_current(unsigned long addr, unsigned long len, int max);
++void __darling_maxprot_after_fork(void);
++
+ #endif // LINUX_MMAN_H

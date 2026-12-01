@@ -721,14 +721,36 @@ check_toolbox_support() {
   check_podman_storage_space
 }
 
+# RPM Fusion's ffmpeg-libs conflicts with Fedora's libav*-free libraries, so
+# the *-free-devel packages cannot be installed next to it (issue #399).
+# RPM Fusion's ffmpeg-devel ships the same pkg-config modules instead.
+fedora_has_rpmfusion_ffmpeg() {
+  [[ $FAMILY == fedora ]] && rpm -q ffmpeg-libs >/dev/null 2>&1
+}
+
+# Swap the Fedora *-free-devel FFmpeg packages for ffmpeg-devel when RPM
+# Fusion's ffmpeg-libs is installed. verify_ffmpeg still checks the ABI.
+use_installed_ffmpeg_devel() {
+  fedora_has_rpmfusion_ffmpeg || return 0
+  local package kept=()
+  for package in "${PACKAGES[@]}"; do
+    case "$package" in
+      libavcodec-free-devel|libavformat-free-devel|libavutil-free-devel|libswresample-free-devel) ;;
+      *) kept+=("$package") ;;
+    esac
+  done
+  PACKAGES=("${kept[@]}" ffmpeg-devel)
+}
+
 check_repo_ffmpeg() {
-  local candidate='' upstream='' major=''
+  local candidate='' upstream='' major='' devel=libavcodec-free-devel
 
   case "$FAMILY" in
     fedora)
-      candidate=$(dnf repoquery --latest-limit=1 --qf '%{version}' libavcodec-free-devel 2>/dev/null | head -n 1 || true)
+      if fedora_has_rpmfusion_ffmpeg; then devel=ffmpeg-devel; fi
+      candidate=$(dnf repoquery --latest-limit=1 --qf '%{version}' "$devel" 2>/dev/null | head -n 1 || true)
       if [[ -z $candidate ]]; then
-        candidate=$(rpm -q --qf '%{VERSION}' libavcodec-free-devel 2>/dev/null || true)
+        candidate=$(rpm -q --qf '%{VERSION}' "$devel" 2>/dev/null || true)
       fi
       ;;
     debian)
@@ -1061,6 +1083,7 @@ confirm_arch_upgrade() {
 install_packages() {
   case "$FAMILY" in
     fedora)
+      use_installed_ffmpeg_devel
       sudo dnf install -y "${PACKAGES[@]}" || return $?
       ;;
     arch)
