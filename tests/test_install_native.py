@@ -3,8 +3,10 @@ import json
 import os
 import pty
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -583,14 +585,22 @@ class ToolboxSupportTests(unittest.TestCase):
 
     PLENTY_KIB = 200 * 1024 * 1024  # 200 GiB
 
-    def run_support(self, *, toolbox=True, podman=True, podman_info='ok',
-                    free_kib=PLENTY_KIB, family=''):
+    def run_support(self, *, toolbox=True, toolbox_stub=None, distrobox=False,
+                    podman=True, podman_info='ok', free_kib=PLENTY_KIB, family='',
+                    os_release=None, strict_err_trap=False):
         with tempfile.TemporaryDirectory(prefix='install-native-toolbox-support ') as folder:
             # Restrict PATH so the real toolbox/podman binaries cannot leak in.
             bindir = bin_sandbox(folder, 'bash', 'awk', 'dirname', 'basename')
             stubs = []
-            if toolbox:
-                stubs.append('toolbox() { :; }')
+            if toolbox_stub is not None:
+                stubs.append(toolbox_stub)
+            elif toolbox:
+                stubs.append(
+                    'toolbox() { [[ ${1:-} == --version ]] && '
+                    'printf "toolbox version 0.0.99.5\\n"; }'
+                )
+            if distrobox:
+                stubs.append('distrobox() { :; }')
             if podman:
                 if podman_info == 'ok':
                     stubs.append('podman() { printf "%s\\n" "/mock-toolbox-test/containers"; }')
@@ -600,14 +610,24 @@ class ToolboxSupportTests(unittest.TestCase):
                 'df() { printf "Filesystem 1024-blocks Used Available Capacity Mounted\\n'
                 'mock 1 1 %s 1%% /\\n" "$DF_FREE"; }'
             )
-            snippet = '\n'.join([
-                'source "$INSTALLER"',
-                *stubs,
+            lines = ['source "$INSTALLER"']
+            if strict_err_trap:
+                lines.append('set -Eeuo pipefail')
+                lines.append('trap \'printf "ERR_TRAP\\n" >&2\' ERR')
+            lines.extend(stubs)
+            lines.extend([
+                'info() { printf "info:%s\\n" "$*"; }',
                 f'FAMILY={family}',
                 f'DF_FREE={free_kib}',
                 'check_toolbox_support',
+                'printf "BACKEND=%s\\n" "${CONTAINER_BACKEND:-none}"',
             ])
-            return run_sourced(snippet, PATH=str(bindir))
+            env = {'PATH': str(bindir)}
+            if os_release is not None:
+                release_file = Path(folder) / 'os-release'
+                release_file.write_text(os_release)
+                env['DARLING_OS_RELEASE'] = str(release_file)
+            return run_sourced('\n'.join(lines), **env)
 
     def test_toolbox_and_podman_with_plenty_of_storage_pass_on_any_host(self):
         result = self.run_support()
@@ -647,6 +667,49 @@ class ToolboxSupportTests(unittest.TestCase):
     def test_a_podman_info_failure_falls_back_to_the_default_storage(self):
         result = self.run_support(podman_info='fail')
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_opensuse_microos_toolbox_without_distrobox_gives_zypper_hint(self):
+        result = self.run_support(
+            toolbox_stub='toolbox() { echo "toolbox: unrecognized option \'$1\'" >&2; return 1; }',
+            os_release='ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"\n',
+            strict_err_trap=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('ERR_TRAP', result.stderr)
+        self.assertIn("'toolbox' is not Toolbx (containers/toolbox)", result.stderr)
+        self.assertIn('sudo zypper install distrobox podman', result.stderr)
+
+    def test_incompatible_toolbox_falls_back_to_distrobox(self):
+        result = self.run_support(
+            toolbox_stub='toolbox() { echo "toolbox: unrecognized option \'$1\'" >&2; return 1; }',
+            distrobox=True,
+            strict_err_trap=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('ERR_TRAP', result.stderr)
+        self.assertIn('BACKEND=distrobox', result.stdout)
+        self.assertIn('using Distrobox instead', result.stdout)
+
+    def test_missing_toolbox_falls_back_to_distrobox(self):
+        result = self.run_support(toolbox=False, distrobox=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('BACKEND=distrobox', result.stdout)
+
+    def test_real_toolbx_is_preferred_over_distrobox(self):
+        result = self.run_support(toolbox=True, distrobox=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('BACKEND=toolbox', result.stdout)
+
+    def test_containers_toolbox_version_variants_pass(self):
+        for version in ('toolbox version 0.0.99.3', 'toolbox version 0.3'):
+            with self.subTest(version=version):
+                result = self.run_support(
+                    toolbox_stub=f'toolbox() {{ [[ ${{1:-}} == --version ]] && printf "{version}\\n"; }}',
+                    strict_err_trap=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('BACKEND=toolbox', result.stdout)
+                self.assertNotIn('ERR_TRAP', result.stderr)
 
 
 class PreflightTests(unittest.TestCase):
@@ -864,12 +927,13 @@ class DiskSpaceTests(unittest.TestCase):
 
 
 class ShowBannerTests(unittest.TestCase):
-    def run_banner(self, *, container=0, family='debian', region='EUW', locale='pt_BR',
+    def run_banner(self, *, container=0, backend='', family='debian', region='EUW', locale='pt_BR',
                    toolbox_release='', explicit=1, yes=0):
         release_line = f'\nTOOLBOX_RELEASE="{toolbox_release}"' if toolbox_release else ''
         snippet = (
             'source "$INSTALLER"\n'
             f'CONTAINER_INSTALL={container}\n'
+            f'CONTAINER_BACKEND="{backend}"\n'
             f'FAMILY={family}\n'
             f'REGION={region}\n'
             f'LOCALE={locale}\n'
@@ -889,6 +953,10 @@ class ShowBannerTests(unittest.TestCase):
 
         result = self.run_banner(container=1, toolbox_release='45')
         self.assertIn('Toolbox Distribution: Fedora 45', result.stdout)
+
+        result = self.run_banner(container=1, backend='distrobox', toolbox_release='44')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Distrobox Distribution: Fedora 44', result.stdout)
 
     def test_native_mode_shows_only_the_family(self):
         result = self.run_banner(container=0)
@@ -964,6 +1032,12 @@ class OmarchyTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('FAMILY=arch IS_OMARCHY=1', result.stdout)
 
+    def test_detects_artix_as_arch(self):
+        # Artix's os-release has ID=artix and no ID_LIKE (issue #375).
+        result = self.detect('NAME="Artix Linux"\nID=artix\nBUILD_ID=rolling\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('FAMILY=arch IS_OMARCHY=0', result.stdout)
+
     def test_plain_arch_is_not_omarchy(self):
         result = self.detect('ID=arch\n')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1002,8 +1076,59 @@ class OmarchyTests(unittest.TestCase):
         self.assertNotIn('-Syu', calls)
 
 
+class FedoraFfmpegPackageTests(unittest.TestCase):
+    """Issue #399: RPM Fusion's ffmpeg-libs conflicts with the *-free-devel packages."""
+    FREE_DEVEL = ('libavcodec-free-devel', 'libavformat-free-devel',
+                  'libavutil-free-devel', 'libswresample-free-devel')
+
+    def run_with_rpm(self, snippet, *, rpmfusion):
+        with tempfile.TemporaryDirectory(prefix='install-native-ffmpeg ') as folder:
+            bin_dir = Path(folder) / 'stubs'
+            bin_dir.mkdir()
+            calls = Path(folder) / 'calls'
+            stubs = {
+                'sudo': f'printf "sudo %s\\n" "$*" >>"{calls}"',
+                'git': ':',
+                # rpm -q ffmpeg-libs succeeds only with RPM Fusion's FFmpeg.
+                'rpm': f'printf "rpm %s\\n" "$*" >>"{calls}"\n'
+                       f'[ "$*" = "-q ffmpeg-libs" ] && exit {0 if rpmfusion else 1}\n'
+                       'printf "9.0.2"',
+                'dnf': f'printf "dnf %s\\n" "$*" >>"{calls}"\nprintf "9.0.2\\n"',
+            }
+            for name, body in stubs.items():
+                stub = bin_dir / name
+                stub.write_text(f'#!/bin/sh\n{body}\n')
+                stub.chmod(0o755)
+            base_path = bin_sandbox(folder, 'bash', 'dirname', 'basename', 'head')
+            result = run_sourced('source "$INSTALLER"\nFAMILY=fedora\n' + snippet,
+                                 PATH=f'{bin_dir}:{base_path}')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return calls.read_text() if calls.exists() else ''
+
+    def install(self, *, rpmfusion):
+        calls = self.run_with_rpm(
+            f'PACKAGES=(cmake {" ".join(self.FREE_DEVEL)} git-lfs)\ninstall_packages\n',
+            rpmfusion=rpmfusion)
+        return next(line for line in calls.splitlines() if line.startswith('sudo dnf install'))
+
+    def test_rpmfusion_ffmpeg_installs_ffmpeg_devel_instead_of_free_devel(self):
+        line = self.install(rpmfusion=True)
+        self.assertEqual(line, 'sudo dnf install -y cmake git-lfs ffmpeg-devel')
+
+    def test_stock_fedora_keeps_the_free_devel_packages(self):
+        line = self.install(rpmfusion=False)
+        self.assertEqual(line, f'sudo dnf install -y cmake {" ".join(self.FREE_DEVEL)} git-lfs')
+
+    def test_repo_check_queries_the_package_that_will_be_installed(self):
+        calls = self.run_with_rpm('check_repo_ffmpeg\n', rpmfusion=True)
+        self.assertIn('ffmpeg-devel', calls)
+        self.assertNotIn('libavcodec-free-devel', calls)
+        calls = self.run_with_rpm('check_repo_ffmpeg\n', rpmfusion=False)
+        self.assertIn('libavcodec-free-devel', calls)
+
+
 class DesktopEntryTests(unittest.TestCase):
-    def create_entry(self, *, inside_toolbox=0, name='darling-lol', helper=True,
+    def create_entry(self, *, inside_toolbox=0, backend='', name='darling-lol', helper=True,
                      helper_fails=False, entry=None, window_entries=0):
         with tempfile.TemporaryDirectory(prefix='install-native-desktop-') as folder:
             repo = Path(folder) / 'repo'
@@ -1043,6 +1168,7 @@ source "$INSTALLER"
 TARGET_DIR="{repo}"
 TOOLBOX_NAME="{name}"
 INSIDE_TOOLBOX={inside_toolbox}
+CONTAINER_BACKEND="{backend}"
 WINDOW_ENTRIES={window_entries}
 HOME="{home}"
 {fake_python}
@@ -1066,6 +1192,11 @@ create_desktop_entry
         self.assertEqual(len(arguments), 3)
         self.assertEqual(arguments[1:], ['--toolbox', 'my-box'])
         self.assertTrue(arguments[0].endswith('build/runtime/tools/desktop-entry.py'))
+
+    def test_distrobox_install_passes_the_container_name(self):
+        result, arguments, _ = self.create_entry(inside_toolbox=1, backend='distrobox', name='my-box')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(arguments[1:], ['--distrobox', 'my-box'])
 
     def test_window_entries_are_not_requested_by_default(self):
         result, arguments, _ = self.create_entry()
@@ -1227,7 +1358,8 @@ create_desktop_entry
 
 class ToolboxInvocationTests(unittest.TestCase):
     def run_install_toolbox(self, *, yes=0, verbose=0, name='darling-lol', exists=False,
-                            locale='pt_BR', family='', release='', toolbox_release=''):
+                            locale='pt_BR', family='', release='', toolbox_release='',
+                            backend='', manager='distrobox'):
         with tempfile.TemporaryDirectory(prefix='install-native-toolbox ') as folder:
             log = Path(folder) / 'log'
             snippet = f'''
@@ -1235,9 +1367,15 @@ source "$INSTALLER"
 run() {{ printf "run:%s\\n" "$*" >> "{log}"; }}
 info() {{ :; }}
 exec() {{ printf "exec:%s\\n" "$*" >> "{log}"; }}
-podman() {{ return "$PODMAN_RC"; }}
+podman() {{
+  case "${{2:-}}" in
+    exists) return "$PODMAN_RC" ;;
+    inspect) printf "%s\\n" "$PODMAN_MANAGER" ;;
+  esac
+}}
 USE_TOOLBOX=1
 INSIDE_TOOLBOX=0
+CONTAINER_BACKEND="{backend}"
 YES={yes}
 VERBOSE={verbose}
 REGION=EUW
@@ -1247,7 +1385,7 @@ TOOLBOX_RELEASE="{toolbox_release}"
 TOOLBOX_NAME="{name}"
 install_toolbox
 '''
-            env = {'PODMAN_RC': '0' if exists else '1'}
+            env = {'PODMAN_RC': '0' if exists else '1', 'PODMAN_MANAGER': manager}
             if release:
                 env['DARLING_LOL_TOOLBOX_RELEASE'] = release
             result = run_sourced(snippet, **env)
@@ -1315,6 +1453,65 @@ install_toolbox
         result, lines = self.run_install_toolbox(family='fedora', release='45')
         create = next(line for line in lines if 'toolbox create' in line)
         self.assertIn('--release 45', create)
+
+    def test_distrobox_create_and_enter_commands(self):
+        result, lines = self.run_install_toolbox(
+            backend='distrobox', name='my-box', release='45', exists=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        create = next(line for line in lines if 'distrobox create' in line)
+        command = next(line for line in lines if line.startswith('exec:'))
+        self.assertIn(
+            'env DBX_CONTAINER_MANAGER=podman distrobox create --yes --name my-box --image registry.fedoraproject.org/fedora-toolbox:45',
+            create,
+        )
+        self.assertIn('exec:env DBX_CONTAINER_MANAGER=podman distrobox enter --no-tty --name my-box -- ', command)
+        self.assertIn('DARLING_LOL_TOOLBOX_BACKEND=distrobox', command)
+        self.assertIn('DARLING_LOL_TOOLBOX_NAME=my-box', command)
+
+    def test_distrobox_refuses_preexisting_non_distrobox_container(self):
+        result, lines = self.run_install_toolbox(
+            backend='distrobox', name='darling-lol', exists=True, manager='')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('was not created by Distrobox', result.stderr)
+        self.assertIn('podman rm -f darling-lol', result.stderr)
+        self.assertEqual(lines, [])
+
+    def test_distrobox_reuses_existing_distrobox_container(self):
+        result, lines = self.run_install_toolbox(
+            backend='distrobox', name='my-box', exists=True, manager='distrobox')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any('distrobox create' in line for line in lines), lines)
+        self.assertTrue(
+            any('exec:env DBX_CONTAINER_MANAGER=podman distrobox enter --no-tty --name my-box -- ' in line
+                for line in lines),
+            lines,
+        )
+
+    def test_distrobox_enter_omits_no_tty_when_interactive(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-dbx-pty ') as folder:
+            log = Path(folder) / 'log'
+            snippet = f'''
+source "$INSTALLER"
+run() {{ :; }}
+info() {{ :; }}
+exec() {{ printf "exec:%s\\n" "$*" >> "{log}"; }}
+podman() {{ return 1; }}
+USE_TOOLBOX=1
+INSIDE_TOOLBOX=0
+CONTAINER_BACKEND="distrobox"
+REGION=EUW
+LOCALE="pt_BR"
+TOOLBOX_NAME="my-box"
+install_toolbox
+'''
+            code, output = run_sourced_pty(snippet, b'')
+            self.assertEqual(code, 0, output)
+            command = log.read_text().strip()
+            self.assertTrue(
+                command.startswith('exec:env DBX_CONTAINER_MANAGER=podman distrobox enter --name my-box -- '),
+                command,
+            )
+            self.assertNotIn('--no-tty', command)
 
 
 class RiotInstallerOfferTests(unittest.TestCase):
@@ -1410,7 +1607,7 @@ class RiotInstallerOfferTests(unittest.TestCase):
 
 
 class FinishTests(unittest.TestCase):
-    def finish_snippet(self, *, riot_offer_rc, desktop_offer_rc=1):
+    def finish_snippet(self, *, riot_offer_rc, desktop_offer_rc=1, inside_toolbox=0, backend=''):
         with tempfile.TemporaryDirectory(prefix='install-native-finish-') as folder:
             target = Path(folder) / 'repo'
             log = Path(folder) / 'install.log'
@@ -1428,7 +1625,9 @@ TARGET_DIR="{target}"
 LOG="{log}"
 REGION=EUW
 LOCALE=pt_BR
-INSIDE_TOOLBOX=0
+INSIDE_TOOLBOX={inside_toolbox}
+CONTAINER_BACKEND="{backend}"
+TOOLBOX_NAME="my-box"
 SECONDS=0
 finish
 '''
@@ -1523,6 +1722,12 @@ finish
         self.assertLess(declined.stdout.index('./scripts/installer.sh euw'),
                         declined.stdout.index('./scripts/create-shortcuts.sh'))
 
+    def test_distrobox_finish_suggests_distrobox_enter(self):
+        result = self.finish_snippet(riot_offer_rc=1, desktop_offer_rc=1,
+                                     inside_toolbox=1, backend='distrobox')
+        self.assertIn('  distrobox enter my-box\n', result.stdout)
+        self.assertNotIn('toolbox enter', result.stdout)
+
 
 class ConfigureProjectTests(unittest.TestCase):
     def test_configure_project_passes_the_selected_region_and_locale(self):
@@ -1598,6 +1803,7 @@ main
         env = installer_env()
         env.pop('DARLING_LOL_TOOLBOX', None)
         env.pop('DARLING_LOL_TOOLBOX_NAME', None)
+        env.pop('DARLING_LOL_TOOLBOX_BACKEND', None)
         env.update(toolbox_env or {})
         return subprocess.run(
             ['bash', '-c', snippet],
@@ -1633,13 +1839,90 @@ install_toolbox
 
     def test_inner_run_success_writes_marker(self):
         with tempfile.TemporaryDirectory(prefix='install-native-marker ') as folder:
+            (Path(folder) / 'build').mkdir(parents=True)
+            (Path(folder) / 'build' / 'toolbox-backend').write_text('distrobox\n')
             result = self.run_main(folder, toolbox_env={
                 'DARLING_LOL_TOOLBOX': '1', 'DARLING_LOL_TOOLBOX_NAME': 'newname'},
                 inside_toolbox=1)
             self.assertEqual(result.returncode, 0, result.stderr)
             marker = Path(folder) / 'build' / 'toolbox-container'
             self.assertEqual(marker.read_text(), 'newname\n')
+            self.assertFalse((Path(folder) / 'build' / 'toolbox-backend').exists())
             self.assertFalse((Path(folder) / 'build' / 'native-install').exists())
+
+    def test_inner_distrobox_run_writes_backend_marker(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-marker ') as folder:
+            result = self.run_main(folder, toolbox_env={
+                'DARLING_LOL_TOOLBOX': '1',
+                'DARLING_LOL_TOOLBOX_NAME': 'my-dbx',
+                'DARLING_LOL_TOOLBOX_BACKEND': 'distrobox'},
+                inside_toolbox=1)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            build = Path(folder) / 'build'
+            self.assertEqual((build / 'toolbox-container').read_text(), 'my-dbx\n')
+            self.assertEqual((build / 'toolbox-backend').read_text(), 'distrobox\n')
+            self.assertFalse((build / 'native-install').exists())
+
+    def test_distrobox_detection_wins_over_darling_lol_toolbox_without_backend(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-dbx-detect ') as folder:
+            # distrobox-init creates /run/.toolboxenv too; CONTAINER_ID decides.
+            toolboxenv = Path(folder) / 'toolboxenv'
+            toolboxenv.write_text('')
+            containerenv = Path(folder) / 'containerenv'
+            containerenv.write_text('name="my-dbx"\n')
+            result = run_sourced(
+                'source "$INSTALLER"\n'
+                'printf "%s|%s|%s\\n" "$INSIDE_TOOLBOX" "$CONTAINER_BACKEND" "$TOOLBOX_NAME"',
+                DARLING_TOOLBOX_ENV=str(toolboxenv),
+                DARLING_CONTAINER_ENV=str(containerenv),
+                DARLING_LOL_TOOLBOX='1',
+                CONTAINER_ID='my-dbx',
+                DARLING_LOL_TOOLBOX_NAME='',
+                DARLING_LOL_TOOLBOX_BACKEND='',
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), '1|distrobox|my-dbx')
+
+    def test_inside_toolbx_without_container_id_stays_toolbox(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-tbx-detect ') as folder:
+            toolboxenv = Path(folder) / 'toolboxenv'
+            toolboxenv.write_text('')
+            containerenv = Path(folder) / 'containerenv'
+            containerenv.write_text('name="darling-lol"\n')
+            env = installer_env(
+                DARLING_TOOLBOX_ENV=str(toolboxenv),
+                DARLING_CONTAINER_ENV=str(containerenv),
+                DARLING_LOL_TOOLBOX_NAME='',
+                DARLING_LOL_TOOLBOX_BACKEND='',
+            )
+            env.pop('CONTAINER_ID', None)
+            env.pop('DARLING_LOL_TOOLBOX', None)
+            result = subprocess.run(
+                ['bash', '-c', 'source "$INSTALLER"\n'
+                 'printf "%s|%s|%s\\n" "$INSIDE_TOOLBOX" "$CONTAINER_BACKEND" "$TOOLBOX_NAME"'],
+                capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), '1|toolbox|darling-lol')
+
+    def test_manual_distrobox_install_records_distrobox_backend(self):
+        # Documented path: distrobox enter NAME, then
+        # DARLING_LOL_TOOLBOX=1 bash scripts/install-native.sh.
+        with tempfile.TemporaryDirectory(prefix='install-native-marker ') as folder:
+            toolboxenv = Path(folder) / 'toolboxenv'
+            toolboxenv.write_text('')
+            containerenv = Path(folder) / 'containerenv'
+            containerenv.write_text('name="my-dbx"\n')
+            result = self.run_main(folder, toolbox_env={
+                'DARLING_LOL_TOOLBOX': '1',
+                'DARLING_TOOLBOX_ENV': str(toolboxenv),
+                'DARLING_CONTAINER_ENV': str(containerenv),
+                'CONTAINER_ID': 'my-dbx'},
+                inside_toolbox=1)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            build = Path(folder) / 'build'
+            self.assertEqual((build / 'toolbox-container').read_text(), 'my-dbx\n')
+            self.assertEqual((build / 'toolbox-backend').read_text(), 'distrobox\n')
+            self.assertFalse((build / 'native-install').exists())
 
     def test_inner_run_failure_preserves_existing_marker(self):
         with tempfile.TemporaryDirectory(prefix='install-native-marker ') as folder:
@@ -1676,11 +1959,14 @@ install_toolbox
 
     def test_native_success_records_native_mode(self):
         with tempfile.TemporaryDirectory(prefix='install-native-marker ') as folder:
+            (Path(folder) / 'build').mkdir(parents=True)
+            (Path(folder) / 'build' / 'toolbox-backend').write_text('distrobox\n')
             result = self.run_main(folder, preexisting='old')
             self.assertEqual(result.returncode, 0, result.stderr)
             build = Path(folder) / 'build'
             self.assertTrue((build / 'native-install').exists())
             self.assertFalse((build / 'toolbox-container').exists())
+            self.assertFalse((build / 'toolbox-backend').exists())
 
     def test_sign_sdk_runtime_runs_sudo_with_resolved_rcodesign_and_warns_on_failure(self):
         with tempfile.TemporaryDirectory(prefix='install-native-sign ') as folder:
@@ -1721,6 +2007,286 @@ FAKE_FAIL=1 sign_sdk_runtime
                 self.assertIn('Base Darling SDK signing failed', result.stderr)
             finally:
                 sdk.chmod(0o755)
+
+
+class FirstInstallSpeedupTests(unittest.TestCase):
+    def test_compile_project_skips_redundant_preflight_and_configure(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-compile ') as folder:
+            root = Path(folder)
+            (root / 'scripts').mkdir()
+            env_log = root / 'build-env.log'
+            (root / 'scripts/build.sh').write_text(
+                f'printf "%s|%s\\n" "${{RCLOL_SKIP_PREFLIGHT:-}}" "${{RCLOL_SKIP_CONFIGURE:-}}" > "{env_log}"\n'
+            )
+            result = run_sourced(
+                f'source "$INSTALLER"\nTARGET_DIR="{root}"\ncompile_project\n'
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(env_log.read_text().strip(), '1|1')
+
+    def test_install_user_runtime_skips_redundant_subtargets_and_dserver_install(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-runtime ') as folder:
+            root = Path(folder)
+            (root / 'scripts').mkdir()
+            env_log = root / 'runtime-env.log'
+            (root / 'scripts/install-runtime.sh').write_text(
+                f'printf "%s|%s|%s|%s|%s\\n" '
+                f'"${{RCLOL_SKIP_PREFLIGHT:-}}" "${{RCLOL_SKIP_CONFIGURE:-}}" '
+                f'"${{RCLOL_SKIP_CMAKE_SUBTARGETS:-}}" '
+                f'"${{RCLOL_SKIP_DARLINGSERVER_INSTALL:-}}" '
+                f'"${{RCLOL_RUNTIME_STOPPED:-}}" > "{env_log}"\n'
+            )
+            result = run_sourced(
+                f'source "$INSTALLER"\nTARGET_DIR="{root}"\ninstall_user_runtime\n',
+                RCLOL_RUNTIME_STOPPED='',
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(env_log.read_text().strip(), '1|1|1|1|')
+
+    def test_install_system_components_records_stamp_and_warns_on_stamp_failure(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-sys ') as folder:
+            root = Path(folder)
+            (root / 'build/runtime/tools').mkdir(parents=True)
+            stamp_log = root / 'stamp.log'
+            (root / 'build/runtime/tools/darling-install-stamp.py').write_text(
+                'import sys\n'
+                f'with open({str(stamp_log)!r}, "a") as h: h.write(" ".join(sys.argv[1:]) + "\\n")\n'
+                'raise SystemExit(int(__import__("os").environ.get("STAMP_FAIL", "0")))\n'
+            )
+            snippet = f'''
+source "$INSTALLER"
+TARGET_DIR="{root}"
+sudo() {{ return "${{INSTALL_FAIL:-0}}"; }}
+install_system_components
+STAMP_FAIL=1 install_system_components
+INSTALL_FAIL=1 install_system_components
+'''
+            result = run_sourced(snippet)
+            # First two succeed (second warns on stamp failure), third returns INSTALL_FAIL=1.
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(stamp_log.read_text().splitlines(), [
+                f'--root {root} record',
+                f'--root {root} record',
+            ])
+            self.assertIn('Install stamp not recorded', result.stderr)
+
+    # sign_sdk_runtime returns early when the SDK is writable, and root can write to 0555.
+    @unittest.skipIf(os.geteuid() == 0, 'root can write to a read-only directory')
+    def test_sign_sdk_runtime_records_sdk_stamp_and_warns_on_stamp_failure(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-sdk-stamp ') as folder:
+            root = Path(folder)
+            sdk = root / 'sdk'
+            sdk.mkdir()
+            sdk.chmod(0o555)
+            try:
+                (root / 'tools/dc-codesign').mkdir(parents=True)
+                (root / 'build/runtime/tools').mkdir(parents=True)
+                for rel in ('tools/dc-codesign/dc-codesign', 'tools/sign-darling-runtime.sh'):
+                    p = root / rel
+                    p.write_text('#!/bin/sh\nexit 0\n')
+                    p.chmod(0o755)
+                stamp_log = root / 'sdk-stamp.log'
+                (root / 'build/runtime/tools/sdk-sign-stamp.py').write_text(
+                    'import sys\n'
+                    f'with open({str(stamp_log)!r}, "a") as h: h.write(" ".join(sys.argv[1:]) + "\\n")\n'
+                    'raise SystemExit(int(__import__("os").environ.get("STAMP_FAIL", "0")))\n'
+                )
+                rcodesign = root / 'home/.local/bin/rcodesign'
+                rcodesign.parent.mkdir(parents=True)
+                rcodesign.write_text('#!/bin/sh\nexit 0\n')
+                rcodesign.chmod(0o755)
+                snippet = f'''
+source "$INSTALLER"
+TARGET_DIR="{root}"
+HOME="{root / 'home'}"
+DARLING_SDK_DIR="{sdk}"
+sudo() {{ return 0; }}
+sign_sdk_runtime
+STAMP_FAIL=1 sign_sdk_runtime
+'''
+                result = run_sourced(snippet)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(stamp_log.read_text().splitlines(), [
+                    f'--root {root} --sdk {sdk} record',
+                    f'--root {root} --sdk {sdk} record',
+                ])
+                self.assertIn('Signing stamp not recorded', result.stderr)
+            finally:
+                sdk.chmod(0o755)
+
+    def test_init_digest_cache_sets_env_and_cleanup_removes_file(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-cache ') as folder:
+            snippet = f'''
+source "$INSTALLER"
+TMPDIR="{folder}"
+init_digest_cache
+printf "ENV=%s\\n" "${{RCLOL_CHECKOUT_DIGEST_CACHE:-}}"
+: > "$RCLOL_CHECKOUT_DIGEST_CACHE"
+cleanup
+printf "EXISTS=%s\\n" "$([[ -e $RCLOL_CHECKOUT_DIGEST_CACHE ]] && echo 1 || echo 0)"
+'''
+            result = run_sourced(snippet)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = dict(line.split('=', 1) for line in result.stdout.strip().splitlines())
+            self.assertTrue(lines['ENV'].startswith(folder))
+            self.assertEqual(lines['EXISTS'], '0')
+
+    def test_prepare_host_tools_runs_python_and_signing_prep_and_propagates_python_rc(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-host-tools ') as folder:
+            root = Path(folder)
+            log = root / 'calls.log'
+            snippet = f'''
+source "$INSTALLER"
+TARGET_DIR="{root}"
+prepare_python_env() {{ echo "py" >> "{log}"; return "${{PY_FAIL:-0}}"; }}
+prepare_signing_tools() {{ echo "sign" >> "{log}"; return 1; }}
+prepare_host_tools
+echo "OK=$? LEFT=${{#WORKER_PIDS[@]}}"
+PY_FAIL=2 prepare_host_tools || echo "FAIL=$? LEFT=${{#WORKER_PIDS[@]}}"
+'''
+            result = run_sourced(snippet)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('OK=0 LEFT=0', result.stdout)
+            self.assertIn('FAIL=2 LEFT=0', result.stdout)
+            self.assertEqual(sorted(log.read_text().splitlines()), ['py', 'py', 'sign', 'sign'])
+
+    def test_prepare_host_tools_cleans_up_both_workers_on_term(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-term ') as folder:
+            root = Path(folder)
+            py_pid_file = root / 'py.pid'
+            sign_pid_file = root / 'sign.pid'
+            snippet = f'''
+source "$INSTALLER"
+trap cleanup EXIT
+trap 'exit 143' TERM
+VERBOSE=1
+prepare_python_env() {{ sleep 30 & echo $! > "{py_pid_file}"; wait; }}
+prepare_signing_tools() {{ sleep 30 & echo $! > "{sign_pid_file}"; wait; }}
+run 'Preparing Python and signing tools' prepare_host_tools
+'''
+            proc = subprocess.Popen(
+                ['bash', '-c', snippet],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, env=installer_env(),
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if (py_pid_file.is_file() and py_pid_file.read_text().strip()
+                            and sign_pid_file.is_file() and sign_pid_file.read_text().strip()):
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail('workers did not start in time')
+                # Allow parent shell to finish registering sign_pid before TERM arrives.
+                time.sleep(0.05)
+                child_pids = [int(py_pid_file.read_text().strip()),
+                              int(sign_pid_file.read_text().strip())]
+                proc.send_signal(signal.SIGTERM)
+                rc = proc.wait(timeout=5)
+                self.assertEqual(rc, 143)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    alive = []
+                    for pid in child_pids:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            continue
+                        status_path = Path(f'/proc/{pid}/status')
+                        if status_path.is_file() and '\nState:\tZ' in status_path.read_text():
+                            continue
+                        alive.append(pid)
+                    if not alive:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(alive, [], f'surviving worker children: {alive}')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    def test_prepare_signing_tools_warns_and_succeeds_when_helpers_fail(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-sign-prep ') as folder:
+            root = Path(folder)
+            (root / 'tools/dc-codesign').mkdir(parents=True)
+            (root / 'tools/dc-codesign/Makefile').write_text('dc-codesign:\n\texit 1\n')
+            (root / 'tools/install-rcodesign.sh').write_text('#!/bin/sh\nexit 1\n')
+            result = run_sourced(
+                f'source "$INSTALLER"\nTARGET_DIR="{root}"\nprepare_signing_tools\n'
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('dc-codesign did not build', result.stderr)
+            self.assertIn('rcodesign could not be prepared ahead of time', result.stderr)
+
+    def test_dnf_repoquery_uses_sudo_and_toolbox_omits_weak_deps_and_no_ninja(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-dnf ') as folder:
+            log = Path(folder) / 'sudo.log'
+            snippet = f'''
+source "$INSTALLER"
+FAMILY=fedora
+INSIDE_TOOLBOX=1
+PACKAGES=(pkgA pkgB)
+sudo() {{ printf "%s\\n" "$*" >> "{log}"; }}
+git() {{ :; }}
+# Stock Fedora: no RPM Fusion ffmpeg-libs, whatever the host has installed.
+rpm() {{ return 1; }}
+check_repo_ffmpeg
+install_packages
+INSIDE_TOOLBOX=0
+install_packages
+'''
+            result = run_sourced(snippet)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = log.read_text().splitlines()
+            self.assertTrue(lines[0].startswith('dnf repoquery '), lines)
+            self.assertEqual(lines[1], 'dnf install -y --setopt=install_weak_deps=False pkgA pkgB')
+            self.assertEqual(lines[2], 'dnf install -y pkgA pkgB')
+
+            for family, content in (
+                ('fedora', 'ID=fedora\nVERSION_ID=44\n'),
+                ('debian', 'ID=debian\nVERSION_ID=14\n'),
+            ):
+                os_release = Path(folder) / f'os-release-{family}'
+                os_release.write_text(content)
+                pkg_result = run_sourced(
+                    f'source "$INSTALLER"\nCONTAINER_INSTALL=0\n'
+                    f'DARLING_OS_RELEASE="{os_release}" detect_distribution\n'
+                    f'printf "%s\\n" "${{PACKAGES[@]}}"\n'
+                )
+                self.assertEqual(pkg_result.returncode, 0, pkg_result.stderr)
+                packages = pkg_result.stdout.splitlines()
+                self.assertTrue(packages, family)
+                self.assertNotIn('ninja-build', packages, family)
+
+    def test_build_sh_skips_configure_only_when_requested_and_rendered(self):
+        with tempfile.TemporaryDirectory(prefix='build-skip-cfg ') as folder:
+            root = Path(folder)
+            (root / 'scripts').mkdir()
+            (root / 'build/runtime/tools').mkdir(parents=True)
+            shutil.copy2(ROOT / 'scripts/build.sh', root / 'scripts/build.sh')
+            cfg_log = root / 'cfg.log'
+            (root / 'scripts/configure.py').write_text(
+                f'with open({str(cfg_log)!r}, "a") as h: h.write("configured\\n")\n'
+            )
+            (root / 'scripts/prepare.py').write_text('raise SystemExit(99)\n')
+            # Without runtime-paths.sh, configure.py still runs even with RCLOL_SKIP_CONFIGURE=1.
+            r1 = subprocess.run(
+                ['sh', str(root / 'scripts/build.sh')],
+                capture_output=True, text=True, check=False,
+                env=dict(os.environ, RCLOL_SKIP_PREFLIGHT='1', RCLOL_SKIP_CONFIGURE='1'),
+            )
+            self.assertEqual(r1.returncode, 99)
+            self.assertEqual(cfg_log.read_text().splitlines(), ['configured'])
+            # Once runtime-paths.sh exists, RCLOL_SKIP_CONFIGURE=1 skips configure.py.
+            (root / 'build/runtime/tools/runtime-paths.sh').write_text('# rendered\n')
+            r2 = subprocess.run(
+                ['sh', str(root / 'scripts/build.sh')],
+                capture_output=True, text=True, check=False,
+                env=dict(os.environ, RCLOL_SKIP_PREFLIGHT='1', RCLOL_SKIP_CONFIGURE='1'),
+            )
+            self.assertEqual(r2.returncode, 99)
+            self.assertEqual(cfg_log.read_text().splitlines(), ['configured'])
 
 
 if __name__ == '__main__':

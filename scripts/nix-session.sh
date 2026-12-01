@@ -29,4 +29,5 @@ if [ "${1:-}" = --installer ] ||
   read -r -p 'Region [euw]: ' region || exit 1
   exec python3 scripts/nix-lifecycle.py ./scripts/installer.sh "${region:-euw}"
 fi
+python3 scripts/nix-gpu-check.py || true
 exec python3 scripts/nix-lifecycle.py ./scripts/run.sh

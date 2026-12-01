@@ -296,7 +296,19 @@ as `Intel UHD Graphics 630` on bus Built-In with shared memory, and an NVIDIA
 card like an AMD one. An AMD card beside the discrete GPU (an NVIDIA card, or an
 AMD card with a larger `mem_info_vram_total`, such as a Ryzen APU next to a
 Radeon dGPU) is reported as the `Intel UHD Graphics 630`, in IOKit and Metal too,
-so the host shows the MacBookPro16,1's pair instead of two 5500Ms. With `compat.gpu.name=host` or `profile=host`, NVIDIA
+so the host shows the MacBookPro16,1's pair instead of two 5500Ms. A card
+shown as one of these two GPUs also carries the other fields that model lists
+for it, in the text and `-xml` forms: revision ID, automatic graphics switching,
+gMux version and Metal support for both, plus PCIe lane width and the ROM,
+VBIOS, option ROM and EFI driver versions for the 5500M. VRAM is written as on
+macOS (`4 GB` for a whole number of gigabytes; `VRAM (Dynamic, Max): 1536 MB`
+for the UHD 630), and the `-xml` entries use the keys, key order and vendor
+spelling of macOS (`sppci_bus`, `Intel`, `sppci_vendor_amd`). The fixed values
+are those of a MacBookPro16,1 on macOS 13; the 5500M's VRAM still follows
+`compat.gpu.vram`. Metal's `recommendedMaxWorkingSetSize` gives the same sizes:
+`compat.gpu.vram` for a device named as the 5500M, 1536 MB for one named as the
+UHD 630. The `Displays:` list a Mac prints under the GPU that drives
+a display is not reported yet. With `compat.gpu.name=host` or `profile=host`, NVIDIA
 cards keep host-derived names; the profiler uses the PCI ID database and can
 fall back to `NVIDIA Graphics`, while Metal uses the Vulkan device name, so the
 two names may differ. IOKit also publishes a synthetic `IOPCIDevice` per host

@@ -8892,12 +8892,16 @@ index 6fa2d088c..655554284 100644
  int sandbox_issue_fs_extension(const char *path, uint64_t flags, char **ext_token);
  int sandbox_issue_fs_rw_extension(const char *path, char **ext_token);
 diff --git a/src/shellspawn/shellspawn.c b/src/shellspawn/shellspawn.c
-index f5ba615..53d04ad 100644
+index f5ba615b..44745f8a 100644
 --- a/src/shellspawn/shellspawn.c
 +++ b/src/shellspawn/shellspawn.c
-@@ -34,9 +34,10 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+@@ -33,10 +33,14 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ #include <sys/event.h>
  #include <sys/ioctl.h>
  #include <signal.h>
++#include <limits.h>
++#include <pwd.h>
++#include <grp.h>
  #include "shellspawn.h"
 +#include "shellspawn-fds.h"
  #include "duct_signals.h"
@@ -8907,8 +8911,39 @@ index f5ba615..53d04ad 100644
  
  int g_serverSocket = -1;
  struct sigaction sigchld_oldaction;
-@@ -50,6 +51,17 @@ void reapAll(void);
+@@ -48,8 +52,48 @@ void setupSigchild(void);
+ void restoreSigchild(void);
+ void reapAll(void);
  
++// darling-lol: give the session the user's supplementary groups from the
++// guest's group database, as login and loginwindow do (initgroups) on macOS.
++// Without this the guest saw the Linux account's groups.
++static void setupSessionGroups(uid_t uid, gid_t gid)
++{
++	struct passwd* pw = getpwuid(uid);
++	int found[NGROUPS_MAX];
++	gid_t groups[NGROUPS_MAX];
++	int count = NGROUPS_MAX;
++	int unique = 0;
++
++	if (!pw)
++		return;
++	// -1 means more groups than fit: keep the first NGROUPS_MAX, as XNU does.
++	if (getgrouplist(pw->pw_name, (int) gid, found, &count) < 0 || count > NGROUPS_MAX)
++		count = NGROUPS_MAX;
++
++	for (int i = 0; i < count; i++)
++	{
++		bool seen = false;
++		for (int j = 0; j < unique; j++)
++			seen |= groups[j] == (gid_t) found[i];
++		if (!seen)
++			groups[unique++] = (gid_t) found[i];
++	}
++	if (unique > 0)
++		setgroups(unique, groups);
++}
++
  int main(int argc, const char** argv)
  {
 +	// darling-lol M58F40: ignore SIGPIPE.  shellspawn writes to client/child
@@ -8925,7 +8960,7 @@ index f5ba615..53d04ad 100644
  	// shellspawn (daemon) --fork()--> shellspawn (child) --fork()--> exec /bin/bash
  	// in order to read the exit status of the shell process,
  	// we have to allow it to become a zombie, therefore we need to
-@@ -125,7 +137,7 @@ void spawnShell(int fd)
+@@ -125,7 +169,7 @@ void spawnShell(int fd)
  {
  	pid_t shell_pid = -1;
  	int shellfd[3] = { -1, -1, -1 };
@@ -8934,7 +8969,7 @@ index f5ba615..53d04ad 100644
  	int rv;
  	struct pollfd pfd[2];
  	char** argv = NULL;
-@@ -143,6 +155,14 @@ void spawnShell(int fd)
+@@ -143,6 +187,14 @@ void spawnShell(int fd)
  
  	char* alloc_exec = NULL;
  
@@ -8949,7 +8984,16 @@ index f5ba615..53d04ad 100644
  	// Read commands from client
  	while (read_cmds)
  	{
-@@ -262,25 +282,20 @@ void spawnShell(int fd)
+@@ -241,6 +293,8 @@ void spawnShell(int fd)
+ 					break;
+ 				}
+ 
++				// Groups first: they need the root credentials setuid drops.
++				setupSessionGroups(ids[0], ids[1]);
+ 				setuid(ids[0]);
+ 				setgid(ids[1]);
+ 				free(param);
+@@ -262,25 +316,20 @@ void spawnShell(int fd)
  	argv = (char**) realloc(argv, sizeof(char*) * (argc + 1));
  	argv[argc] = NULL;
  
@@ -8980,7 +9024,7 @@ index f5ba615..53d04ad 100644
  		close(fd);
  
  		fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
-@@ -296,6 +311,7 @@ void spawnShell(int fd)
+@@ -296,6 +345,7 @@ void spawnShell(int fd)
  		exit(EXIT_FAILURE);
  	}
  
@@ -8988,7 +9032,7 @@ index f5ba615..53d04ad 100644
  	if (alloc_exec)
  	{
  		free(alloc_exec);
-@@ -304,12 +320,14 @@ void spawnShell(int fd)
+@@ -304,12 +354,14 @@ void spawnShell(int fd)
  
  	// Check that exec succeeded
  	close(pipefd[1]); // close the write end
@@ -9003,7 +9047,7 @@ index f5ba615..53d04ad 100644
  
  	// Now we start passing signals
  	// and check for child process exit
-@@ -372,7 +390,7 @@ void spawnShell(int fd)
+@@ -372,7 +424,7 @@ void spawnShell(int fd)
  
  					if (darwin_signal != 0)
  					{
@@ -9012,7 +9056,7 @@ index f5ba615..53d04ad 100644
  						if (fg_pid != -1)
  						{
  							if (DBG) printf("fg_pid = %d\n", fg_pid);
-@@ -394,11 +412,7 @@ void spawnShell(int fd)
+@@ -394,11 +446,7 @@ void spawnShell(int fd)
  	kill(shell_pid, SIGKILL);
  
  	// Close shell fds
@@ -9025,7 +9069,7 @@ index f5ba615..53d04ad 100644
  
  	// Reap the child
  	int wstatus;
-@@ -415,13 +429,11 @@ void spawnShell(int fd)
+@@ -415,13 +463,11 @@ void spawnShell(int fd)
  	reapAll();
  	return;
  err:
@@ -10892,7 +10936,7 @@ index 00000000..4545428b
 +}
 +#endif
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 5c924b34..8bf5b3d4 100644
+index 5c924b34d..8bf5b3d44 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -119,6 +119,13 @@ SET(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_
@@ -15408,9 +15452,398 @@ index 00000000..e04f28b2
 +		return status;
 +	}
 +}
+diff --git a/src/startup/darling.c b/src/startup/darling.c
+index a3f27fbf3..5f8852304 100644
+--- a/src/startup/darling.c
++++ b/src/startup/darling.c
+@@ -51,6 +51,8 @@ uid_t g_originalUid, g_originalGid;
+ bool g_fixPermissions = false;
+ char g_workingDirectory[4096];
+ 
++static void setupLaunchdState(void);
++
+ int main(int argc, char ** argv)
+ {
+ 	pid_t pidInit;
+@@ -167,6 +169,8 @@ int main(int argc, char ** argv)
+ 	// If prefix's init is not running, start it up
+ 	if (pidInit == 0)
+ 	{
++		setupLaunchdState();
++
+ 		char socketPath[4096];
+ 		
+ 		snprintf(socketPath, sizeof(socketPath), "%s"  SHELLSPAWN_SOCKPATH, prefix);
+@@ -174,6 +178,7 @@ int main(int argc, char ** argv)
+ 		unlink(socketPath);
+ 		
+ 		setupWorkdir();
++		writeAccountFiles();
+ 		pidInit = spawnInitProcess();
+ 		putInitPid(pidInit);
+ 		
+@@ -938,6 +943,79 @@ void createDir(const char* path)
+ 	}
+ }
+ 
++// Like mkdir -p, but only warns: launchd runs without its database (it only
++// loses overrides and WatchPaths registration records), so a prefix with an
++// unexpected entry here must still start.
++static void createLaunchdStateDir(const char* path)
++{
++	char partial[4096];
++	size_t length = strlen(path);
++
++	if (length >= sizeof(partial))
++		return;
++	memcpy(partial, path, length + 1);
++
++	for (size_t i = 1; i <= length; i++)
++	{
++		if (partial[i] != '/' && partial[i] != '\0')
++			continue;
++
++		const char saved = partial[i];
++		partial[i] = '\0';
++
++		struct stat st;
++		if (stat(partial, &st) == 0)
++		{
++			if (!S_ISDIR(st.st_mode))
++			{
++				fprintf(stderr, "Warning: %s is not a directory; launchd state is not persisted.\n", partial);
++				return;
++			}
++		}
++		else if (errno != ENOENT || mkdir(partial, 0755) != 0)
++		{
++			fprintf(stderr, "Warning: cannot create %s: %s; launchd state is not persisted.\n", partial, strerror(errno));
++			return;
++		}
++
++		partial[i] = saved;
++	}
++}
++
++static void setupLaunchdState(void)
++{
++	char path[4096];
++	const uid_t saved_euid = geteuid();
++	const gid_t saved_egid = getegid();
++	const char* dirs[] = {
++		"/private/var/db/launchd.db",
++		"/private/var/db/launchd.db/com.apple.launchd"
++	};
++
++	// Persistent state belongs in the writable prefix, not the root-owned
++	// runtime image. Repair old prefixes as well as initializing new ones.
++	if (setegid(g_originalGid) != 0 || seteuid(g_originalUid) != 0)
++	{
++		fprintf(stderr, "Cannot select prefix owner for launchd state: %s\n", strerror(errno));
++		exit(1);
++	}
++
++	const mode_t saved_mask = umask(0022);
++	for (size_t i = 0; i < sizeof(dirs)/sizeof(dirs[0]); i++)
++	{
++		snprintf(path, sizeof(path), "%s%s", prefix, dirs[i]);
++		createLaunchdStateDir(path);
++	}
++
++	umask(saved_mask);
++
++	if (seteuid(saved_euid) != 0 || setegid(saved_egid) != 0)
++	{
++		fprintf(stderr, "Cannot restore credentials after launchd state setup: %s\n", strerror(errno));
++		exit(1);
++	}
++}
++
+ void setupWorkdir()
+ {
+ 	char* workdir;
+@@ -977,12 +1055,193 @@ int checkPrefixDir()
+ 	exit(1);
+ }
+ 
++// darling-lol: the guest account record as macOS writes it for a local user:
++// the full name in the GECOS field and zsh as the login shell (macOS 10.15+).
++#define GUEST_LOGIN_SHELL "/bin/zsh"
++
++// The account's full name: the first GECOS field of the Linux account, or the
++// login name when it has none. ':' and newlines would break the record.
++void accountRealName(const struct passwd* pw, char* out, size_t len)
++{
++	const char* name = pw->pw_gecos ? pw->pw_gecos : "";
++	size_t n = strcspn(name, ",");
++
++	if (n == 0)
++	{
++		name = pw->pw_name;
++		n = strlen(name);
++	}
++	if (n >= len)
++		n = len - 1;
++	for (size_t i = 0; i < n; i++)
++		out[i] = (name[i] == ':' || name[i] == '\n') ? ' ' : name[i];
++	out[n] = '\0';
++}
++
++// /etc/passwd (master == 0) or /etc/master.passwd (master != 0) for the guest.
++int formatPasswd(char* buf, size_t len, const struct passwd* pw, int uid, int gid, int master)
++{
++	char realName[256];
++
++	accountRealName(pw, realName, sizeof(realName));
++	if (master)
++		return snprintf(buf, len,
++			"root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
++			"%s:*:%d:%d::0:0:%s:/Users/%s:" GUEST_LOGIN_SHELL "\n",
++			pw->pw_name, uid, gid, realName, pw->pw_name);
++	return snprintf(buf, len,
++		"root:*:0:0:System Administrator:/var/root:/bin/sh\n"
++		"%s:*:%d:%d:%s:/Users/%s:" GUEST_LOGIN_SHELL "\n",
++		pw->pw_name, uid, gid, realName, pw->pw_name);
++}
++
++// The groups macOS 15 lists in /etc/group. `user` marks the ones Setup
++// Assistant puts the first (administrator) account in; on macOS membership of
++// everyone, localaccounts and staff comes from Directory Services, which
++// Darling does not have, so the file lists the user there too.
++static const struct
++{
++	const char* name;
++	int gid;
++	const char* members;
++	bool user;
++} macosGroups[] = {
++	{ "nobody", -2, "", false },
++	{ "nogroup", -1, "", false },
++	{ "wheel", 0, "root", false },
++	{ "daemon", 1, "root", false },
++	{ "kmem", 2, "root", false },
++	{ "sys", 3, "root", false },
++	{ "tty", 4, "root", false },
++	{ "operator", 5, "root", false },
++	{ "mail", 6, "", false },
++	{ "bin", 7, "", false },
++	{ "procview", 8, "root", false },
++	{ "procmod", 9, "root", false },
++	{ "owner", 10, "", false },
++	{ "everyone", 12, "", true },
++	{ "group", 16, "", false },
++	{ "staff", 20, "root", true },
++	{ "_appstore", 33, "", true },
++	{ "localaccounts", 61, "", true },
++	{ "_appserverusr", 79, "", true },
++	{ "admin", 80, "root", true },
++	{ "_appserveradm", 81, "", true },
++	{ "_lpadmin", 98, "", true },
++	{ "_lpoperator", 100, "", true },
++	{ "_developer", 204, "", true },
++	{ "_analyticsusers", 250, "", true },
++};
++
++// /etc/group for the guest. A primary gid macOS has no group for gets one
++// named after the user, so it still resolves.
++int formatGroup(char* buf, size_t len, const struct passwd* pw, int gid)
++{
++	size_t used = 0;
++	bool primaryListed = false;
++
++	for (size_t i = 0; i < sizeof(macosGroups) / sizeof(macosGroups[0]); i++)
++	{
++		const char* members = macosGroups[i].members;
++		const char* user = macosGroups[i].user ? pw->pw_name : "";
++		const char* comma = (*members && *user) ? "," : "";
++		int n = snprintf(buf + used, used < len ? len - used : 0, "%s:*:%d:%s%s%s\n",
++			macosGroups[i].name, macosGroups[i].gid, members, comma, user);
++
++		if (n < 0)
++			return n;
++		used += n;
++		primaryListed |= macosGroups[i].gid == gid;
++	}
++
++	if (!primaryListed)
++	{
++		int n = snprintf(buf + used, used < len ? len - used : 0, "%s:*:%d:%s\n",
++			pw->pw_name, gid, pw->pw_name);
++		if (n < 0)
++			return n;
++		used += n;
++	}
++	return (int) used;
++}
++
++// Replace `path` with `content` unless it already holds exactly that, so a
++// running guest never reads a half-written file.
++static int writeFileIfChanged(const char* path, const char* content)
++{
++	size_t len = strlen(content);
++	char existing[8192];
++	char tmp[4096];
++	FILE* file = fopen(path, "r");
++
++	if (file)
++	{
++		size_t got = fread(existing, 1, sizeof(existing), file);
++		fclose(file);
++		if (got == len && memcmp(existing, content, len) == 0)
++			return 0;
++	}
++
++	snprintf(tmp, sizeof(tmp), "%s.darling-tmp", path);
++	file = fopen(tmp, "w");
++	if (!file)
++		return -1;
++	if (fwrite(content, 1, len, file) != len || fclose(file) != 0)
++	{
++		unlink(tmp);
++		return -1;
++	}
++	if (rename(tmp, path) != 0)
++	{
++		unlink(tmp);
++		return -1;
++	}
++	return 0;
++}
++
++// Write the prefix's passwd, master.passwd and group. Runs for a new prefix and
++// every time the container starts, so existing prefixes pick up a new layout.
++void writeAccountFiles(void)
++{
++	static const struct { const char* path; int kind; } files[] = {
++		{ "/private/etc/passwd", 0 },
++		{ "/private/etc/master.passwd", 1 },
++		{ "/private/etc/group", 2 },
++	};
++	struct passwd* pw = getpwuid(g_originalUid);
++	uid_t euid = geteuid();
++	gid_t egid = getegid();
++	char content[8192];
++	char path[4096];
++
++	if (!pw)
++	{
++		fprintf(stderr, "Failed to find Linux /etc/passwd entry for current user\n");
++		return;
++	}
++
++	setegid(g_originalGid);
++	seteuid(g_originalUid);
++
++	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
++	{
++		int n = files[i].kind == 2
++			? formatGroup(content, sizeof(content), pw, g_originalGid)
++			: formatPasswd(content, sizeof(content), pw, g_originalUid, g_originalGid, files[i].kind);
++
++		snprintf(path, sizeof(path), "%s%s", prefix, files[i].path);
++		if (n < 0 || (size_t) n >= sizeof(content) || writeFileIfChanged(path, content) != 0)
++			fprintf(stderr, "Failed to write %s within the prefix\n", files[i].path);
++	}
++
++	seteuid(euid);
++	setegid(egid);
++}
++
+ void setupPrefix()
+ {
+ 	char path[4096];
+ 	size_t plen;
+-	FILE* file;
+-	struct passwd* passwd_entry;
+ 	
+ 	const char* dirs[] = {
+ 		"/Volumes",
+@@ -1018,68 +1277,8 @@ void setupPrefix()
+ 		createDir(path);
+ 	}
+ 
+-	// create passwd, master.passwd, and group
++	writeAccountFiles();
+ 
+-	passwd_entry = getpwuid(g_originalUid);
+-	if (!passwd_entry) {
+-		fprintf(stderr, "Failed to find Linux /etc/passwd entry for current user\n");
+-		exit(1);
+-	}
+-
+-	path[plen] = '\0';
+-	strcat(path, "/private/etc/passwd");
+-	file = fopen(path, "w");
+-	if (!file) {
+-		fprintf(stderr, "Failed to open /private/etc/passwd within the prefix\n");
+-		exit(1);
+-	}
+-
+-	fprintf(file,
+-		"root:*:0:0:System Administrator:/var/root:/bin/sh\n"
+-		"%s:*:%d:%d:Darling User:/Users/%s:/bin/bash\n",
+-		passwd_entry->pw_name,
+-		passwd_entry->pw_uid,
+-		passwd_entry->pw_gid,
+-		passwd_entry->pw_name
+-	);
+-	fclose(file);
+-
+-	path[plen] = '\0';
+-	strcat(path, "/private/etc/master.passwd");
+-	file = fopen(path, "w");
+-	if (!file) {
+-		fprintf(stderr, "Failed to open /private/etc/master.passwd within the prefix\n");
+-		exit(1);
+-	}
+-
+-	fprintf(file,
+-		"root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
+-		"%s:*:%d:%d::0:0:Darling User:/Users/%s:/bin/bash\n",
+-		passwd_entry->pw_name,
+-		passwd_entry->pw_uid,
+-		passwd_entry->pw_gid,
+-		passwd_entry->pw_name
+-	);
+-	fclose(file);
+-
+-	path[plen] = '\0';
+-	strcat(path, "/private/etc/group");
+-	file = fopen(path, "w");
+-	if (!file) {
+-		fprintf(stderr, "Failed to open /private/etc/group within the prefix\n");
+-		exit(1);
+-	}
+-
+-	fprintf(file,
+-		"wheel:*:0:root,%s\n"
+-		"%s:*:%d:%s\n",
+-		passwd_entry->pw_name,
+-		passwd_entry->pw_name,
+-		passwd_entry->pw_gid,
+-		passwd_entry->pw_name
+-	);
+-	fclose(file);
+-	
+ 	seteuid(0);
+ 	setegid(0);
+ }
+diff --git a/src/startup/darling.h b/src/startup/darling.h
+index 1a49e2f5..607e87f3 100644
+--- a/src/startup/darling.h
++++ b/src/startup/darling.h
+@@ -35,6 +35,8 @@ void setupWorkdir(void);
+ 
+ void setupPrefix(void);
+ 
++void writeAccountFiles(void);
++
+ int checkPrefixDir(void);
+ 
+ // Creates the given directory, exit()ing if not possible
 diff --git a/src/UserEventAgent/CMakeLists.txt b/src/UserEventAgent/CMakeLists.txt
 new file mode 100644
-index 00000000..56a4389b
+index 000000000..56a4389b8
 --- /dev/null
 +++ b/src/UserEventAgent/CMakeLists.txt
 @@ -0,0 +1,13 @@
@@ -15429,7 +15862,7 @@ index 00000000..56a4389b
 +	DESTINATION libexec/darling/System/Library/LaunchDaemons)
 diff --git a/src/UserEventAgent/com.apple.UserEventAgent-System.plist b/src/UserEventAgent/com.apple.UserEventAgent-System.plist
 new file mode 100644
-index 00000000..b025847a
+index 000000000..b025847a8
 --- /dev/null
 +++ b/src/UserEventAgent/com.apple.UserEventAgent-System.plist
 @@ -0,0 +1,16 @@
@@ -15451,7 +15884,7 @@ index 00000000..b025847a
 +</plist>
 diff --git a/src/UserEventAgent/main.c b/src/UserEventAgent/main.c
 new file mode 100644
-index 00000000..7d5417c6
+index 000000000..7d5417c61
 --- /dev/null
 +++ b/src/UserEventAgent/main.c
 @@ -0,0 +1,896 @@
@@ -16352,7 +16785,7 @@ index 00000000..7d5417c6
 +	}
 +}
 diff --git a/src/launchd/CMakeLists.txt b/src/launchd/CMakeLists.txt
-index 2fa56277..202636dd 100644
+index 2fa56277d..202636dd8 100644
 --- a/src/launchd/CMakeLists.txt
 +++ b/src/launchd/CMakeLists.txt
 @@ -13,3 +13,10 @@ install(FILES man/launchd.8 DESTINATION libexec/darling/usr/share/man/man8)
@@ -16366,105 +16799,3 @@ index 2fa56277..202636dd 100644
 +	DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 +install(DIRECTORY DESTINATION libexec/darling/private/var/db/launchd.db/com.apple.launchd
 +	DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
-diff --git a/src/startup/darling.c b/src/startup/darling.c
-index a3f27fbf..e2b45856 100644
---- a/src/startup/darling.c
-+++ b/src/startup/darling.c
-@@ -51,6 +51,8 @@ uid_t g_originalUid, g_originalGid;
- bool g_fixPermissions = false;
- char g_workingDirectory[4096];
- 
-+static void setupLaunchdState(void);
-+
- int main(int argc, char ** argv)
- {
- 	pid_t pidInit;
-@@ -167,6 +169,8 @@ int main(int argc, char ** argv)
- 	// If prefix's init is not running, start it up
- 	if (pidInit == 0)
- 	{
-+		setupLaunchdState();
-+
- 		char socketPath[4096];
- 		
- 		snprintf(socketPath, sizeof(socketPath), "%s"  SHELLSPAWN_SOCKPATH, prefix);
-@@ -938,6 +942,79 @@ void createDir(const char* path)
- 	}
- }
- 
-+// Like mkdir -p, but only warns: launchd runs without its database (it only
-+// loses overrides and WatchPaths registration records), so a prefix with an
-+// unexpected entry here must still start.
-+static void createLaunchdStateDir(const char* path)
-+{
-+	char partial[4096];
-+	size_t length = strlen(path);
-+
-+	if (length >= sizeof(partial))
-+		return;
-+	memcpy(partial, path, length + 1);
-+
-+	for (size_t i = 1; i <= length; i++)
-+	{
-+		if (partial[i] != '/' && partial[i] != '\0')
-+			continue;
-+
-+		const char saved = partial[i];
-+		partial[i] = '\0';
-+
-+		struct stat st;
-+		if (stat(partial, &st) == 0)
-+		{
-+			if (!S_ISDIR(st.st_mode))
-+			{
-+				fprintf(stderr, "Warning: %s is not a directory; launchd state is not persisted.\n", partial);
-+				return;
-+			}
-+		}
-+		else if (errno != ENOENT || mkdir(partial, 0755) != 0)
-+		{
-+			fprintf(stderr, "Warning: cannot create %s: %s; launchd state is not persisted.\n", partial, strerror(errno));
-+			return;
-+		}
-+
-+		partial[i] = saved;
-+	}
-+}
-+
-+static void setupLaunchdState(void)
-+{
-+	char path[4096];
-+	const uid_t saved_euid = geteuid();
-+	const gid_t saved_egid = getegid();
-+	const char* dirs[] = {
-+		"/private/var/db/launchd.db",
-+		"/private/var/db/launchd.db/com.apple.launchd"
-+	};
-+
-+	// Persistent state belongs in the writable prefix, not the root-owned
-+	// runtime image. Repair old prefixes as well as initializing new ones.
-+	if (setegid(g_originalGid) != 0 || seteuid(g_originalUid) != 0)
-+	{
-+		fprintf(stderr, "Cannot select prefix owner for launchd state: %s\n", strerror(errno));
-+		exit(1);
-+	}
-+
-+	const mode_t saved_mask = umask(0022);
-+	for (size_t i = 0; i < sizeof(dirs)/sizeof(dirs[0]); i++)
-+	{
-+		snprintf(path, sizeof(path), "%s%s", prefix, dirs[i]);
-+		createLaunchdStateDir(path);
-+	}
-+
-+	umask(saved_mask);
-+
-+	if (seteuid(saved_euid) != 0 || setegid(saved_egid) != 0)
-+	{
-+		fprintf(stderr, "Cannot restore credentials after launchd state setup: %s\n", strerror(errno));
-+		exit(1);
-+	}
-+}
-+
- void setupWorkdir()
- {
- 	char* workdir;

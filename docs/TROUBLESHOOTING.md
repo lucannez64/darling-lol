@@ -113,7 +113,23 @@ toolbox create --distro fedora --release 44 darling-lol
 bash scripts/install-native.sh --toolbox
 ```
 
-If `toolbox` keeps pulling an old image, create the container from an explicit registry tag (for example `toolbox create --image registry.fedoraproject.org/fedora-toolbox:44 darling-lol`). The same requirements apply when you enter the container manually later (Distrobox included): run `DARLING_LOL_TOOLBOX=1 bash scripts/install-native.sh` from the checkout inside the container.
+If `toolbox` keeps pulling an old image, create the container from an explicit registry tag (for example `toolbox create --image registry.fedoraproject.org/fedora-toolbox:44 darling-lol`). The same requirements apply when you enter a Toolbx container manually later: run `DARLING_LOL_TOOLBOX=1 bash scripts/install-native.sh` from the checkout inside the container. (For Distrobox, see the next section.)
+
+## Toolbox install fails on openSUSE or with an incompatible `toolbox` command
+
+`--toolbox` uses **Toolbx** (`containers/toolbox`, packaged as `toolbox` on Fedora and Arch Linux and as `podman-toolbox` on Debian and Ubuntu), and automatically falls back to **Distrobox** when Toolbx is unavailable.
+
+The Distrobox path requires Podman. Every Distrobox call runs with `DBX_CONTAINER_MANAGER=podman`, and the scripts look the container up with `podman`, so a Docker-only Distrobox setup is not supported.
+
+On openSUSE (Tumbleweed, Leap, MicroOS), `zypper install toolbox` installs `microos-toolbox`, a different script that uses an incompatible set of CLI flags. If `distrobox` and `podman` are installed, `scripts/install-native.sh --toolbox` skips `microos-toolbox` and uses Distrobox automatically; if `distrobox` is not installed yet, it fails before starting the install and tells you how to install it:
+
+```sh
+sudo zypper install distrobox podman
+podman rm -f darling-lol   # remove the container if microos-toolbox created one earlier
+bash scripts/install-native.sh --toolbox
+```
+
+Once installed with Distrobox, `scripts/update.sh`, `scripts/clean-prefix.sh`, `scripts/uninstall.sh`, the desktop shortcuts, and the session supervisor all detect `build/toolbox-backend` and re-enter the Distrobox container automatically. You can also enter a Fedora 44 Distrobox container manually (`distrobox create --name darling-lol --image registry.fedoraproject.org/fedora-toolbox:44`, then `distrobox enter darling-lol` and `DARLING_LOL_TOOLBOX=1 bash scripts/install-native.sh`).
 
 ## Update says the Toolbox container is not reachable
 
@@ -1306,7 +1322,10 @@ become `AMD Radeon Pro 5500M` and Intel becomes `Intel UHD Graphics 630`, the
 MacBookPro16,1's two GPUs; set `compat.gpu.name=host` to keep the real card name
 with the rest of the compat profile. NVIDIA-specific runtime tuning keys on the
 real Vulkan vendor, not on the reported name.
-The working set is still the host's. `DARLING_METAL_MAC_GPU_NAME=0` and
+A device named as the 5500M reports `compat.gpu.vram` (4096 MB by default) as its
+working set, and one named as the UHD 630 reports 1536 MB, the shared memory that
+model lists for it; `compat.gpu.vram=host` keeps the host's working set for the
+5500M. `DARLING_METAL_MAC_GPU_NAME=0` and
 `DARLING_METAL_GPU_NAME` remain lower-level per-process overrides.
 
 `registryID` is a non-zero value derived from the card's PCI IDs; iokitd publishes
