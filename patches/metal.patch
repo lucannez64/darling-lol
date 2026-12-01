@@ -1211,7 +1211,7 @@ index 2a57796..0cbedf2 100644
 -
  @end
 diff --git a/src/Metal/MTLDevice.mm b/src/Metal/MTLDevice.mm
-index f58184a..5391eb0 100644
+index f58184a..f0b6f32 100644
 --- a/src/Metal/MTLDevice.mm
 +++ b/src/Metal/MTLDevice.mm
 @@ -2,14 +2,34 @@
@@ -1298,7 +1298,7 @@ index f58184a..5391eb0 100644
  }
  
  @synthesize device = _device;
-@@ -116,6 +171,58 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
+@@ -116,6 +171,57 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
  	[_threadExitCondition unlock];
  }
  
@@ -1347,9 +1347,8 @@ index f58184a..5391eb0 100644
 +		}
 +		workingSet = MTLDeviceInfo::workingSetBytes(heaps, count, _sharesSystemMemory);
 +	}
-+	if (vramOverride != 0) {
-+		workingSet = vramOverride;
-+	}
++	const bool nameOverridden = nameOverride && nameOverride[0] != '\0';
++	workingSet = MTLDeviceInfo::reportedWorkingSet(nameOverridden ? nullptr : mac, vramOverride, workingSet);
 +	// 1 GiB was the previous fixed value; keep it when Vulkan reports nothing usable.
 +	_workingSetSize = workingSet != 0 ? workingSet : (1ull << 30);
 +}
@@ -1357,7 +1356,7 @@ index f58184a..5391eb0 100644
  - (instancetype)initWithDevice: (std::shared_ptr<Indium::Device>)device
  {
  	self = [super init];
-@@ -123,6 +230,7 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
+@@ -123,6 +229,7 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
  		_device = device;
  		_threadExitCondition = [NSCondition new];
  		_threadIsRunning = NO;
@@ -1365,7 +1364,7 @@ index f58184a..5391eb0 100644
  		_pollingThread = [[NSThread alloc] initWithTarget: self selector: @selector(pollingLoop) object: nil];
  		[_pollingThread start];
  	}
-@@ -133,6 +241,7 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
+@@ -133,6 +240,7 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
  {
  	[_pollingThread release];
  	[_threadExitCondition release];
@@ -1373,7 +1372,7 @@ index f58184a..5391eb0 100644
  
  	[super dealloc];
  }
-@@ -153,12 +262,109 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
+@@ -153,12 +261,109 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
  	[_threadExitCondition unlock];
  }
  
@@ -1484,7 +1483,7 @@ index f58184a..5391eb0 100644
  	if (!pso) {
  		if (error) {
  			// TODO: better error and/or match what the official Metal method does
-@@ -166,6 +372,7 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
+@@ -166,6 +371,7 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
  		}
  		return nil;
  	}
@@ -1492,7 +1491,7 @@ index f58184a..5391eb0 100644
  	return [[MTLComputePipelineStateInternal alloc] initWithState: pso device: self label: descriptor.label];
  }
  
-@@ -183,7 +390,14 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
+@@ -183,7 +389,14 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
                                                          reflection: (MTLAutoreleasedComputePipelineReflection*)reflection 
                                                               error: (NSError**)error
  {
@@ -1508,7 +1507,7 @@ index f58184a..5391eb0 100644
  	if (!pso) {
  		if (error) {
  			// TODO: better error and/or match what the official Metal method does
-@@ -191,13 +405,45 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
+@@ -191,13 +404,45 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
  		}
  		return nil;
  	}
@@ -1555,7 +1554,7 @@ index f58184a..5391eb0 100644
  	if (!pso) {
  		if (error) {
  			// TODO: better error and/or match what the official Metal method does
-@@ -205,7 +451,118 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
+@@ -205,7 +450,118 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
  		}
  		return nil;
  	}
@@ -1675,7 +1674,7 @@ index f58184a..5391eb0 100644
  }
  
  - (id<MTLCommandQueue>)newCommandQueue
-@@ -275,9 +632,33 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
+@@ -275,9 +631,33 @@ void MTLRemoveDeviceObserver(id<NSObject> observer) {
  - (id<MTLLibrary>)newLibraryWithData: (dispatch_data_t)data
                                 error: (NSError**)error
  {
@@ -3779,10 +3778,10 @@ new file mode 100644
 +#endif
 diff --git a/private-include/Metal/MTLDeviceInfo.h b/private-include/Metal/MTLDeviceInfo.h
 new file mode 100644
-index 0000000..447c186
+index 0000000..aeb6326
 --- /dev/null
 +++ b/private-include/Metal/MTLDeviceInfo.h
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,351 @@
 +// SPDX-FileCopyrightText: 2026 Darling Developers
 +// SPDX-License-Identifier: MPL-2.0
 +
@@ -3903,6 +3902,9 @@ index 0000000..447c186
 +	return rawTrimmed.empty() ? std::string(kFallbackName) : rawTrimmed;
 +}
 +
++// The MacBookPro16,1's integrated GPU.
++static constexpr const char* kMacIntegratedGpuName = "Intel UHD Graphics 630";
++
 +// DARLING_METAL_GPU_NAME (used verbatim when non-empty) wins over the Vulkan name.
 +// With DARLING_METAL_MAC_GPU_NAME=1: the MacBookPro16,1 GPU iokitd and system_profiler
 +// present the host's card as, by Vulkan vendor ID: Intel as its UHD Graphics 630, the
@@ -3912,7 +3914,7 @@ index 0000000..447c186
 +	switch (vendorID) {
 +	case 0x1002:
 +	case 0x10de: return "AMD Radeon Pro 5500M";
-+	case 0x8086: return "Intel UHD Graphics 630";
++	case 0x8086: return kMacIntegratedGpuName;
 +	default: return nullptr;
 +	}
 +}
@@ -4018,7 +4020,7 @@ index 0000000..447c186
 +static inline const char* macGpuName(uint32_t vendorID, uint32_t deviceID, const std::vector<HostCard>& cards) {
 +	for (const HostCard& card : cards) {
 +		if (card.vendor == vendorID && card.device == deviceID) {
-+			return presentedAsIntegrated(card, cards) ? "Intel UHD Graphics 630" : macGpuName(vendorID);
++			return presentedAsIntegrated(card, cards) ? kMacIntegratedGpuName : macGpuName(vendorID);
 +		}
 +	}
 +	return macGpuName(vendorID);
@@ -4075,6 +4077,20 @@ index 0000000..447c186
 +		total = heaps[i].size > UINT64_MAX - total ? UINT64_MAX : total + heaps[i].size;
 +	}
 +	return total;
++}
++
++// The UHD Graphics 630's shared memory on a MacBookPro16,1: system_profiler's
++// "VRAM (Dynamic, Max): 1536 MB", as tools/darling-system_profiler.sh prints it.
++static constexpr uint64_t kMacIntegratedWorkingSet = 1536ull * 1024ull * 1024ull;
++
++// The working set to report. DARLING_METAL_VRAM_MB is the Radeon Pro 5500M's VRAM, so it
++// does not apply to a device reported under the UHD Graphics 630's name (reportedMacName
++// is the Mac GPU name the device reports, nullptr when it reports another name).
++static inline uint64_t reportedWorkingSet(const char* reportedMacName, uint64_t vramOverride, uint64_t hostWorkingSet) {
++	if (reportedMacName && std::strcmp(reportedMacName, kMacIntegratedGpuName) == 0) {
++		return kMacIntegratedWorkingSet;
++	}
++	return vramOverride != 0 ? vramOverride : hostWorkingSet;
 +}
 +
 +// Apple's MTLGPUFamily values (from macOS <Metal/MTLDevice.h>).
