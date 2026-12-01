@@ -779,10 +779,174 @@ index 202121cd9..5672fcba1 100644
  	return noErr;
  }
 diff --git a/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp b/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp
-index dca819b06..fc4016e60 100644
+index dca819b06..57574e068 100644
 --- a/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp
 +++ b/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp
-@@ -67,6 +67,11 @@ void AudioConverter::flush()
+@@ -23,7 +23,10 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ #include <cstring>
+ #include <cassert>
+ #include <iostream>
++#include <atomic>
++#include <mutex>
+ #include <sstream>
++#include <dlfcn.h>
+ #include "stub.h"
+ 
+ extern "C" {
+@@ -34,6 +37,133 @@ extern "C" {
+ 
+ static constexpr int ENCODER_FRAME_SAMPLES = 1024;
+ 
++namespace {
++struct FfmpegApi {
++	decltype(&::av_strerror) av_strerror = nullptr;
++	decltype(&::av_samples_get_buffer_size) av_samples_get_buffer_size = nullptr;
++	decltype(&::av_samples_alloc) av_samples_alloc = nullptr;
++	decltype(&::av_malloc) av_malloc = nullptr;
++	decltype(&::av_free) av_free = nullptr;
++	decltype(&::av_freep) av_freep = nullptr;
++	decltype(&::av_opt_set_int) av_opt_set_int = nullptr;
++#ifdef HAVE_AV_FRAME_ALLOC
++	decltype(&::av_frame_alloc) av_frame_alloc = nullptr;
++	decltype(&::av_frame_free) av_frame_free = nullptr;
++	decltype(&::av_frame_unref) av_frame_unref = nullptr;
++#else
++	decltype(&::avcodec_alloc_frame) avcodec_alloc_frame = nullptr;
++	decltype(&::avcodec_free_frame) avcodec_free_frame = nullptr;
++	decltype(&::avcodec_get_frame_defaults) avcodec_get_frame_defaults = nullptr;
++#endif
++	decltype(&::avcodec_find_decoder) avcodec_find_decoder = nullptr;
++	decltype(&::avcodec_find_encoder) avcodec_find_encoder = nullptr;
++	decltype(&::avcodec_alloc_context3) avcodec_alloc_context3 = nullptr;
++	decltype(&::avcodec_free_context) avcodec_free_context = nullptr;
++	decltype(&::avcodec_open2) avcodec_open2 = nullptr;
++	decltype(&::avcodec_flush_buffers) avcodec_flush_buffers = nullptr;
++	decltype(&::avcodec_fill_audio_frame) avcodec_fill_audio_frame = nullptr;
++	decltype(&::avcodec_send_packet) avcodec_send_packet = nullptr;
++	decltype(&::avcodec_receive_frame) avcodec_receive_frame = nullptr;
++	decltype(&::avcodec_send_frame) avcodec_send_frame = nullptr;
++	decltype(&::avcodec_receive_packet) avcodec_receive_packet = nullptr;
++	decltype(&::av_init_packet) av_init_packet = nullptr;
++	decltype(&::av_packet_unref) av_packet_unref = nullptr;
++	decltype(&::swr_alloc) swr_alloc = nullptr;
++	decltype(&::swr_init) swr_init = nullptr;
++	decltype(&::swr_free) swr_free = nullptr;
++	decltype(&::swr_convert) swr_convert = nullptr;
++	decltype(&::swr_get_out_samples) swr_get_out_samples = nullptr;
++};
++
++/* g_ff is written once, under g_ff_mutex, before g_ff_ready is released; it is
++ * read only after an acquire load of g_ff_ready returned true. */
++FfmpegApi g_ff;
++std::atomic<bool> g_ff_ready{false};
++std::mutex g_ff_mutex;
++
++void closeFfmpegHandles(void* h_util, void* h_codec, void* h_swr)
++{
++	if (h_swr)
++		dlclose(h_swr);
++	if (h_codec)
++		dlclose(h_codec);
++	if (h_util)
++		dlclose(h_util);
++}
++
++template <typename Fn>
++bool loadFfmpegSym(void* handle, const char* name, Fn& out)
++{
++	out = reinterpret_cast<Fn>(dlsym(handle, name));
++	return out != nullptr;
++}
++
++/* Load the native FFmpeg wrappers lazily on first AudioConverter::create() so
++ * processes that only link AudioToolbox for AudioUnit/AUHAL do not pull four
++ * /usr/lib/native/lib*.dylib bridges into dyld at process startup. The table
++ * is published only when every symbol resolves; a failed attempt releases its
++ * handles and leaves the next AudioConverter::create() free to retry. */
++bool ensureFfmpeg()
++{
++	if (g_ff_ready.load(std::memory_order_acquire))
++		return true;
++	std::lock_guard<std::mutex> guard(g_ff_mutex);
++	if (g_ff_ready.load(std::memory_order_relaxed))
++		return true;
++
++	void* h_util = dlopen("/usr/lib/native/libavutil.dylib", RTLD_NOW | RTLD_LOCAL);
++	void* h_codec = dlopen("/usr/lib/native/libavcodec.dylib", RTLD_NOW | RTLD_LOCAL);
++	void* h_swr = dlopen("/usr/lib/native/libswresample.dylib", RTLD_NOW | RTLD_LOCAL);
++	if (!h_util || !h_codec || !h_swr) {
++		closeFfmpegHandles(h_util, h_codec, h_swr);
++		return false;
++	}
++	FfmpegApi api;
++	bool ok = true;
++	ok &= loadFfmpegSym(h_util, "av_strerror", api.av_strerror);
++	ok &= loadFfmpegSym(h_util, "av_samples_get_buffer_size", api.av_samples_get_buffer_size);
++	ok &= loadFfmpegSym(h_util, "av_samples_alloc", api.av_samples_alloc);
++	ok &= loadFfmpegSym(h_util, "av_malloc", api.av_malloc);
++	ok &= loadFfmpegSym(h_util, "av_free", api.av_free);
++	ok &= loadFfmpegSym(h_util, "av_freep", api.av_freep);
++	ok &= loadFfmpegSym(h_util, "av_opt_set_int", api.av_opt_set_int);
++#ifdef HAVE_AV_FRAME_ALLOC
++	ok &= loadFfmpegSym(h_util, "av_frame_alloc", api.av_frame_alloc);
++	ok &= loadFfmpegSym(h_util, "av_frame_free", api.av_frame_free);
++	ok &= loadFfmpegSym(h_util, "av_frame_unref", api.av_frame_unref);
++#else
++	ok &= loadFfmpegSym(h_codec, "avcodec_alloc_frame", api.avcodec_alloc_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_free_frame", api.avcodec_free_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_get_frame_defaults", api.avcodec_get_frame_defaults);
++#endif
++	ok &= loadFfmpegSym(h_codec, "avcodec_find_decoder", api.avcodec_find_decoder);
++	ok &= loadFfmpegSym(h_codec, "avcodec_find_encoder", api.avcodec_find_encoder);
++	ok &= loadFfmpegSym(h_codec, "avcodec_alloc_context3", api.avcodec_alloc_context3);
++	ok &= loadFfmpegSym(h_codec, "avcodec_free_context", api.avcodec_free_context);
++	ok &= loadFfmpegSym(h_codec, "avcodec_open2", api.avcodec_open2);
++	ok &= loadFfmpegSym(h_codec, "avcodec_flush_buffers", api.avcodec_flush_buffers);
++	ok &= loadFfmpegSym(h_codec, "avcodec_fill_audio_frame", api.avcodec_fill_audio_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_send_packet", api.avcodec_send_packet);
++	ok &= loadFfmpegSym(h_codec, "avcodec_receive_frame", api.avcodec_receive_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_send_frame", api.avcodec_send_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_receive_packet", api.avcodec_receive_packet);
++	ok &= loadFfmpegSym(h_codec, "av_init_packet", api.av_init_packet);
++	ok &= loadFfmpegSym(h_codec, "av_packet_unref", api.av_packet_unref);
++	ok &= loadFfmpegSym(h_swr, "swr_alloc", api.swr_alloc);
++	ok &= loadFfmpegSym(h_swr, "swr_init", api.swr_init);
++	ok &= loadFfmpegSym(h_swr, "swr_free", api.swr_free);
++	ok &= loadFfmpegSym(h_swr, "swr_convert", api.swr_convert);
++	ok &= loadFfmpegSym(h_swr, "swr_get_out_samples", api.swr_get_out_samples);
++	if (!ok) {
++		closeFfmpegHandles(h_util, h_codec, h_swr);
++		return false;
++	}
++	g_ff = api;
++	g_ff_ready.store(true, std::memory_order_release);
++	return true;
++}
++} // namespace
++
+ // http://blinkingblip.wordpress.com/
+ 
+ static void throwFFMPEGError(int errnum, const char* function)
+@@ -41,7 +171,7 @@ static void throwFFMPEGError(int errnum, const char* function)
+ 	char buf[256];
+ 	std::stringstream ss;
+ 
+-	if (av_strerror(errnum, buf, sizeof(buf)) == 0)
++	if (g_ff.av_strerror && g_ff.av_strerror(errnum, buf, sizeof(buf)) == 0)
+ 		ss << function << ": " << buf;
+ 	else
+ 		ss << function << ": unknown error";
+@@ -59,14 +189,21 @@ AudioConverter::AudioConverter(const AudioStreamBasicDescription* inSourceFormat
+ void AudioConverter::flush()
+ {
+ 	TRACE();
+-	avcodec_flush_buffers(m_decoder);
+-	avcodec_flush_buffers(m_encoder);
++	g_ff.avcodec_flush_buffers(m_decoder);
++	g_ff.avcodec_flush_buffers(m_encoder);
+ 	//avcodec_close(m_encoder);
+ }
+ 
  OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceFormat, const AudioStreamBasicDescription* inDestinationFormat, AudioConverter** out)
  {
  	TRACE2(inSourceFormat, inDestinationFormat);
@@ -791,17 +955,306 @@ index dca819b06..fc4016e60 100644
 +    *out = nullptr;
 +    if (!inSourceFormat || !inDestinationFormat)
 +        return paramErr;
++    if (!ensureFfmpeg())
++        return paramErr;
  	
  	// TODO: non-interleaved audio
  
-@@ -118,6 +123,7 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
- 	if (avcodec_open2((*out)->m_decoder, codecIn, nullptr) < 0)
+@@ -85,8 +222,8 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
+ 		return paramErr;
+ 	}
+ 
+-	codecIn = avcodec_find_decoder(idIn);
+-	codecOut = avcodec_find_encoder(idOut);
++	codecIn = g_ff.avcodec_find_decoder(idIn);
++	codecOut = g_ff.avcodec_find_encoder(idOut);
+ 
+ 	if (!codecIn || !codecOut)
+ 	{
+@@ -96,7 +233,7 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
+ 
+ 	*out = new AudioConverter(inSourceFormat, inDestinationFormat);
+ 
+-	(*out)->m_decoder = cIn = avcodec_alloc_context3(codecIn);
++	(*out)->m_decoder = cIn = g_ff.avcodec_alloc_context3(codecIn);
+ 	
+ 	if (inSourceFormat->mFormatID == kAudioFormatLinearPCM)
+ 	{
+@@ -115,16 +252,17 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
+ #endif
+ 	}
+ 	
+-	if (avcodec_open2((*out)->m_decoder, codecIn, nullptr) < 0)
++	if (g_ff.avcodec_open2((*out)->m_decoder, codecIn, nullptr) < 0)
  	{
  		delete *out;
 +        *out = nullptr;
  		std::cerr << "AudioConverter::create(): avcodec_open() failed, format in = " << std::hex << inSourceFormat->mFormatID << ", out = " << inDestinationFormat->mFormatID << std::dec << std::endl;
  
  		return paramErr;
+ 	}
+ 
+ 	// The encoder will be initialized after we process the first packet
+-	(*out)->m_encoder = cOut = avcodec_alloc_context3(codecOut);
++	(*out)->m_encoder = cOut = g_ff.avcodec_alloc_context3(codecOut);
+ 	(*out)->m_codecIn = codecIn;
+ 	(*out)->m_codecOut = codecOut;
+ 
+@@ -158,7 +296,7 @@ void AudioConverter::initEncoder()
+ 	std::cout << "\tFormat: 0x" << std::hex << m_encoder->sample_fmt << std::dec << std::endl;
+ #endif
+ 	
+-	err = avcodec_open2(m_encoder, m_codecOut, 0);
++	err = g_ff.avcodec_open2(m_encoder, m_codecOut, 0);
+ 	if (err < 0)
+ 		throwFFMPEGError(err, "avcodec_open2() encoder");
+ 	
+@@ -169,9 +307,9 @@ void AudioConverter::initEncoder()
+ void AudioConverter::allocateBuffers()
+ {
+ #ifdef HAVE_AV_FRAME_ALLOC
+-	m_audioFrame = av_frame_alloc();
++	m_audioFrame = g_ff.av_frame_alloc();
+ #else
+-	m_audioFrame = avcodec_alloc_frame();
++	m_audioFrame = g_ff.avcodec_alloc_frame();
+ #endif
+ 	
+ 	m_audioFrame->nb_samples = ENCODER_FRAME_SAMPLES;
+@@ -181,12 +319,12 @@ void AudioConverter::allocateBuffers()
+ #if LIBAVCODEC_VERSION_MAJOR >= 61
+ 	m_audioFrame->ch_layout.order = m_encoder->ch_layout.order;
+ 	m_audioFrame->ch_layout.nb_channels = m_encoder->ch_layout.nb_channels;
+-	int audioSampleBuffer_size = av_samples_get_buffer_size(nullptr, m_encoder->ch_layout.nb_channels, m_audioFrame->nb_samples, m_encoder->sample_fmt, 0);
++	int audioSampleBuffer_size = g_ff.av_samples_get_buffer_size(nullptr, m_encoder->ch_layout.nb_channels, m_audioFrame->nb_samples, m_encoder->sample_fmt, 0);
+ #else
+ 	m_audioFrame->channel_layout = m_encoder->channel_layout;
+-	int audioSampleBuffer_size = av_samples_get_buffer_size(nullptr, m_encoder->channels, m_audioFrame->nb_samples, m_encoder->sample_fmt, 0);
++	int audioSampleBuffer_size = g_ff.av_samples_get_buffer_size(nullptr, m_encoder->channels, m_audioFrame->nb_samples, m_encoder->sample_fmt, 0);
+ #endif
+-	void* audioSampleBuffer = (uint8_t*) av_malloc(audioSampleBuffer_size);
++	void* audioSampleBuffer = (uint8_t*) g_ff.av_malloc(audioSampleBuffer_size);
+ 
+ 	if (!audioSampleBuffer)
+ 	{
+@@ -196,10 +334,10 @@ void AudioConverter::allocateBuffers()
+ 
+ 	// Setup the data pointers in the AVFrame
+ #if LIBAVCODEC_VERSION_MAJOR >= 61
+-	if (int err = avcodec_fill_audio_frame(m_audioFrame, m_encoder->ch_layout.nb_channels, m_encoder->sample_fmt,
++	if (int err = g_ff.avcodec_fill_audio_frame(m_audioFrame, m_encoder->ch_layout.nb_channels, m_encoder->sample_fmt,
+ 		(const uint8_t*) audioSampleBuffer, audioSampleBuffer_size, 0 ); err < 0)
+ #else
+-	if (int err = avcodec_fill_audio_frame(m_audioFrame, m_encoder->channels, m_encoder->sample_fmt,
++	if (int err = g_ff.avcodec_fill_audio_frame(m_audioFrame, m_encoder->channels, m_encoder->sample_fmt,
+ 		(const uint8_t*) audioSampleBuffer, audioSampleBuffer_size, 0 ); err < 0)
+ #endif
+ 	{
+@@ -211,14 +349,14 @@ void AudioConverter::allocateBuffers()
+ AudioConverter::~AudioConverter()
+ {
+ 	TRACE();
+-	if (m_decoder)
+-		avcodec_free_context(&m_decoder);
+-	if (m_encoder)
+-		avcodec_free_context(&m_encoder);
+-	if (m_audioFrame)
+-		av_free(m_audioFrame);
+-	if (m_resampler)
+-		swr_free(&m_resampler);
++	if (m_decoder && g_ff.avcodec_free_context)
++		g_ff.avcodec_free_context(&m_decoder);
++	if (m_encoder && g_ff.avcodec_free_context)
++		g_ff.avcodec_free_context(&m_encoder);
++	if (m_audioFrame && g_ff.av_free)
++		g_ff.av_free(m_audioFrame);
++	if (m_resampler && g_ff.swr_free)
++		g_ff.swr_free(&m_resampler);
+ }
+ 
+ template <typename T> OSStatus setPropertyT(UInt32 inPropertyDataSize, T* localProperty, const void* propertySource)
+@@ -337,17 +475,17 @@ void AudioConverter::setupResampler(const AVFrame* frame)
+ 	if (m_resampler != nullptr)
+ 		throw std::logic_error("Resampler already created");
+ 	
+-	m_resampler = swr_alloc();
++	m_resampler = g_ff.swr_alloc();
+ 	m_targetFormat = CACodecSampleFormat(&m_destinationFormat);
+ 	
+-	av_opt_set_int(m_resampler, "in_channel_layout", CAChannelCountToLayout(m_sourceFormat.mChannelsPerFrame), 0);
+-	av_opt_set_int(m_resampler, "out_channel_layout", CAChannelCountToLayout(m_destinationFormat.mChannelsPerFrame), 0);
+-	av_opt_set_int(m_resampler, "in_channels", m_sourceFormat.mChannelsPerFrame, 0);
+-	av_opt_set_int(m_resampler, "out_channels", m_destinationFormat.mChannelsPerFrame, 0);
+-	av_opt_set_int(m_resampler, "in_sample_rate", frame->sample_rate, 0);
+-	av_opt_set_int(m_resampler, "out_sample_rate", m_destinationFormat.mSampleRate, 0);
+-	av_opt_set_int(m_resampler, "in_sample_fmt", frame->format, 0);
+-	av_opt_set_int(m_resampler, "out_sample_fmt", m_targetFormat, 0);
++	g_ff.av_opt_set_int(m_resampler, "in_channel_layout", CAChannelCountToLayout(m_sourceFormat.mChannelsPerFrame), 0);
++	g_ff.av_opt_set_int(m_resampler, "out_channel_layout", CAChannelCountToLayout(m_destinationFormat.mChannelsPerFrame), 0);
++	g_ff.av_opt_set_int(m_resampler, "in_channels", m_sourceFormat.mChannelsPerFrame, 0);
++	g_ff.av_opt_set_int(m_resampler, "out_channels", m_destinationFormat.mChannelsPerFrame, 0);
++	g_ff.av_opt_set_int(m_resampler, "in_sample_rate", frame->sample_rate, 0);
++	g_ff.av_opt_set_int(m_resampler, "out_sample_rate", m_destinationFormat.mSampleRate, 0);
++	g_ff.av_opt_set_int(m_resampler, "in_sample_fmt", frame->format, 0);
++	g_ff.av_opt_set_int(m_resampler, "out_sample_fmt", m_targetFormat, 0);
+ 
+ #ifdef DEBUG_AUDIOCONVERTER
+ 	std::cout << "RESAMPLER:\n";
+@@ -361,7 +499,7 @@ void AudioConverter::setupResampler(const AVFrame* frame)
+ 	m_encoderOutput.open("/tmp/encoder.out.raw", std::ios_base::binary | std::ios_base::out);
+ #endif
+ 	
+-	err = swr_init(m_resampler);
++	err = g_ff.swr_init(m_resampler);
+ 	if (err < 0)
+ 		throwFFMPEGError(err, "swr_init()");
+ }
+@@ -372,11 +510,11 @@ OSStatus AudioConverter::fillComplex(AudioConverterComplexInputDataProc dataProc
+ 	AVFrame* srcaudio;
+ 
+ #ifdef HAVE_AV_FRAME_ALLOC
+-	srcaudio = av_frame_alloc();
+-	av_frame_unref(srcaudio);
++	srcaudio = g_ff.av_frame_alloc();
++	g_ff.av_frame_unref(srcaudio);
+ #else
+-	srcaudio = avcodec_alloc_frame();
+-	avcodec_get_frame_defaults(srcaudio);
++	srcaudio = g_ff.avcodec_alloc_frame();
++	g_ff.avcodec_get_frame_defaults(srcaudio);
+ #endif
+ 	
+ 	try
+@@ -406,7 +544,7 @@ OSStatus AudioConverter::fillComplex(AudioConverterComplexInputDataProc dataProc
+ 					if (m_avpktOutUsed >= m_avpktOut.size)
+ 					{
+ 						m_avpktOutUsed = 0;
+-						av_packet_unref(&m_avpktOut);
++						g_ff.av_packet_unref(&m_avpktOut);
+ 					}
+ 				}
+ 				else
+@@ -422,18 +560,18 @@ OSStatus AudioConverter::fillComplex(AudioConverterComplexInputDataProc dataProc
+ end:
+ 		
+ #ifdef HAVE_AV_FRAME_ALLOC
+-		av_frame_free(&srcaudio);
++		g_ff.av_frame_free(&srcaudio);
+ #else
+-		avcodec_free_frame(&srcaudio);
++		g_ff.avcodec_free_frame(&srcaudio);
+ #endif
+ 	}
+ 	catch (const std::exception& e)
+ 	{
+ 		std::cerr << "AudioConverter::fillComplex(): Exception: " << e.what();
+ #ifdef HAVE_AV_FRAME_ALLOC
+-		av_frame_free(&srcaudio);
++		g_ff.av_frame_free(&srcaudio);
+ #else
+-		avcodec_free_frame(&srcaudio);
++		g_ff.avcodec_free_frame(&srcaudio);
+ #endif
+ 		return ioErr;
+ 	}
+@@ -441,9 +579,9 @@ end:
+ 	{
+ 		std::cerr << "AudioConverter::fillComplex(): OSStatus error: " << err;
+ #ifdef HAVE_AV_FRAME_ALLOC
+-		av_frame_free(&srcaudio);
++		g_ff.av_frame_free(&srcaudio);
+ #else
+-		avcodec_free_frame(&srcaudio);
++		g_ff.avcodec_free_frame(&srcaudio);
+ #endif
+ 		return err;
+ 	}
+@@ -480,7 +618,7 @@ bool AudioConverter::feedDecoder(AudioConverterComplexInputDataProc dataProc, vo
+ 		m_avpkt.data += err;
+ #else
+ 		#warning TODO: test this new avcodec decoder code
+-		err = avcodec_send_packet(m_decoder, &m_avpkt);
++		err = g_ff.avcodec_send_packet(m_decoder, &m_avpkt);
+ 
+ 		if (err < 0) {
+ 			if (err == AVERROR(EAGAIN)) {
+@@ -496,7 +634,7 @@ bool AudioConverter::feedDecoder(AudioConverterComplexInputDataProc dataProc, vo
+ 			m_avpkt.size = 0;
+ 		}
+ 
+-		err = avcodec_receive_frame(m_decoder, srcaudio);
++		err = g_ff.avcodec_receive_frame(m_decoder, srcaudio);
+ 
+ 		if (err < 0) {
+ 			gotFrame = false;
+@@ -524,7 +662,7 @@ bool AudioConverter::feedDecoder(AudioConverterComplexInputDataProc dataProc, vo
+ #endif
+ 			
+ 			// Resample PCM
+-			err = swr_convert(m_resampler, nullptr, 0, (const uint8_t**)&srcaudio->data[0], srcaudio->nb_samples);
++			err = g_ff.swr_convert(m_resampler, nullptr, 0, (const uint8_t**)&srcaudio->data[0], srcaudio->nb_samples);
+ 			if (err < 0)
+ 				throwFFMPEGError(err, "swr_convert()");
+ 		}
+@@ -553,14 +691,14 @@ bool AudioConverter::feedEncoder()
+ 	const size_t bytesPerFrame = m_destinationFormat.mChannelsPerFrame * bytesPerSample;
+ 	const size_t requiredBytes = bytesPerFrame * ENCODER_FRAME_SAMPLES;
+ 
+-	while (m_audioFramePrebuf.size() < requiredBytes && (avail = swr_get_out_samples(m_resampler, 0)) > 0)
++	while (m_audioFramePrebuf.size() < requiredBytes && (avail = g_ff.swr_get_out_samples(m_resampler, 0)) > 0)
+ 	{
+-		av_samples_alloc(&output, &out_linesize, m_destinationFormat.mChannelsPerFrame,
++		g_ff.av_samples_alloc(&output, &out_linesize, m_destinationFormat.mChannelsPerFrame,
+ 			avail, m_encoder->sample_fmt, 0);
+ 
+-		if ((avail = swr_convert(m_resampler, &output, avail, nullptr, 0)) < 0)
++		if ((avail = g_ff.swr_convert(m_resampler, &output, avail, nullptr, 0)) < 0)
+ 		{
+-			av_freep(&output);
++			g_ff.av_freep(&output);
+ 			throwFFMPEGError(err, "swr_convert()");
+ 		}
+ 
+@@ -570,10 +708,10 @@ bool AudioConverter::feedEncoder()
+ #endif
+ 
+ 		m_audioFramePrebuf.push(output, avail * bytesPerFrame);
+-		av_freep(&output);
++		g_ff.av_freep(&output);
+ 	}
+ 
+-	av_init_packet(&m_avpktOut);
++	g_ff.av_init_packet(&m_avpktOut);
+ 	m_avpktOut.data = 0;
+ 	m_avpktOut.size = 0;
+ 	m_avpktOutUsed = 0;
+@@ -582,7 +720,7 @@ bool AudioConverter::feedEncoder()
+ 	{
+ 		try
+ 		{
+-			err = avcodec_fill_audio_frame(m_audioFrame, m_destinationFormat.mChannelsPerFrame,
++			err = g_ff.avcodec_fill_audio_frame(m_audioFrame, m_destinationFormat.mChannelsPerFrame,
+ 					m_targetFormat, m_audioFramePrebuf.data(), requiredBytes, 0);
+ 			
+ 			if (err < 0)
+@@ -594,7 +732,7 @@ bool AudioConverter::feedEncoder()
+ 				throwFFMPEGError(err, "avcodec_encode_audio2()");
+ #else
+ 			#warning TODO: test this new avcodec encoder code
+-			err = avcodec_send_frame(m_encoder, m_audioFrame);
++			err = g_ff.avcodec_send_frame(m_encoder, m_audioFrame);
+ 
+ 			if (err < 0) {
+ 				if (err == AVERROR(EAGAIN)) {
+@@ -607,7 +745,7 @@ bool AudioConverter::feedEncoder()
+ 				}
+ 			}
+ 
+-			err = avcodec_receive_packet(m_encoder, &m_avpkt);
++			err = g_ff.avcodec_receive_packet(m_encoder, &m_avpkt);
+ 
+ 			if (err < 0) {
+ 				gotFrame = false;
 diff --git a/src/CoreAudio/AudioToolbox/ComponentDispatch.h b/src/CoreAudio/AudioToolbox/ComponentDispatch.h
 index ee6a9b171..8505c3553 100644
 --- a/src/CoreAudio/AudioToolbox/ComponentDispatch.h
@@ -7127,7 +7580,7 @@ index deca16b87..d75d5e22d 100644
  
  set_property(TARGET OpenGL APPEND_STRING PROPERTY LINK_FLAGS
 diff --git a/src/frameworks/OpenGL/OpenGL.c b/src/frameworks/OpenGL/OpenGL.c
-index ffd7fe054..ec32ea6dc 100644
+index ffd7fe054..53091ad8f 100644
 --- a/src/frameworks/OpenGL/OpenGL.c
 +++ b/src/frameworks/OpenGL/OpenGL.c
 @@ -2,11 +2,22 @@
@@ -7386,47 +7839,52 @@ index ffd7fe054..ec32ea6dc 100644
          return 1;
      default:
          return 0;
-@@ -78,6 +280,7 @@ static inline int attribute_has_argument(CGLPixelFormatAttribute attr) {
- __attribute__((constructor))
- static void _CGLInitialize(void)
- {
-+    ensure_native_egl();
-     g_displays = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
- }
- 
-@@ -91,43 +294,151 @@ static int attributes_count(const CGLPixelFormatAttribute *attrs) {
+@@ -91,43 +293,177 @@ static int attributes_count(const CGLPixelFormatAttribute *attrs) {
      return result;
  }
  
+-CGLError CGLRegisterNativeDisplay(void *native_display) {
 +/* darling-lol Wayland (RCLOL_WAYLAND=1): once the Wayland display is up it owns
 + * the process's EGL state. The game process keeps an X11 connection for other
 + * things, so X11 registration and per-connection lookups must not replace it. */
 +static int wayland_mode;
 +static struct _CGLDisplay wayland_cgl_display;
-+
- CGLError CGLRegisterNativeDisplay(void *native_display) {
++static void *registered_native_display;
++/* The native display the cached default EGL display was created for, and the
++ * default it replaced, kept so CGLDestroyWindow can release surfaces made on it. */
++static void *default_native_display;
++static EGLDisplay retired_display;
++static pthread_mutex_t default_display_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+-    display = eglGetDisplay(native_display);
++CGLError CGLRegisterNativeDisplay(void *native_display) {
 +    if (wayland_mode)
 +        return kCGLNoError;
  
--    display = eglGetDisplay(native_display);
-+    ensure_native_egl();
-+    display = x11EGLDisplay(native_display);
- 
-     if (display == EGL_NO_DISPLAY) {
-         return kCGLBadConnection;
+-    if (display == EGL_NO_DISPLAY) {
+-        return kCGLBadConnection;
++    /* Defer dlopen(/usr/lib/native/libEGL.dylib) until an OpenGL/CGL context
++     * or surface is actually requested, so Metal-only processes never load
++     * libEGL.dylib just from AppKit display initialization. */
++    pthread_mutex_lock(&default_display_mutex);
++    registered_native_display = native_display;
++    /* A default chosen for another X11 connection must not outlive the new
++     * registration: drop it so ensureDefaultDisplay() selects this one. Existing
++     * contexts keep their own egl_display for cleanup. */
++    if (!wayland_mode && display != EGL_NO_DISPLAY && display != NULL &&
++        default_native_display != native_display) {
++        retired_display = display;
++        display = EGL_NO_DISPLAY;
++        config = NULL;
++        num_config = 0;
++        default_native_display = NULL;
      }
++    pthread_mutex_unlock(&default_display_mutex);
++    return kCGLNoError;
++}
  
 -    eglInitialize(display, NULL, NULL);
 -    eglChooseConfig(display, attribute_list, &config, 1, &num_config);
-+    p_eglInitialize(display, NULL, NULL);
-+    chooseDefaultConfig(display, &config, &num_config, "CGLRegisterNativeDisplay");
- 
--    eglBindAPI(EGL_OPENGL_API);
-+    p_eglBindAPI(EGL_OPENGL_API);
- 
-     return kCGLNoError;
- }
- 
 +/* A config can back an OpenGL window surface: EGL_WINDOW_BIT and EGL_OPENGL_BIT. */
 +static int configIsWindowGL(EGLDisplay disp, EGLConfig cfg) {
 +    EGLint surface_type = 0, renderable = 0;
@@ -7435,12 +7893,13 @@ index ffd7fe054..ec32ea6dc 100644
 +        p_eglGetConfigAttrib(disp, cfg, EGL_RENDERABLE_TYPE, &renderable) &&
 +        (surface_type & EGL_WINDOW_BIT) && (renderable & EGL_OPENGL_BIT);
 +}
-+
+ 
+-    eglBindAPI(EGL_OPENGL_API);
 +static CGLError waylandDisplayFailed(EGLint error) {
 +    fprintf(stderr, "darling-wayland: EGL Wayland display failed (0x%x)\n", (unsigned) error);
 +    return kCGLBadConnection;
 +}
-+
+ 
 +/* Only assigns the globals after every step succeeds; a failure leaves the
 + * previously registered display in place. */
 +CGLError CGLRegisterNativeWaylandDisplay(void *wl_display) {
@@ -7475,6 +7934,7 @@ index ffd7fe054..ec32ea6dc 100644
 +    if (!p_eglBindAPI(EGL_OPENGL_API))
 +        return waylandDisplayFailed(p_eglGetError ? (EGLint) p_eglGetError() : 0);
 +
++    pthread_mutex_lock(&default_display_mutex);
 +    display = disp;
 +    config = cfg;
 +    num_config = count;
@@ -7482,12 +7942,13 @@ index ffd7fe054..ec32ea6dc 100644
 +    wayland_cgl_display.config = cfg;
 +    wayland_cgl_display.num_config = count;
 +    wayland_mode = 1;
++    pthread_mutex_unlock(&default_display_mutex);
 +
 +    const char *vendor = p_eglQueryString ? p_eglQueryString(disp, EGL_VENDOR) : NULL;
 +    fprintf(stderr, "darling-wayland: EGL on the Wayland display (vendor %s)\n", vendor ? vendor : "?");
-+    return kCGLNoError;
-+}
-+
+     return kCGLNoError;
+ }
+ 
 +int CGLUsesWaylandDisplay(void) {
 +    return wayland_mode;
 +}
@@ -7497,16 +7958,27 @@ index ffd7fe054..ec32ea6dc 100644
 + * display==0/config==0 and CGLCreateContext always failed. Lazily initialise a
 + * default EGL display so context creation can proceed. */
 +static void ensureDefaultDisplay(void) {
-+    ensure_native_egl();
 +    if (wayland_mode)
 +        return;
-+    if (display != EGL_NO_DISPLAY && display != NULL && config != NULL)
++    pthread_mutex_lock(&default_display_mutex);
++    if (wayland_mode || (display != EGL_NO_DISPLAY && display != NULL && config != NULL)) {
++        pthread_mutex_unlock(&default_display_mutex);
 +        return;
++    }
 +
-+    void *nativeDisplay=_CGSNativeDisplay(CGSMainConnectionID());
-+    EGLDisplay disp = x11EGLDisplay(nativeDisplay?nativeDisplay:EGL_DEFAULT_DISPLAY);
++    ensure_native_egl();
++    if (!p_eglInitialize || !p_eglChooseConfig || !p_eglBindAPI) {
++        pthread_mutex_unlock(&default_display_mutex);
++        return;
++    }
++
++    void *nativeDisplay = registered_native_display
++        ? registered_native_display
++        : _CGSNativeDisplay(CGSMainConnectionID());
++    EGLDisplay disp = x11EGLDisplay(nativeDisplay ? nativeDisplay : EGL_DEFAULT_DISPLAY);
 +    if (disp == EGL_NO_DISPLAY) {
 +        fprintf(stderr, "M58DG ensureDefaultDisplay: eglGetDisplay(DEFAULT)=NO_DISPLAY (p_eglGetDisplay=%p)\n", (void*) p_eglGetDisplay);
++        pthread_mutex_unlock(&default_display_mutex);
 +        return;
 +    }
 +
@@ -7518,8 +7990,10 @@ index ffd7fe054..ec32ea6dc 100644
 +    if (m58dg_ini && m58dg_ch && cfg != NULL) {
 +        display = disp;
 +        config = cfg;
++        default_native_display = nativeDisplay;
 +        p_eglBindAPI(EGL_OPENGL_API);
 +    }
++    pthread_mutex_unlock(&default_display_mutex);
 +}
 +
  static struct _CGLDisplay* getCGLDisplay(CGSConnectionID cid)
@@ -7554,7 +8028,7 @@ index ffd7fe054..ec32ea6dc 100644
  
          pthread_mutex_lock(&g_displaysMutex);
          CFDictionaryAddValue(g_displays, (const void*)(unsigned long) cid, rv);
-@@ -139,6 +450,8 @@ static struct _CGLDisplay* getCGLDisplay(CGSConnectionID cid)
+@@ -139,6 +475,8 @@ static struct _CGLDisplay* getCGLDisplay(CGSConnectionID cid)
  
  CGLError CGLSetSurface(CGLContextObj gl, CGSConnectionID cid, CGSWindowID wid, CGSSurfaceID sid)
  {
@@ -7563,7 +8037,7 @@ index ffd7fe054..ec32ea6dc 100644
      struct _CGLDisplay* disp = getCGLDisplay(cid);
      if (!disp)
          return kCGLBadConnection;
-@@ -152,16 +465,17 @@ CGLError CGLSetSurface(CGLContextObj gl, CGSConnectionID cid, CGSWindowID wid, C
+@@ -152,16 +490,21 @@ CGLError CGLSetSurface(CGLContextObj gl, CGSConnectionID cid, CGSWindowID wid, C
      if (!window)
          return kCGLBadWindow;
  
@@ -7576,6 +8050,10 @@ index ffd7fe054..ec32ea6dc 100644
  }
  
  CGLWindowRef CGLGetWindow(void *native_window) {
++    ensureDefaultDisplay();
++    if (!display || !config || !p_eglCreateWindowSurface) {
++        return NULL;
++    }
  
      EGLNativeWindowType window = (EGLNativeWindowType) native_window;
 -    EGLSurface surface = eglCreateWindowSurface(display, config, window, NULL);
@@ -7583,7 +8061,7 @@ index ffd7fe054..ec32ea6dc 100644
  
      if (surface == EGL_NO_SURFACE) {
          return NULL;
-@@ -170,15 +484,78 @@ CGLWindowRef CGLGetWindow(void *native_window) {
+@@ -170,15 +513,83 @@ CGLWindowRef CGLGetWindow(void *native_window) {
      return (CGLWindowRef) surface;
  }
  
@@ -7611,6 +8089,7 @@ index ffd7fe054..ec32ea6dc 100644
 +CGLWindowRef CGLGetWindowWithAlpha(void *native_window, unsigned long visual_id) {
 +    if (wayland_mode)
 +        return waylandWindowWithAlpha(native_window);
++    ensureDefaultDisplay();
 +    static EGLint const alpha_attribute_list[] = {
 +        EGL_RED_SIZE, 1,
 +        EGL_GREEN_SIZE, 1,
@@ -7642,9 +8121,13 @@ index ffd7fe054..ec32ea6dc 100644
  CGL_EXPORT void CGLDestroyWindow(CGLWindowRef window) {
 -    eglDestroySurface(display, (EGLSurface) window);
 +    /* CGLGetWindow returns NULL when eglCreateWindowSurface fails. */
-+    if (window == NULL)
++    if (window == NULL || !p_eglDestroySurface)
 +        return;
-+    p_eglDestroySurface(display, (EGLSurface) window);
++    /* A surface made before a re-registration belongs to the retired default. */
++    if (display && p_eglDestroySurface(display, (EGLSurface) window))
++        return;
++    if (retired_display && retired_display != display)
++        p_eglDestroySurface(retired_display, (EGLSurface) window);
  }
  
  CGL_EXPORT CGLError CGLContextMakeCurrentAndAttachToWindow(CGLContextObj context, CGLWindowRef window) {
@@ -7664,7 +8147,7 @@ index ffd7fe054..ec32ea6dc 100644
  }
  
  static pthread_key_t current_context_key;
-@@ -198,18 +575,42 @@ CGLContextObj CGLGetCurrentContext(void) {
+@@ -198,18 +609,42 @@ CGLContextObj CGLGetCurrentContext(void) {
      return pthread_getspecific(key);
  }
  
@@ -7684,15 +8167,15 @@ index ffd7fe054..ec32ea6dc 100644
 +}
 +
  CGLError CGLSetCurrentContext(CGLContextObj context) {
-+    ensure_native_egl();
      pthread_key_t key = get_current_context_key();
 -    pthread_setspecific(key, context);
 +    CGLContextObj old = pthread_getspecific(key);
 +    EGLDisplay currentDisplay = context ? context->egl_display : old ? old->egl_display : display;
-+    if (!p_eglMakeCurrent)
-+        return kCGLBadConnection;
 +    if (!context && !old && !currentDisplay)
 +        return kCGLNoError;
++    ensure_native_egl();
++    if (!p_eglMakeCurrent)
++        return kCGLBadConnection;
  
 +    EGLBoolean success;
      if (context != NULL) {
@@ -7712,7 +8195,7 @@ index ffd7fe054..ec32ea6dc 100644
  }
  
  CGLError CGLSetFullScreen(CGLContextObj ctx) {
-@@ -223,11 +624,13 @@ CGLError CGLChoosePixelFormat(
+@@ -223,11 +658,13 @@ CGLError CGLChoosePixelFormat(
      CGLPixelFormatObj *result,
      GLint *number_of_screens
  ) {
@@ -7727,7 +8210,7 @@ index ffd7fe054..ec32ea6dc 100644
      for (int i = 0; i < count; i++) {
          format->attributes[i] = attrs[i];
      }
-@@ -251,6 +654,10 @@ CGLError CGLDescribePixelFormat(
+@@ -251,6 +688,10 @@ CGLError CGLDescribePixelFormat(
      CGLPixelFormatAttribute attr,
      GLint *value
  ) {
@@ -7738,7 +8221,7 @@ index ffd7fe054..ec32ea6dc 100644
      for (int i = 0; format->attributes[i] != 0; i++) {
          int has_arg = attribute_has_argument(format->attributes[i]);
  
-@@ -303,37 +710,101 @@ GLuint CGLGetPixelFormatRetainCount(CGLPixelFormatObj pixelFormat) {
+@@ -303,37 +744,101 @@ GLuint CGLGetPixelFormatRetainCount(CGLPixelFormatObj pixelFormat) {
      return pixelFormat->retain_count;
  }
  
@@ -7843,7 +8326,7 @@ index ffd7fe054..ec32ea6dc 100644
      return context;
  }
  
-@@ -342,11 +813,17 @@ void CGLReleaseContext(CGLContextObj context) {
+@@ -342,11 +847,17 @@ void CGLReleaseContext(CGLContextObj context) {
          return;
      }
  
@@ -7864,7 +8347,7 @@ index ffd7fe054..ec32ea6dc 100644
  
      if (CGLGetCurrentContext() == context) {
          CGLSetCurrentContext(NULL);
-@@ -354,7 +831,11 @@ void CGLReleaseContext(CGLContextObj context) {
+@@ -354,7 +865,11 @@ void CGLReleaseContext(CGLContextObj context) {
  
      pthread_mutex_destroy(&(context->lock));
  
@@ -7877,7 +8360,7 @@ index ffd7fe054..ec32ea6dc 100644
  
      free(context);
  }
-@@ -384,8 +865,381 @@ CGLError CGLUnlockContext(CGLContextObj context) {
+@@ -384,8 +899,381 @@ CGLError CGLUnlockContext(CGLContextObj context) {
  }
  
  CGLError CGLFlushDrawable(CGLContextObj context) {
@@ -8261,7 +8744,7 @@ index ffd7fe054..ec32ea6dc 100644
  }
  
  CGLError CGLSetParameter(CGLContextObj context, CGLContextParameter parameter, const GLint *value) {
-@@ -395,9 +1249,16 @@ CGLError CGLSetParameter(CGLContextObj context, CGLContextParameter parameter, c
+@@ -395,9 +1283,21 @@ CGLError CGLSetParameter(CGLContextObj context, CGLContextParameter parameter, c
      if (parameter == kCGLCPSwapInterval)
      {
          GLint v = *value;
@@ -8269,10 +8752,15 @@ index ffd7fe054..ec32ea6dc 100644
 -        if (success)
 +        /* eglSwapInterval applies to the surface current on this thread, so the
 +         * cached value only stands for this context while it is current. */
-+        if (context && context->swap_interval_requested && context->swap_interval == v &&
++        if (!context)
++            return kCGLBadContext;
++        if (context->swap_interval_requested && context->swap_interval == v &&
 +            CGLGetCurrentContext() == context)
 +            return kCGLNoError;
-+        EGLBoolean success = p_eglSwapInterval(display, v);
++        EGLDisplay swapDisplay = context->egl_display ? context->egl_display : display;
++        if (!swapDisplay || !p_eglSwapInterval)
++            return kCGLBadConnection;
++        EGLBoolean success = p_eglSwapInterval(swapDisplay, v);
 +        if (success) {
              context->swap_interval = v;
 +            context->swap_interval_requested = 1;
@@ -8280,7 +8768,7 @@ index ffd7fe054..ec32ea6dc 100644
          return success ? kCGLNoError : kCGLBadValue;
      }
      fprintf(stderr, "CGLSetParameter unimplemented for parameter %d\n", parameter);
-@@ -417,14 +1278,19 @@ CGLError CGLGetParameter(CGLContextObj context, CGLContextParameter parameter, G
+@@ -417,14 +1317,19 @@ CGLError CGLGetParameter(CGLContextObj context, CGLContextParameter parameter, G
      return kCGLNoError;
  }
  
@@ -15458,7 +15946,7 @@ index 00000000..e04f28b2
 +	}
 +}
 diff --git a/src/startup/darling.c b/src/startup/darling.c
-index a3f27fbf..1e10ad5e 100644
+index a3f27fbf3..3e4f05254 100644
 --- a/src/startup/darling.c
 +++ b/src/startup/darling.c
 @@ -174,6 +174,7 @@ int main(int argc, char ** argv)
@@ -15469,7 +15957,7 @@ index a3f27fbf..1e10ad5e 100644
  		pidInit = spawnInitProcess();
  		putInitPid(pidInit);
  		
-@@ -977,12 +978,193 @@ int checkPrefixDir()
+@@ -977,12 +978,263 @@ int checkPrefixDir()
  	exit(1);
  }
  
@@ -15617,8 +16105,76 @@ index a3f27fbf..1e10ad5e 100644
 +	return 0;
 +}
 +
++// darling-lol: carry the service accounts of the file at `path` over into
++// `content`. The launcher adds trustd's account (_trustd) to all three files and
++// trustd's launchd job runs as that user: a rewrite that drops the record leaves
++// trustd unable to start, and a client's first certificate check then waits for
++// it forever. A service account is a complete line whose name starts with '_'
++// (the macOS convention) and that `content` does not define itself.
++// Returns 0, or -1 when the result does not fit in `len` bytes or the file is
++// too large to read whole: the caller then leaves the file as it is, because a
++// rewrite from a partial read would drop the records that were not read.
++static int keepServiceAccounts(char* content, size_t len, const char* path)
++{
++	char existing[8192];
++	size_t used = strlen(content);
++	size_t got;
++	bool whole;
++	FILE* file = fopen(path, "r");
++
++	if (!file)
++		return 0;
++	got = fread(existing, 1, sizeof(existing) - 1, file);
++	whole = !ferror(file) && fgetc(file) == EOF;
++	fclose(file);
++	if (!whole)
++		return -1;
++	existing[got] = '\0';
++
++	for (const char* line = existing; *line; )
++	{
++		const char* end = strchr(line, '\n');
++		const char* colon;
++		size_t size;
++		bool defined = false;
++
++		// A cut or unterminated last line is not a record to keep.
++		if (!end)
++			break;
++		size = (size_t) (end - line) + 1;
++		colon = memchr(line, ':', size);
++
++		if (line[0] == '_' && colon)
++		{
++			// The name with its ':' must not start a line of `content`.
++			size_t name = (size_t) (colon - line) + 1;
++
++			for (const char* have = content; *have && !defined; )
++			{
++				const char* next = strchr(have, '\n');
++
++				defined = strncmp(have, line, name) == 0;
++				if (!next)
++					break;
++				have = next + 1;
++			}
++			if (!defined)
++			{
++				if (used + size >= len)
++					return -1;
++				memcpy(content + used, line, size);
++				used += size;
++				content[used] = '\0';
++			}
++		}
++		line = end + 1;
++	}
++	return 0;
++}
++
 +// Write the prefix's passwd, master.passwd and group. Runs for a new prefix and
 +// every time the container starts, so existing prefixes pick up a new layout.
++// Service accounts already in a file stay in it.
 +void writeAccountFiles(void)
 +{
 +	static const struct { const char* path; int kind; } files[] = {
@@ -15648,7 +16204,9 @@ index a3f27fbf..1e10ad5e 100644
 +			: formatPasswd(content, sizeof(content), pw, g_originalUid, g_originalGid, files[i].kind);
 +
 +		snprintf(path, sizeof(path), "%s%s", prefix, files[i].path);
-+		if (n < 0 || (size_t) n >= sizeof(content) || writeFileIfChanged(path, content) != 0)
++		if (n < 0 || (size_t) n >= sizeof(content) ||
++			keepServiceAccounts(content, sizeof(content), path) != 0 ||
++			writeFileIfChanged(path, content) != 0)
 +			fprintf(stderr, "Failed to write %s within the prefix\n", files[i].path);
 +	}
 +
@@ -15665,7 +16223,7 @@ index a3f27fbf..1e10ad5e 100644
  	
  	const char* dirs[] = {
  		"/Volumes",
-@@ -1018,68 +1200,8 @@ void setupPrefix()
+@@ -1018,68 +1270,8 @@ void setupPrefix()
  		createDir(path);
  	}
  
@@ -15684,8 +16242,7 @@ index a3f27fbf..1e10ad5e 100644
 -		fprintf(stderr, "Failed to open /private/etc/passwd within the prefix\n");
 -		exit(1);
 -	}
-+	writeAccountFiles();
- 
+-
 -	fprintf(file,
 -		"root:*:0:0:System Administrator:/var/root:/bin/sh\n"
 -		"%s:*:%d:%d:Darling User:/Users/%s:/bin/bash\n",
@@ -15721,7 +16278,8 @@ index a3f27fbf..1e10ad5e 100644
 -		fprintf(stderr, "Failed to open /private/etc/group within the prefix\n");
 -		exit(1);
 -	}
--
++	writeAccountFiles();
+ 
 -	fprintf(file,
 -		"wheel:*:0:root,%s\n"
 -		"%s:*:%d:%s\n",
@@ -15748,3 +16306,18 @@ index 1a49e2f5..607e87f3 100644
  int checkPrefixDir(void);
  
  // Creates the given directory, exit()ing if not possible
+diff --git a/src/CoreAudio/AudioToolbox/CMakeLists.txt b/src/CoreAudio/AudioToolbox/CMakeLists.txt
+index a71b9608c..dcb29a10a 100644
+--- a/src/CoreAudio/AudioToolbox/CMakeLists.txt
++++ b/src/CoreAudio/AudioToolbox/CMakeLists.txt
+@@ -44,10 +44,6 @@ add_framework(AudioToolbox
+ 		CoreAudio
+ 		CoreServices
+ 		objc
+-		avformat
+-		swresample
+-		avcodec
+-		avutil
+ )
+ 
+ add_framework(AudioUnit

@@ -58,12 +58,12 @@ class OpenGLWaylandDisplayTests(unittest.TestCase):
         self.assertRegex(
             code,
             r'CGLError CGLRegisterNativeDisplay\(void \*native_display\) \{\s*'
-            r'if \(wayland_mode\)\s*return kCGLNoError;\s*ensure_native_egl\(\);',
+            r'if \(wayland_mode\)\s*return kCGLNoError;',
         )
 
     def test_default_and_per_connection_lookups_keep_the_wayland_display(self):
         code = new_side(OPENGL_C)
-        self.assertRegex(code, r'static void ensureDefaultDisplay\(void\) \{\s*ensure_native_egl\(\);\s*if \(wayland_mode\)\s*return;')
+        self.assertRegex(code, r'static void ensureDefaultDisplay\(void\) \{\s*if \(wayland_mode\)\s*return;')
         self.assertRegex(code, r'ensure_native_egl\(\);\s*/\* Wayland mode[^\n]*\n\s*if \(wayland_mode\)\s*return &wayland_cgl_display;')
 
     def test_alpha_window_ignores_visual_in_wayland_mode(self):
