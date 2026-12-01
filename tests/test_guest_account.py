@@ -278,8 +278,11 @@ int main(void) {
 	for (int i = 0; i < 700; i++) fprintf(f, "_svc%03d:*:%d:\n", i, 300 + i);
 	fputs("''' + added['group'] + r'''\n", f);
 	fclose(f);
-	strcpy(content, "wheel:*:0:root\n");
-	assert(keepServiceAccounts(content, sizeof(content), "''' + str(Path(folder) / 'large') + r'''") == -1);
+	/* Room for every record, so only the partial read can be what is refused. */
+	static char roomy[32768];
+	strcpy(roomy, "wheel:*:0:root\n");
+	assert(keepServiceAccounts(roomy, sizeof(roomy), "''' + str(Path(folder) / 'large') + r'''") == -1);
+	assert(strcmp(roomy, "wheel:*:0:root\n") == 0);
 	return 0;
 }
 ''')
