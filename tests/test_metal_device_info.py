@@ -57,6 +57,15 @@ class MetalDeviceInfoTests(unittest.TestCase):
         self.assertNotIn('+- (BOOL)supportsFamily: (NSUInteger)family { return YES; }', patch)
         self.assertNotIn('+- (BOOL)supportsFeatureSet: (NSUInteger)featureSet { return YES; }', patch)
 
+    def test_mtldevice_reports_the_working_set_of_its_mac_name(self):
+        # The VRAM override must not be applied to a device named as the UHD 630.
+        patch = (ROOT / 'patches/metal.patch').read_text()
+        self.assertIn(
+            '+\tworkingSet = MTLDeviceInfo::reportedWorkingSet(nameOverridden ? nullptr : mac, vramOverride, workingSet);',
+            patch,
+        )
+        self.assertNotIn('+\t\tworkingSet = vramOverride;', patch)
+
 
 if __name__ == '__main__':
     unittest.main()

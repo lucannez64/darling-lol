@@ -3,8 +3,10 @@ import json
 import os
 import pty
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -1074,6 +1076,57 @@ class OmarchyTests(unittest.TestCase):
         self.assertNotIn('-Syu', calls)
 
 
+class FedoraFfmpegPackageTests(unittest.TestCase):
+    """Issue #399: RPM Fusion's ffmpeg-libs conflicts with the *-free-devel packages."""
+    FREE_DEVEL = ('libavcodec-free-devel', 'libavformat-free-devel',
+                  'libavutil-free-devel', 'libswresample-free-devel')
+
+    def run_with_rpm(self, snippet, *, rpmfusion):
+        with tempfile.TemporaryDirectory(prefix='install-native-ffmpeg ') as folder:
+            bin_dir = Path(folder) / 'stubs'
+            bin_dir.mkdir()
+            calls = Path(folder) / 'calls'
+            stubs = {
+                'sudo': f'printf "sudo %s\\n" "$*" >>"{calls}"',
+                'git': ':',
+                # rpm -q ffmpeg-libs succeeds only with RPM Fusion's FFmpeg.
+                'rpm': f'printf "rpm %s\\n" "$*" >>"{calls}"\n'
+                       f'[ "$*" = "-q ffmpeg-libs" ] && exit {0 if rpmfusion else 1}\n'
+                       'printf "9.0.2"',
+                'dnf': f'printf "dnf %s\\n" "$*" >>"{calls}"\nprintf "9.0.2\\n"',
+            }
+            for name, body in stubs.items():
+                stub = bin_dir / name
+                stub.write_text(f'#!/bin/sh\n{body}\n')
+                stub.chmod(0o755)
+            base_path = bin_sandbox(folder, 'bash', 'dirname', 'basename', 'head')
+            result = run_sourced('source "$INSTALLER"\nFAMILY=fedora\n' + snippet,
+                                 PATH=f'{bin_dir}:{base_path}')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return calls.read_text() if calls.exists() else ''
+
+    def install(self, *, rpmfusion):
+        calls = self.run_with_rpm(
+            f'PACKAGES=(cmake {" ".join(self.FREE_DEVEL)} git-lfs)\ninstall_packages\n',
+            rpmfusion=rpmfusion)
+        return next(line for line in calls.splitlines() if line.startswith('sudo dnf install'))
+
+    def test_rpmfusion_ffmpeg_installs_ffmpeg_devel_instead_of_free_devel(self):
+        line = self.install(rpmfusion=True)
+        self.assertEqual(line, 'sudo dnf install -y cmake git-lfs ffmpeg-devel')
+
+    def test_stock_fedora_keeps_the_free_devel_packages(self):
+        line = self.install(rpmfusion=False)
+        self.assertEqual(line, f'sudo dnf install -y cmake {" ".join(self.FREE_DEVEL)} git-lfs')
+
+    def test_repo_check_queries_the_package_that_will_be_installed(self):
+        calls = self.run_with_rpm('check_repo_ffmpeg\n', rpmfusion=True)
+        self.assertIn('ffmpeg-devel', calls)
+        self.assertNotIn('libavcodec-free-devel', calls)
+        calls = self.run_with_rpm('check_repo_ffmpeg\n', rpmfusion=False)
+        self.assertIn('libavcodec-free-devel', calls)
+
+
 class DesktopEntryTests(unittest.TestCase):
     def create_entry(self, *, inside_toolbox=0, backend='', name='darling-lol', helper=True,
                      helper_fails=False, entry=None, window_entries=0):
@@ -1954,6 +2007,286 @@ FAKE_FAIL=1 sign_sdk_runtime
                 self.assertIn('Base Darling SDK signing failed', result.stderr)
             finally:
                 sdk.chmod(0o755)
+
+
+class FirstInstallSpeedupTests(unittest.TestCase):
+    def test_compile_project_skips_redundant_preflight_and_configure(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-compile ') as folder:
+            root = Path(folder)
+            (root / 'scripts').mkdir()
+            env_log = root / 'build-env.log'
+            (root / 'scripts/build.sh').write_text(
+                f'printf "%s|%s\\n" "${{RCLOL_SKIP_PREFLIGHT:-}}" "${{RCLOL_SKIP_CONFIGURE:-}}" > "{env_log}"\n'
+            )
+            result = run_sourced(
+                f'source "$INSTALLER"\nTARGET_DIR="{root}"\ncompile_project\n'
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(env_log.read_text().strip(), '1|1')
+
+    def test_install_user_runtime_skips_redundant_subtargets_and_dserver_install(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-runtime ') as folder:
+            root = Path(folder)
+            (root / 'scripts').mkdir()
+            env_log = root / 'runtime-env.log'
+            (root / 'scripts/install-runtime.sh').write_text(
+                f'printf "%s|%s|%s|%s|%s\\n" '
+                f'"${{RCLOL_SKIP_PREFLIGHT:-}}" "${{RCLOL_SKIP_CONFIGURE:-}}" '
+                f'"${{RCLOL_SKIP_CMAKE_SUBTARGETS:-}}" '
+                f'"${{RCLOL_SKIP_DARLINGSERVER_INSTALL:-}}" '
+                f'"${{RCLOL_RUNTIME_STOPPED:-}}" > "{env_log}"\n'
+            )
+            result = run_sourced(
+                f'source "$INSTALLER"\nTARGET_DIR="{root}"\ninstall_user_runtime\n',
+                RCLOL_RUNTIME_STOPPED='',
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(env_log.read_text().strip(), '1|1|1|1|')
+
+    def test_install_system_components_records_stamp_and_warns_on_stamp_failure(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-sys ') as folder:
+            root = Path(folder)
+            (root / 'build/runtime/tools').mkdir(parents=True)
+            stamp_log = root / 'stamp.log'
+            (root / 'build/runtime/tools/darling-install-stamp.py').write_text(
+                'import sys\n'
+                f'with open({str(stamp_log)!r}, "a") as h: h.write(" ".join(sys.argv[1:]) + "\\n")\n'
+                'raise SystemExit(int(__import__("os").environ.get("STAMP_FAIL", "0")))\n'
+            )
+            snippet = f'''
+source "$INSTALLER"
+TARGET_DIR="{root}"
+sudo() {{ return "${{INSTALL_FAIL:-0}}"; }}
+install_system_components
+STAMP_FAIL=1 install_system_components
+INSTALL_FAIL=1 install_system_components
+'''
+            result = run_sourced(snippet)
+            # First two succeed (second warns on stamp failure), third returns INSTALL_FAIL=1.
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(stamp_log.read_text().splitlines(), [
+                f'--root {root} record',
+                f'--root {root} record',
+            ])
+            self.assertIn('Install stamp not recorded', result.stderr)
+
+    # sign_sdk_runtime returns early when the SDK is writable, and root can write to 0555.
+    @unittest.skipIf(os.geteuid() == 0, 'root can write to a read-only directory')
+    def test_sign_sdk_runtime_records_sdk_stamp_and_warns_on_stamp_failure(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-sdk-stamp ') as folder:
+            root = Path(folder)
+            sdk = root / 'sdk'
+            sdk.mkdir()
+            sdk.chmod(0o555)
+            try:
+                (root / 'tools/dc-codesign').mkdir(parents=True)
+                (root / 'build/runtime/tools').mkdir(parents=True)
+                for rel in ('tools/dc-codesign/dc-codesign', 'tools/sign-darling-runtime.sh'):
+                    p = root / rel
+                    p.write_text('#!/bin/sh\nexit 0\n')
+                    p.chmod(0o755)
+                stamp_log = root / 'sdk-stamp.log'
+                (root / 'build/runtime/tools/sdk-sign-stamp.py').write_text(
+                    'import sys\n'
+                    f'with open({str(stamp_log)!r}, "a") as h: h.write(" ".join(sys.argv[1:]) + "\\n")\n'
+                    'raise SystemExit(int(__import__("os").environ.get("STAMP_FAIL", "0")))\n'
+                )
+                rcodesign = root / 'home/.local/bin/rcodesign'
+                rcodesign.parent.mkdir(parents=True)
+                rcodesign.write_text('#!/bin/sh\nexit 0\n')
+                rcodesign.chmod(0o755)
+                snippet = f'''
+source "$INSTALLER"
+TARGET_DIR="{root}"
+HOME="{root / 'home'}"
+DARLING_SDK_DIR="{sdk}"
+sudo() {{ return 0; }}
+sign_sdk_runtime
+STAMP_FAIL=1 sign_sdk_runtime
+'''
+                result = run_sourced(snippet)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(stamp_log.read_text().splitlines(), [
+                    f'--root {root} --sdk {sdk} record',
+                    f'--root {root} --sdk {sdk} record',
+                ])
+                self.assertIn('Signing stamp not recorded', result.stderr)
+            finally:
+                sdk.chmod(0o755)
+
+    def test_init_digest_cache_sets_env_and_cleanup_removes_file(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-cache ') as folder:
+            snippet = f'''
+source "$INSTALLER"
+TMPDIR="{folder}"
+init_digest_cache
+printf "ENV=%s\\n" "${{RCLOL_CHECKOUT_DIGEST_CACHE:-}}"
+: > "$RCLOL_CHECKOUT_DIGEST_CACHE"
+cleanup
+printf "EXISTS=%s\\n" "$([[ -e $RCLOL_CHECKOUT_DIGEST_CACHE ]] && echo 1 || echo 0)"
+'''
+            result = run_sourced(snippet)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = dict(line.split('=', 1) for line in result.stdout.strip().splitlines())
+            self.assertTrue(lines['ENV'].startswith(folder))
+            self.assertEqual(lines['EXISTS'], '0')
+
+    def test_prepare_host_tools_runs_python_and_signing_prep_and_propagates_python_rc(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-host-tools ') as folder:
+            root = Path(folder)
+            log = root / 'calls.log'
+            snippet = f'''
+source "$INSTALLER"
+TARGET_DIR="{root}"
+prepare_python_env() {{ echo "py" >> "{log}"; return "${{PY_FAIL:-0}}"; }}
+prepare_signing_tools() {{ echo "sign" >> "{log}"; return 1; }}
+prepare_host_tools
+echo "OK=$? LEFT=${{#WORKER_PIDS[@]}}"
+PY_FAIL=2 prepare_host_tools || echo "FAIL=$? LEFT=${{#WORKER_PIDS[@]}}"
+'''
+            result = run_sourced(snippet)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('OK=0 LEFT=0', result.stdout)
+            self.assertIn('FAIL=2 LEFT=0', result.stdout)
+            self.assertEqual(sorted(log.read_text().splitlines()), ['py', 'py', 'sign', 'sign'])
+
+    def test_prepare_host_tools_cleans_up_both_workers_on_term(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-term ') as folder:
+            root = Path(folder)
+            py_pid_file = root / 'py.pid'
+            sign_pid_file = root / 'sign.pid'
+            snippet = f'''
+source "$INSTALLER"
+trap cleanup EXIT
+trap 'exit 143' TERM
+VERBOSE=1
+prepare_python_env() {{ sleep 30 & echo $! > "{py_pid_file}"; wait; }}
+prepare_signing_tools() {{ sleep 30 & echo $! > "{sign_pid_file}"; wait; }}
+run 'Preparing Python and signing tools' prepare_host_tools
+'''
+            proc = subprocess.Popen(
+                ['bash', '-c', snippet],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, env=installer_env(),
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if (py_pid_file.is_file() and py_pid_file.read_text().strip()
+                            and sign_pid_file.is_file() and sign_pid_file.read_text().strip()):
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail('workers did not start in time')
+                # Allow parent shell to finish registering sign_pid before TERM arrives.
+                time.sleep(0.05)
+                child_pids = [int(py_pid_file.read_text().strip()),
+                              int(sign_pid_file.read_text().strip())]
+                proc.send_signal(signal.SIGTERM)
+                rc = proc.wait(timeout=5)
+                self.assertEqual(rc, 143)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    alive = []
+                    for pid in child_pids:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            continue
+                        status_path = Path(f'/proc/{pid}/status')
+                        if status_path.is_file() and '\nState:\tZ' in status_path.read_text():
+                            continue
+                        alive.append(pid)
+                    if not alive:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(alive, [], f'surviving worker children: {alive}')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    def test_prepare_signing_tools_warns_and_succeeds_when_helpers_fail(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-sign-prep ') as folder:
+            root = Path(folder)
+            (root / 'tools/dc-codesign').mkdir(parents=True)
+            (root / 'tools/dc-codesign/Makefile').write_text('dc-codesign:\n\texit 1\n')
+            (root / 'tools/install-rcodesign.sh').write_text('#!/bin/sh\nexit 1\n')
+            result = run_sourced(
+                f'source "$INSTALLER"\nTARGET_DIR="{root}"\nprepare_signing_tools\n'
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('dc-codesign did not build', result.stderr)
+            self.assertIn('rcodesign could not be prepared ahead of time', result.stderr)
+
+    def test_dnf_repoquery_uses_sudo_and_toolbox_omits_weak_deps_and_no_ninja(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-dnf ') as folder:
+            log = Path(folder) / 'sudo.log'
+            snippet = f'''
+source "$INSTALLER"
+FAMILY=fedora
+INSIDE_TOOLBOX=1
+PACKAGES=(pkgA pkgB)
+sudo() {{ printf "%s\\n" "$*" >> "{log}"; }}
+git() {{ :; }}
+# Stock Fedora: no RPM Fusion ffmpeg-libs, whatever the host has installed.
+rpm() {{ return 1; }}
+check_repo_ffmpeg
+install_packages
+INSIDE_TOOLBOX=0
+install_packages
+'''
+            result = run_sourced(snippet)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = log.read_text().splitlines()
+            self.assertTrue(lines[0].startswith('dnf repoquery '), lines)
+            self.assertEqual(lines[1], 'dnf install -y --setopt=install_weak_deps=False pkgA pkgB')
+            self.assertEqual(lines[2], 'dnf install -y pkgA pkgB')
+
+            for family, content in (
+                ('fedora', 'ID=fedora\nVERSION_ID=44\n'),
+                ('debian', 'ID=debian\nVERSION_ID=14\n'),
+            ):
+                os_release = Path(folder) / f'os-release-{family}'
+                os_release.write_text(content)
+                pkg_result = run_sourced(
+                    f'source "$INSTALLER"\nCONTAINER_INSTALL=0\n'
+                    f'DARLING_OS_RELEASE="{os_release}" detect_distribution\n'
+                    f'printf "%s\\n" "${{PACKAGES[@]}}"\n'
+                )
+                self.assertEqual(pkg_result.returncode, 0, pkg_result.stderr)
+                packages = pkg_result.stdout.splitlines()
+                self.assertTrue(packages, family)
+                self.assertNotIn('ninja-build', packages, family)
+
+    def test_build_sh_skips_configure_only_when_requested_and_rendered(self):
+        with tempfile.TemporaryDirectory(prefix='build-skip-cfg ') as folder:
+            root = Path(folder)
+            (root / 'scripts').mkdir()
+            (root / 'build/runtime/tools').mkdir(parents=True)
+            shutil.copy2(ROOT / 'scripts/build.sh', root / 'scripts/build.sh')
+            cfg_log = root / 'cfg.log'
+            (root / 'scripts/configure.py').write_text(
+                f'with open({str(cfg_log)!r}, "a") as h: h.write("configured\\n")\n'
+            )
+            (root / 'scripts/prepare.py').write_text('raise SystemExit(99)\n')
+            # Without runtime-paths.sh, configure.py still runs even with RCLOL_SKIP_CONFIGURE=1.
+            r1 = subprocess.run(
+                ['sh', str(root / 'scripts/build.sh')],
+                capture_output=True, text=True, check=False,
+                env=dict(os.environ, RCLOL_SKIP_PREFLIGHT='1', RCLOL_SKIP_CONFIGURE='1'),
+            )
+            self.assertEqual(r1.returncode, 99)
+            self.assertEqual(cfg_log.read_text().splitlines(), ['configured'])
+            # Once runtime-paths.sh exists, RCLOL_SKIP_CONFIGURE=1 skips configure.py.
+            (root / 'build/runtime/tools/runtime-paths.sh').write_text('# rendered\n')
+            r2 = subprocess.run(
+                ['sh', str(root / 'scripts/build.sh')],
+                capture_output=True, text=True, check=False,
+                env=dict(os.environ, RCLOL_SKIP_PREFLIGHT='1', RCLOL_SKIP_CONFIGURE='1'),
+            )
+            self.assertEqual(r2.returncode, 99)
+            self.assertEqual(cfg_log.read_text().splitlines(), ['configured'])
 
 
 if __name__ == '__main__':

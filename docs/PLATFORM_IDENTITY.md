@@ -305,7 +305,9 @@ macOS (`4 GB` for a whole number of gigabytes; `VRAM (Dynamic, Max): 1536 MB`
 for the UHD 630), and the `-xml` entries use the keys, key order and vendor
 spelling of macOS (`sppci_bus`, `Intel`, `sppci_vendor_amd`). The fixed values
 are those of a MacBookPro16,1 on macOS 13; the 5500M's VRAM still follows
-`compat.gpu.vram`. The `Displays:` list a Mac prints under the GPU that drives
+`compat.gpu.vram`. Metal's `recommendedMaxWorkingSetSize` gives the same sizes:
+`compat.gpu.vram` for a device named as the 5500M, 1536 MB for one named as the
+UHD 630. The `Displays:` list a Mac prints under the GPU that drives
 a display is not reported yet. With `compat.gpu.name=host` or `profile=host`, NVIDIA
 cards keep host-derived names; the profiler uses the PCI ID database and can
 fall back to `NVIDIA Graphics`, while Metal uses the Vulkan device name, so the

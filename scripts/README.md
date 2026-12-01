@@ -47,6 +47,7 @@ sources in `tools/` and `scripts/`, never the generated copies.
 | `fhs-entry.sh` | Re-enter as the ordinary namespace user with scoped capabilities. |
 | `nix-session.sh` | Run setup and the client in the same rootless namespace. |
 | `nix-state.py` | Check per-prefix rootless readiness without starting Darling. |
+| `nix-gpu-check.py` | Warn when the host's NVIDIA Vulkan driver is hidden from the FHS. |
 | `nix-stop.py` | `--stop`: stop the workspace session or its `darlingserver` safely. |
 | `nix-lifecycle.py` | Hold namespace-local shutdown authority until the session exits. |
 | `nix-idle.py` | Read-only maintenance preflight; never signals a process. |
