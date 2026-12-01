@@ -1074,6 +1074,57 @@ class OmarchyTests(unittest.TestCase):
         self.assertNotIn('-Syu', calls)
 
 
+class FedoraFfmpegPackageTests(unittest.TestCase):
+    """Issue #399: RPM Fusion's ffmpeg-libs conflicts with the *-free-devel packages."""
+    FREE_DEVEL = ('libavcodec-free-devel', 'libavformat-free-devel',
+                  'libavutil-free-devel', 'libswresample-free-devel')
+
+    def run_with_rpm(self, snippet, *, rpmfusion):
+        with tempfile.TemporaryDirectory(prefix='install-native-ffmpeg ') as folder:
+            bin_dir = Path(folder) / 'stubs'
+            bin_dir.mkdir()
+            calls = Path(folder) / 'calls'
+            stubs = {
+                'sudo': f'printf "sudo %s\\n" "$*" >>"{calls}"',
+                'git': ':',
+                # rpm -q ffmpeg-libs succeeds only with RPM Fusion's FFmpeg.
+                'rpm': f'printf "rpm %s\\n" "$*" >>"{calls}"\n'
+                       f'[ "$*" = "-q ffmpeg-libs" ] && exit {0 if rpmfusion else 1}\n'
+                       'printf "9.0.2"',
+                'dnf': f'printf "dnf %s\\n" "$*" >>"{calls}"\nprintf "9.0.2\\n"',
+            }
+            for name, body in stubs.items():
+                stub = bin_dir / name
+                stub.write_text(f'#!/bin/sh\n{body}\n')
+                stub.chmod(0o755)
+            base_path = bin_sandbox(folder, 'bash', 'dirname', 'basename', 'head')
+            result = run_sourced('source "$INSTALLER"\nFAMILY=fedora\n' + snippet,
+                                 PATH=f'{bin_dir}:{base_path}')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return calls.read_text() if calls.exists() else ''
+
+    def install(self, *, rpmfusion):
+        calls = self.run_with_rpm(
+            f'PACKAGES=(cmake {" ".join(self.FREE_DEVEL)} git-lfs)\ninstall_packages\n',
+            rpmfusion=rpmfusion)
+        return next(line for line in calls.splitlines() if line.startswith('sudo dnf install'))
+
+    def test_rpmfusion_ffmpeg_installs_ffmpeg_devel_instead_of_free_devel(self):
+        line = self.install(rpmfusion=True)
+        self.assertEqual(line, 'sudo dnf install -y cmake git-lfs ffmpeg-devel')
+
+    def test_stock_fedora_keeps_the_free_devel_packages(self):
+        line = self.install(rpmfusion=False)
+        self.assertEqual(line, f'sudo dnf install -y cmake {" ".join(self.FREE_DEVEL)} git-lfs')
+
+    def test_repo_check_queries_the_package_that_will_be_installed(self):
+        calls = self.run_with_rpm('check_repo_ffmpeg\n', rpmfusion=True)
+        self.assertIn('ffmpeg-devel', calls)
+        self.assertNotIn('libavcodec-free-devel', calls)
+        calls = self.run_with_rpm('check_repo_ffmpeg\n', rpmfusion=False)
+        self.assertIn('libavcodec-free-devel', calls)
+
+
 class DesktopEntryTests(unittest.TestCase):
     def create_entry(self, *, inside_toolbox=0, backend='', name='darling-lol', helper=True,
                      helper_fails=False, entry=None, window_entries=0):
