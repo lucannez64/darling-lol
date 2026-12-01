@@ -15345,10 +15345,24 @@ index 00000000..e04f28b2
 +	}
 +}
 diff --git a/src/startup/darling.c b/src/startup/darling.c
-index a3f27fbf..1e10ad5e 100644
+index a3f27fbf..555eabc4 100644
 --- a/src/startup/darling.c
 +++ b/src/startup/darling.c
-@@ -174,6 +174,7 @@ int main(int argc, char ** argv)
+@@ -48,6 +48,13 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ 
+ char *prefix;
+ uid_t g_originalUid, g_originalGid;
++
++// The guest credentials of the user's sessions: macOS gives the first local
++// account uid 501 and the staff group. They are darlingserver's per-process
++// guest credentials only; the Linux processes, the prefix's files and
++// darlingserver's own privilege drop keep the Linux uid and gid.
++#define GUEST_UID 501
++#define GUEST_GID 20
+ bool g_fixPermissions = false;
+ char g_workingDirectory[4096];
+ 
+@@ -174,6 +181,7 @@ int main(int argc, char ** argv)
  		unlink(socketPath);
  		
  		setupWorkdir();
@@ -15356,7 +15370,16 @@ index a3f27fbf..1e10ad5e 100644
  		pidInit = spawnInitProcess();
  		putInitPid(pidInit);
  		
-@@ -977,12 +978,193 @@ int checkPrefixDir()
+@@ -645,7 +653,7 @@ void setupWorkingDir(int sockfd)
+ 
+ void setupIDs(int sockfd)
+ {
+-	int ids[2] = { g_originalUid, g_originalGid };
++	int ids[2] = { GUEST_UID, GUEST_GID };
+ 	pushShellspawnCommandData(sockfd, SHELLSPAWN_SETUIDGID, ids, sizeof(ids));
+ }
+ 
+@@ -977,12 +985,193 @@ int checkPrefixDir()
  	exit(1);
  }
  
@@ -15531,8 +15554,8 @@ index a3f27fbf..1e10ad5e 100644
 +	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
 +	{
 +		int n = files[i].kind == 2
-+			? formatGroup(content, sizeof(content), pw, g_originalGid)
-+			: formatPasswd(content, sizeof(content), pw, g_originalUid, g_originalGid, files[i].kind);
++			? formatGroup(content, sizeof(content), pw, GUEST_GID)
++			: formatPasswd(content, sizeof(content), pw, GUEST_UID, GUEST_GID, files[i].kind);
 +
 +		snprintf(path, sizeof(path), "%s%s", prefix, files[i].path);
 +		if (n < 0 || (size_t) n >= sizeof(content) || writeFileIfChanged(path, content) != 0)
@@ -15552,7 +15575,7 @@ index a3f27fbf..1e10ad5e 100644
  	
  	const char* dirs[] = {
  		"/Volumes",
-@@ -1018,68 +1200,8 @@ void setupPrefix()
+@@ -1018,68 +1207,8 @@ void setupPrefix()
  		createDir(path);
  	}
  
@@ -15571,8 +15594,7 @@ index a3f27fbf..1e10ad5e 100644
 -		fprintf(stderr, "Failed to open /private/etc/passwd within the prefix\n");
 -		exit(1);
 -	}
-+	writeAccountFiles();
- 
+-
 -	fprintf(file,
 -		"root:*:0:0:System Administrator:/var/root:/bin/sh\n"
 -		"%s:*:%d:%d:Darling User:/Users/%s:/bin/bash\n",
@@ -15590,7 +15612,8 @@ index a3f27fbf..1e10ad5e 100644
 -		fprintf(stderr, "Failed to open /private/etc/master.passwd within the prefix\n");
 -		exit(1);
 -	}
--
++	writeAccountFiles();
+ 
 -	fprintf(file,
 -		"root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
 -		"%s:*:%d:%d::0:0:Darling User:/Users/%s:/bin/bash\n",

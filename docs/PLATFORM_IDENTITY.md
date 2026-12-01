@@ -349,3 +349,28 @@ reports come from that macOS build's kernel collection, so every Mac running
 23H124 reports the same ones; a per-prefix value would describe no real build.
 `python3 -m unittest tests.test_kext_request` checks the list and the request
 handling without starting Darling.
+
+## Guest account
+
+`darling` writes the prefix's `/etc/passwd`, `/etc/master.passwd` and
+`/etc/group` when it creates the prefix and again each time it starts the
+container, so existing prefixes follow; a file is replaced only when its
+content changes. The layout is the one macOS 15 gives the first local account:
+
+- the user keeps the Linux login name and `/Users/<name>`, with uid 501, the
+  `staff` group (gid 20), `/bin/zsh` as the login shell and the first GECOS
+  field of the Linux account (or the login name) as the full name;
+- `/etc/group` lists the macOS groups, with the user in `staff`, `everyone`,
+  `localaccounts`, `admin`, `_appstore`, `_lpadmin`, `_lpoperator`,
+  `_developer`, `_analyticsusers`, `_appserverusr` and `_appserveradm`, the
+  groups Setup Assistant gives that account. The `com.apple.access_*` groups
+  that Sharing settings add are left out;
+- shellspawn sets each session's groups from that file before dropping to the
+  user, as `initgroups` does at login, so `getgroups` no longer reports the
+  Linux account's groups.
+
+Uid 501 and gid 20 are darlingserver's per-process guest credentials only.
+The Linux processes, the files in the prefix and darlingserver's own
+privilege drop keep the Linux uid and gid, and `stat` in the guest already
+reports the session's uid as the owner of every file. Edits to these three
+files inside the prefix are overwritten at the next container start.

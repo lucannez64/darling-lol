@@ -6,7 +6,9 @@ macOS records the user's full name and zsh, and darling now rewrites the files
 each time the container starts so existing prefixes follow. The group file
 lists the groups macOS has, with the user in the ones Setup Assistant gives
 the first account, and shellspawn gives each session those groups instead of
-the Linux account's.
+the Linux account's. The guest credentials of user sessions are uid 501 and
+the staff group, as for the first account on macOS; the Linux side keeps the
+Linux uid and gid.
 """
 from pathlib import Path
 import re
@@ -181,6 +183,27 @@ int main(void) {
 	return 0;
 }
 ''')
+
+    def test_sessions_run_as_uid_501_in_staff(self):
+        source = self.source()
+        self.assertIn('#define GUEST_UID 501', source)
+        self.assertIn('#define GUEST_GID 20', source)
+        ids = function(source, 'setupIDs')
+        self.assertIn('int ids[2] = { GUEST_UID, GUEST_GID };', ids)
+        self.assertNotIn('g_originalUid', ids)
+
+        writer = function(source, 'writeAccountFiles')
+        self.assertIn('formatGroup(content, sizeof(content), pw, GUEST_GID)', writer)
+        self.assertIn('formatPasswd(content, sizeof(content), pw, GUEST_UID, GUEST_GID, files[i].kind)',
+                      writer)
+        # Files are still read from the Linux account and written as it.
+        self.assertIn('getpwuid(g_originalUid)', writer)
+
+    def test_linux_side_keeps_the_linux_ids(self):
+        source = self.source()
+        init = function(source, 'spawnInitProcess')
+        self.assertIn('snprintf(uid_str, sizeof(uid_str), "%d", g_originalUid);', init)
+        self.assertIn('fprintf(file, "0 %d 1\\n", g_originalUid);', init)
 
     def test_files_are_refreshed_when_the_container_starts(self):
         source = self.source()
