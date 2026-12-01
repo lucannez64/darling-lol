@@ -98,6 +98,7 @@ class FetchPathspecsTests(unittest.TestCase):
         self.checkout = Path(self.temporary.name)
         (self.checkout / '.gitmodules').write_text(
             '[submodule "src/external/xnu"]\n\tpath = src/external/xnu\n'
+            '[submodule "src/external/WebCore"]\n\tpath = src/external/WebCore\n'
             '[submodule "src/external/JavaScriptCore"]\n\tpath = src/external/JavaScriptCore\n'
             '[submodule "src/external/WTF"]\n\tpath = src/external/WTF\n'
             '[submodule "src/external/bmalloc"]\n\tpath = src/external/bmalloc\n'
@@ -140,8 +141,73 @@ class FetchPathspecsTests(unittest.TestCase):
                  'src/external/libressl-2.5.5', 'src/external/libressl-2.6.5',
                  'src/external/openjdk'],
             )
-        with patch.dict(os.environ, {'RCLOL_FETCH_ALL_SUBMODULES': '1'}):
-            self.assertEqual(len(self.namespace['fetch_pathspecs'](self.checkout)), 15)
+        with patch.dict(os.environ, {**clean, 'RCLOL_FETCH_ALL_SUBMODULES': '1'}):
+            self.assertEqual(len(self.namespace['fetch_pathspecs'](self.checkout)), 16)
+
+    def test_component_gated_submodules_follow_cmake_components(self):
+        clean = {
+            'RCLOL_FETCH_ALL_SUBMODULES': '',
+            'RCLOL_DARLING_COMPONENTS': '',
+            'RCLOL_SKIP_LEGACY_LIBRESSL': '',
+            'RCLOL_SKIP_OPENJDK': '',
+        }
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'all'}):
+            self.assertEqual(
+                self.namespace['fetch_pathspecs'](self.checkout),
+                ['src/external/xnu', 'src/external/JavaScriptCore',
+                 'src/external/WTF', 'src/external/bmalloc', 'src/external/gnutar',
+                 'src/external/python', 'src/external/python_modules',
+                 'src/external/pyobjc', 'src/external/ruby', 'src/external/perl',
+                 'src/external/libffi'],
+            )
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'cli_extra'}):
+            self.assertEqual(
+                self.namespace['fetch_pathspecs'](self.checkout),
+                ['src/external/xnu', 'src/external/gnutar'],
+            )
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'jsc'}):
+            self.assertEqual(
+                self.namespace['fetch_pathspecs'](self.checkout),
+                ['src/external/xnu', 'src/external/JavaScriptCore',
+                 'src/external/WTF', 'src/external/bmalloc'],
+            )
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'webkit'}):
+            self.assertEqual(
+                self.namespace['fetch_pathspecs'](self.checkout),
+                ['src/external/xnu', 'src/external/WTF', 'src/external/bmalloc'],
+            )
+
+    def test_component_semicolons_and_cmake_false_values_match_cmake(self):
+        clean = {
+            'RCLOL_FETCH_ALL_SUBMODULES': '',
+            'RCLOL_DARLING_COMPONENTS': '',
+            'RCLOL_SKIP_LEGACY_LIBRESSL': '',
+            'RCLOL_SKIP_OPENJDK': '',
+        }
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'cli;python'}):
+            semicolon = self.namespace['fetch_pathspecs'](self.checkout)
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'cli,python'}):
+            comma = self.namespace['fetch_pathspecs'](self.checkout)
+        self.assertEqual(semicolon, comma)
+        self.assertEqual(
+            semicolon,
+            ['src/external/xnu', 'src/external/python',
+             'src/external/python_modules', 'src/external/pyobjc',
+             'src/external/libffi'],
+        )
+        for false_value in ('N', 'n', 'IGNORE', 'FOO-NOTFOUND'):
+            with self.subTest(value=false_value), patch.dict(
+                os.environ,
+                {**clean,
+                 'RCLOL_SKIP_LEGACY_LIBRESSL': false_value,
+                 'RCLOL_SKIP_OPENJDK': false_value},
+            ):
+                self.assertEqual(
+                    self.namespace['fetch_pathspecs'](self.checkout),
+                    ['src/external/xnu', 'src/external/libressl-2.2.9',
+                     'src/external/libressl-2.5.5', 'src/external/libressl-2.6.5',
+                     'src/external/openjdk'],
+                )
 
 
 @unittest.skipUnless(shutil.which('git') and shutil.which('git-lfs'),
