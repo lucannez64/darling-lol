@@ -144,17 +144,24 @@ class ConfigureStampTests(unittest.TestCase):
                 capture_output=True).returncode)
 
     def test_build_option_env_overrides_invalidate_stamp(self):
-        self.assertEqual(0, self.record())
-        self.assertEqual(0, self.check())
-        for name, override in (
-            ('RCLOL_DARLING_COMPONENTS', 'stock'),
-            ('RCLOL_SKIP_LEGACY_LIBRESSL', 'OFF'),
-            ('RCLOL_SKIP_OPENJDK', 'OFF'),
-            ('RCLOL_FAST_STUBS', 'OFF'),
-        ):
-            with self.subTest(name=name), mock.patch.dict(os.environ, {name: override}):
-                self.assertEqual(1, self.check())
-        self.assertEqual(0, self.check())
+        baseline = {
+            'RCLOL_DARLING_COMPONENTS': '',
+            'RCLOL_SKIP_LEGACY_LIBRESSL': '',
+            'RCLOL_SKIP_OPENJDK': '',
+            'RCLOL_FAST_STUBS': '',
+        }
+        with mock.patch.dict(os.environ, baseline):
+            self.assertEqual(0, self.record())
+            self.assertEqual(0, self.check())
+            for name, override in (
+                ('RCLOL_DARLING_COMPONENTS', 'stock'),
+                ('RCLOL_SKIP_LEGACY_LIBRESSL', 'OFF'),
+                ('RCLOL_SKIP_OPENJDK', 'OFF'),
+                ('RCLOL_FAST_STUBS', 'OFF'),
+            ):
+                with self.subTest(name=name), mock.patch.dict(os.environ, {name: override}):
+                    self.assertEqual(1, self.check())
+            self.assertEqual(0, self.check())
 
     def test_darling_patch_exposes_component_and_fast_stub_gates(self):
         patch_text = (ROOT / 'patches/darling.patch').read_text()
