@@ -34,6 +34,12 @@ def translate(body):
         ('dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) waitNS), dispatch_get_main_queue(), presentBlock)',
          'dispatch_after(waitNS, presentBlock)'),
         ('dispatch_async(dispatch_get_main_queue(), presentBlock)', 'dispatch_async(presentBlock)'),
+        ('dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) (retryNS - nowNS)), dispatch_get_main_queue(), ^{',
+         'dispatch_after(retryNS - nowNS, [=]{'),
+        ('[self runQueuedPresent: ticket dueTick: retryNS sample: intervalSample]',
+         'runQueuedPresent(ticket, retryNS, intervalSample)'),
+        ('[self runQueuedPresent: ticket dueTick: dueNS sample: intervalSample]',
+         'runQueuedPresent(ticket, dueNS, intervalSample)'),
         ('[self->_drawableCondition lock]', '_drawableCondition->lock()'),
         ('[self->_drawableCondition unlock]', '_drawableCondition->unlock()'),
         ('[self retireSwappedPresentation]', 'retireSwappedPresentation()'),
@@ -85,6 +91,8 @@ class MetalPresentationTicketChecks(unittest.TestCase):
         }
         layer_methods = {
             'void retireSwappedPresentation()': '- (void)retireSwappedPresentation',
+            'void runQueuedPresent(uint64_t ticket, uint64_t dueNS, Sample* intervalSample)':
+                '- (void)runQueuedPresent:',
             'bool queuePresent(NSUInteger drawableID, CAMetalDrawableActual* drawable)':
                 '- (BOOL)queuePresent: (NSUInteger)drawableID fromDrawable:',
             'void releaseDrawable(NSUInteger drawableID, CAMetalDrawableActual* drawable)':
@@ -93,7 +101,7 @@ class MetalPresentationTicketChecks(unittest.TestCase):
             'void prepareRenderForFrame(uint64_t frame, Context* context)':
                 '- (void)prepareRenderForFrame:',
         }
-        definitions = sources.function(layer, 'rclolAdmitPresent') + sources.function(layer, 'rclolPresentTickServed')
+        definitions = sources.function(layer, 'rclolAdmitPresent') + sources.function(layer, 'rclolClaimPresentTick')
         for owner, source, methods in (('Context', context, context_methods), ('Layer', layer, layer_methods)):
             for declaration, signature in methods.items():
                 result, name = declaration.split(' ', 1)
@@ -244,7 +252,7 @@ static void runCallback(){
 // Blocks queued for a later display tick, with the time they are due.
 static std::deque<std::pair<uint64_t,std::function<void()>>> delayed;
 static void dispatch_after(uint64_t waitNS,std::function<void()> callback){
- assert(submittingCondition && submittingCondition->locked && waitNS);
+ assert(waitNS); // also called unlocked, by a present that is sent to the next tick
  delayed.emplace_back(clockNS+waitNS,std::move(callback));
 }
 static void runDelayed(){
@@ -345,6 +353,7 @@ struct Layer {
  bool queuePresent(NSUInteger,CAMetalDrawableActual*);
  void releaseDrawable(NSUInteger,CAMetalDrawableActual*);
  void retireSwappedPresentation();
+ void runQueuedPresent(uint64_t,uint64_t,Sample*);
  void recreateDrawables();
  void prepareRenderForFrame(uint64_t,Context*);
  bool waitForDrawable();
@@ -500,11 +509,13 @@ int main(int argc,char** argv){
   assert(callbacks.size()==1 && delayed.empty());
   runCallback(); assert(c.renderer.renders==1);
   clockNS=5100; assert(layer.submit(0)); // before the tick: waits for it
-  assert(callbacks.empty() && delayed.size()==1 && delayed.front().first==6000);
-  runDelayed(); assert(c.renderer.renders==2);
-  clockNS=6001; assert(layer.submit(1)); // the waited present armed the next tick
-  assert(callbacks.empty() && delayed.size()==1 && delayed.front().first==7000);
-  runDelayed(); assert(c.renderer.renders==3);
+  clockNS=5200; assert(layer.submit(1)); // a second one queued for the same tick
+  assert(callbacks.empty() && delayed.size()==2);
+  assert(delayed[0].first==6000 && delayed[1].first==6000);
+  runDelayed(); assert(c.renderer.renders==2 && layer._nextPresentDeadlineNS==7000);
+  runDelayed(); // the tick is used: this one is sent to the tick the first one armed
+  assert(c.renderer.renders==2 && delayed.size()==1 && delayed.front().first==7000);
+  runDelayed(); assert(clockNS==7000 && c.renderer.renders==3);
   assert((c.renderer.textures==std::vector<size_t>{2,0,1}));
   // A pool reset forgets the pending tick.
   assert(layer._nextPresentDeadlineNS==8000);

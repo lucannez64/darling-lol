@@ -258,10 +258,10 @@ class MetalPresentAdmissionSchedule(unittest.TestCase):
     def test_one_present_per_tick(self):
         layer = _CheckerShim().patched('cocotron', 'QuartzCore/CAMetalLayer.mm')
         admit = function_text(layer, 'static uint64_t rclolAdmitPresent(')
-        served = function_text(layer, 'static void rclolPresentTickServed(')
+        served = function_text(layer, 'static uint64_t rclolClaimPresentTick(')
         # The layer calls both helpers and keeps no second copy of the arithmetic.
         self.assertIn('rclolAdmitPresent(&_nextPresentDeadlineNS, nowNS, admissionNS)', layer)
-        self.assertIn('rclolPresentTickServed(&self->_nextPresentDeadlineNS, dueNS, admissionNS)', layer)
+        self.assertIn('rclolClaimPresentTick(&self->_nextPresentDeadlineNS, dueNS, nowNS, admissionNS)', layer)
         self.assertNotIn('_nextPresentDeadlineNS = 0; /* the tick is served', layer)
         source = r'''
 #include <cstdint>
@@ -278,8 +278,8 @@ int main() {
         const uint64_t due = rclolAdmitPresent(&deadline, now, tick);
         if (due) {
             if (due <= now) { puts("a waited tick is in the past"); return 1; }
-            now = due;
-            rclolPresentTickServed(&deadline, due, tick);
+            now = due + 200000; /* the main thread serves it 0.2 ms late */
+            if (rclolClaimPresentTick(&deadline, due, now, tick) != 0) { puts("lone present lost its tick"); return 1; }
         }
         ++presents;
         now += 1000;
@@ -290,18 +290,32 @@ int main() {
     now += 5 * tick;
     if (rclolAdmitPresent(&deadline, now, tick) != 0) { puts("present after idle was delayed"); return 3; }
 
-    /* A burst before the tick waits for that one tick, and only its first block arms the next. */
+    /* A burst before the tick waits for that one tick. Only its first present renders at
+     * the tick; the second is sent to the tick the first one armed, and renders there. */
     const uint64_t first = rclolAdmitPresent(&deadline, now + 10, tick);
     const uint64_t second = rclolAdmitPresent(&deadline, now + 20, tick);
     if (!first || first != second || first != now + tick) { puts("burst did not share the tick"); return 4; }
-    rclolPresentTickServed(&deadline, first, tick);
-    rclolPresentTickServed(&deadline, second, tick);
-    if (deadline != first + tick) { puts("burst armed more than one tick"); return 5; }
+    if (rclolClaimPresentTick(&deadline, first, first, tick) != 0) { puts("first of the burst waited"); return 5; }
+    const uint64_t retry = rclolClaimPresentTick(&deadline, second, first + 5, tick);
+    if (retry != first + tick) { puts("second of the burst rendered in the same tick"); return 6; }
+    if (rclolClaimPresentTick(&deadline, retry, retry, tick) != 0 || deadline != retry + tick) {
+        puts("deferred present did not render at its new tick"); return 8;
+    }
 
-    /* A block that runs after the pool was reset leaves the new state alone. */
+    /* A present served a whole tick late arms the next tick from now, not from its stale
+     * tick, so the present after it still waits a full tick. */
+    deadline = 0; now = 1000000;
+    rclolAdmitPresent(&deadline, now, tick);
+    const uint64_t late = rclolAdmitPresent(&deadline, now + 1, tick);
+    const uint64_t served_at = late + 4 * tick;
+    if (rclolClaimPresentTick(&deadline, late, served_at, tick) != 0) { puts("late present lost its tick"); return 9; }
+    if (rclolAdmitPresent(&deadline, served_at + 1, tick) != served_at + tick) {
+        puts("present after a late one ran at once"); return 10;
+    }
+
+    /* A present admitted to run at once (no tick) always renders. */
+    if (rclolClaimPresentTick(&deadline, 0, served_at + 2, tick) != 0) { puts("immediate present waited"); return 11; }
     deadline = 0;
-    rclolPresentTickServed(&deadline, first, tick);
-    if (deadline != 0) { puts("stale block armed a tick"); return 6; }
 
     /* No admission: nothing waits and nothing is recorded. */
     if (rclolAdmitPresent(&deadline, now, 0) != 0 || deadline != 0) { puts("exempt process was paced"); return 7; }

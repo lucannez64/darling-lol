@@ -15583,10 +15583,10 @@ index d6f86b31..53b94d82 100644
  
  static void glDebugCallback(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar* message, const void* context) {
 diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
-index b81e2e141..69ee99084 100644
+index b81e2e141..0abc6f802 100644
 --- a/QuartzCore/CAMetalLayer.mm
 +++ b/QuartzCore/CAMetalLayer.mm
-@@ -25,7 +25,152 @@
+@@ -25,7 +25,158 @@
  #import <QuartzCore/CALayerContext.h>
  #import <Metal/stubs.h>
  
@@ -15667,13 +15667,19 @@ index b81e2e141..69ee99084 100644
 +	return 0;
 +}
 +
-+/* Called when a present that waited for the tick dueNS runs. The first one of that tick arms
-+ * the tick after it, so a steady producer keeps one present per tick. Clearing the deadline
-+ * instead would let the next present run at once: two presents per tick. */
-+static void rclolPresentTickServed(uint64_t *deadlineNS, uint64_t dueNS, uint64_t intervalNS)
++/* Called when a present that waited for the tick dueNS is about to render. Returns 0 when it
++ * may render: it is the first of that tick and arms the tick after it, so a steady producer
++ * keeps one present per tick. Returns the tick to wait for when another present already used
++ * this one. The next tick keeps its phase unless this present ran a whole tick late; then it
++ * counts from now, so the next present does not follow at once. */
++static uint64_t rclolClaimPresentTick(uint64_t *deadlineNS, uint64_t dueNS, uint64_t nowNS, uint64_t intervalNS)
 +{
-+	if (dueNS && *deadlineNS == dueNS)
-+		*deadlineNS = dueNS + intervalNS;
++	if (!intervalNS || !dueNS)
++		return 0;
++	if (*deadlineNS != dueNS && *deadlineNS > nowNS)
++		return *deadlineNS;
++	*deadlineNS = (nowNS >= dueNS + intervalNS ? nowNS : dueNS) + intervalNS;
++	return 0;
 +}
 +
 +// Diagnostics are off unless /tmp/metal-debug-trace exists when the process starts.
@@ -15739,7 +15745,7 @@ index b81e2e141..69ee99084 100644
  
  #import "CALayerInternal.h"
  
-@@ -205,6 +350,69 @@ static void reportGLErrors(void) {
+@@ -205,6 +356,69 @@ static void reportGLErrors(void) {
  
  @end
  
@@ -15809,7 +15815,7 @@ index b81e2e141..69ee99084 100644
  @implementation CAMetalLayerInternal
  
  #if DARLING_METAL_ENABLED
-@@ -363,23 +571,64 @@ static void reportGLErrors(void) {
+@@ -363,23 +577,64 @@ static void reportGLErrors(void) {
  - (id<CAMetalDrawable>)nextDrawable
  {
  	std::shared_ptr<CAMetalDrawableActual> drawable = nullptr;
@@ -15877,7 +15883,7 @@ index b81e2e141..69ee99084 100644
  		[_drawableCondition unlock];
  		return nil;
  	}
-@@ -400,6 +649,8 @@ static void reportGLErrors(void) {
+@@ -400,6 +655,8 @@ static void reportGLErrors(void) {
  	}
  
  	_usableDrawablesBitmap &= ~(1u << drawableID);
@@ -15886,7 +15892,7 @@ index b81e2e141..69ee99084 100644
  
  	drawable = _drawables[drawableID];
  
-@@ -408,25 +659,92 @@ static void reportGLErrors(void) {
+@@ -408,25 +665,109 @@ static void reportGLErrors(void) {
  	return [[[CAMetalDrawableInternal alloc] initWithLayer: self drawable: drawable] autorelease];
  }
  
@@ -15895,6 +15901,39 @@ index b81e2e141..69ee99084 100644
 +{
 +    if (_preparedPresentation > _retiredPresentation && [_context didSwapRenderFrame: _preparedFrame])
 +        _retiredPresentation = _preparedPresentation;
++}
++
++// Runs one queued present on the window thread. dueNS is the display tick it waited for, 0 when
++// it was admitted to run at once.
++- (void)runQueuedPresent: (uint64_t)ticket dueTick: (uint64_t)dueNS sample: (PresentIntervalSample *)intervalSample
++{
++    const uint64_t admissionNS = rclolMetalPresentIntervalNS();
++    [self->_drawableCondition lock];
++    [self retireSwappedPresentation];
++    BOOL served = ticket <= self->_retiredPresentation;
++    // darling-lol: two presents queued for the same tick must not both render at it. The
++    // second one waits for the tick the first one armed and keeps its ticket.
++    const uint64_t nowNS = (served || !dueNS) ? 0 : (uint64_t) presentIntervalNow();
++    const uint64_t retryNS = served ? 0 : rclolClaimPresentTick(&self->_nextPresentDeadlineNS, dueNS, nowNS, admissionNS);
++    [self->_drawableCondition unlock];
++    if (served) return;
++    if (retryNS) {
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) (retryNS - nowNS)), dispatch_get_main_queue(), ^{
++            [self runQueuedPresent: ticket dueTick: retryNS sample: intervalSample];
++        });
++        return;
++    }
++
++    if (intervalSample) intervalSample->renderStart.store(presentIntervalNow());
++    darlingMetalTrace("present-block-runs", 0, 0);
++    CFTimeInterval blockStart = CACurrentMediaTime();
++    [self->_context render];
++    if (intervalSample) intervalSample->renderDone.store(presentIntervalNow());
++    CFTimeInterval renderDone = CACurrentMediaTime();
++    darlingMetalTiming("mainBlockRender", renderDone - blockStart);
++    [self->_context flushForQueuedPresentation];
++    if (intervalSample) intervalSample->flushDone.store(presentIntervalNow(), std::memory_order_release);
++    darlingMetalTiming("mainBlockFlush", CACurrentMediaTime() - renderDone);
 +}
 +
  - (void)queuePresent: (NSUInteger)drawableID
@@ -15938,23 +15977,7 @@ index b81e2e141..69ee99084 100644
 +    const uint64_t dueNS = rclolAdmitPresent(&_nextPresentDeadlineNS, nowNS, admissionNS);
 +    const uint64_t waitNS = dueNS ? dueNS - nowNS : 0;
 +    void (^presentBlock)(void) = ^{
-+        [self->_drawableCondition lock];
-+        [self retireSwappedPresentation];
-+        BOOL served = ticket <= self->_retiredPresentation;
-+        rclolPresentTickServed(&self->_nextPresentDeadlineNS, dueNS, admissionNS);
-+        [self->_drawableCondition unlock];
-+        if (served) return;
-+
-+        if (intervalSample) intervalSample->renderStart.store(presentIntervalNow());
-+        darlingMetalTrace("present-block-runs", 0, 0);
-+        CFTimeInterval blockStart = CACurrentMediaTime();
-+        [self->_context render];
-+        if (intervalSample) intervalSample->renderDone.store(presentIntervalNow());
-+        CFTimeInterval renderDone = CACurrentMediaTime();
-+        darlingMetalTiming("mainBlockRender", renderDone - blockStart);
-+        [self->_context flushForQueuedPresentation];
-+        if (intervalSample) intervalSample->flushDone.store(presentIntervalNow(), std::memory_order_release);
-+        darlingMetalTiming("mainBlockFlush", CACurrentMediaTime() - renderDone);
++        [self runQueuedPresent: ticket dueTick: dueNS sample: intervalSample];
 +    };
 +    if (waitNS > 0)
 +        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) waitNS), dispatch_get_main_queue(), presentBlock);
@@ -15983,7 +16006,7 @@ index b81e2e141..69ee99084 100644
  	[_drawableCondition unlock];
  }
  
-@@ -445,6 +763,9 @@ static void reportGLErrors(void) {
+@@ -445,6 +786,9 @@ static void reportGLErrors(void) {
  		drawable->didDrop();
  	}
  	_queuedDrawableCount = 0;
@@ -15993,7 +16016,7 @@ index b81e2e141..69ee99084 100644
  
  	// clear the drawable array (and disown them so they don't try to queue with us anymore)
  	for (auto& drawable: _drawables) {
-@@ -455,9 +776,21 @@ static void reportGLErrors(void) {
+@@ -455,9 +799,21 @@ static void reportGLErrors(void) {
  	}
  	_usableDrawablesBitmap = 0;
  
@@ -16016,7 +16039,7 @@ index b81e2e141..69ee99084 100644
  		return;
  	}
  
-@@ -493,6 +826,11 @@ static void reportGLErrors(void) {
+@@ -493,6 +849,11 @@ static void reportGLErrors(void) {
  	[_drawableCondition unlock];
  
  	@synchronized(self) {
@@ -16028,7 +16051,7 @@ index b81e2e141..69ee99084 100644
  		// resize the render texture
  		if (_tex != 0) {
  			reportGLErrors();
-@@ -506,6 +844,10 @@ static void reportGLErrors(void) {
+@@ -506,6 +867,10 @@ static void reportGLErrors(void) {
  			glTextureParameteri(_tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
  			glTextureParameteri(_tex, GL_TEXTURE_WRAP_S, GL_REPEAT);
  			glTextureParameteri(_tex, GL_TEXTURE_WRAP_T, GL_REPEAT);
@@ -16039,7 +16062,7 @@ index b81e2e141..69ee99084 100644
  			reportGLErrors();
  		}
  	}
-@@ -514,13 +856,27 @@ static void reportGLErrors(void) {
+@@ -514,13 +879,27 @@ static void reportGLErrors(void) {
  }
  
  - (void)prepareRender
@@ -16067,7 +16090,7 @@ index b81e2e141..69ee99084 100644
  		std::copy(_queuedDrawables.begin() + 1, _queuedDrawables.end(), _queuedDrawables.begin());
  	}
  	[_drawableCondition unlock];
-@@ -528,27 +884,84 @@ static void reportGLErrors(void) {
+@@ -528,27 +907,84 @@ static void reportGLErrors(void) {
  	if (drawable) {
  		// wait for the drawable to be fully rendered before copying it to the render texture
  		// (this is a GPU-side wait)
@@ -16101,8 +16124,7 @@ index b81e2e141..69ee99084 100644
 +				}
 +				darlingMetalTrace("source-stats", (long) lit, (long) (total / (width * height)));
 +			}
- 		}
--		_lastPresentedDrawable = drawable;
++		}
 +		// Diagnostic: every 150th presented frame, log pixel statistics of what is about to be shown
 +		// and save a few of them as /tmp/metal-frame-<n>.ppm.
 +		static unsigned long frameCounter = 0;
@@ -16133,7 +16155,8 @@ index b81e2e141..69ee99084 100644
 +					fclose(out);
 +				}
 +			}
-+		}
+ 		}
+-		_lastPresentedDrawable = drawable;
 +
 +		// CARenderer samples drawable->texture()->glTexture() directly once rotated below.
 +        // A presented handler may synchronously render this layer again. Select
@@ -16164,7 +16187,7 @@ index b81e2e141..69ee99084 100644
  }
  
  //
-@@ -575,6 +988,11 @@ static void reportGLErrors(void) {
+@@ -575,6 +1011,11 @@ static void reportGLErrors(void) {
  {
  	[super _setContext: context];
  
@@ -16176,7 +16199,7 @@ index b81e2e141..69ee99084 100644
  	if (_tex == 0) {
  		// create our textures now using the context's CGLContext
  		CGLContextObj prev = CGLGetCurrentContext();
-@@ -589,10 +1007,15 @@ static void reportGLErrors(void) {
+@@ -589,10 +1030,15 @@ static void reportGLErrors(void) {
  		glTextureParameteri(_tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
  		glTextureParameteri(_tex, GL_TEXTURE_WRAP_S, GL_REPEAT);
  		glTextureParameteri(_tex, GL_TEXTURE_WRAP_T, GL_REPEAT);
