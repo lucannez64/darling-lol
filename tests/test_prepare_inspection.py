@@ -65,12 +65,15 @@ class PreparationInspectionTests(unittest.TestCase):
 
         repo = self.root / 'repo'
         repo.mkdir()
-        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        # The scrubbed environment uses_lfs reads with: an inherited GIT_INDEX_FILE
+        # (a hook runs the suite) would stage the fixture into the caller's index.
+        env = self.namespace['git_environment']()
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=env)
         self.assertFalse(uses_lfs(repo))
 
         (repo / 'sub').mkdir()
         (repo / 'sub/.gitattributes').write_text('*.dylib filter=lfs diff=lfs merge=lfs -text\n')
-        subprocess.run(['git', '-C', str(repo), 'add', 'sub/.gitattributes'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'add', 'sub/.gitattributes'], check=True, env=env)
         self.assertTrue(uses_lfs(repo))
 
         repo2 = self.root / 'repo2'

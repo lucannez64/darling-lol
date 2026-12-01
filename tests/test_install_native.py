@@ -2070,6 +2070,8 @@ INSTALL_FAIL=1 install_system_components
             ])
             self.assertIn('Install stamp not recorded', result.stderr)
 
+    # sign_sdk_runtime returns early when the SDK is writable, and root can write to 0555.
+    @unittest.skipIf(os.geteuid() == 0, 'root can write to a read-only directory')
     def test_sign_sdk_runtime_records_sdk_stamp_and_warns_on_stamp_failure(self):
         with tempfile.TemporaryDirectory(prefix='install-native-sdk-stamp ') as folder:
             root = Path(folder)
