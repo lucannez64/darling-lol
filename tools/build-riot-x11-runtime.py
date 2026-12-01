@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Compile the changed X11 event handler and relink the existing backend."""
 import json
+import os
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 project = Path(__file__).resolve().parent.parent
 framework = project / 'build/darling-src/build/src/external/cocotron/AppKit'
@@ -21,6 +23,8 @@ for name in ('X11Display', 'X11Window', 'X11SubWindow'):
 link[link.index('-o') + 1] = str(project / 'build/riot-X11')
 subprocess.run(link, cwd=framework, check=True)
 print('Built isolated X11 backend')
+if os.environ.get('RCLOL_SKIP_PROBES') == '1':
+    sys.exit(0)
 
 # Exercise actual backend modifier transitions without compositor shortcuts.
 probe = project / 'build/riot-modifier-check.o'

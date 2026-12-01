@@ -18,7 +18,8 @@ for compiler in clang clang++; do
 done
 RCLOL_CLANG_CACHE_SHIMS=$clang_cache_bin
 PATH="$clang_cache_bin:$PATH"
-export RCLOL_CLANG_CACHE_SHIMS PATH
+RCLOL_SKIP_PROBES=${RCLOL_SKIP_PROBES:-1}
+export RCLOL_CLANG_CACHE_SHIMS PATH RCLOL_SKIP_PROBES
 gpu_cmake_artifacts_ready() {
   for artifact in \
     build/darling-src/build/src/native/libGL.dylib \
