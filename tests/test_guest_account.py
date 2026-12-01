@@ -201,6 +201,80 @@ int main(void) {
         # A missing Linux account must not stop the container from starting.
         self.assertNotIn('exit(', writer)
 
+    def test_service_accounts_survive_the_rewrite(self):
+        # The launcher adds trustd's account to all three files before Darling starts,
+        # and trustd's launchd job runs as that user. Dropping the record at container
+        # start left trustd unable to start: the League client then hung on its first
+        # certificate check.
+        tool = (compat.ROOT / 'tools/ensure-darling-service-accounts.py').read_text()
+        added = dict(re.findall(r'"(passwd|master\.passwd|group)": "([^"]+)"', tool))
+        self.assertEqual(set(added), {'passwd', 'master.passwd', 'group'})
+        self.assertTrue(all(entry.startswith('_trustd:') for entry in added.values()))
+
+        source = self.source()
+        writer = function(source, 'writeAccountFiles')
+        self.assertLess(writer.index('keepServiceAccounts(content, sizeof(content), path)'),
+                        writer.index('writeFileIfChanged(path, content)'))
+        keep = function(source, 'keepServiceAccounts')
+        with tempfile.TemporaryDirectory() as folder:
+            files = {name: Path(folder) / name for name in added}
+            # What a prefix holds after the launcher tool ran on the previous layout.
+            files['passwd'].write_text('root:*:0:0:System Administrator:/var/root:/bin/sh\n'
+                                       'pedro:*:1000:1000:Darling User:/Users/pedro:/bin/bash\n'
+                                       + added['passwd'] + '\n')
+            files['master.passwd'].write_text('# comment\n' + added['master.passwd'] + '\n'
+                                              + added['master.passwd'] + '\n_cut:*:9')
+            files['group'].write_text('wheel:*:0:root,pedro\npedro:*:1000:pedro\n_lpadmin:*:98:old\n'
+                                      + added['group'] + '\n')
+            self.run_c(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+''' + keep + r'''
+int main(void) {
+	char content[256];
+
+	strcpy(content, "root:*:0:0:System Administrator:/var/root:/bin/sh\n"
+		"pedro:*:1000:1000:Pedro W:/Users/pedro:/bin/zsh\n");
+	assert(keepServiceAccounts(content, sizeof(content), "''' + str(files['passwd']) + r'''") == 0);
+	assert(strcmp(content, "root:*:0:0:System Administrator:/var/root:/bin/sh\n"
+		"pedro:*:1000:1000:Pedro W:/Users/pedro:/bin/zsh\n"
+		"''' + added['passwd'] + r'''\n") == 0);
+	/* Already merged: a second start changes nothing, so the file is not rewritten. */
+	char again[256];
+	strcpy(again, "root:*:0:0:System Administrator:/var/root:/bin/sh\n"
+		"pedro:*:1000:1000:Pedro W:/Users/pedro:/bin/zsh\n");
+	FILE* f = fopen("''' + str(files['passwd']) + r'''", "w");
+	fputs(content, f);
+	fclose(f);
+	assert(keepServiceAccounts(again, sizeof(again), "''' + str(files['passwd']) + r'''") == 0);
+	assert(strcmp(again, content) == 0);
+
+	/* Comments, a repeated record and a cut last line are not carried over. */
+	strcpy(content, "root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n");
+	assert(keepServiceAccounts(content, sizeof(content), "''' + str(files['master.passwd']) + r'''") == 0);
+	assert(strcmp(content, "root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
+		"''' + added['master.passwd'] + r'''\n") == 0);
+
+	/* Records the new layout defines win; old-layout user groups are not resurrected. */
+	strcpy(content, "wheel:*:0:root\n_lpadmin:*:98:pedro\n");
+	assert(keepServiceAccounts(content, sizeof(content), "''' + str(files['group']) + r'''") == 0);
+	assert(strcmp(content, "wheel:*:0:root\n_lpadmin:*:98:pedro\n''' + added['group'] + r'''\n") == 0);
+
+	/* A new prefix has no file yet. */
+	strcpy(content, "wheel:*:0:root\n");
+	assert(keepServiceAccounts(content, sizeof(content), "''' + str(Path(folder) / 'missing') + r'''") == 0);
+	assert(strcmp(content, "wheel:*:0:root\n") == 0);
+
+	/* No room: report it and leave the file to the caller untouched. */
+	char small[40];
+	strcpy(small, "wheel:*:0:root\n");
+	assert(keepServiceAccounts(small, sizeof(small), "''' + str(files['group']) + r'''") == -1);
+	return 0;
+}
+''')
+
     def test_unchanged_files_are_left_alone(self):
         replace = function(self.source(), 'writeFileIfChanged')
         with tempfile.TemporaryDirectory() as folder:
