@@ -271,6 +271,15 @@ int main(void) {
 	char small[40];
 	strcpy(small, "wheel:*:0:root\n");
 	assert(keepServiceAccounts(small, sizeof(small), "''' + str(files['group']) + r'''") == -1);
+
+	/* A file too large to read whole is not rewritten from the part that was read:
+	 * the record after the first 8191 bytes would be lost. */
+	f = fopen("''' + str(Path(folder) / 'large') + r'''", "w");
+	for (int i = 0; i < 700; i++) fprintf(f, "_svc%03d:*:%d:\n", i, 300 + i);
+	fputs("''' + added['group'] + r'''\n", f);
+	fclose(f);
+	strcpy(content, "wheel:*:0:root\n");
+	assert(keepServiceAccounts(content, sizeof(content), "''' + str(Path(folder) / 'large') + r'''") == -1);
 	return 0;
 }
 ''')
