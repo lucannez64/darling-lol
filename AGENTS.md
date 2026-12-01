@@ -130,6 +130,7 @@ guest probes; do not run the guest probes on your own.
 | `scripts/nix-prefix.py` | `--set-prefix`: move or switch the guest prefix |
 | `scripts/nix-session.sh` | Run setup and the client in the same rootless namespace |
 | `scripts/nix-state.py` | Check per-prefix rootless readiness without starting Darling |
+| `scripts/nix-gpu-check.py` | Warn when the host's NVIDIA Vulkan driver is hidden from the FHS |
 | `scripts/nix-stop.py` | `--stop`: stop the workspace session or its darlingserver safely |
 | `tools/run-riot-client.sh` | Real launch logic: profile, GPU/env, helpers, client arguments, supervisor |
 | `tools/session-supervisor.py` | Supervise the guest session; idle stop, clean exit, scoped cleanup |

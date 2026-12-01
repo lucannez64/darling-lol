@@ -1648,10 +1648,18 @@ index dc1cfa5..f2520e7 100644
  
  bool work_interval_port_type_render_server(mach_port_name_t port_name) {
 diff --git a/duct-tape/src/task.c b/duct-tape/src/task.c
-index a9eb4bc..622e25d 100644
+index a9eb4bc..2535fef 100644
 --- a/duct-tape/src/task.c
 +++ b/duct-tape/src/task.c
-@@ -520,8 +520,24 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
+@@ -18,6 +18,7 @@
+ #include <mach/mach_traps.h>
+ #include <mach/mach_port.h>
+ #include <ipc/ipc_hash.h>
++#include <sys/errno.h>
+ 
+ #include <stdlib.h>
+ 
+@@ -520,8 +521,24 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
  			return KERN_SUCCESS;
  		};
  
@@ -1677,7 +1685,7 @@ index a9eb4bc..622e25d 100644
  	}
  };
  
-@@ -585,7 +601,7 @@ kern_return_t task_restartable_ranges_synchronize(task_t task) {
+@@ -585,7 +602,7 @@ kern_return_t task_restartable_ranges_synchronize(task_t task) {
  };
  
  kern_return_t task_set_exc_guard_behavior(task_t task, task_exc_guard_behavior_t behavior) {
@@ -1686,7 +1694,7 @@ index a9eb4bc..622e25d 100644
  };
  
  kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_info_in, mach_msg_type_number_t task_info_count) {
-@@ -593,7 +609,8 @@ kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_
+@@ -593,7 +610,8 @@ kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_
  };
  
  kern_return_t task_set_phys_footprint_limit(task_t task, int new_limit_mb, int* old_limit_mb) {
@@ -1696,7 +1704,7 @@ index a9eb4bc..622e25d 100644
  };
  
  kern_return_t task_set_state(task_t task, int flavor, thread_state_t state, mach_msg_type_number_t state_count) {
-@@ -629,6 +646,19 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
+@@ -629,6 +647,19 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
  		goto out;
  	}
  
@@ -1716,6 +1724,100 @@ index a9eb4bc..622e25d 100644
  	if (task_name) {
  		right = convert_task_name_to_port(&looked_up_task->xnu_task);
  	} else {
+@@ -688,6 +719,93 @@ kern_return_t task_name_for_pid(struct task_name_for_pid_args* args) {
+ 	return task_for_pid_internal(args->target_tport, args->pid, args->t, true);
+ };
+ 
++/*
++ * darling-lol: BSD task_read_for_pid (539) / task_inspect_for_pid (538), as in
++ * XNU bsd/vm/vm_unix.c. They return an errno (not a kern_return_t), always copy
++ * out a port name (MACH_PORT_NULL on failure) and use the POSIX check: root, the
++ * caller itself, or a target with the caller's uid. Darling's signing gate then
++ * applies as for task_for_pid: a read port can read memory, so it needs what a
++ * control port needs; an inspect port only what a name port needs.
++ */
++static int task_flavor_for_pid_internal(mach_port_name_t target_tport, int pid, uintptr_t t, mach_task_flavor_t flavor) {
++	int error = 0;
++	task_t receiving_task = TASK_NULL;
++	dtape_task_t* looked_up_task = NULL;
++	ipc_port_t right = IPC_PORT_NULL;
++	mach_port_name_t out_name = MACH_PORT_NULL;
++
++	if (pid == 0) {
++		error = EPERM;
++		goto out;
++	}
++
++	receiving_task = port_name_to_task(target_tport);
++	if (receiving_task == TASK_NULL) {
++		error = EINVAL;
++		goto out;
++	}
++
++	looked_up_task = dtape_hooks->task_lookup(pid, true, true);
++	if (!looked_up_task) {
++		error = ESRCH;
++		goto out;
++	}
++
++	{
++		dtape_task_t* caller_task = (dtape_hooks->current_task)();
++		if (caller_task && caller_task != looked_up_task) {
++			uint32_t caller_uid = caller_task->xnu_task.audit_token.val[1];
++			uint32_t target_uid = looked_up_task->xnu_task.audit_token.val[1];
++			if (caller_uid != 0 && caller_uid != target_uid) {
++				error = EPERM;
++				goto out;
++			}
++			if (caller_task->context && looked_up_task->context &&
++			    !dtape_hooks->task_allows_debug(caller_task->context, looked_up_task->context,
++			                                    flavor == TASK_FLAVOR_INSPECT)) {
++				error = EPERM;
++				goto out;
++			}
++		}
++	}
++
++	// consume the lookup reference
++	if (flavor == TASK_FLAVOR_READ) {
++		right = convert_task_read_to_port(&looked_up_task->xnu_task);
++	} else {
++		right = convert_task_inspect_to_port(&looked_up_task->xnu_task);
++	}
++	looked_up_task = NULL;
++
++	if (right != IPC_PORT_NULL) {
++		// consumes the send right
++		out_name = ipc_port_copyout_send(right, receiving_task->itk_space);
++		right = IPC_PORT_NULL;
++		if (!MACH_PORT_VALID(out_name)) {
++			out_name = MACH_PORT_NULL;
++		}
++	}
++
++out:
++	// XNU ignores this copyout's result and always writes the name.
++	(void) copyout(&out_name, t, sizeof(out_name));
++	if (looked_up_task) {
++		dtape_task_release(looked_up_task);
++	}
++	if (receiving_task != TASK_NULL) {
++		task_deallocate(receiving_task);
++	}
++	return error;
++};
++
++int dtape_task_read_for_pid(uint32_t target_tport, int32_t pid, uint64_t t) {
++	return task_flavor_for_pid_internal(target_tport, pid, (uintptr_t) t, TASK_FLAVOR_READ);
++};
++
++int dtape_task_inspect_for_pid(uint32_t target_tport, int32_t pid, uint64_t t) {
++	return task_flavor_for_pid_internal(target_tport, pid, (uintptr_t) t, TASK_FLAVOR_INSPECT);
++};
++
+ kern_return_t pid_for_task(struct pid_for_task_args* args) {
+ 	kern_return_t kr = KERN_FAILURE;
+ 	task_t converted_task = TASK_NULL;
 diff --git a/duct-tape/src/thread.c b/duct-tape/src/thread.c
 index f4ce909..0d26e97 100644
 --- a/duct-tape/src/thread.c
@@ -2671,7 +2773,7 @@ index 57117f2..837a4ad 100644
  		void doWork();
  
 diff --git a/scripts/generate-rpc-wrappers.py b/scripts/generate-rpc-wrappers.py
-index e35221c..cb399e1 100755
+index e35221c..e0528f9 100755
 --- a/scripts/generate-rpc-wrappers.py
 +++ b/scripts/generate-rpc-wrappers.py
 @@ -268,6 +268,22 @@ calls = [
@@ -2697,7 +2799,7 @@ index e35221c..cb399e1 100755
  	#
  	# pthread cancelation
  	#
-@@ -643,6 +659,65 @@ calls = [
+@@ -643,6 +659,89 @@ calls = [
  		('message_count', 'uint64_t'),
  		('fd', '@fd'),
  	], UNMANAGED_CALL),
@@ -2760,11 +2862,35 @@ index e35221c..cb399e1 100755
 +	], [
 +		('present', 'int32_t'),
 +	]),
++
++	# darling-lol: another process's guest credentials (audit-token uid/gid),
++	# for proc_pidinfo and sysctl KERN_PROC. Appended so existing call numbers
++	# stay stable.
++	('process_uidgid', [
++		('pid', 'int32_t'),
++	], [
++		('uid', 'int32_t'),
++		('gid', 'int32_t'),
++	]),
++
++	# darling-lol: BSD task_read_for_pid (539) / task_inspect_for_pid (538).
++	# They return an errno; the duct-tape handlers live in duct-tape/src/task.c.
++	('task_read_for_pid', [
++		('target_tport', 'uint32_t'),
++		('pid', 'int32_t'),
++		('t', 'uint32_t*', 'uint64_t'),
++	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF),
++
++	('task_inspect_for_pid', [
++		('target_tport', 'uint32_t'),
++		('pid', 'int32_t'),
++		('t', 'uint32_t*', 'uint64_t'),
++	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF),
  ]
  
  ALLOWED_PRIVATE_TYPES = [
 diff --git a/src/call.cpp b/src/call.cpp
-index cc10f1d..447ae53 100644
+index cc10f1d..add0633 100644
 --- a/src/call.cpp
 +++ b/src/call.cpp
 @@ -18,27 +18,256 @@
@@ -3207,7 +3333,7 @@ index cc10f1d..447ae53 100644
  	if (auto thread = _thread.lock()) {
  		try {
  			thread->processSignal(_body.bsd_signal_number, _body.linux_signal_number, _body.code, _body.signal_address, _body.thread_state, _body.float_state);
-@@ -1040,6 +1397,236 @@ void DarlingServer::Call::GetExecutablePath::processCall() {
+@@ -1040,6 +1397,262 @@ void DarlingServer::Call::GetExecutablePath::processCall() {
  	_sendReply(code, fullLength);
  }
  
@@ -3439,6 +3565,32 @@ index cc10f1d..447ae53 100644
 +	}
 +
 +	_sendReply(code, present);
++}
++
++void DarlingServer::Call::ProcessUidgid::processCall() {
++	int code = 0;
++	int uid = -1;
++	int gid = -1;
++
++	if (auto thread = _thread.lock()) {
++		if (thread->process()) {
++			if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.pid)) {
++				auto targetProcess = *maybeTargetProcess;
++				// Read only (-1, -1): the guest credentials launchd/setuid set
++				// in the target's audit token, as XNU reports them per process.
++				dtape_task_uidgid(targetProcess->_dtapeTask, -1, -1, &uid, &gid);
++			} else {
++				// not negated: the target may have exited, as in GetExecutablePath
++				code = ESRCH;
++			}
++		} else {
++			code = -ESRCH;
++		}
++	} else {
++		code = -ESRCH;
++	}
++
++	_sendReply(code, uid, gid);
 +}
 +
  void DarlingServer::Call::Groups::processCall() {
@@ -4451,7 +4603,7 @@ index 414c1d6..8295d69 100644
 +	}
 +};
 diff --git a/src/process.cpp b/src/process.cpp
-index 9cd7b81..925b0f1 100644
+index 9cd7b81..546b68e 100644
 --- a/src/process.cpp
 +++ b/src/process.cpp
 @@ -25,17 +25,34 @@
@@ -4511,11 +4663,16 @@ index 9cd7b81..925b0f1 100644
  	if (parentProcess) {
  		std::shared_lock parentLock(parentProcess->_rwlock);
  
-@@ -78,8 +103,19 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
+@@ -78,8 +103,24 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
  		_vchrootDescriptor = parentProcess->_vchrootDescriptor;
  		_cachedVchrootPath = parentProcess->_cachedVchrootPath;
  
 -		// inherit groups from parent process
++		// a fork runs the parent's image until it execs (XNU keeps p_textvp),
++		// so report the parent's executable path instead of an empty one
++		// (which proc_pidpath turns into the bare "/Volumes/SystemRoot")
++		_executablePath = parentProcess->_executablePath;
++
 +		// inherit groups and credentials from parent process
  		_groups = parentProcess->_groups;
 +		_uid.store(parentProcess->_uid.load());
@@ -4532,7 +4689,7 @@ index 9cd7b81..925b0f1 100644
  	}
  
  	// NOTE: see thread.cpp for why it's okay to use `this` here
-@@ -93,6 +129,7 @@ DarlingServer::Process::Process(KernelProcessConstructorTag tag):
+@@ -93,6 +134,7 @@ DarlingServer::Process::Process(KernelProcessConstructorTag tag):
  	_pid(-1),
  	_nspid(0)
  {
@@ -4540,7 +4697,7 @@ index 9cd7b81..925b0f1 100644
  #if __x86_64__
  	_architecture = Architecture::x86_64;
  #elif __i386__
-@@ -109,6 +146,14 @@ DarlingServer::Process::Process(KernelProcessConstructorTag tag):
+@@ -109,6 +151,14 @@ DarlingServer::Process::Process(KernelProcessConstructorTag tag):
  
  DarlingServer::Process::~Process() {
  	processLog.info() << *this << ": process being destroyed" << processLog.endLog;
@@ -4555,7 +4712,7 @@ index 9cd7b81..925b0f1 100644
  };
  
  DarlingServer::Process::ID DarlingServer::Process::id() const {
-@@ -221,6 +266,20 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
+@@ -221,6 +271,20 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
  		return false;
  	}
  
@@ -4576,7 +4733,7 @@ index 9cd7b81..925b0f1 100644
  	local.iov_base = localBuffer;
  	local.iov_len = length;
  
-@@ -245,6 +304,44 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
+@@ -245,6 +309,44 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
  			<< strerror(code)
  			<< ")"
  			<< processMemoryAccessLog.endLog;
@@ -4621,7 +4778,7 @@ index 9cd7b81..925b0f1 100644
  		if (errorCode) {
  			*errorCode = code;
  		}
-@@ -278,11 +375,26 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
+@@ -278,11 +380,26 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
  	return _readOrWriteMemory(true, remoteAddress, const_cast<void*>(localBuffer), length, errorCode);
  };
  
@@ -4648,7 +4805,7 @@ index 9cd7b81..925b0f1 100644
  	if (didExec) {
  		// exec case
  
-@@ -369,7 +481,18 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture) {
+@@ -369,7 +486,18 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture) {
  	} else {
  		// notify the parent process (if we have one) that we've arrived
  		if (auto parent = _parentProcess.lock()) {
@@ -4668,7 +4825,7 @@ index 9cd7b81..925b0f1 100644
  			parent->_notifyListeningKqchannels(NOTE_FORK, nsid());
  		}
  	}
-@@ -465,7 +588,106 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
+@@ -465,7 +593,106 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
  	return info;
  };
  
@@ -4776,7 +4933,7 @@ index 9cd7b81..925b0f1 100644
  
  DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInfo(uintptr_t address) const {
  	if (isDead()) {
-@@ -473,31 +695,55 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
+@@ -473,31 +700,55 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
  	}
  
  	MemoryRegionInfo info;
@@ -4839,7 +4996,7 @@ index 9cd7b81..925b0f1 100644
  
  		info.protection = 0;
  
-@@ -520,6 +766,56 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
+@@ -520,6 +771,56 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
  	throw std::system_error(EFAULT, std::generic_category());
  };
  
@@ -4896,7 +5053,7 @@ index 9cd7b81..925b0f1 100644
  #if DSERVER_EXTENDED_DEBUG
  
  void DarlingServer::Process::_registerName(uint32_t name, uintptr_t pointer) {
-@@ -607,6 +903,126 @@ void DarlingServer::Process::setExecutablePath(std::string path) {
+@@ -607,6 +908,126 @@ void DarlingServer::Process::setExecutablePath(std::string path) {
  	_executablePath = std::move(path);
  };
  
@@ -5023,7 +5180,7 @@ index 9cd7b81..925b0f1 100644
  uintptr_t DarlingServer::Process::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {
  	auto thread = _pickS2CThread();
  
-@@ -657,27 +1073,38 @@ void DarlingServer::Process::syncMemory(uintptr_t address, size_t size, int sync
+@@ -657,27 +1078,38 @@ void DarlingServer::Process::syncMemory(uintptr_t address, size_t size, int sync
  	return thread->syncMemory(address, size, sync_flags);
  };
  

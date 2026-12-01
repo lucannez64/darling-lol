@@ -333,6 +333,45 @@ class NvidiaVram(HostEnvFixture):
         self.assertEqual(source.count('/device/vendor'), 2)
         pin = source[source.index('NVIDIA Vulkan ICD pin'):source.index('newest_xwayland_cookie() {')]
         self.assertIn('if host_gpus_all_nvidia; then', pin)
+        self.assertIn('nvidia_64bit_icd /usr/share/vulkan/icd.d /etc/vulkan/icd.d', pin)
+
+    def icd_dir(self, **manifests):
+        folder = Path(tempfile.mkdtemp(dir=self.tmp.name)) / 'icd.d'
+        folder.mkdir()
+        for name, arch in manifests.items():
+            body = '{\n  "file_format_version": "1.0.1",\n  "ICD": {\n'
+            body += '    "library_path": "libGLX_nvidia.so.0",\n'
+            if arch:
+                body += f'    "library_arch": "{arch}",\n'
+            body += '    "api_version": "1.4.312"\n  }\n}\n'
+            (folder / f'{name}.json').write_text(body)
+        return str(folder)
+
+    def pick(self, *folders):
+        return self.run_block(self.FUNCTIONS, 'nvidia_64bit_icd "$@" || echo none', *folders)
+
+    def test_icd_pin_skips_the_32_bit_manifest(self):
+        # Fedora with the 32-bit driver (issue #385): i686 sorts first.
+        folder = self.icd_dir(nvidia_icd_i686=None, nvidia_icd_x86_64='64')
+        os.rename(f'{folder}/nvidia_icd_i686.json', f'{folder}/nvidia_icd.i686.json')
+        os.rename(f'{folder}/nvidia_icd_x86_64.json', f'{folder}/nvidia_icd.x86_64.json')
+        self.assertEqual(self.pick(folder), f'{folder}/nvidia_icd.x86_64.json')
+
+    def test_icd_pin_reads_library_arch_and_keeps_unmarked_manifests(self):
+        folder = self.icd_dir(nvidia_icd_a='32', nvidia_icd_b=None)
+        self.assertEqual(self.pick(folder), f'{folder}/nvidia_icd_b.json')
+        # JSON allows a newline between the key and the value.
+        split = self.icd_dir(nvidia_icd_a='32', nvidia_icd_b='64')
+        text = Path(split, 'nvidia_icd_a.json').read_text()
+        Path(split, 'nvidia_icd_a.json').write_text(text.replace('"library_arch": ', '"library_arch" :\n\t '))
+        self.assertEqual(self.pick(split), f'{split}/nvidia_icd_b.json')
+        plain = self.icd_dir(nvidia_icd=None)
+        self.assertEqual(self.pick(plain), f'{plain}/nvidia_icd.json')
+
+    def test_icd_pin_with_only_32_bit_manifests_pins_nothing(self):
+        only32 = self.icd_dir(nvidia_icd_x='32')
+        os.rename(f'{only32}/nvidia_icd_x.json', f'{only32}/nvidia_icd.i686.json')
+        self.assertEqual(self.pick(only32, self.icd_dir()), 'none')
 
 
 if __name__ == '__main__':
