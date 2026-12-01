@@ -2,6 +2,10 @@
 import ast
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -113,6 +117,22 @@ class ProbeSkipTests(unittest.TestCase):
         # install-riot-gpu-runtime.sh executes directly.
         server = (ROOT / 'tools/build-riot-server-runtime.py').read_text()
         self.assertNotIn('RCLOL_SKIP_PROBES', server)
+
+    def test_native_check_reports_skip_probes_when_binary_missing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            temp_root = Path(temporary)
+            (temp_root / 'tools').mkdir()
+            runner = temp_root / 'tools/run-riot-native-check.py'
+            shutil.copy2(ROOT / 'tools/run-riot-native-check.py', runner)
+            result = subprocess.run(
+                [sys.executable, str(runner), 'riot-event-coalescing-check'],
+                text=True, capture_output=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('RCLOL_SKIP_PROBES=0', result.stderr)
+        testing_doc = (ROOT / 'docs/TESTING.md').read_text()
+        line = next(l for l in testing_doc.splitlines() if '`riot-event-coalescing-check`:' in l)
+        self.assertIn('RCLOL_SKIP_PROBES=0', line)
 
 
 if __name__ == '__main__':
