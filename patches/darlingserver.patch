@@ -201,7 +201,7 @@ index 32ebd76..688015e 100644
  
  #endif // _DARLINGSERVER_DUCT_TAPE_STUBS_H_
 diff --git a/duct-tape/internal-include/darlingserver/duct-tape/thread.h b/duct-tape/internal-include/darlingserver/duct-tape/thread.h
-index 633d729..75a3965 100644
+index 633d729..51b000b 100644
 --- a/duct-tape/internal-include/darlingserver/duct-tape/thread.h
 +++ b/duct-tape/internal-include/darlingserver/duct-tape/thread.h
 @@ -38,6 +38,8 @@ struct dtape_thread {
@@ -213,8 +213,21 @@ index 633d729..75a3965 100644
  	dtape_mutex_t suspension_mutex;
  	dtape_condvar_t suspension_condvar;
  
+@@ -51,6 +53,12 @@ struct dtape_thread {
+ 	int (*uu_continuation)(int);
+ 	const char* uu_wmesg;
+ 
++	// darling-lol: x86_DEBUG_STATE64 kept per thread as XNU keeps it in the
++	// PCB (dr0..dr3, dr6, dr7; dr4/dr5 read as 0). thread_set_state cannot arm
++	// a real hardware breakpoint, so only disabled state is accepted and
++	// stored here, and thread_get_state returns it. Zeroed for a fresh thread.
++	uint64_t debug_state[8];
++
+ 	struct thread xnu_thread;
+ };
+ 
 diff --git a/duct-tape/pthread/kern_synch.c b/duct-tape/pthread/kern_synch.c
-index aa2b6d3..ab7cdb7 100644
+index aa2b6d3..71ba60d 100644
 --- a/duct-tape/pthread/kern_synch.c
 +++ b/duct-tape/pthread/kern_synch.c
 @@ -42,6 +42,7 @@
@@ -225,7 +238,29 @@ index aa2b6d3..ab7cdb7 100644
  //#include <sys/proc_internal.h>
  #include <sys/kauth.h>
  #include <sys/systm.h>
-@@ -1236,8 +1237,22 @@ _psynch_cvwait(__unused proc_t p, user_addr_t cv, uint64_t cvlsgen,
+@@ -1162,8 +1163,19 @@ _psynch_cvwait(__unused proc_t p, user_addr_t cv, uint64_t cvlsgen,
+ 	 * user level as well.
+ 	 */
+ 	if (is_seqhigher_eq(csgen, lockseq) != 0) {
+-		__FAILEDUSERTEST__("psync_cvwait; invalid sequence numbers\n");
+-		return EINVAL;
++		/* The signal can consume this wait before it reaches the kernel.
++		 * Release the mutex as the normal wait path does, then let the
++		 * caller observe a completed (possibly spurious) wakeup. */
++		if (mutex != 0) {
++			uint32_t mutexrv = 0;
++			error = _psynch_mutexdrop(NULL, mutex, mgen, ugen, 0, flags,
++					&mutexrv);
++			if (error != 0) {
++				return error;
++			}
++		}
++		*retval = 0;
++		return 0;
+ 	}
+ 
+ 	PTHREAD_TRACE(psynch_cvar_kwait | DBG_FUNC_START, cv, mutex, cgen, 0);
+@@ -1236,8 +1248,22 @@ _psynch_cvwait(__unused proc_t p, user_addr_t cv, uint64_t cvlsgen,
  			struct timespec ts;
  			ts.tv_sec = (__darwin_time_t)sec;
  			ts.tv_nsec = (nsec & 0x3fffffff);
@@ -660,10 +695,61 @@ index 458e659..2e33f20 100644
  			// wait until it's read
  			if (!dtape_semaphore_down_simple(kqchan->waiter_read_semaphore)) {
 diff --git a/duct-tape/src/locks.c b/duct-tape/src/locks.c
-index 69bdf24..48199cd 100644
+index 69bdf24..634b437 100644
 --- a/duct-tape/src/locks.c
 +++ b/duct-tape/src/locks.c
-@@ -98,41 +98,48 @@ bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
+@@ -61,78 +61,97 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
+ 		// note that this means that any microthreads that want to lock the lock will sleep for real!
+ 		// therefore, callers that try to do this must only lock the lock for short periods
+ 		while (true) {
+ 			// FIXME: we really should be using a condvar here; right now, we're just spinning until the owner drops the lock.
+ 			//        we'd need to implement condvars in libsimple first, though.
+ 			libsimple_lock_lock(&mutex->dtape_queue_lock);
+ 			if (mutex->dtape_owner == 0) {
+ 				return;
+ 			}
+ 			libsimple_lock_unlock(&mutex->dtape_queue_lock);
+ 			__builtin_ia32_pause();
+ 		}
+ 	}
+ 
+ 	dtape_mutex_assert(mutex, false);
+ 
+-	while (true) {
+-		libsimple_lock_lock(&mutex->dtape_queue_lock);
++	libsimple_lock_lock(&mutex->dtape_queue_lock);
+ 
++	while (true) {
+ 		if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
+ 			// lock successfully acquired
+ 			mutex->dtape_owner = (uintptr_t)xthread;
+ 			libsimple_lock_unlock(&mutex->dtape_queue_lock);
+ 			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+ 			return;
+ 		}
+ 
+ 		// lock not acquired; let's wait
+ 		TAILQ_INSERT_TAIL(&mutex->dtape_queue_head, &thread->mutex_link, link);
+ 
+ 		// this call drops the lock
+ 		dtape_hooks->thread_suspend(thread->context, NULL, NULL, &mutex->dtape_queue_lock);
++
++		// dtape_mutex_unlock() takes the thread it wakes off the queue, but a thread can also resume here without
++		// having been woken, as in dtape_condvar_wait(). leave the queue in that case, too; inserting the link again
++		// while it is still queued would corrupt the queue.
++		libsimple_lock_lock(&mutex->dtape_queue_lock);
++		dtape_mutex_link_t* link;
++		TAILQ_FOREACH(link, &mutex->dtape_queue_head, link) {
++			if (link == &thread->mutex_link) {
++				TAILQ_REMOVE(&mutex->dtape_queue_head, link, link);
++				break;
++			}
++		}
+ 	}
+ };
+ 
+ bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
+ 	thread_t xthread = current_thread();
  	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
  
  	if (!thread) {
@@ -713,18 +799,21 @@ index 69bdf24..48199cd 100644
  
  	libsimple_lock_lock(&mutex->dtape_queue_lock);
 diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
-index 3114947..132ff61 100644
+index 3114947..378f9a9 100644
 --- a/duct-tape/src/memory.c
 +++ b/duct-tape/src/memory.c
-@@ -11,6 +11,7 @@
+@@ -11,8 +11,10 @@
  
  #include <stdlib.h>
  
 +
  #include <mach_debug/mach_debug.h>
  
++
  struct zone {
-@@ -52,6 +53,26 @@ int ftruncate(int fd, off_t length);
+ 	const char* name;
+ 	vm_size_t size;
+@@ -52,6 +54,26 @@ int ftruncate(int fd, off_t length);
  
  #define MFD_CLOEXEC 0x1
  
@@ -751,7 +840,7 @@ index 3114947..132ff61 100644
  void dtape_memory_init(void) {
  
  };
-@@ -107,6 +128,12 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
+@@ -107,6 +129,12 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
  	desc->memfd = memfd;
  	desc->size = size;
  
@@ -764,7 +853,7 @@ index 3114947..132ff61 100644
  	return desc;
  };
  
-@@ -121,6 +148,7 @@ static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* d
+@@ -121,6 +149,7 @@ static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* d
  
  	close(desc->memfd);
  	free(desc);
@@ -772,7 +861,7 @@ index 3114947..132ff61 100644
  };
  
  static dtape_map_shared_entry_t* dtape_map_shared_entry_create(uint64_t address, uint64_t size, uint64_t page_offset, dtape_map_shared_descriptor_t* descriptor) {
-@@ -341,7 +369,14 @@ kern_return_t copyoutmap(vm_map_t map, void* fromdata, vm_map_address_t toaddr,
+@@ -341,7 +370,14 @@ kern_return_t copyoutmap(vm_map_t map, void* fromdata, vm_map_address_t toaddr,
  		memmove((void*)toaddr, fromdata, length);
  		return KERN_SUCCESS;
  	} else {
@@ -788,7 +877,7 @@ index 3114947..132ff61 100644
  	}
  };
  
-@@ -526,20 +561,218 @@ kern_return_t mach_vm_allocate_kernel(vm_map_t map, mach_vm_offset_t* addr, mach
+@@ -526,20 +562,218 @@ kern_return_t mach_vm_allocate_kernel(vm_map_t map, mach_vm_offset_t* addr, mach
  	}
  };
  
@@ -1011,7 +1100,7 @@ index 3114947..132ff61 100644
  };
  
  kern_return_t mach_memory_info(host_priv_t host, mach_zone_name_array_t* namesp, mach_msg_type_number_t* namesCntp, mach_zone_info_array_t* infop, mach_msg_type_number_t* infoCntp, mach_memory_info_array_t* memoryInfop, mach_msg_type_number_t* memoryInfoCntp) {
-@@ -591,8 +824,115 @@ kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t addr, ma
+@@ -591,8 +825,115 @@ kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t addr, ma
  };
  
  kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance) {
@@ -1129,7 +1218,7 @@ index 3114947..132ff61 100644
  };
  
  kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size_t size, vm_sync_t sync_flags) {
-@@ -619,16 +959,193 @@ kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size
+@@ -619,16 +960,193 @@ kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size
  	return KERN_SUCCESS;
  };
  
@@ -1326,7 +1415,7 @@ index 3114947..132ff61 100644
  };
  
  kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection) {
-@@ -756,7 +1273,8 @@ region_info_out:
+@@ -756,7 +1274,8 @@ region_info_out:
  			return kr;
  		};
  		default:
@@ -1336,7 +1425,7 @@ index 3114947..132ff61 100644
  	}
  };
  
-@@ -764,6 +1282,19 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
+@@ -764,6 +1283,19 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
  	kern_return_t kr = KERN_FAILURE;
  	dtape_memory_region_info_t region_info;
  
@@ -1356,7 +1445,7 @@ index 3114947..132ff61 100644
  	if (depth != NULL) {
  		*depth = 0;
  	}
-@@ -773,7 +1304,7 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
+@@ -773,7 +1305,7 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
  	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, addr_to_check, &region_info)) {
  		addr_to_check = dtape_hooks->task_get_next_region(map->dtape_task->context, addr_to_check);
  		if (addr_to_check == 0) {
@@ -1365,7 +1454,7 @@ index 3114947..132ff61 100644
  			goto out;
  		}
  		if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, addr_to_check, &region_info)) {
-@@ -785,29 +1316,49 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
+@@ -785,29 +1317,49 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
  	*address = region_info.start_address;
  	*size = region_info.page_count * sysconf(_SC_PAGESIZE);
  
@@ -1437,7 +1526,7 @@ index 3114947..132ff61 100644
  	}
  
  	kr = KERN_SUCCESS;
-@@ -856,7 +1407,7 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
+@@ -856,7 +1408,7 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
  
  	src_existing_entry_count = dtape_map_find_shared_entries_locked(src_map, start_memaddr, map_size, src_existing_entries, sizeof(src_existing_entries) / sizeof(*src_existing_entries));
  
@@ -1446,7 +1535,67 @@ index 3114947..132ff61 100644
  		// special case for what LLDB does with dyld info
  		dtape_map_shared_descriptor_retain(src_existing_entries[0]->descriptor);
  		descriptor = src_existing_entries[0]->descriptor;
-@@ -1441,6 +1992,10 @@ mach_destroy_memory_entry(
+@@ -994,6 +1546,22 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
+ 		memflags |= dtape_memory_flag_overwrite;
+ 	}
+ 
++	// darling-lol: read the source region's protection BEFORE allocating the
++	// destination. A fixed-overwrite copy can remap a page onto itself, so the
++	// allocation below would replace the source's protection with rwx and a
++	// later query would read rwx. The source must be one region spanning the
++	// whole copied range; otherwise the copy keeps the old rwx/report-rw
++	// behaviour. See the protection step after the copy.
++	const uintptr_t src_page = (uintptr_t) sysconf(_SC_PAGESIZE);
++	dtape_memory_region_info_t src_region;
++	vm_prot_t src_prot = VM_PROT_NONE;
++	bool src_uniform = size != 0 &&
++	    dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, (uintptr_t) memory_address, &src_region) &&
++	    src_region.start_address <= (uintptr_t) memory_address &&
++	    src_region.start_address + src_region.page_count * src_page >= (uintptr_t) memory_address + size;
++	if (src_uniform)
++		src_prot = dtape_prot_from_region(src_region.protection);
++
+ 	int prot = PROT_READ | PROT_WRITE;
+ 
+ 	// TODO: properly determine when to make memory executable by looking at the protection of the source region;
+@@ -1018,11 +1586,31 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
+ 	// a successful copy-out consumes the copy
+ 	mem_copy = NULL;
+ 
+-	dtape_stub_safe("Determine correct protections for copied memory");
+-	*max_protection = VM_PROT_ALL;
+-	// LLDB doesn't like it when we tell it that memory is executable;
+-	// so don't tell it that it's executable, even if it is
+-	*cur_protection = VM_PROT_READ | VM_PROT_WRITE;
++	// darling-lol: XNU's copy keeps the source's current protection and
++	// reports it as cur_protection, with the full maximum (measured on macOS
++	// 15: a copy of r-x __TEXT comes back cur r-x, max rwx). The destination
++	// was allocated rwx so the data could be written; tighten it to the
++	// source's protection, captured above before the allocation. Only the
++	// single uniform-region source is handled (libobjc's block trampolines
++	// copy an r-x template and only execute it; mach_vm_read-style copies take
++	// one segment). The protection is applied to exactly the destination
++	// allocation [addr, addr + round_up(size)), never beyond it. Anything else
++	// (a split source, an unreadable region, a failed change) keeps the old
++	// behaviour: left rwx, reported rw.
++	{
++		const size_t dest_pages = dtape_byte_count_to_page_count_round_up(size);
++		bool uniform = src_uniform;
++		if (uniform) {
++			int linux_prot = ((src_prot & VM_PROT_READ) ? PROT_READ : 0) |
++			    ((src_prot & VM_PROT_WRITE) ? PROT_WRITE : 0) |
++			    ((src_prot & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
++			if (linux_prot != (PROT_READ | PROT_WRITE | PROT_EXEC) &&
++			    !dtape_hooks->task_change_protection(target_map->dtape_task->context, addr, dest_pages, linux_prot))
++				uniform = false; /* could not tighten: fall back, leave it rwx */
++		}
++		*max_protection = VM_PROT_ALL;
++		*cur_protection = uniform ? src_prot : (VM_PROT_READ | VM_PROT_WRITE);
++	}
+ 	*address = addr;
+ 
+ out:
+@@ -1441,6 +2029,10 @@ mach_destroy_memory_entry(
  	named_entry->ref_count -= 1;
  
  	if (named_entry->ref_count == 0) {
@@ -1457,7 +1606,7 @@ index 3114947..132ff61 100644
  		if (named_entry->is_sub_map) {
  			vm_map_deallocate(named_entry->backing.map);
  		} else if (named_entry->is_copy) {
-@@ -1456,6 +2011,9 @@ mach_destroy_memory_entry(
+@@ -1456,6 +2048,9 @@ mach_destroy_memory_entry(
  
  		named_entry_unlock(named_entry);
  		named_entry_lock_destroy(named_entry);
@@ -1512,7 +1661,7 @@ index afe60fc..02968b2 100644
  
  void Assert(const char* file, int line, const char* expression) {
 diff --git a/duct-tape/src/stubs.c b/duct-tape/src/stubs.c
-index dc1cfa5..3783f82 100644
+index dc1cfa5..f2520e7 100644
 --- a/duct-tape/src/stubs.c
 +++ b/duct-tape/src/stubs.c
 @@ -37,9 +37,18 @@ extern char* getenv(const char* name);
@@ -1543,7 +1692,21 @@ index dc1cfa5..3783f82 100644
  		kind_info = " (unsafe)";
  	} else {
  		if (!log_safe_stubs) {
-@@ -209,12 +218,12 @@ kern_return_t kmod_get_info(host_t host, kmod_info_array_t* kmod_list, mach_msg_
+@@ -144,7 +153,12 @@ boolean_t ml_set_interrupts_enabled(boolean_t enable) {
+ };
+ 
+ boolean_t ml_delay_should_spin(uint64_t interval) {
+-	return FALSE;
++	// like XNU, spin for short delays instead of blocking.
++	// these are used to back off from a contended lock (e.g. in clear_wait_internal()), possibly while clearing the
++	// caller's own wait, where blocking the microthread would corrupt its wait state.
++	uint64_t threshold;
++	nanoseconds_to_absolutetime(10 * NSEC_PER_USEC, &threshold);
++	return interval < threshold;
+ };
+ 
+ unsigned int ml_wait_max_cpus(void) {
+@@ -209,12 +223,12 @@ kern_return_t kmod_get_info(host_t host, kmod_info_array_t* kmod_list, mach_msg_
  	return KERN_NOT_SUPPORTED;
  };
  
@@ -1561,12 +1724,35 @@ index dc1cfa5..3783f82 100644
  
  bool work_interval_port_type_render_server(mach_port_name_t port_name) {
 diff --git a/duct-tape/src/task.c b/duct-tape/src/task.c
-index a9eb4bc..82bf0b8 100644
+index a9eb4bc..2535fef 100644
 --- a/duct-tape/src/task.c
 +++ b/duct-tape/src/task.c
-@@ -521,7 +521,9 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
+@@ -18,6 +18,7 @@
+ #include <mach/mach_traps.h>
+ #include <mach/mach_port.h>
+ #include <ipc/ipc_hash.h>
++#include <sys/errno.h>
+ 
+ #include <stdlib.h>
+ 
+@@ -520,8 +521,24 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
+ 			return KERN_SUCCESS;
  		};
  
++		case TASK_EXTMOD_INFO: {
++			task_extmod_info_t info = (task_extmod_info_t)task_info_out;
++
++			if (*task_info_count < TASK_EXTMOD_INFO_COUNT) {
++				return KERN_INVALID_ARGUMENT;
++			}
++
++			memset(info->task_uuid, 0, sizeof(info->task_uuid));
++			info->extmod_statistics = xtask->extmod_statistics;
++			*task_info_count = TASK_EXTMOD_INFO_COUNT;
++
++			return KERN_SUCCESS;
++		};
++
  		default:
 -			dtape_stub_unsafe("unimplemented flavor");
 +			/* Unsupported task-info flavors are guest API errors, not fatal
@@ -1575,7 +1761,7 @@ index a9eb4bc..82bf0b8 100644
  	}
  };
  
-@@ -585,7 +587,7 @@ kern_return_t task_restartable_ranges_synchronize(task_t task) {
+@@ -585,7 +602,7 @@ kern_return_t task_restartable_ranges_synchronize(task_t task) {
  };
  
  kern_return_t task_set_exc_guard_behavior(task_t task, task_exc_guard_behavior_t behavior) {
@@ -1584,7 +1770,7 @@ index a9eb4bc..82bf0b8 100644
  };
  
  kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_info_in, mach_msg_type_number_t task_info_count) {
-@@ -593,7 +595,8 @@ kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_
+@@ -593,7 +610,8 @@ kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_
  };
  
  kern_return_t task_set_phys_footprint_limit(task_t task, int new_limit_mb, int* old_limit_mb) {
@@ -1594,7 +1780,7 @@ index a9eb4bc..82bf0b8 100644
  };
  
  kern_return_t task_set_state(task_t task, int flavor, thread_state_t state, mach_msg_type_number_t state_count) {
-@@ -629,6 +632,15 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
+@@ -629,6 +647,19 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
  		goto out;
  	}
  
@@ -1605,24 +1791,148 @@ index a9eb4bc..82bf0b8 100644
 +			kr = KERN_PROTECTION_FAILURE;
 +			goto out;
 +		}
++		if (!task_name && caller_task && caller_task != looked_up_task) {
++			caller_task->xnu_task.extmod_statistics.task_for_pid_caller_count++;
++			looked_up_task->xnu_task.extmod_statistics.task_for_pid_count++;
++		}
 +	}
 +
  	if (task_name) {
  		right = convert_task_name_to_port(&looked_up_task->xnu_task);
  	} else {
+@@ -688,6 +719,93 @@ kern_return_t task_name_for_pid(struct task_name_for_pid_args* args) {
+ 	return task_for_pid_internal(args->target_tport, args->pid, args->t, true);
+ };
+ 
++/*
++ * darling-lol: BSD task_read_for_pid (539) / task_inspect_for_pid (538), as in
++ * XNU bsd/vm/vm_unix.c. They return an errno (not a kern_return_t), always copy
++ * out a port name (MACH_PORT_NULL on failure) and use the POSIX check: root, the
++ * caller itself, or a target with the caller's uid. Darling's signing gate then
++ * applies as for task_for_pid: a read port can read memory, so it needs what a
++ * control port needs; an inspect port only what a name port needs.
++ */
++static int task_flavor_for_pid_internal(mach_port_name_t target_tport, int pid, uintptr_t t, mach_task_flavor_t flavor) {
++	int error = 0;
++	task_t receiving_task = TASK_NULL;
++	dtape_task_t* looked_up_task = NULL;
++	ipc_port_t right = IPC_PORT_NULL;
++	mach_port_name_t out_name = MACH_PORT_NULL;
++
++	if (pid == 0) {
++		error = EPERM;
++		goto out;
++	}
++
++	receiving_task = port_name_to_task(target_tport);
++	if (receiving_task == TASK_NULL) {
++		error = EINVAL;
++		goto out;
++	}
++
++	looked_up_task = dtape_hooks->task_lookup(pid, true, true);
++	if (!looked_up_task) {
++		error = ESRCH;
++		goto out;
++	}
++
++	{
++		dtape_task_t* caller_task = (dtape_hooks->current_task)();
++		if (caller_task && caller_task != looked_up_task) {
++			uint32_t caller_uid = caller_task->xnu_task.audit_token.val[1];
++			uint32_t target_uid = looked_up_task->xnu_task.audit_token.val[1];
++			if (caller_uid != 0 && caller_uid != target_uid) {
++				error = EPERM;
++				goto out;
++			}
++			if (caller_task->context && looked_up_task->context &&
++			    !dtape_hooks->task_allows_debug(caller_task->context, looked_up_task->context,
++			                                    flavor == TASK_FLAVOR_INSPECT)) {
++				error = EPERM;
++				goto out;
++			}
++		}
++	}
++
++	// consume the lookup reference
++	if (flavor == TASK_FLAVOR_READ) {
++		right = convert_task_read_to_port(&looked_up_task->xnu_task);
++	} else {
++		right = convert_task_inspect_to_port(&looked_up_task->xnu_task);
++	}
++	looked_up_task = NULL;
++
++	if (right != IPC_PORT_NULL) {
++		// consumes the send right
++		out_name = ipc_port_copyout_send(right, receiving_task->itk_space);
++		right = IPC_PORT_NULL;
++		if (!MACH_PORT_VALID(out_name)) {
++			out_name = MACH_PORT_NULL;
++		}
++	}
++
++out:
++	// XNU ignores this copyout's result and always writes the name.
++	(void) copyout(&out_name, t, sizeof(out_name));
++	if (looked_up_task) {
++		dtape_task_release(looked_up_task);
++	}
++	if (receiving_task != TASK_NULL) {
++		task_deallocate(receiving_task);
++	}
++	return error;
++};
++
++int dtape_task_read_for_pid(uint32_t target_tport, int32_t pid, uint64_t t) {
++	return task_flavor_for_pid_internal(target_tport, pid, (uintptr_t) t, TASK_FLAVOR_READ);
++};
++
++int dtape_task_inspect_for_pid(uint32_t target_tport, int32_t pid, uint64_t t) {
++	return task_flavor_for_pid_internal(target_tport, pid, (uintptr_t) t, TASK_FLAVOR_INSPECT);
++};
++
+ kern_return_t pid_for_task(struct pid_for_task_args* args) {
+ 	kern_return_t kr = KERN_FAILURE;
+ 	task_t converted_task = TASK_NULL;
 diff --git a/duct-tape/src/thread.c b/duct-tape/src/thread.c
-index f4ce909..a6cdb2c 100644
+index f4ce909..e4060ee 100644
 --- a/duct-tape/src/thread.c
 +++ b/duct-tape/src/thread.c
-@@ -53,6 +53,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
+@@ -53,6 +53,8 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
  	thread->processing_signal = false;
  	thread->name = NULL;
  	thread->waiting_suspended = false;
++	memset(thread->debug_state, 0, sizeof(thread->debug_state));
 +	libsimple_lock_init(&thread->block_suspend_gate);
  	LIST_INIT(&thread->user_states);
  	dtape_mutex_init(&thread->suspension_mutex);
  	dtape_condvar_init(&thread->suspension_condvar);
-@@ -521,11 +522,16 @@ wait_result_t thread_block_parameter(thread_continue_t continuation, void* param
+@@ -505,6 +507,15 @@ static void thread_continuation_callback(void* context) {
+ 	thread->xnu_thread.parameter = NULL;
+ 
+ 	wait_result = thread->xnu_thread.wait_result;
++
++	if (wait_result == THREAD_WAITING) {
++		// resumed although nobody ended the wait (see thread_block_parameter()); keep waiting
++		thread->xnu_thread.state |= TH_WAIT;
++		thread_unlock(&thread->xnu_thread);
++		thread_block_parameter(continuation, parameter);
++		__builtin_unreachable();
++	}
++
+ 	thread_unlock(&thread->xnu_thread);
+ 
+ 	continuation(parameter, wait_result);
+@@ -514,22 +525,39 @@ static void thread_continuation_callback(void* context) {
+ 
+ wait_result_t thread_block_parameter(thread_continue_t continuation, void* parameter) {
+ 	dtape_thread_t* thread = dtape_hooks->current_thread();
++	wait_result_t wait_result;
+ 
++again:
+ 	thread_lock(&thread->xnu_thread);
+ 
+ 	thread->xnu_thread.continuation = continuation;
  	thread->xnu_thread.parameter = parameter;
  
  	bool waiting = thread->xnu_thread.state & TH_WAIT;
@@ -1640,7 +1950,22 @@ index f4ce909..a6cdb2c 100644
  	}
  
  	thread_lock(&thread->xnu_thread);
-@@ -548,8 +554,20 @@ wait_result_t thread_block(thread_continue_t continuation) {
+-	wait_result_t wait_result = thread->xnu_thread.wait_result;
++	wait_result = thread->xnu_thread.wait_result;
++
++	if (waiting && wait_result == THREAD_WAITING) {
++		// we were resumed although nobody ended the wait: a wakeup (thread_unblock() resumes the microthread) can be
++		// left over from an earlier wait that a signal interrupted, and it resumes whatever wait the thread is in
++		// when it runs. we're still on the wait queue, so just keep waiting (the next run clears TH_WAIT again).
++		thread->xnu_thread.state |= TH_WAIT;
++		thread_unlock(&thread->xnu_thread);
++		goto again;
++	}
++
+ 	thread_unlock(&thread->xnu_thread);
+ 
+ 	if (continuation) {
+@@ -548,8 +576,20 @@ wait_result_t thread_block(thread_continue_t continuation) {
  // thread locked
  boolean_t thread_unblock(thread_t xthread, wait_result_t wresult) {
  	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
@@ -1661,7 +1986,7 @@ index f4ce909..a6cdb2c 100644
  	return TRUE;
  };
  
-@@ -782,7 +800,7 @@ thread_set_state(
+@@ -782,7 +822,7 @@ thread_set_state(
  				s64.dr6 = s->dr6;
  				s64.dr7 = s->dr7;
  
@@ -1670,7 +1995,87 @@ index f4ce909..a6cdb2c 100644
  						x86_DEBUG_STATE64_COUNT);
  			}
  			case x86_DEBUG_STATE64:
-@@ -1293,7 +1311,7 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
+@@ -841,9 +881,48 @@ thread_set_state(
+ 
+ 				return KERN_SUCCESS;
+ #else
+-				// TODO
+-				dtape_stub("debug state");
+-				return KERN_NOT_SUPPORTED;
++				if (state_count < x86_DEBUG_STATE64_COUNT)
++					return KERN_INVALID_ARGUMENT;
++				if (dtask->architecture != dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++
++				const x86_debug_state64_t* s = (x86_debug_state64_t*) state;
++
++				// darling-lol: validate dr7 like XNU's dr7d_is_valid before
++				// accepting the state. Reject the global-enable bits (G0..G3),
++				// and any breakpoint whose R/W field is 00 (execute) while its
++				// LEN field is non-zero.
++				if (s->dr7 & 0xaa)
++					return KERN_INVALID_ARGUMENT;
++				for (int i = 0; i < 4; i++) {
++					uint32_t rw = (s->dr7 >> (16 + i * 4)) & 0x3;
++					uint32_t len = (s->dr7 >> (18 + i * 4)) & 0x3;
++					if (rw == 0 && len != 0)
++						return KERN_INVALID_ARGUMENT;
++				}
++
++				// A local-enable bit would need a real per-thread hardware
++				// breakpoint, which this path cannot arm.
++				if (s->dr7 & 0x55) {
++					dtape_stub("debug state");
++					return KERN_NOT_SUPPORTED;
++				}
++
++				// Disabled state: store it so a later get returns it, as XNU
++				// keeps the registers in the PCB even with the enables clear.
++				// dr7's reserved bits are fixed as XNU fixes them (bit 10 set;
++				// 11,12,14,15 clear). dr4/dr5 always read back 0.
++				uint64_t dr7 = (s->dr7 | (1ull << 10)) &
++				    ~((1ull << 11) | (1ull << 12) | (1ull << 14) | (1ull << 15));
++				dthread->debug_state[0] = s->dr0;
++				dthread->debug_state[1] = s->dr1;
++				dthread->debug_state[2] = s->dr2;
++				dthread->debug_state[3] = s->dr3;
++				dthread->debug_state[4] = 0;
++				dthread->debug_state[5] = 0;
++				dthread->debug_state[6] = s->dr6;
++				dthread->debug_state[7] = dr7;
++				return KERN_SUCCESS;
+ #endif
+ 			}
+ 			default:
+@@ -1094,8 +1173,25 @@ thread_get_state_internal(
+ 
+ 				return KERN_SUCCESS;
+ #else
+-				// TODO
+-				return KERN_NOT_SUPPORTED;
++				if (*state_count < x86_DEBUG_STATE64_COUNT)
++					return KERN_INVALID_ARGUMENT;
++				if (dtask->architecture != dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++
++				// darling-lol: return the debug state thread_set_state stored
++				// (XNU's get_debug_state64: the PCB registers, or zeroed when
++				// none was ever set). dr4/dr5 read back 0.
++				x86_debug_state64_t* ds = (x86_debug_state64_t*) state;
++				ds->dr0 = dthread->debug_state[0];
++				ds->dr1 = dthread->debug_state[1];
++				ds->dr2 = dthread->debug_state[2];
++				ds->dr3 = dthread->debug_state[3];
++				ds->dr4 = 0;
++				ds->dr5 = 0;
++				ds->dr6 = dthread->debug_state[6];
++				ds->dr7 = dthread->debug_state[7];
++				*state_count = x86_DEBUG_STATE64_COUNT;
++				return KERN_SUCCESS;
+ #endif
+ 			}
+ 			default:
+@@ -1293,7 +1389,7 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
  		};
  
  		default:
@@ -1679,7 +2084,7 @@ index f4ce909..a6cdb2c 100644
  	}
  };
  
-@@ -1324,11 +1342,11 @@ kern_return_t thread_wire(host_priv_t host_priv, thread_t thread, boolean_t wire
+@@ -1324,11 +1420,11 @@ kern_return_t thread_wire(host_priv_t host_priv, thread_t thread, boolean_t wire
  };
  
  kern_return_t thread_getstatus_to_user(thread_t thread, int flavor, thread_state_t tstate, mach_msg_type_number_t* count) {
@@ -2525,7 +2930,7 @@ index 57117f2..837a4ad 100644
  		void doWork();
  
 diff --git a/scripts/generate-rpc-wrappers.py b/scripts/generate-rpc-wrappers.py
-index e35221c..cb399e1 100755
+index e35221c..e0528f9 100755
 --- a/scripts/generate-rpc-wrappers.py
 +++ b/scripts/generate-rpc-wrappers.py
 @@ -268,6 +268,22 @@ calls = [
@@ -2551,7 +2956,7 @@ index e35221c..cb399e1 100755
  	#
  	# pthread cancelation
  	#
-@@ -643,6 +659,65 @@ calls = [
+@@ -643,6 +659,89 @@ calls = [
  		('message_count', 'uint64_t'),
  		('fd', '@fd'),
  	], UNMANAGED_CALL),
@@ -2614,11 +3019,35 @@ index e35221c..cb399e1 100755
 +	], [
 +		('present', 'int32_t'),
 +	]),
++
++	# darling-lol: another process's guest credentials (audit-token uid/gid),
++	# for proc_pidinfo and sysctl KERN_PROC. Appended so existing call numbers
++	# stay stable.
++	('process_uidgid', [
++		('pid', 'int32_t'),
++	], [
++		('uid', 'int32_t'),
++		('gid', 'int32_t'),
++	]),
++
++	# darling-lol: BSD task_read_for_pid (539) / task_inspect_for_pid (538).
++	# They return an errno; the duct-tape handlers live in duct-tape/src/task.c.
++	('task_read_for_pid', [
++		('target_tport', 'uint32_t'),
++		('pid', 'int32_t'),
++		('t', 'uint32_t*', 'uint64_t'),
++	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF),
++
++	('task_inspect_for_pid', [
++		('target_tport', 'uint32_t'),
++		('pid', 'int32_t'),
++		('t', 'uint32_t*', 'uint64_t'),
++	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF),
  ]
  
  ALLOWED_PRIVATE_TYPES = [
 diff --git a/src/call.cpp b/src/call.cpp
-index cc10f1d..447ae53 100644
+index cc10f1d..add0633 100644
 --- a/src/call.cpp
 +++ b/src/call.cpp
 @@ -18,27 +18,256 @@
@@ -3061,7 +3490,7 @@ index cc10f1d..447ae53 100644
  	if (auto thread = _thread.lock()) {
  		try {
  			thread->processSignal(_body.bsd_signal_number, _body.linux_signal_number, _body.code, _body.signal_address, _body.thread_state, _body.float_state);
-@@ -1040,6 +1397,236 @@ void DarlingServer::Call::GetExecutablePath::processCall() {
+@@ -1040,6 +1397,262 @@ void DarlingServer::Call::GetExecutablePath::processCall() {
  	_sendReply(code, fullLength);
  }
  
@@ -3295,11 +3724,37 @@ index cc10f1d..447ae53 100644
 +	_sendReply(code, present);
 +}
 +
++void DarlingServer::Call::ProcessUidgid::processCall() {
++	int code = 0;
++	int uid = -1;
++	int gid = -1;
++
++	if (auto thread = _thread.lock()) {
++		if (thread->process()) {
++			if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.pid)) {
++				auto targetProcess = *maybeTargetProcess;
++				// Read only (-1, -1): the guest credentials launchd/setuid set
++				// in the target's audit token, as XNU reports them per process.
++				dtape_task_uidgid(targetProcess->_dtapeTask, -1, -1, &uid, &gid);
++			} else {
++				// not negated: the target may have exited, as in GetExecutablePath
++				code = ESRCH;
++			}
++		} else {
++			code = -ESRCH;
++		}
++	} else {
++		code = -ESRCH;
++	}
++
++	_sendReply(code, uid, gid);
++}
++
  void DarlingServer::Call::Groups::processCall() {
  	int code = 0;
  	std::vector<uint32_t> oldGroups;
 diff --git a/src/darlingserver.cpp b/src/darlingserver.cpp
-index f79f057..74252c8 100644
+index f79f057..87825c8 100644
 --- a/src/darlingserver.cpp
 +++ b/src/darlingserver.cpp
 @@ -497,6 +497,113 @@ static void handle_sigusr1(int signum) {
@@ -3416,22 +3871,10 @@ index f79f057..74252c8 100644
  int main(int argc, char** argv) {
  	const char* prefix = NULL;
  	uid_t originalUID = -1;
-@@ -515,6 +622,30 @@ int main(int argc, char** argv) {
+@@ -515,6 +622,18 @@ int main(int argc, char** argv) {
  	char putOld[4096];
  	char *p;
  
-+	/* darling-lol M58f2: never die from SIGPIPE. The server writes to
-+	 * client sockets (MessageQueue::sendMany's sendmmsg, RPC replies,
-+	 * async-writer) whose peers are guest processes that can be torn
-+	 * down at any moment (Chromium helper churn, crashes). The default
-+	 * SIGPIPE disposition kills the whole server SILENTLY — no core,
-+	 * no log — which then wedges the entire container (every guest RPC
-+	 * fails with ECONNREFUSED). The write paths already handle EPIPE /
-+	 * ECONNREFUSED errors gracefully (e.g. message.cpp sendMany drops
-+	 * the dead peer's message); they just never got a chance to run.
-+	 * Ignoring SIGPIPE makes those handlers reachable. */
-+	signal(SIGPIPE, SIG_IGN);
-+
 +	/* darling-lol M58f2b: catch SIGTERM/SIGINT and log the sender instead
 +	 * of dying (see handle_sigterm_diagnostic above). */
 +	{
@@ -3447,7 +3890,7 @@ index f79f057..74252c8 100644
  	if (argc < 6) {
  		fprintf(stderr, "darlingserver is not meant to be started manually\n");
  		exit(1);
-@@ -577,8 +708,15 @@ int main(int argc, char** argv) {
+@@ -577,8 +696,15 @@ int main(int argc, char** argv) {
  
  		// now set our increased rlimit
  		if (setrlimit(RLIMIT_NOFILE, &increased_limit) != 0) {
@@ -3465,7 +3908,20 @@ index f79f057..74252c8 100644
  		}
  
  #endif
-@@ -745,6 +883,15 @@ int main(int argc, char** argv) {
+@@ -735,6 +861,12 @@ int main(int argc, char** argv) {
+ 	perma_drop_privileges(originalUID, originalGID);
+ 	prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+ 
++	// a client can exit while we are writing to one of its pipes or sockets;
++	// that must fail with EPIPE instead of killing the server.
++	// this is done only here, after launchd's process has been created, because an ignored
++	// SIGPIPE survives execve() and launchd (and every process it spawns) must start with the default.
++	signal(SIGPIPE, SIG_IGN);
++
+ #if DSERVER_ASAN
+ 	// set up a signal handler to print leak info
+ 	struct sigaction leak_info_action;
+@@ -745,6 +877,15 @@ int main(int argc, char** argv) {
  #endif
  
  	// create the server
@@ -3672,7 +4128,7 @@ index 7b8000f..dbaf832 100644
  	}
  
 diff --git a/src/message.cpp b/src/message.cpp
-index 414c1d6..5799721 100644
+index 414c1d6..8295d69 100644
 --- a/src/message.cpp
 +++ b/src/message.cpp
 @@ -24,6 +24,25 @@
@@ -4186,6 +4642,15 @@ index 414c1d6..5799721 100644
  	while (ret >= 0) {
  		len = 0;
  		for (size_t i = 0; i < _messages.size() && i < sizeof(mmsgs) / sizeof(*mmsgs); ++i) {
+@@ -530,7 +744,7 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
+ 			break;
+ 		}
+ 
+-		ret = sendmmsg(socket, mmsgs, len, MSG_DONTWAIT);
++		ret = sendmmsg(socket, mmsgs, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+ 
+ 		if (ret < 0) {
+ 			if (errno == EAGAIN) {
 @@ -538,7 +752,7 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
  				break;
  			} else if (errno == EINTR) {
@@ -4295,7 +4760,7 @@ index 414c1d6..5799721 100644
 +	}
 +};
 diff --git a/src/process.cpp b/src/process.cpp
-index 9cd7b81..925b0f1 100644
+index 9cd7b81..546b68e 100644
 --- a/src/process.cpp
 +++ b/src/process.cpp
 @@ -25,17 +25,34 @@
@@ -4355,11 +4820,16 @@ index 9cd7b81..925b0f1 100644
  	if (parentProcess) {
  		std::shared_lock parentLock(parentProcess->_rwlock);
  
-@@ -78,8 +103,19 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
+@@ -78,8 +103,24 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
  		_vchrootDescriptor = parentProcess->_vchrootDescriptor;
  		_cachedVchrootPath = parentProcess->_cachedVchrootPath;
  
 -		// inherit groups from parent process
++		// a fork runs the parent's image until it execs (XNU keeps p_textvp),
++		// so report the parent's executable path instead of an empty one
++		// (which proc_pidpath turns into the bare "/Volumes/SystemRoot")
++		_executablePath = parentProcess->_executablePath;
++
 +		// inherit groups and credentials from parent process
  		_groups = parentProcess->_groups;
 +		_uid.store(parentProcess->_uid.load());
@@ -4376,7 +4846,7 @@ index 9cd7b81..925b0f1 100644
  	}
  
  	// NOTE: see thread.cpp for why it's okay to use `this` here
-@@ -93,6 +129,7 @@ DarlingServer::Process::Process(KernelProcessConstructorTag tag):
+@@ -93,6 +134,7 @@ DarlingServer::Process::Process(KernelProcessConstructorTag tag):
  	_pid(-1),
  	_nspid(0)
  {
@@ -4384,7 +4854,7 @@ index 9cd7b81..925b0f1 100644
  #if __x86_64__
  	_architecture = Architecture::x86_64;
  #elif __i386__
-@@ -109,6 +146,14 @@ DarlingServer::Process::Process(KernelProcessConstructorTag tag):
+@@ -109,6 +151,14 @@ DarlingServer::Process::Process(KernelProcessConstructorTag tag):
  
  DarlingServer::Process::~Process() {
  	processLog.info() << *this << ": process being destroyed" << processLog.endLog;
@@ -4399,7 +4869,7 @@ index 9cd7b81..925b0f1 100644
  };
  
  DarlingServer::Process::ID DarlingServer::Process::id() const {
-@@ -221,6 +266,20 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
+@@ -221,6 +271,20 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
  		return false;
  	}
  
@@ -4420,7 +4890,7 @@ index 9cd7b81..925b0f1 100644
  	local.iov_base = localBuffer;
  	local.iov_len = length;
  
-@@ -245,6 +304,44 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
+@@ -245,6 +309,44 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
  			<< strerror(code)
  			<< ")"
  			<< processMemoryAccessLog.endLog;
@@ -4465,7 +4935,7 @@ index 9cd7b81..925b0f1 100644
  		if (errorCode) {
  			*errorCode = code;
  		}
-@@ -278,11 +375,26 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
+@@ -278,11 +380,26 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
  	return _readOrWriteMemory(true, remoteAddress, const_cast<void*>(localBuffer), length, errorCode);
  };
  
@@ -4492,7 +4962,7 @@ index 9cd7b81..925b0f1 100644
  	if (didExec) {
  		// exec case
  
-@@ -369,7 +481,18 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture) {
+@@ -369,7 +486,18 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture) {
  	} else {
  		// notify the parent process (if we have one) that we've arrived
  		if (auto parent = _parentProcess.lock()) {
@@ -4512,7 +4982,7 @@ index 9cd7b81..925b0f1 100644
  			parent->_notifyListeningKqchannels(NOTE_FORK, nsid());
  		}
  	}
-@@ -465,7 +588,106 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
+@@ -465,7 +593,106 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
  	return info;
  };
  
@@ -4620,7 +5090,7 @@ index 9cd7b81..925b0f1 100644
  
  DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInfo(uintptr_t address) const {
  	if (isDead()) {
-@@ -473,31 +695,55 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
+@@ -473,31 +700,55 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
  	}
  
  	MemoryRegionInfo info;
@@ -4683,7 +5153,7 @@ index 9cd7b81..925b0f1 100644
  
  		info.protection = 0;
  
-@@ -520,6 +766,56 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
+@@ -520,6 +771,56 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
  	throw std::system_error(EFAULT, std::generic_category());
  };
  
@@ -4740,7 +5210,7 @@ index 9cd7b81..925b0f1 100644
  #if DSERVER_EXTENDED_DEBUG
  
  void DarlingServer::Process::_registerName(uint32_t name, uintptr_t pointer) {
-@@ -607,6 +903,126 @@ void DarlingServer::Process::setExecutablePath(std::string path) {
+@@ -607,6 +908,126 @@ void DarlingServer::Process::setExecutablePath(std::string path) {
  	_executablePath = std::move(path);
  };
  
@@ -4867,7 +5337,7 @@ index 9cd7b81..925b0f1 100644
  uintptr_t DarlingServer::Process::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {
  	auto thread = _pickS2CThread();
  
-@@ -657,27 +1073,38 @@ void DarlingServer::Process::syncMemory(uintptr_t address, size_t size, int sync
+@@ -657,27 +1078,38 @@ void DarlingServer::Process::syncMemory(uintptr_t address, size_t size, int sync
  	return thread->syncMemory(address, size, sync_flags);
  };
  
@@ -5758,7 +6228,7 @@ index e502e28..8cc3b39 100644
 +	}
  };
 diff --git a/src/thread.cpp b/src/thread.cpp
-index 5563ad9..0078b9a 100644
+index 5563ad9..c184091 100644
 --- a/src/thread.cpp
 +++ b/src/thread.cpp
 @@ -43,6 +43,7 @@
@@ -5890,7 +6360,47 @@ index 5563ad9..0078b9a 100644
  static thread_local std::shared_ptr<DarlingServer::Thread> currentThreadVar = nullptr;
  static thread_local bool returningToThreadTop = false;
  static thread_local ucontext_t backToThreadTopContext;
-@@ -308,7 +423,14 @@ DarlingServer::Address DarlingServer::Thread::address() const {
+@@ -85,7 +200,22 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
+ {
+ 	_tid = -1;
+ 
++	auto& scanRegistry = threadRegistry();
+ 	for (const auto& entry: std::filesystem::directory_iterator("/proc/" + std::to_string(process->id()) + "/task")) {
++		// a thread that is already registered is not the one being created; skipping it keeps the cost of
++		// creating a thread independent of how many threads the process already has (reading every
++		// thread's status file made each creation cost time proportional to the thread count, with the
++		// server's single loop blocked meanwhile)
++		pid_t candidate = 0;
++		try {
++			candidate = std::stoi(entry.path().filename().string());
++		} catch (const std::exception&) {
++			continue;
++		}
++		if (scanRegistry.lookupEntryByID(candidate).has_value()) {
++			continue;
++		}
++
+ 		std::ifstream statusFile(entry.path() / "status");
+ 		std::string line;
+ 
+@@ -106,11 +236,15 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
+ 					continue;
+ 				}
+ 
+-				_tid = std::stoi(entry.path().filename().string());
++				_tid = candidate;
+ 
+ 				break;
+ 			}
+ 		}
++
++		if (_tid != -1) {
++			break;
++		}
+ 	}
+ 
+ 	// if we can't determine the thread id from procfs, try some other more costly methods.
+@@ -308,7 +442,14 @@ DarlingServer::Address DarlingServer::Thread::address() const {
  	return _address;
  };
  
@@ -5906,7 +6416,7 @@ index 5563ad9..0078b9a 100644
  	std::unique_lock lock(_rwlock);
  	_address = address;
  };
-@@ -350,14 +472,14 @@ void DarlingServer::Thread::microthreadWorker() {
+@@ -350,14 +491,14 @@ void DarlingServer::Thread::microthreadWorker() {
  #if DSERVER_ASAN
  		__sanitizer_start_switch_fiber(NULL, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
  #endif
@@ -5923,7 +6433,7 @@ index 5563ad9..0078b9a 100644
  	}
  	__builtin_unreachable();
  };
-@@ -381,13 +503,13 @@ void DarlingServer::Thread::microthreadContinuation() {
+@@ -381,13 +522,13 @@ void DarlingServer::Thread::microthreadContinuation() {
  #if DSERVER_ASAN
  		__sanitizer_start_switch_fiber(NULL, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
  #endif
@@ -5939,7 +6449,7 @@ index 5563ad9..0078b9a 100644
  	}
  	__builtin_unreachable();
  };
-@@ -432,7 +554,7 @@ void DarlingServer::Thread::doWork() {
+@@ -432,7 +573,7 @@ void DarlingServer::Thread::doWork() {
  
  	_runningCondvar.notify_all();
  
@@ -5948,7 +6458,7 @@ index 5563ad9..0078b9a 100644
  
  	if (returningToThreadTop) {
  		// someone jumped back to the top of the microthread
-@@ -503,7 +625,7 @@ void DarlingServer::Thread::doWork() {
+@@ -503,7 +644,7 @@ void DarlingServer::Thread::doWork() {
  			__sanitizer_start_switch_fiber(&asanOldFakeStack, _stack.base, _stack.size);
  #endif
  
@@ -5957,7 +6467,7 @@ index 5563ad9..0078b9a 100644
  		} else {
  			if (!_pendingCall) {
  				// if we don't actually have a pending call, we have nothing to do
-@@ -520,7 +642,7 @@ void DarlingServer::Thread::doWork() {
+@@ -520,7 +661,7 @@ void DarlingServer::Thread::doWork() {
  			stackPool.allocate(_stack);
  
  			ucontext_t newContext;
@@ -5966,7 +6476,7 @@ index 5563ad9..0078b9a 100644
  			newContext.uc_stack.ss_sp = _stack.base;
  			newContext.uc_stack.ss_size = _stack.size;
  			newContext.uc_stack.ss_flags = 0;
-@@ -531,7 +653,7 @@ void DarlingServer::Thread::doWork() {
+@@ -531,7 +672,7 @@ void DarlingServer::Thread::doWork() {
  			__sanitizer_start_switch_fiber(&asanOldFakeStack, _stack.base, _stack.size);
  #endif
  
@@ -5975,7 +6485,7 @@ index 5563ad9..0078b9a 100644
  		}
  
  		// inform the compiler that it shouldn't do anything that would live past the setcontext calls
-@@ -602,7 +724,7 @@ void DarlingServer::Thread::suspend(std::function<void()> continuationCallback,
+@@ -602,7 +743,7 @@ void DarlingServer::Thread::suspend(std::function<void()> continuationCallback,
  
  	unlockMeWhenSuspending = unlockMe;
  
@@ -5984,7 +6494,7 @@ index 5563ad9..0078b9a 100644
  
  	_rwlock.lock();
  	if (_suspended) {
-@@ -620,7 +742,7 @@ void DarlingServer::Thread::suspend(std::function<void()> continuationCallback,
+@@ -620,7 +761,7 @@ void DarlingServer::Thread::suspend(std::function<void()> continuationCallback,
  		__sanitizer_start_switch_fiber((continuationCallback) ? nullptr : &asanOldFakeStack, asanOldStackBottom, asanOldStackSize);
  #endif
  
@@ -5993,7 +6503,7 @@ index 5563ad9..0078b9a 100644
  		__builtin_unreachable();
  	} else {
  		// we've been resumed
-@@ -690,7 +812,7 @@ void DarlingServer::Thread::setupKernelThread(std::function<void()> startupCallb
+@@ -690,7 +831,7 @@ void DarlingServer::Thread::setupKernelThread(std::function<void()> startupCallb
  	std::unique_lock lock(_rwlock);
  	_continuationCallback = startupCallback;
  	_suspended = true;
@@ -6002,7 +6512,7 @@ index 5563ad9..0078b9a 100644
  };
  
  void DarlingServer::Thread::startKernelThread(std::function<void()> startupCallback) {
-@@ -717,6 +839,7 @@ void DarlingServer::Thread::impersonate(std::shared_ptr<Thread> thread) {
+@@ -717,6 +858,7 @@ void DarlingServer::Thread::impersonate(std::shared_ptr<Thread> thread) {
  		std::unique_lock lock(_rwlock);
  		oldThread = _impersonating;
  		_impersonating = thread;
@@ -6010,7 +6520,7 @@ index 5563ad9..0078b9a 100644
  	}
  
  	if (oldThread) {
-@@ -730,6 +853,13 @@ void DarlingServer::Thread::impersonate(std::shared_ptr<Thread> thread) {
+@@ -730,6 +872,13 @@ void DarlingServer::Thread::impersonate(std::shared_ptr<Thread> thread) {
  };
  
  std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::impersonatingThread() const {
@@ -6024,7 +6534,7 @@ index 5563ad9..0078b9a 100644
  	std::shared_lock lock(_rwlock);
  	return _impersonating;
  };
-@@ -768,7 +898,7 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
+@@ -768,7 +917,7 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
  			__sanitizer_start_switch_fiber(nullptr, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
  		}
  #endif
@@ -6033,7 +6543,7 @@ index 5563ad9..0078b9a 100644
  		__builtin_unreachable();
  	}
  
-@@ -776,7 +906,7 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
+@@ -776,7 +925,7 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
  #if DSERVER_ASAN
  	__sanitizer_start_switch_fiber(nullptr, asanOldStackBottom, asanOldStackSize);
  #endif
@@ -6042,7 +6552,7 @@ index 5563ad9..0078b9a 100644
  	__builtin_unreachable();
  };
  
-@@ -872,6 +1002,24 @@ void DarlingServer::Thread::kernelAsync(std::function<void()> fn) {
+@@ -872,6 +1021,24 @@ void DarlingServer::Thread::kernelAsync(std::function<void()> fn) {
  };
  
  void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
@@ -6067,7 +6577,7 @@ index 5563ad9..0078b9a 100644
  	std::mutex mutex;
  	std::condition_variable condvar;
  	bool done = false;
-@@ -1443,7 +1591,7 @@ void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {
+@@ -1443,7 +1610,7 @@ void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {
  #if DSERVER_ASAN
  	__sanitizer_start_switch_fiber(&asanOldFakeStack, stack, stackSize);
  #endif
@@ -6076,7 +6586,7 @@ index 5563ad9..0078b9a 100644
  	__builtin_unreachable();
  };
  
-@@ -1543,7 +1691,7 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
+@@ -1543,7 +1710,7 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
  	dtape_thread_sigexc_enter(currentThreadVar->_dtapeThread);
  
  	currentThreadVar->_didSyscallReturnDuringInterrupt = false;

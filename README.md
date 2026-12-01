@@ -65,7 +65,7 @@ This is a development snapshot, not a finished launcher. The Riot and League cli
 
 Installs dependencies, configures the build environment and compiles Darling-LoL. Requires at least **50 GiB** of disk space in total; a previous build/prefix already on disk counts toward it only when it is on the same filesystem as the checkout.
 
-Supported distributions: Fedora 44+, Arch Linux, Debian 14+, Ubuntu 26.04+. Hosts outside this list (for example Ubuntu 24.04 and its derivatives) can still install through a Fedora Toolbox container with `--toolbox`.
+Supported distributions: Fedora 44+, Arch Linux (including Artix), Debian 14+, Ubuntu 26.04+. Hosts outside this list (for example Ubuntu 24.04 and its derivatives) can still install through a Fedora Toolbox container with `--toolbox`.
 
 ```bash
 git clone https://github.com/lucannez64/darling-lol
@@ -75,7 +75,7 @@ bash scripts/install-native.sh
 
 **Options:**
 
-- `--toolbox`, `-t`: Run the installation inside a Fedora Toolbox container, keeping build dependencies off the host. Works on any host with `toolbox` and `podman` installed. The container is named by `DARLING_LOL_TOOLBOX_NAME` (default `darling-lol`).
+- `--toolbox`, `-t`: Run the installation inside a Fedora Toolbx container, keeping build dependencies off the host. Uses Toolbx (`containers/toolbox`) and `podman`, and automatically falls back to **Distrobox** (`distrobox` and `podman`; Podman is required, Docker-backed Distrobox is not supported) when Toolbx is unavailable (such as on openSUSE). The container is named by `DARLING_LOL_TOOLBOX_NAME` (default `darling-lol`). See [troubleshooting](docs/TROUBLESHOOTING.md#toolbox-install-fails-on-opensuse-or-with-an-incompatible-toolbox-command).
 - `--verbose`, `-v`: Full command output.
 - `--yes`, `-y`: Skip confirmations (needed when not run from a terminal). On Arch, a native install runs a full `pacman -Syu` and asks first unless this is given.
 - `--region CODE`: Riot region (`EUW`, `EUNE`, `NA`, `BR`, `KR`, `JP`, `OCE`, `LAN`, `LAS`, `TR`, `RU`, `SG2`). Without it, an interactive install asks; with `--yes` or without a terminal it is the region of an explicit `--locale`, else `EUW`.

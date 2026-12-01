@@ -8892,12 +8892,16 @@ index 6fa2d088c..655554284 100644
  int sandbox_issue_fs_extension(const char *path, uint64_t flags, char **ext_token);
  int sandbox_issue_fs_rw_extension(const char *path, char **ext_token);
 diff --git a/src/shellspawn/shellspawn.c b/src/shellspawn/shellspawn.c
-index f5ba615..53d04ad 100644
+index f5ba615b..44745f8a 100644
 --- a/src/shellspawn/shellspawn.c
 +++ b/src/shellspawn/shellspawn.c
-@@ -34,9 +34,10 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+@@ -33,10 +33,14 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ #include <sys/event.h>
  #include <sys/ioctl.h>
  #include <signal.h>
++#include <limits.h>
++#include <pwd.h>
++#include <grp.h>
  #include "shellspawn.h"
 +#include "shellspawn-fds.h"
  #include "duct_signals.h"
@@ -8907,8 +8911,39 @@ index f5ba615..53d04ad 100644
  
  int g_serverSocket = -1;
  struct sigaction sigchld_oldaction;
-@@ -50,6 +51,17 @@ void reapAll(void);
+@@ -48,8 +52,48 @@ void setupSigchild(void);
+ void restoreSigchild(void);
+ void reapAll(void);
  
++// darling-lol: give the session the user's supplementary groups from the
++// guest's group database, as login and loginwindow do (initgroups) on macOS.
++// Without this the guest saw the Linux account's groups.
++static void setupSessionGroups(uid_t uid, gid_t gid)
++{
++	struct passwd* pw = getpwuid(uid);
++	int found[NGROUPS_MAX];
++	gid_t groups[NGROUPS_MAX];
++	int count = NGROUPS_MAX;
++	int unique = 0;
++
++	if (!pw)
++		return;
++	// -1 means more groups than fit: keep the first NGROUPS_MAX, as XNU does.
++	if (getgrouplist(pw->pw_name, (int) gid, found, &count) < 0 || count > NGROUPS_MAX)
++		count = NGROUPS_MAX;
++
++	for (int i = 0; i < count; i++)
++	{
++		bool seen = false;
++		for (int j = 0; j < unique; j++)
++			seen |= groups[j] == (gid_t) found[i];
++		if (!seen)
++			groups[unique++] = (gid_t) found[i];
++	}
++	if (unique > 0)
++		setgroups(unique, groups);
++}
++
  int main(int argc, const char** argv)
  {
 +	// darling-lol M58F40: ignore SIGPIPE.  shellspawn writes to client/child
@@ -8925,7 +8960,7 @@ index f5ba615..53d04ad 100644
  	// shellspawn (daemon) --fork()--> shellspawn (child) --fork()--> exec /bin/bash
  	// in order to read the exit status of the shell process,
  	// we have to allow it to become a zombie, therefore we need to
-@@ -125,7 +137,7 @@ void spawnShell(int fd)
+@@ -125,7 +169,7 @@ void spawnShell(int fd)
  {
  	pid_t shell_pid = -1;
  	int shellfd[3] = { -1, -1, -1 };
@@ -8934,7 +8969,7 @@ index f5ba615..53d04ad 100644
  	int rv;
  	struct pollfd pfd[2];
  	char** argv = NULL;
-@@ -143,6 +155,14 @@ void spawnShell(int fd)
+@@ -143,6 +187,14 @@ void spawnShell(int fd)
  
  	char* alloc_exec = NULL;
  
@@ -8949,7 +8984,16 @@ index f5ba615..53d04ad 100644
  	// Read commands from client
  	while (read_cmds)
  	{
-@@ -262,25 +282,20 @@ void spawnShell(int fd)
+@@ -241,6 +293,8 @@ void spawnShell(int fd)
+ 					break;
+ 				}
+ 
++				// Groups first: they need the root credentials setuid drops.
++				setupSessionGroups(ids[0], ids[1]);
+ 				setuid(ids[0]);
+ 				setgid(ids[1]);
+ 				free(param);
+@@ -262,25 +316,20 @@ void spawnShell(int fd)
  	argv = (char**) realloc(argv, sizeof(char*) * (argc + 1));
  	argv[argc] = NULL;
  
@@ -8980,7 +9024,7 @@ index f5ba615..53d04ad 100644
  		close(fd);
  
  		fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
-@@ -296,6 +311,7 @@ void spawnShell(int fd)
+@@ -296,6 +345,7 @@ void spawnShell(int fd)
  		exit(EXIT_FAILURE);
  	}
  
@@ -8988,7 +9032,7 @@ index f5ba615..53d04ad 100644
  	if (alloc_exec)
  	{
  		free(alloc_exec);
-@@ -304,12 +320,14 @@ void spawnShell(int fd)
+@@ -304,12 +354,14 @@ void spawnShell(int fd)
  
  	// Check that exec succeeded
  	close(pipefd[1]); // close the write end
@@ -9003,7 +9047,7 @@ index f5ba615..53d04ad 100644
  
  	// Now we start passing signals
  	// and check for child process exit
-@@ -372,7 +390,7 @@ void spawnShell(int fd)
+@@ -372,7 +424,7 @@ void spawnShell(int fd)
  
  					if (darwin_signal != 0)
  					{
@@ -9012,7 +9056,7 @@ index f5ba615..53d04ad 100644
  						if (fg_pid != -1)
  						{
  							if (DBG) printf("fg_pid = %d\n", fg_pid);
-@@ -394,11 +412,7 @@ void spawnShell(int fd)
+@@ -394,11 +446,7 @@ void spawnShell(int fd)
  	kill(shell_pid, SIGKILL);
  
  	// Close shell fds
@@ -9025,7 +9069,7 @@ index f5ba615..53d04ad 100644
  
  	// Reap the child
  	int wstatus;
-@@ -415,13 +429,11 @@ void spawnShell(int fd)
+@@ -415,13 +463,11 @@ void spawnShell(int fd)
  	reapAll();
  	return;
  err:
@@ -12759,7 +12803,7 @@ index 0000000..1f3c473
 +}
 +#endif
 diff --git a/src/startup/mldr/elfcalls/threads.c b/src/startup/mldr/elfcalls/threads.c
-index e789986..7e056a3 100644
+index e789986ea..704f36848 100644
 --- a/src/startup/mldr/elfcalls/threads.c
 +++ b/src/startup/mldr/elfcalls/threads.c
 @@ -32,6 +32,8 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
@@ -12771,7 +12815,44 @@ index e789986..7e056a3 100644
  
  #include "dthreads.h"
  
-@@ -216,7 +218,12 @@ static void* darling_thread_entry(void* p)
+@@ -67,6 +69,7 @@ struct arg_struct
+ 	uintptr_t stack_bottom;
+ 	uintptr_t stack_addr;
+ 	bool is_workqueue;
++	sigset_t sigmask; // the mask the new thread takes once it can handle signals
+ };
+ 
+ static void* darling_thread_entry(void* p);
+@@ -173,6 +176,11 @@ void* __darling_thread_create(unsigned long stack_size, unsigned long pth_obj_si
+ 	// otherwise, allocate them ourselves
+ 	if (pth == NULL || args.is_workqueue) {
+ 		pth = dthread_structure_allocate(stack_size, DEFAULT_DTHREAD_GUARD_SIZE, (void**)&args.stack_addr);
++		if (pth == NULL) {
++			// no stack to run the thread on
++			pthread_attr_destroy(&attr);
++			return NULL;
++		}
+ 	} else if (!args.is_workqueue) {
+ 		// `arg2` is `stack_addr` for normal threads
+ 		args.stack_addr = arg2;
+@@ -193,7 +201,16 @@ void* __darling_thread_create(unsigned long stack_size, unsigned long pth_obj_si
+ 	//pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+ 
+ 	args.pth = pth;
++
++	// A signal sent to the process can be delivered to any thread that does not
++	// block it, but a thread can only handle signals once it has checked in with
++	// darlingserver. Start the thread with all signals blocked, so that until then
++	// they go to other threads (or stay pending); it takes our mask afterwards.
++	sigset_t all;
++	sigfillset(&all);
++	pthread_sigmask(SIG_SETMASK, &all, &args.sigmask);
+ 	pthread_create(&nativeLibcThread, &attr, darling_thread_entry, &args);
++	pthread_sigmask(SIG_SETMASK, &args.sigmask, NULL);
+ 	pthread_attr_destroy(&attr);
+ 
+ 	while (args.pth != NULL)
+@@ -216,7 +233,12 @@ static void* darling_thread_entry(void* p)
  	int new_rpc_fd = __mldr_create_rpc_socket();
  	if (new_rpc_fd < 0) {
  		// we can't do anything if we don't get our own separate connection to darlingserver
@@ -12785,7 +12866,45 @@ index e789986..7e056a3 100644
  		abort();
  	}
  
-@@ -387,8 +394,9 @@ int __darling_thread_rpc_socket(void) {
+@@ -244,6 +266,8 @@ static void* darling_thread_entry(void* p)
+ 	dthread->tsd[DTHREAD_TSD_SLOT_MACH_THREAD_SELF] = (void*)(intptr_t)thread_self_port;
+ 	args.port = thread_self_port;
+ 
++	pthread_sigmask(SIG_SETMASK, &args.sigmask, NULL);
++
+ 	in_args->pth = NULL;
+ 
+ 	if (setjmp(t_jmpbuf))
+@@ -329,6 +353,12 @@ int __darling_thread_terminate(void* stackaddr,
+ {
+ 	int checkout_result = 0;
+ 
++	// Once checked out, this thread cannot handle signals any more. Block them
++	// all, so that signals sent to the process go to the remaining threads.
++	sigset_t all;
++	sigfillset(&all);
++	pthread_sigmask(SIG_SETMASK, &all, NULL);
++
+ 	if (t_server_socket != -1) {
+ 		checkout_result = dserver_rpc_explicit_checkout(t_server_socket, -1, false);
+ 	} else {
+@@ -356,12 +386,10 @@ int __darling_thread_terminate(void* stackaddr,
+ 	{
+ 		// dispatch_main() calls pthread_exit(NULL) on the main thread,
+ 		// which turns our process into a zombie on Linux.
+-		// Let's just hang around forever.
+-		sigset_t mask;
+-		memset(&mask, 0, sizeof(mask));
+-
++		// Let's just hang around forever, with all signals still blocked:
++		// they are for the threads that remain.
+ 		while (1)
+-			sigsuspend(&mask);
++			sigsuspend(&all);
+ 	}
+ 
+ 	t_freeaddr = stackaddr;
+@@ -387,8 +415,9 @@ int __darling_thread_rpc_socket(void) {
  			// this is the main thread
  			t_server_socket = __dserver_main_thread_socket_fd;
  		} else {
@@ -13656,7 +13775,7 @@ index 00000000..f2727207
 +
 +#endif /* DC_CODESIGN_H */
 diff --git a/src/startup/mldr/loader.c b/src/startup/mldr/loader.c
-index 1e9ec25..0114e25 100644
+index 1e9ec25d9..811182e71 100644
 --- a/src/startup/mldr/loader.c
 +++ b/src/startup/mldr/loader.c
 @@ -6,13 +6,14 @@
@@ -13675,7 +13794,49 @@ index 1e9ec25..0114e25 100644
  static void setup_space(struct load_results* lr, bool is_64_bit);
  static void* compatible_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset);
  
-@@ -227,6 +228,30 @@ no_slide:
+@@ -182,8 +183,13 @@ no_slide:
+ 					}
+ 					else
+ 					{
+-						size_t size = seg->vmsize - seg->filesize;
+-						rv = compatible_mmap((void*) PAGE_ALIGN(seg->vmaddr + seg->vmsize - size), PAGE_ROUNDUP(size), useprot,
++						// Zero-fill from the page holding the end of the file data up to the
++						// page holding the end of the segment. Rounding the start down and the
++						// size up separately left the last page unmapped whenever vmsize is not
++						// page-aligned (e.g. binaries linked by Zig).
++						uintptr_t zf_start = PAGE_ALIGN(seg->vmaddr + seg->filesize);
++						uintptr_t zf_end = PAGE_ROUNDUP(seg->vmaddr + seg->vmsize);
++						rv = compatible_mmap((void*) zf_start, zf_end - zf_start, useprot,
+ 								MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
+ 						if (rv == (void*)MAP_FAILED)
+ 						{
+@@ -220,6 +226,25 @@ no_slide:
+ 						}
+ 					}
+ 
++					// The file mapping covers its whole last page: past filesize that page
++					// holds whatever follows in the file, where the segment must read as
++					// zeros (start of __bss/__thread_bss), as the XNU loader guarantees.
++					if (seg->filesize < seg->vmsize)
++					{
++						uintptr_t tail = addr + seg->filesize;
++						uintptr_t tail_end = PAGE_ROUNDUP(tail);
++						if (tail_end > addr + seg->vmsize)
++							tail_end = addr + seg->vmsize;
++						if (tail_end > tail)
++						{
++							if (!(useprot & PROT_WRITE))
++								mprotect((void*) PAGE_ALIGN(tail), PAGE_SIZE, useprot | PROT_WRITE);
++							memset((void*) tail, 0, tail_end - tail);
++							if (!(useprot & PROT_WRITE))
++								mprotect((void*) PAGE_ALIGN(tail), PAGE_SIZE, useprot);
++						}
++					}
++
+ 					if (seg->fileoff == 0)
+ 						mappedHeader = (struct MACH_HEADER_STRUCT*) (seg->vmaddr + slide);
+ 				}
+@@ -227,6 +252,30 @@ no_slide:
  				if (seg->vmaddr + slide + seg->vmsize > lr->vm_addr_max)
  					lr->vm_addr_max = seg->vmaddr + slide + seg->vmsize;
  
@@ -13706,7 +13867,7 @@ index 1e9ec25..0114e25 100644
  				if (strcmp(SEG_DATA, seg->segname) == 0)
  				{
  					// Look for section named __all_image_info for GDB integration
-@@ -308,7 +333,7 @@ no_slide:
+@@ -308,7 +357,7 @@ no_slide:
  					exit(1);
  				}
  
@@ -13716,7 +13877,7 @@ index 1e9ec25..0114e25 100644
  				break;
  			}
 diff --git a/src/launchd/src/core.c b/src/launchd/src/core.c
-index a68739ff..5c8eb836 100644
+index a68739ff0..dbd4c1bb8 100644
 --- a/src/launchd/src/core.c
 +++ b/src/launchd/src/core.c
 @@ -463,6 +463,9 @@ static job_t job_mig_intran2(jobmgr_t jm, mach_port_t mport, pid_t upid);
@@ -13729,7 +13890,38 @@ index a68739ff..5c8eb836 100644
  static void jobmgr_setup_env_from_other_jobs(jobmgr_t jm);
  static void jobmgr_export_env_from_other_jobs(jobmgr_t jm, launch_data_t dict);
  static struct machservice *jobmgr_lookup_service(jobmgr_t jm, const char *name, bool check_parent, pid_t target_pid);
-@@ -4312,6 +4315,8 @@ jobmgr_callback(void *obj, struct kevent *kev)
+@@ -1729,6 +1732,7 @@ job_new_anonymous(jobmgr_t jm, pid_t anonpid)
+ 		return NULL;
+ 	}
+ 
++#ifndef DARLING
+ 	if (anonpid >= 100000) {
+ 		/* The kernel current defines PID_MAX to be 99999, but that define isn't
+ 		 * exported.
+@@ -1737,6 +1741,13 @@ job_new_anonymous(jobmgr_t jm, pid_t anonpid)
+ 		errno = EINVAL;
+ 		return NULL;
+ 	}
++#else
++	if (anonpid >= 4194304) {
++		launchd_syslog(LOG_WARNING, "Did PID_MAX change? Got request from PID: %d", anonpid);
++		errno = EINVAL;
++		return NULL;
++	}
++#endif
+ 
+ 	/* libproc returns the number of bytes written into the buffer upon success,
+ 	 * zero on failure. I'd much rather it return -1 on failure, like sysctl(3).
+@@ -1989,7 +2000,7 @@ job_new_subjob(job_t j, uuid_t identifier)
+ 			nj->stdinpath = strdup(j->stdinpath);
+ 		}
+ 		if (j->stdoutpath) {
+-			nj->stdoutpath = strdup(j->stdinpath);
++			nj->stdoutpath = strdup(j->stdoutpath);
+ 		}
+ 		if (j->stderrpath) {
+ 			nj->stderrpath = strdup(j->stderrpath);
+@@ -4312,6 +4323,8 @@ jobmgr_callback(void *obj, struct kevent *kev)
  		} else if (kev->ident == (uintptr_t)jm) {
  			jobmgr_log(jm, LOG_DEBUG, "Shutdown timer firing.");
  			jobmgr_still_alive_with_check(jm);
@@ -13738,7 +13930,7 @@ index a68739ff..5c8eb836 100644
  		} else if (kev->ident == (uintptr_t)&jm->reboot_flags) {
  			jobmgr_do_garbage_collection(jm);
  		} else if (kev->ident == (uintptr_t)&launchd_runtime_busy_time) {
-@@ -6702,6 +6707,65 @@ jobmgr_do_garbage_collection(jobmgr_t jm)
+@@ -6702,6 +6715,65 @@ jobmgr_do_garbage_collection(jobmgr_t jm)
  	return jm;
  }
  
@@ -13804,7 +13996,7 @@ index a68739ff..5c8eb836 100644
  void
  jobmgr_kill_stray_children(jobmgr_t jm, pid_t *p, size_t np)
  {
-@@ -11796,6 +11860,7 @@ jobmgr_init(bool sflag)
+@@ -11796,6 +11868,7 @@ jobmgr_init(bool sflag)
  		}
  	}
  	s_no_hang_fd = _fd(s_no_hang_fd);
@@ -14831,3 +15023,615 @@ index cb7d010e8..24038fc53 100644
      kAudioDevicePropertyVolumeDecibelsToScalar = 'db2v',
      kAudioDevicePropertyVolumeScalarToDecibels = 'v2db',
      kAudioDevicePropertyMute = 'mute',
+diff --git a/src/launchd/support/launchctl.c b/src/launchd/support/launchctl.c
+index 24c2ee29..72018cbd 100644
+--- a/src/launchd/support/launchctl.c
++++ b/src/launchd/support/launchctl.c
+@@ -2779,11 +2779,14 @@ load_and_unload_cmd(int argc, char *const argv[])
+ 	}
+ 
+ 	if (launch_data_array_get_count(lus.pass1) == 0) {
++		// macOS's legacy load/unload report a failure but exit 0, so a
++		// caller that unloads before loading carries on.
+ 		if (!_launchctl_is_managed) {
+-			launchctl_log(LOG_ERR, "nothing found to %s", lus.load ? "load" : "unload");
++			launchctl_log(LOG_ERR, "%s failed: 5: Input/output error", lus.load ? "Load" : "Unload");
++			launchctl_log(LOG_ERR, "Try running `launchctl %s` as root for richer errors.", lus.load ? "bootstrap" : "bootout");
+ 		}
+ 		launch_data_free(lus.pass1);
+-		return _launchctl_is_managed ? 0 : 1;
++		return 0;
+ 	}
+ 
+ 	if (lus.load) {
+@@ -2874,6 +2877,7 @@ start_stop_remove_cmd(int argc, char *const argv[])
+ 
+ 	if (0 == strcmp(argv[0], "remove"))
+ 		lmsgcmd = LAUNCH_KEY_REMOVEJOB;
++	// macOS exits with the error number (3, ESRCH, for an unknown label).
+ 
+ 	if (argc != 2) {
+ 		launchctl_log(LOG_ERR, "usage: %s %s <job label>", getprogname(), argv[0]);
+@@ -2892,7 +2896,7 @@ start_stop_remove_cmd(int argc, char *const argv[])
+ 	} else if (launch_data_get_type(resp) == LAUNCH_DATA_ERRNO) {
+ 		if ((e = launch_data_get_errno(resp))) {
+ 			launchctl_log(LOG_ERR, "%s %s error: %s", getprogname(), argv[0], strerror(e));
+-			r = 1;
++			r = e;
+ 		}
+ 	} else {
+ 		launchctl_log(LOG_ERR, "%s %s returned unknown response", getprogname(), argv[0]);
+@@ -3054,6 +3058,13 @@ list_cmd(int argc, char *const argv[])
+ 				r = 0;
+ 			}
+ 			launch_data_free(resp);
++		} else if (launch_data_get_type(resp) == LAUNCH_DATA_ERRNO && launch_data_get_errno(resp) == ESRCH) {
++			// macOS reports an unknown label this way and exits 113; callers
++			// (such as Riot Client's agent) rely on it to tell "not loaded"
++			// apart from a failure.
++			launchctl_log(LOG_ERR, "Could not find service \"%s\" in domain for port", label);
++			r = 113;
++			launch_data_free(resp);
+ 		} else {
+ 			launchctl_log(LOG_ERR, "%s %s returned unknown response", getprogname(), argv[0]);
+ 			r = 1;
+diff --git a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/CMakeLists.txt b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/CMakeLists.txt
+index 7a3a2a1c..e99104fb 100644
+--- a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/CMakeLists.txt
++++ b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/CMakeLists.txt
+@@ -10,3 +10,13 @@ add_darling_executable(launchservicesd ${sources})
+ target_link_libraries(launchservicesd system Foundation CoreFoundation CoreServices FMDB sqlite3 z)
+ install(TARGETS launchservicesd DESTINATION libexec/darling/System/Library/CoreServices)
+ install(FILES schema.sql RENAME launchservicesd-schema.sql DESTINATION libexec/darling/System/Library/Frameworks/CoreServices.framework/Versions/A/Resources)
++
++# lsregister lives where macOS has it, so tools that run it by its full path
++# (/System/Library/Frameworks/CoreServices.framework/Frameworks/
++# LaunchServices.framework/Support/lsregister) find it. It writes the same
++# database as launchservicesd through LSBundle.
++add_darling_executable(lsregister lsregister.m LSBundle.m)
++target_link_libraries(lsregister system Foundation CoreFoundation CoreServices FMDB sqlite3 z)
++set(lsregister_framework "libexec/darling/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework")
++install(TARGETS lsregister DESTINATION "${lsregister_framework}/Versions/A/Support")
++InstallSymlink("Versions/Current/Support" "${CMAKE_INSTALL_PREFIX}/${lsregister_framework}/Support")
+diff --git a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.h b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.h
+index 61b58e14..672e037b 100644
+--- a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.h
++++ b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.h
+@@ -35,6 +35,12 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ 
+ +(void)scanForBundles;
+ +(void)watchForBundles;
++
++// Used by lsregister as well as launchservicesd.
+++(BOOL)databaseIsOpen;
+++(BOOL)registerBundleAtPath:(NSString*)path;
+++(void)scanForBundles:(NSString*)dir;
+++(BOOL)deleteBundleAtPath:(NSString*)path;
+ @end
+ 
+ #endif
+diff --git a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.m b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.m
+index 38eec3a1..16b8c69c 100644
+--- a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.m
++++ b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.m
+@@ -468,12 +468,50 @@ static FSEventStreamRef g_eventStream;
+ 	FSEventStreamStart(g_eventStream);
+ }
+ 
+-+(void)deleteBundleAtPath:(NSString*) path
+++(BOOL)databaseIsOpen
+ {
++	return g_database != nil;
++}
++
+++(BOOL)registerBundleAtPath:(NSString*)path
++{
++	BOOL registered = NO;
++	@autoreleasepool
++	{
++		NSURL* url = [NSURL fileURLWithPath:path];
++		CFBundleRef bundle = CFBundleCreate(NULL, (CFURLRef) url);
++		if (bundle == NULL)
++			return NO;
++
++		// CFBundle also accepts plain directories; only real bundles carry an identifier.
++		if (CFBundleGetIdentifier(bundle) != NULL)
++		{
++			LSBundle* b = [[[LSBundle alloc] initWithBundle: bundle] autorelease];
++			[b process];
++			registered = YES;
++		}
++		CFRelease(bundle);
++	}
++	return registered;
++}
++
++// Returns whether the entries were deleted and committed.
+++(BOOL)deleteBundleAtPath:(NSString*) path
++{
++	if (g_database == nil)
++		return NO;
++
+ 	// Delete DB entries referring to path
+-	[g_database beginTransaction];
+-	[g_database executeQuery: @"delete from bundle where path = ?", path];
+-	[g_database commit];
++	if (![g_database beginTransaction])
++		return NO;
++	// executeQuery: only prepares the statement; the delete needs executeUpdate:.
++	BOOL deleted = [g_database executeUpdate: @"delete from bundle where path = ?", path];
++	if (!deleted)
++	{
++		[g_database rollback];
++		return NO;
++	}
++	return [g_database commit];
+ }
+ 
+ @end
+diff --git a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/lsregister.m b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/lsregister.m
+new file mode 100644
+index 00000000..e04f28b2
+--- /dev/null
++++ b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/lsregister.m
+@@ -0,0 +1,169 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++// lsregister registers bundles in the LaunchServices database, as
++// CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
++// does on macOS. It writes the same database launchservicesd keeps, so a URL
++// scheme or document type an app declares is known at once, without waiting
++// for launchservicesd's directory watch (which only covers /Applications,
++// /System/Applications and /System/Library/Frameworks).
++
++#import <Foundation/Foundation.h>
++#include <CoreFoundation/CoreFoundation.h>
++#include <dispatch/dispatch.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/stat.h>
++#include "LSBundle.h"
++
++// LSBundle.m starts its FSEvents stream on launchservicesd's queue. lsregister
++// never watches directories, but the symbol must exist to link LSBundle.m.
++dispatch_queue_t g_serverQueue;
++
++static void usage(FILE* out)
++{
++	fprintf(out,
++		"usage: lsregister [-f] [-r] [-R] [-v] [-u] [-domain {system|local|user|network}]... path...\n"
++		"  -f       force the bundle to be registered again\n"
++		"  -R       also register the bundles inside each path\n"
++		"  -r       same as -R\n"
++		"  -u       unregister each path instead\n"
++		"  -v       print every bundle that is registered\n"
++		"Options macOS accepts for database maintenance (-lint, -gc, -seed, -lazy n,\n"
++		"-apps, -libs, -all, -domain) are accepted and have no further effect.\n");
++}
++
++static BOOL registerTree(NSString* path, BOOL recursive, BOOL verbose)
++{
++	BOOL any = NO;
++
++	if ([LSBundle registerBundleAtPath:path])
++	{
++		any = YES;
++		if (verbose)
++			printf("lsregister: registered %s\n", [path fileSystemRepresentation]);
++	}
++
++	if (!recursive)
++		return any;
++
++	NSDirectoryEnumerator* walk = [[NSFileManager defaultManager] enumeratorAtPath:path];
++	for (NSString* relative in walk)
++	{
++		NSString* ext = [relative pathExtension];
++		if (![ext isEqualToString:@"app"] && ![ext isEqualToString:@"framework"])
++			continue;
++
++		NSString* nested = [path stringByAppendingPathComponent:relative];
++		if ([LSBundle registerBundleAtPath:nested])
++		{
++			any = YES;
++			if (verbose)
++				printf("lsregister: registered %s\n", [nested fileSystemRepresentation]);
++		}
++	}
++	return any;
++}
++
++int main(int argc, const char** argv)
++{
++	@autoreleasepool
++	{
++		BOOL recursive = NO, unregister = NO, verbose = NO;
++		NSMutableArray<NSString*>* paths = [NSMutableArray array];
++
++		for (int i = 1; i < argc; i++)
++		{
++			const char* arg = argv[i];
++			if (strcmp(arg, "-h") == 0 || strcmp(arg, "-help") == 0 || strcmp(arg, "--help") == 0)
++			{
++				usage(stdout);
++				return 0;
++			}
++			else if (strcmp(arg, "-R") == 0 || strcmp(arg, "-r") == 0)
++				recursive = YES;
++			else if (strcmp(arg, "-u") == 0)
++				unregister = YES;
++			else if (strcmp(arg, "-v") == 0)
++				verbose = YES;
++			else if (strcmp(arg, "-f") == 0 || strcmp(arg, "-lint") == 0 || strcmp(arg, "-gc") == 0
++				|| strcmp(arg, "-seed") == 0)
++				; // registration always reads the bundle again
++			else if (strcmp(arg, "-lazy") == 0 || strcmp(arg, "-domain") == 0 || strcmp(arg, "-apps") == 0
++				|| strcmp(arg, "-libs") == 0 || strcmp(arg, "-all") == 0)
++			{
++				if (i + 1 < argc)
++					i++; // the option's value
++			}
++			else if (arg[0] == '-' && arg[1] != '\0')
++			{
++				// macOS prints its usage and exits 255 for an unknown option.
++				usage(stderr);
++				return 255;
++			}
++			else
++				[paths addObject:[NSString stringWithUTF8String:arg]];
++		}
++
++		if ([paths count] == 0)
++		{
++			usage(stderr);
++			return 1;
++		}
++
++		if (![LSBundle databaseIsOpen])
++		{
++			fprintf(stderr, "lsregister: cannot open the LaunchServices database\n");
++			return 1;
++		}
++
++		int status = 0;
++		for (NSString* path in paths)
++		{
++			struct stat st;
++			if (stat([path fileSystemRepresentation], &st) != 0)
++			{
++				// fnfErr (-43) when registering, kLSDataUnavailableErr (-10814) when unregistering,
++				// as macOS's lsregister reports them.
++				fprintf(stderr, "failed to scan %s: %d\n", [path fileSystemRepresentation], unregister ? -10814 : -43);
++				status = 1;
++				continue;
++			}
++
++			if (unregister)
++			{
++				if (![LSBundle deleteBundleAtPath:path])
++				{
++					// kLSUnknownErr (-10810): the database refused the change.
++					fprintf(stderr, "failed to scan %s: %d\n", [path fileSystemRepresentation], -10810);
++					status = 1;
++				}
++				continue;
++			}
++
++			if (!registerTree(path, recursive, verbose))
++			{
++				// kLSNotAnApplicationErr (-10811), as macOS reports a path without a bundle.
++				fprintf(stderr, "failed to scan %s: %d\n", [path fileSystemRepresentation], -10811);
++				status = 1;
++			}
++		}
++		return status;
++	}
++}
+diff --git a/src/startup/darling.c b/src/startup/darling.c
+index a3f27fbf..1e10ad5e 100644
+--- a/src/startup/darling.c
++++ b/src/startup/darling.c
+@@ -174,6 +174,7 @@ int main(int argc, char ** argv)
+ 		unlink(socketPath);
+ 		
+ 		setupWorkdir();
++		writeAccountFiles();
+ 		pidInit = spawnInitProcess();
+ 		putInitPid(pidInit);
+ 		
+@@ -977,12 +978,193 @@ int checkPrefixDir()
+ 	exit(1);
+ }
+ 
++// darling-lol: the guest account record as macOS writes it for a local user:
++// the full name in the GECOS field and zsh as the login shell (macOS 10.15+).
++#define GUEST_LOGIN_SHELL "/bin/zsh"
++
++// The account's full name: the first GECOS field of the Linux account, or the
++// login name when it has none. ':' and newlines would break the record.
++void accountRealName(const struct passwd* pw, char* out, size_t len)
++{
++	const char* name = pw->pw_gecos ? pw->pw_gecos : "";
++	size_t n = strcspn(name, ",");
++
++	if (n == 0)
++	{
++		name = pw->pw_name;
++		n = strlen(name);
++	}
++	if (n >= len)
++		n = len - 1;
++	for (size_t i = 0; i < n; i++)
++		out[i] = (name[i] == ':' || name[i] == '\n') ? ' ' : name[i];
++	out[n] = '\0';
++}
++
++// /etc/passwd (master == 0) or /etc/master.passwd (master != 0) for the guest.
++int formatPasswd(char* buf, size_t len, const struct passwd* pw, int uid, int gid, int master)
++{
++	char realName[256];
++
++	accountRealName(pw, realName, sizeof(realName));
++	if (master)
++		return snprintf(buf, len,
++			"root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
++			"%s:*:%d:%d::0:0:%s:/Users/%s:" GUEST_LOGIN_SHELL "\n",
++			pw->pw_name, uid, gid, realName, pw->pw_name);
++	return snprintf(buf, len,
++		"root:*:0:0:System Administrator:/var/root:/bin/sh\n"
++		"%s:*:%d:%d:%s:/Users/%s:" GUEST_LOGIN_SHELL "\n",
++		pw->pw_name, uid, gid, realName, pw->pw_name);
++}
++
++// The groups macOS 15 lists in /etc/group. `user` marks the ones Setup
++// Assistant puts the first (administrator) account in; on macOS membership of
++// everyone, localaccounts and staff comes from Directory Services, which
++// Darling does not have, so the file lists the user there too.
++static const struct
++{
++	const char* name;
++	int gid;
++	const char* members;
++	bool user;
++} macosGroups[] = {
++	{ "nobody", -2, "", false },
++	{ "nogroup", -1, "", false },
++	{ "wheel", 0, "root", false },
++	{ "daemon", 1, "root", false },
++	{ "kmem", 2, "root", false },
++	{ "sys", 3, "root", false },
++	{ "tty", 4, "root", false },
++	{ "operator", 5, "root", false },
++	{ "mail", 6, "", false },
++	{ "bin", 7, "", false },
++	{ "procview", 8, "root", false },
++	{ "procmod", 9, "root", false },
++	{ "owner", 10, "", false },
++	{ "everyone", 12, "", true },
++	{ "group", 16, "", false },
++	{ "staff", 20, "root", true },
++	{ "_appstore", 33, "", true },
++	{ "localaccounts", 61, "", true },
++	{ "_appserverusr", 79, "", true },
++	{ "admin", 80, "root", true },
++	{ "_appserveradm", 81, "", true },
++	{ "_lpadmin", 98, "", true },
++	{ "_lpoperator", 100, "", true },
++	{ "_developer", 204, "", true },
++	{ "_analyticsusers", 250, "", true },
++};
++
++// /etc/group for the guest. A primary gid macOS has no group for gets one
++// named after the user, so it still resolves.
++int formatGroup(char* buf, size_t len, const struct passwd* pw, int gid)
++{
++	size_t used = 0;
++	bool primaryListed = false;
++
++	for (size_t i = 0; i < sizeof(macosGroups) / sizeof(macosGroups[0]); i++)
++	{
++		const char* members = macosGroups[i].members;
++		const char* user = macosGroups[i].user ? pw->pw_name : "";
++		const char* comma = (*members && *user) ? "," : "";
++		int n = snprintf(buf + used, used < len ? len - used : 0, "%s:*:%d:%s%s%s\n",
++			macosGroups[i].name, macosGroups[i].gid, members, comma, user);
++
++		if (n < 0)
++			return n;
++		used += n;
++		primaryListed |= macosGroups[i].gid == gid;
++	}
++
++	if (!primaryListed)
++	{
++		int n = snprintf(buf + used, used < len ? len - used : 0, "%s:*:%d:%s\n",
++			pw->pw_name, gid, pw->pw_name);
++		if (n < 0)
++			return n;
++		used += n;
++	}
++	return (int) used;
++}
++
++// Replace `path` with `content` unless it already holds exactly that, so a
++// running guest never reads a half-written file.
++static int writeFileIfChanged(const char* path, const char* content)
++{
++	size_t len = strlen(content);
++	char existing[8192];
++	char tmp[4096];
++	FILE* file = fopen(path, "r");
++
++	if (file)
++	{
++		size_t got = fread(existing, 1, sizeof(existing), file);
++		fclose(file);
++		if (got == len && memcmp(existing, content, len) == 0)
++			return 0;
++	}
++
++	snprintf(tmp, sizeof(tmp), "%s.darling-tmp", path);
++	file = fopen(tmp, "w");
++	if (!file)
++		return -1;
++	if (fwrite(content, 1, len, file) != len || fclose(file) != 0)
++	{
++		unlink(tmp);
++		return -1;
++	}
++	if (rename(tmp, path) != 0)
++	{
++		unlink(tmp);
++		return -1;
++	}
++	return 0;
++}
++
++// Write the prefix's passwd, master.passwd and group. Runs for a new prefix and
++// every time the container starts, so existing prefixes pick up a new layout.
++void writeAccountFiles(void)
++{
++	static const struct { const char* path; int kind; } files[] = {
++		{ "/private/etc/passwd", 0 },
++		{ "/private/etc/master.passwd", 1 },
++		{ "/private/etc/group", 2 },
++	};
++	struct passwd* pw = getpwuid(g_originalUid);
++	uid_t euid = geteuid();
++	gid_t egid = getegid();
++	char content[8192];
++	char path[4096];
++
++	if (!pw)
++	{
++		fprintf(stderr, "Failed to find Linux /etc/passwd entry for current user\n");
++		return;
++	}
++
++	setegid(g_originalGid);
++	seteuid(g_originalUid);
++
++	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
++	{
++		int n = files[i].kind == 2
++			? formatGroup(content, sizeof(content), pw, g_originalGid)
++			: formatPasswd(content, sizeof(content), pw, g_originalUid, g_originalGid, files[i].kind);
++
++		snprintf(path, sizeof(path), "%s%s", prefix, files[i].path);
++		if (n < 0 || (size_t) n >= sizeof(content) || writeFileIfChanged(path, content) != 0)
++			fprintf(stderr, "Failed to write %s within the prefix\n", files[i].path);
++	}
++
++	seteuid(euid);
++	setegid(egid);
++}
++
+ void setupPrefix()
+ {
+ 	char path[4096];
+ 	size_t plen;
+-	FILE* file;
+-	struct passwd* passwd_entry;
+ 	
+ 	const char* dirs[] = {
+ 		"/Volumes",
+@@ -1018,68 +1200,8 @@ void setupPrefix()
+ 		createDir(path);
+ 	}
+ 
+-	// create passwd, master.passwd, and group
+-
+-	passwd_entry = getpwuid(g_originalUid);
+-	if (!passwd_entry) {
+-		fprintf(stderr, "Failed to find Linux /etc/passwd entry for current user\n");
+-		exit(1);
+-	}
+-
+-	path[plen] = '\0';
+-	strcat(path, "/private/etc/passwd");
+-	file = fopen(path, "w");
+-	if (!file) {
+-		fprintf(stderr, "Failed to open /private/etc/passwd within the prefix\n");
+-		exit(1);
+-	}
++	writeAccountFiles();
+ 
+-	fprintf(file,
+-		"root:*:0:0:System Administrator:/var/root:/bin/sh\n"
+-		"%s:*:%d:%d:Darling User:/Users/%s:/bin/bash\n",
+-		passwd_entry->pw_name,
+-		passwd_entry->pw_uid,
+-		passwd_entry->pw_gid,
+-		passwd_entry->pw_name
+-	);
+-	fclose(file);
+-
+-	path[plen] = '\0';
+-	strcat(path, "/private/etc/master.passwd");
+-	file = fopen(path, "w");
+-	if (!file) {
+-		fprintf(stderr, "Failed to open /private/etc/master.passwd within the prefix\n");
+-		exit(1);
+-	}
+-
+-	fprintf(file,
+-		"root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
+-		"%s:*:%d:%d::0:0:Darling User:/Users/%s:/bin/bash\n",
+-		passwd_entry->pw_name,
+-		passwd_entry->pw_uid,
+-		passwd_entry->pw_gid,
+-		passwd_entry->pw_name
+-	);
+-	fclose(file);
+-
+-	path[plen] = '\0';
+-	strcat(path, "/private/etc/group");
+-	file = fopen(path, "w");
+-	if (!file) {
+-		fprintf(stderr, "Failed to open /private/etc/group within the prefix\n");
+-		exit(1);
+-	}
+-
+-	fprintf(file,
+-		"wheel:*:0:root,%s\n"
+-		"%s:*:%d:%s\n",
+-		passwd_entry->pw_name,
+-		passwd_entry->pw_name,
+-		passwd_entry->pw_gid,
+-		passwd_entry->pw_name
+-	);
+-	fclose(file);
+-	
+ 	seteuid(0);
+ 	setegid(0);
+ }
+diff --git a/src/startup/darling.h b/src/startup/darling.h
+index 1a49e2f5..607e87f3 100644
+--- a/src/startup/darling.h
++++ b/src/startup/darling.h
+@@ -35,6 +35,8 @@ void setupWorkdir(void);
+ 
+ void setupPrefix(void);
+ 
++void writeAccountFiles(void);
++
+ int checkPrefixDir(void);
+ 
+ // Creates the given directory, exit()ing if not possible

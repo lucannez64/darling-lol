@@ -162,5 +162,90 @@ class RuntimeEntryTests(unittest.TestCase):
         self.assertIn('--euid', shim.read_text())
 
 
+PROBE_C = r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+int main(void) {
+    const char *preload = getenv("LD_PRELOAD");
+    printf("%u %u %u %u %d %s %s\n", getuid(), geteuid(), getgid(), getegid(),
+           prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0),
+           preload ? preload : "-",
+           getenv("DARLING_ROOTLESS_INIT_REQUEST") ? "request" : "clean");
+    return 0;
+}
+'''
+
+
+class RootlessInitTests(unittest.TestCase):
+    """Issue #383: the effective UID must be namespace root after exec.
+
+    bubblewrap sets no_new_privs. Older kernels then reset an effective UID
+    set before exec, so the runner takes it after exec through a preload.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+        self.lib = self.folder / 'darling-rootless-init.so'
+        darling = self.folder / 'usr-local/bin/darling'
+        darling.parent.mkdir(parents=True)
+        (self.folder / 'probe.c').write_text(PROBE_C)
+        for command in (
+            ['cc', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
+             '-o', str(self.lib), str(ROOT / 'scripts/darling-rootless-init.c')],
+            ['cc', '-o', str(darling), str(self.folder / 'probe.c')],
+        ):
+            try:
+                result = subprocess.run(command, capture_output=True, text=True)
+            except FileNotFoundError:
+                self.skipTest('no C compiler')
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.env = dict(os.environ, DARLING_HOST_UID=str(os.getuid()),
+                        DARLING_HOST_GID=str(os.getgid()),
+                        DARLING_WORKSPACE=str(self.folder), DARLING_SETUP='1',
+                        DARLING_ROOTLESS_INIT=str(self.lib), LD_PRELOAD='')
+
+    def probe(self, *prefix, **env):
+        result = subprocess.run(
+            [*prefix, 'bash', str(ROOT / 'scripts/darling-rootless.sh')],
+            capture_output=True, text=True, env=dict(self.env, **env))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.split()
+
+    def test_preload_is_inert_without_namespace_privileges(self):
+        uid, euid, _, _, _, preload, request = self.probe()
+        self.assertEqual((uid, euid), (str(os.getuid()), str(os.geteuid())))
+        self.assertEqual((preload, request), ('-', 'clean'))
+
+    def test_preload_restores_the_callers_ld_preload(self):
+        *_, preload, request = self.probe(LD_PRELOAD='libcaller.so')
+        self.assertEqual((preload, request), ('libcaller.so', 'clean'))
+
+    def test_namespace_root_survives_exec_under_no_new_privs(self):
+        uid, gid = os.getuid(), os.getgid()
+        if uid == 0:
+            self.skipTest('needs an ordinary user')
+        # The launcher's namespace, fhs-entry.sh's ambient capabilities, then
+        # bubblewrap's no_new_privs.
+        prefix = ['unshare', '--user', '--map-auto', '--map-current-user',
+                  '--setuid=0', '--setgid=0',
+                  'setpriv', f'--ruid={uid}', f'--euid={uid}', f'--rgid={gid}',
+                  f'--egid={gid}', '--keep-groups', '--inh-caps=+all',
+                  '--ambient-caps=+all', 'setpriv', '--no-new-privs']
+        try:
+            ready = subprocess.run([*prefix, 'true'], capture_output=True)
+        except FileNotFoundError:
+            self.skipTest('unshare/setpriv not available')
+        if ready.returncode != 0:
+            self.skipTest('no subordinate-ID user namespace here')
+        fields = self.probe(*prefix)
+        self.assertEqual(fields[:5], [str(uid), '0', str(gid), '0', '1'])
+        self.assertEqual(fields[5:], ['-', 'clean'])
+
+
 if __name__ == '__main__':
     unittest.main()

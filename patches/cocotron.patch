@@ -1360,7 +1360,7 @@ index cacd899..9422d86 100644
      NSInvalidAbstractInvocation();
      return nil;
 diff --git a/AppKit/NSEvent.subproj/NSEvent.m b/AppKit/NSEvent.subproj/NSEvent.m
-index d0bad98..e2f4073 100644
+index d0bad9862..9c307f039 100644
 --- a/AppKit/NSEvent.subproj/NSEvent.m
 +++ b/AppKit/NSEvent.subproj/NSEvent.m
 @@ -29,6 +29,48 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
@@ -1444,7 +1444,7 @@ index d0bad98..e2f4073 100644
                                     windowNumber: windowNum
                                          context: context
                                          subtype: subtype
-@@ -350,14 +397,23 @@ static NSTimer *_periodicTimer = nil;
+@@ -350,14 +397,35 @@ static NSTimer *_periodicTimer = nil;
  }
  
  + (id) addLocalMonitorForEventsMatchingMask: (NSEventMask) mask
@@ -1469,6 +1469,18 @@ index d0bad98..e2f4073 100644
 +    if ([_NSLocalEventMonitors indexOfObjectIdenticalTo: eventMonitor] != NSNotFound) {
 +        [_NSLocalEventMonitors removeObjectIdenticalTo: eventMonitor];
 +    }
++}
++
+++ (NSEvent *) _delayedEventMatchingMask: (NSEventMask) mask pull: (BOOL) pull {
++    (void) mask;
++    (void) pull;
++    return nil;
++}
++
++- (instancetype) _initWithCGEvent: (void *) cgEvent eventRef: (void *) eventRef {
++    (void) cgEvent;
++    (void) eventRef;
++    return [super init];
  }
  
  @end
@@ -4982,7 +4994,7 @@ index 1818940..e7ccec0 100644
 +- (BOOL) waylandHandleGrabMouse: (BOOL) doGrab;
  @end
 diff --git a/AppKit/X11.backend/X11Display.m b/AppKit/X11.backend/X11Display.m
-index 5ae29bf..fc378ac 100644
+index 5ae29bf41..a0d4c1279 100644
 --- a/AppKit/X11.backend/X11Display.m
 +++ b/AppKit/X11.backend/X11Display.m
 @@ -23,6 +23,7 @@
@@ -4993,7 +5005,7 @@ index 5ae29bf..fc378ac 100644
  #import <AppKit/NSApplication.h>
  #import <AppKit/NSScreen.h>
  #import <Foundation/NSDebug.h>
-@@ -48,12 +49,273 @@
+@@ -48,12 +49,275 @@
  #import "X11KeySymToUCS.h"
  #import <X11/XKBlib.h>
  #import <X11/Xutil.h>
@@ -5017,8 +5029,10 @@ index 5ae29bf..fc378ac 100644
 +#include <objc/runtime.h>
 +#include <pthread.h>
 +#include <stdarg.h>
++#include <stdint.h>
 +#include <stdio.h>
 +#include <string.h>
++#include <sys/stat.h>
 +#include <unistd.h>
 +
 +static int rclolTraceState = -1;
@@ -5267,7 +5281,7 @@ index 5ae29bf..fc378ac 100644
  
  void NSColorSetCatalogColor(NSColorListName catalogName, NSColorName colorName, NSColor *color);
  
-@@ -75,6 +337,15 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
+@@ -75,6 +339,15 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
  - init {
      if (self = [super init]) {
  
@@ -5283,7 +5297,7 @@ index 5ae29bf..fc378ac 100644
          _display = XOpenDisplay(NULL);
  
          if (_display == NULL) {
-@@ -120,6 +391,7 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
+@@ -120,6 +393,7 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
  #endif
  
          _windowsByID = [NSMutableDictionary new];
@@ -5291,7 +5305,7 @@ index 5ae29bf..fc378ac 100644
          [self _enableDetectableAutoRepeat];
  
          XSetLocaleModifiers("");
-@@ -136,6 +408,13 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
+@@ -136,6 +410,13 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
          if (XRRQueryExtension(_display, &_rrEventBase, &errorBase)) {
              XRRSelectInput(_display, DefaultRootWindow(_display), RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask | RROutputChangeNotifyMask | RROutputPropertyNotifyMask);
          }
@@ -5305,7 +5319,7 @@ index 5ae29bf..fc378ac 100644
  
          lastFocusedWindow = nil;
          lastClickTimeStamp = 0.0;
-@@ -145,26 +424,47 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
+@@ -145,26 +426,47 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
  }
  
  - (void) dealloc {
@@ -5356,7 +5370,7 @@ index 5ae29bf..fc378ac 100644
      return [[X11Window alloc] initWithDelegate: delegate];
  }
  
-@@ -172,6 +472,165 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
+@@ -172,6 +474,171 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
      return _display;
  }
  
@@ -5475,8 +5489,13 @@ index 5ae29bf..fc378ac 100644
 +            return NO;
 +    }
 +
-+    Atom pidAtom = XInternAtom(_display, "_NET_WM_PID", False);
++    Atom ownerAtom = XInternAtom(_display, "_DARLING_WINDOW_OWNER", False);
 +    Atom activeAtom = XInternAtom(_display, "_NET_ACTIVE_WINDOW", False);
++    struct stat procStat;
++    unsigned long containerTag =
++        (stat("/proc", &procStat) == 0 && procStat.st_dev != 0)
++            ? (unsigned long)(uint32_t)procStat.st_dev
++            : 1UL;
 +    BOOL activated = NO;
 +    for (unsigned int index = count; index > 0; --index) {
 +        Window window = children[index - 1];
@@ -5484,12 +5503,13 @@ index 5ae29bf..fc378ac 100644
 +        int actualFormat = 0;
 +        unsigned long items = 0, remaining = 0;
 +        unsigned char *value = NULL;
-+        int status = XGetWindowProperty(_display, window, pidAtom, 0, 1, False,
++        int status = XGetWindowProperty(_display, window, ownerAtom, 0, 2, False,
 +                                        XA_CARDINAL, &actualType, &actualFormat,
 +                                        &items, &remaining, &value);
 +        BOOL matches = status == Success && actualType == XA_CARDINAL &&
-+                       actualFormat == 32 && items == 1 && value &&
-+                       *(unsigned long *)value == (unsigned long)processIdentifier;
++                       actualFormat == 32 && items >= 2 && value &&
++                       ((unsigned long *)value)[0] == (unsigned long)processIdentifier &&
++                       ((unsigned long *)value)[1] == containerTag;
 +        if (value) XFree(value);
 +        if (!matches) continue;
 +
@@ -5522,7 +5542,7 @@ index 5ae29bf..fc378ac 100644
  - (void) _enableDetectableAutoRepeat {
      int major = XkbMajorVersion, minor = XkbMinorVersion;
      XkbStateRec state;
-@@ -186,13 +645,110 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
+@@ -186,13 +653,110 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
  }
  
  - (void) _invalidateRRCache {
@@ -5636,7 +5656,7 @@ index 5ae29bf..fc378ac 100644
  
      NSArray* last = [_lastScreens retain];
      if (last) {
-@@ -201,25 +757,68 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
+@@ -201,25 +765,68 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
  
      int eventBase, errorBase;
  
@@ -5715,7 +5735,7 @@ index 5ae29bf..fc378ac 100644
  
                  nsscreen =
                          [[[NSScreen alloc] initWithFrame: frame
-@@ -228,18 +827,17 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
+@@ -228,18 +835,17 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
                  Atom actualType;
                  unsigned long nitems, bytesAfter;
                  int actualFormat;
@@ -5737,7 +5757,7 @@ index 5ae29bf..fc378ac 100644
              } else {
                  nsscreen = [[[NSScreen alloc] initWithFrame: NSZeroRect
                                                 visibleFrame: NSZeroRect]
-@@ -247,25 +845,45 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
+@@ -247,25 +853,45 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
              }
              [nsscreen setCgDirectDisplayID: (i + 1)];
  
@@ -5794,7 +5814,7 @@ index 5ae29bf..fc378ac 100644
  }
  
  static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
-@@ -331,15 +949,132 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -331,15 +957,132 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
      }
  }
  
@@ -5933,7 +5953,7 @@ index 5ae29bf..fc378ac 100644
  }
  
  - (NSDictionary *) currentModeForScreen: (int) screenIndex {
-@@ -536,12 +1271,116 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -536,12 +1279,116 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
      return &layout->layout;
  }
  
@@ -6052,7 +6072,7 @@ index 5ae29bf..fc378ac 100644
  }
  
  - (NSPasteboard *) pasteboardWithName: (NSString *) name {
-@@ -675,6 +1514,15 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -675,6 +1522,15 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
                                      blue: 0.60f
                                      alpha: 1.0f];
  
@@ -6068,7 +6088,7 @@ index 5ae29bf..fc378ac 100644
      NSLog(@"missing color for %@", colorName);
      return [NSColor redColor];
  }
-@@ -688,6 +1536,10 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -688,6 +1544,10 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
  }
  
  - (void) hideCursor {
@@ -6079,7 +6099,7 @@ index 5ae29bf..fc378ac 100644
      if (!_blankCursor)
          _blankCursor = [[X11Cursor alloc] initBlank];
      [self setCursor: _blankCursor];
-@@ -695,6 +1547,10 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -695,6 +1555,10 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
  
  - (void) unhideCursor {
      NSCursor *current = [NSCursor currentCursor];
@@ -6090,7 +6110,7 @@ index 5ae29bf..fc378ac 100644
      if (current != nil) {
          [current push];
          [current pop];
-@@ -746,13 +1602,31 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -746,13 +1610,31 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
  }
  
  - (void) setCursor: (id) cursor {
@@ -6127,7 +6147,7 @@ index 5ae29bf..fc378ac 100644
      }
  }
  
-@@ -921,15 +1795,25 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -921,15 +1803,25 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
  }
  
  - (NSPoint) mouseLocation {
@@ -6162,7 +6182,7 @@ index 5ae29bf..fc378ac 100644
  }
  
  - (void) setWindow: (id) window forID: (XID) i {
-@@ -948,6 +1832,19 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -948,6 +1840,19 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          // retaining the window causes it to keep popping back up endlessly even after dismissing it
          if (lastFocusedWindow && [[lastFocusedWindow platformWindow] windowHandle] == i)
              lastFocusedWindow = nil;
@@ -6182,7 +6202,7 @@ index 5ae29bf..fc378ac 100644
      }
  }
  
-@@ -955,6 +1852,130 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -955,6 +1860,130 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
      return [_windowsByID objectForKey: [NSNumber numberWithUnsignedLong: i]];
  }
  
@@ -6313,7 +6333,7 @@ index 5ae29bf..fc378ac 100644
  - (NSEvent *) nextEventMatchingMask: (NSEventMask) mask
                            untilDate: (NSDate *) untilDate
                               inMode: (NSRunLoopMode) mode
-@@ -962,20 +1983,104 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -962,20 +1991,104 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
  {
  #ifndef DARLING
      [[NSRunLoop currentRunLoop] addInputSource: _inputSource forMode: mode];
@@ -6423,7 +6443,7 @@ index 5ae29bf..fc378ac 100644
  }
  
  - (NSEventModifierFlags) modifierFlagsForState: (unsigned int) state {
-@@ -1005,22 +2110,441 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1005,22 +2118,441 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          [result addObject: @([win windowNumber])];
      }
  
@@ -6867,7 +6887,7 @@ index 5ae29bf..fc378ac 100644
          NSEventModifierFlags modifierFlags = [self modifierFlagsForState: ev->xkey.state];
          char buf[20] = {0};
          KeySym keySym;
-@@ -1030,7 +2554,11 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1030,7 +2562,11 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
              break;
  
          if (ev->type == KeyPress) {
@@ -6880,7 +6900,7 @@ index 5ae29bf..fc378ac 100644
              buf[strLen] = 0;
          } else {
              // Xutf8LookupString() may not be used with KeyRelease
-@@ -1038,18 +2566,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1038,18 +2574,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
              buf[strLen] = 0;
          }
  
@@ -6899,7 +6919,7 @@ index 5ae29bf..fc378ac 100644
          BOOL isARepeat = NO;
  
          if (ev->type == KeyPress) {
-@@ -1059,24 +2578,32 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1059,24 +2586,32 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
              _lastKeySym = 0;
          }
  
@@ -6947,7 +6967,7 @@ index 5ae29bf..fc378ac 100644
          NSTimeInterval now = [[NSDate date] timeIntervalSinceReferenceDate];
  
          if (now - lastClickTimeStamp < [self doubleClickInterval]) {
-@@ -1086,8 +2613,8 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1086,8 +2621,8 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          }
          lastClickTimeStamp = now;
  
@@ -6958,7 +6978,7 @@ index 5ae29bf..fc378ac 100644
  
          switch (ev->xbutton.button) {
          case Button1:
-@@ -1096,10 +2623,6 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1096,10 +2631,6 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          case Button3:
              type = NSRightMouseDown;
              break;
@@ -6969,7 +6989,7 @@ index 5ae29bf..fc378ac 100644
          default:
              type = NSOtherMouseDown;
          }
-@@ -1113,14 +2636,22 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1113,14 +2644,22 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
                          clickCount: clickCount
                              deltaX: 0.0
                              deltaY: 0.0];
@@ -6996,7 +7016,7 @@ index 5ae29bf..fc378ac 100644
          CGFloat deltaY = 0.0;
  
          switch (ev->xbutton.button) {
-@@ -1130,14 +2661,6 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1130,14 +2669,6 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          case Button3:
              type = NSRightMouseUp;
              break;
@@ -7011,7 +7031,7 @@ index 5ae29bf..fc378ac 100644
          default:
              type = NSOtherMouseUp;
          }
-@@ -1151,7 +2674,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1151,7 +2682,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
                          clickCount: clickCount
                              deltaX: 0.0
                              deltaY: deltaY];
@@ -7022,7 +7042,7 @@ index 5ae29bf..fc378ac 100644
          [self postEvent: event atStart: NO];
          break;
  
-@@ -1160,49 +2685,95 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1160,49 +2693,95 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
              // ev->xmotion.x, ev->xmotion.y, ev->xmotion.x_root,
              // ev->xmotion.y_root);
  
@@ -7144,7 +7164,7 @@ index 5ae29bf..fc378ac 100644
                      mouseEventWithType: type
                                location: pos
                           modifierFlags:
-@@ -1211,28 +2782,58 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1211,28 +2790,58 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
                              clickCount: 1
                                  deltaX: deltaX
                                  deltaY: deltaY];
@@ -7205,7 +7225,7 @@ index 5ae29bf..fc378ac 100644
          NSLog(@"FocusIn");
          if ([delegate attachedSheet]) {
              [[delegate attachedSheet] makeKeyAndOrderFront: delegate];
-@@ -1243,28 +2844,62 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1243,28 +2852,62 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
                                   checkForAppDeactivation: NO];
              lastFocusedWindow = nil;
          }
@@ -7270,7 +7290,7 @@ index 5ae29bf..fc378ac 100644
          O2Rect rect = NSMakeRect(ev->xexpose.x, ev->xexpose.y,
                                   ev->xexpose.width, ev->xexpose.height);
  
-@@ -1301,11 +2936,23 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1301,11 +2944,23 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          break;
  
      case UnmapNotify:
@@ -7298,7 +7318,7 @@ index 5ae29bf..fc378ac 100644
          break;
  
      case MapRequest:
-@@ -1317,10 +2964,21 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1317,10 +2972,21 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          break;
  
      case ConfigureNotify:
@@ -7320,7 +7340,7 @@ index 5ae29bf..fc378ac 100644
          break;
  
      case ConfigureRequest:
-@@ -1344,6 +3002,8 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1344,6 +3010,8 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          break;
  
      case PropertyNotify:
@@ -7329,7 +7349,7 @@ index 5ae29bf..fc378ac 100644
          if ([window respondsToSelector: @selector(propertyNotify:)]) {
              [window propertyNotify: &ev->xproperty];
          }
-@@ -1392,6 +3052,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1392,6 +3060,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
  
      case MappingNotify:
          NSLog(@"MappingNotify");
@@ -7339,7 +7359,7 @@ index 5ae29bf..fc378ac 100644
          break;
  
      case GenericEvent:
-@@ -1399,7 +3062,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1399,7 +3070,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          break;
  
      default:
@@ -7350,7 +7370,7 @@ index 5ae29bf..fc378ac 100644
              [self _invalidateRRCache];
              break;
          }
-@@ -1426,6 +3091,11 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1426,6 +3099,11 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          else
              [self postXEvent: &e];
      }
@@ -7362,7 +7382,7 @@ index 5ae29bf..fc378ac 100644
  }
  
  - (int) handleError: (XErrorEvent *) errorEvent {
-@@ -1433,6 +3103,10 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1433,6 +3111,10 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
      NSLog(@"Request code: %d:%d", errorEvent->request_code,
            errorEvent->minor_code);
      NSLog(@"Error code: %d", errorEvent->error_code);
@@ -7373,7 +7393,7 @@ index 5ae29bf..fc378ac 100644
      return 0;
  }
  
-@@ -1476,54 +3150,299 @@ void CGNativeBorderFrameWidthsForStyle(NSUInteger styleMask, CGFloat *top,
+@@ -1476,54 +3158,299 @@ void CGNativeBorderFrameWidthsForStyle(NSUInteger styleMask, CGFloat *top,
      return frame;
  }
  
@@ -8278,7 +8298,7 @@ index bfe3839..8d7d1cb 100644
  - (void) frameChanged;
  - (void) setLastKnownCursorPosition: (CGPoint) point;
 diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
-index f4925b6..ef13e8d 100644
+index f4925b66e..f2969ff9f 100644
 --- a/AppKit/X11.backend/X11Window.m
 +++ b/AppKit/X11.backend/X11Window.m
 @@ -18,11 +18,14 @@
@@ -8398,7 +8418,7 @@ index f4925b6..ef13e8d 100644
  
  @implementation X11Window
  
-@@ -158,53 +251,75 @@ static NSData *makeWindowIcon() {
+@@ -158,53 +251,88 @@ static NSData *makeWindowIcon() {
      X11Display* x11disp = (X11Display *) [NSDisplay currentDisplay];
      _display = [x11disp display];
  
@@ -8503,15 +8523,28 @@ index f4925b6..ef13e8d 100644
 +        alphaSurfaceFailed = YES;
 +    }
 +
-+    /* Keep Cocoa's process identifier available to cross-process activation. */
++    /* Keep Cocoa's process identifier available to cross-process activation and
++     * tag the window with this Darling container's /proc mount id so CoreGraphics
++     * window lists only report windows owned by processes in this container. */
 +    unsigned long windowPID = (unsigned long)getpid();
 +    XChangeProperty(_display, _window, XInternAtom(_display, "_NET_WM_PID", False),
 +                    XA_CARDINAL, 32, PropModeReplace,
 +                    (unsigned char *)&windowPID, 1);
++
++    struct stat procStat;
++    unsigned long darlingOwner[2] = {
++        windowPID,
++        (stat("/proc", &procStat) == 0 && procStat.st_dev != 0)
++            ? (unsigned long)(uint32_t)procStat.st_dev
++            : 1UL
++    };
++    XChangeProperty(_display, _window, XInternAtom(_display, "_DARLING_WINDOW_OWNER", False),
++                    XA_CARDINAL, 32, PropModeReplace,
++                    (unsigned char *)darlingOwner, 2);
  
      [self syncDelegateProperties];
  
-@@ -217,7 +332,20 @@ static NSData *makeWindowIcon() {
+@@ -217,7 +345,20 @@ static NSData *makeWindowIcon() {
                              .res_class = (char *) name};
      XSetClassHint(_display, _window, &classHint);
  
@@ -8533,7 +8566,7 @@ index f4925b6..ef13e8d 100644
  
      _isModal = [delegate isSheet] || [NSApp modalWindow] == delegate;
      // FIXME: There should be no need for this.
-@@ -245,7 +373,9 @@ static NSData *makeWindowIcon() {
+@@ -245,7 +386,9 @@ static NSData *makeWindowIcon() {
      if (isTransient && [NSApp mainWindow]) {
          X11Window *mainWindow =
                  (X11Window *) [[NSApp mainWindow] platformWindow];
@@ -8544,7 +8577,7 @@ index f4925b6..ef13e8d 100644
      }
  
      _xic = XCreateIC(x11disp->_xim,
-@@ -254,19 +384,96 @@ static NSData *makeWindowIcon() {
+@@ -254,19 +397,96 @@ static NSData *makeWindowIcon() {
          XNFocusWindow, _window,
          NULL);
  
@@ -8647,7 +8680,7 @@ index f4925b6..ef13e8d 100644
  }
  
  - (void) dealloc {
-@@ -279,24 +486,72 @@ static NSData *makeWindowIcon() {
+@@ -279,24 +499,72 @@ static NSData *makeWindowIcon() {
      return _styleMask;
  }
  
@@ -8736,7 +8769,7 @@ index f4925b6..ef13e8d 100644
      if (!_mapped) {
          long states[2];
          int states_cnt = 0;
-@@ -304,7 +559,7 @@ static NSData *makeWindowIcon() {
+@@ -304,7 +572,7 @@ static NSData *makeWindowIcon() {
              states[states_cnt++] =
                      (long) XInternAtom(_display, "_NET_WM_STATE_MODAL", False);
          }
@@ -8745,7 +8778,7 @@ index f4925b6..ef13e8d 100644
              states[states_cnt++] = (long) XInternAtom(
                      _display, "_NET_WM_STATE_FULLSCREEN", False);
          }
-@@ -312,14 +567,13 @@ static NSData *makeWindowIcon() {
+@@ -312,14 +580,13 @@ static NSData *makeWindowIcon() {
                          XInternAtom(_display, "_NET_WM_STATE", False), XA_ATOM,
                          32, PropModeReplace, (const unsigned char *) states,
                          states_cnt);
@@ -8762,7 +8795,7 @@ index f4925b6..ef13e8d 100644
          event.data.l[1] =
                  (long) XInternAtom(_display, "_NET_WM_STATE_FULLSCREEN", False);
          event.data.l[3] = 1;
-@@ -327,6 +581,48 @@ static NSData *makeWindowIcon() {
+@@ -327,6 +594,48 @@ static NSData *makeWindowIcon() {
                     SubstructureNotifyMask | SubstructureRedirectMask,
                     (XEvent *) &event);
      }
@@ -8811,7 +8844,7 @@ index f4925b6..ef13e8d 100644
  }
  
  - (void) setStyleMask: (NSUInteger) mask {
-@@ -338,7 +634,6 @@ static NSData *makeWindowIcon() {
+@@ -338,7 +647,6 @@ static NSData *makeWindowIcon() {
  }
  
  + (void) removeDecorationForWindow: (Window) w onDisplay: (Display *) dpy {
@@ -8819,7 +8852,7 @@ index f4925b6..ef13e8d 100644
      struct {
          unsigned long flags;
          unsigned long functions;
-@@ -356,11 +651,25 @@ static NSData *makeWindowIcon() {
+@@ -356,11 +664,25 @@ static NSData *makeWindowIcon() {
  
  - (void) ensureMapped {
      if (!_mapped) {
@@ -8845,7 +8878,7 @@ index f4925b6..ef13e8d 100644
  - (void) showWindowWithoutActivation {
      [self ensureMapped];
  }
-@@ -377,15 +686,27 @@ static NSData *makeWindowIcon() {
+@@ -377,15 +699,27 @@ static NSData *makeWindowIcon() {
  - (void) syncDelegateProperties {
      long mask = KeyPressMask | KeyReleaseMask | ExposureMask |
                  StructureNotifyMask | EnterWindowMask | LeaveWindowMask |
@@ -8878,7 +8911,7 @@ index f4925b6..ef13e8d 100644
      // TODO: background color
  }
  
-@@ -393,6 +714,24 @@ static NSData *makeWindowIcon() {
+@@ -393,6 +727,24 @@ static NSData *makeWindowIcon() {
      // This is essentially dealloc; we release our contexts
      // and windows, but unlike dealloc, this method can be called
      // several times, so set everything to nil/NULL/0.
@@ -8903,7 +8936,7 @@ index f4925b6..ef13e8d 100644
      [_context release];
      _context = nil;
  
-@@ -421,10 +760,254 @@ static NSData *makeWindowIcon() {
+@@ -421,10 +773,254 @@ static NSData *makeWindowIcon() {
      }
  }
  
@@ -9158,7 +9191,7 @@ index f4925b6..ef13e8d 100644
  - (O2Context *) createCGContextIfNeeded {
      if (_context == nil) {
          O2ColorSpaceRef colorSpace = O2ColorSpaceCreateDeviceRGB();
-@@ -470,14 +1053,32 @@ static NSData *makeWindowIcon() {
+@@ -470,14 +1066,32 @@ static NSData *makeWindowIcon() {
      const char *text = [title cString];
      XStringListToTextProperty((char **) &text, 1, &prop);
      XSetWMName(_display, _window, &prop);
@@ -9192,7 +9225,7 @@ index f4925b6..ef13e8d 100644
  }
  
  - (void) setHasShadow: (BOOL) value {
-@@ -488,6 +1089,25 @@ static NSData *makeWindowIcon() {
+@@ -488,6 +1102,25 @@ static NSData *makeWindowIcon() {
      _level = value;
  }
  
@@ -9218,7 +9251,7 @@ index f4925b6..ef13e8d 100644
  - (void) setOpaque: (BOOL) value {
      _isOpaque = value;
  }
-@@ -516,9 +1136,15 @@ static NSData *makeWindowIcon() {
+@@ -516,9 +1149,15 @@ static NSData *makeWindowIcon() {
      _mapped = NO;
  }
  
@@ -9236,7 +9269,7 @@ index f4925b6..ef13e8d 100644
  
      if (!other) {
          XRaiseWindow(_display, _window);
-@@ -529,8 +1155,8 @@ static NSData *makeWindowIcon() {
+@@ -529,8 +1168,8 @@ static NSData *makeWindowIcon() {
  }
  
  - (void) placeBelowWindow: (NSInteger) otherNumber {
@@ -9247,7 +9280,7 @@ index f4925b6..ef13e8d 100644
  
      if (!other) {
          XLowerWindow(_display, _window);
-@@ -541,8 +1167,23 @@ static NSData *makeWindowIcon() {
+@@ -541,8 +1180,23 @@ static NSData *makeWindowIcon() {
  }
  
  - (void) makeKey {
@@ -9272,7 +9305,7 @@ index f4925b6..ef13e8d 100644
  }
  
  - (void) makeMain {
-@@ -559,7 +1200,29 @@ static NSData *makeWindowIcon() {
+@@ -559,7 +1213,29 @@ static NSData *makeWindowIcon() {
      XRaiseWindow(_display, _window);
  }
  
@@ -9302,7 +9335,7 @@ index f4925b6..ef13e8d 100644
      Atom wmState = XInternAtom(_display, "_NET_WM_STATE", FALSE);
      Atom hiddenState = XInternAtom(_display, "_NET_WM_STATE_HIDDEN", FALSE);
  
-@@ -593,8 +1256,10 @@ static NSData *makeWindowIcon() {
+@@ -593,8 +1269,10 @@ static NSData *makeWindowIcon() {
      if (_cglContext == NULL) {
          CGLError error;
  
@@ -9315,7 +9348,7 @@ index f4925b6..ef13e8d 100644
              NSLog(@"CGLCreateContext failed at %s %d with error %d", __FILE__,
                    __LINE__, error);
  
-@@ -615,6 +1280,14 @@ static NSData *makeWindowIcon() {
+@@ -615,6 +1293,14 @@ static NSData *makeWindowIcon() {
  }
  
  - (void) openGLFlushBuffer {
@@ -9330,7 +9363,7 @@ index f4925b6..ef13e8d 100644
      CGLError error;
  
      CGLContextObj prevContext = CGLGetCurrentContext();
-@@ -652,7 +1325,7 @@ static NSData *makeWindowIcon() {
+@@ -652,7 +1338,7 @@ static NSData *makeWindowIcon() {
  }
  
  - (O2Rect) frame {
@@ -9339,7 +9372,7 @@ index f4925b6..ef13e8d 100644
  }
  
  static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
-@@ -666,6 +1339,7 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
+@@ -666,6 +1352,7 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
  }
  
  - (void) frameChanged {
@@ -9347,7 +9380,7 @@ index f4925b6..ef13e8d 100644
      XErrorHandler previousHandler = XSetErrorHandler(ignoreBadWindow);
      @try {
          Window root, parent;
-@@ -710,19 +1384,13 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
+@@ -710,19 +1397,13 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
      [_deviceDictionary addEntriesFromDictionary: entries];
  }
  
@@ -11339,14 +11372,14 @@ index f26fd6c..8a0d70c 100644
 +    [r release];
 +}
 diff --git a/CoreGraphics/CGSWindow.m b/CoreGraphics/CGSWindow.m
-index e1da261..7a5bd84 100644
+index e1da261db..df125d250 100644
 --- a/CoreGraphics/CGSWindow.m
 +++ b/CoreGraphics/CGSWindow.m
 @@ -101,12 +101,87 @@ CGError CGSSetWindowTitle(CGSConnectionID cid, CGSWindowID wid,
      return CGSSetWindowProperty(cid, wid, kCGSWindowTitle, title);
  }
  
-+// Windows of every client of the display server, front to back. The option and the reference
++// Windows of clients in this Darling container, front to back. The option and the reference
 +// window select the same subsets as on macOS.
 +CFArrayRef __nullable CGWindowListCopyWindowInfo(CGWindowListOption option, CGWindowID relativeToWindow)
 +{
@@ -11526,10 +11559,10 @@ index 5437acb..07f7eb4 100644
  +(BOOL) isAvailable;
  
 diff --git a/CoreGraphics/X11.backend/CGSConnectionX11.m b/CoreGraphics/X11.backend/CGSConnectionX11.m
-index 7af8bd9..90420b6 100644
+index 7af8bd93e..557ea8a4d 100644
 --- a/CoreGraphics/X11.backend/CGSConnectionX11.m
 +++ b/CoreGraphics/X11.backend/CGSConnectionX11.m
-@@ -18,6 +18,7 @@
+@@ -18,13 +18,21 @@
  */
  #import "CGSConnectionX11.h"
  #import <CoreGraphics/CGSKeyboardLayout.h>
@@ -11537,15 +11570,21 @@ index 7af8bd9..90420b6 100644
  #include "CarbonKeys.h"
  #import "X11KeySymToUCS.h"
  #import <Foundation/NSDebug.h>
-@@ -25,6 +26,7 @@
+ #import <Foundation/NSString.h>
++#include <errno.h>
++#include <limits.h>
++#include <signal.h>
++#include <stdint.h>
  #include <stdlib.h>
  #include <stdatomic.h>
++#include <sys/stat.h>
++#include <unistd.h>
  #import <X11/Xutil.h>
 +#import <X11/Xatom.h>
  #import <X11/extensions/Xrandr.h>
  #import <X11/XKBlib.h>
  #import <X11/extensions/XKBrules.h>
-@@ -52,6 +54,13 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type, CFDataRef a
+@@ -52,6 +60,13 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type, CFDataRef a
  
  -(instancetype) initWithConnectionID:(CGSConnectionID)connId
  {
@@ -11559,28 +11598,151 @@ index 7af8bd9..90420b6 100644
  	_display = XOpenDisplay(NULL);
  	if (!_display)
  		_display = XOpenDisplay(":0");
-@@ -122,6 +131,106 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type, CFDataRef a
+@@ -122,6 +137,214 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type, CFDataRef a
  	[super dealloc];
  }
  
-+// Reads a property as raw bytes; returns NULL if it is not set. Caller XFree()s the result.
-+static unsigned char* windowProperty(Display* display, Window window, Atom property, Atom type, unsigned long* count)
++// Reads a property as raw bytes; returns NULL if it is not set or has an unexpected type.
++// Caller XFree()s the result.
++static unsigned char* windowProperty(Display* display, Window window, Atom property, Atom type,
++		long maxWords, int* formatOut, unsigned long* count)
 +{
-+	Atom actualType;
-+	int actualFormat;
-+	unsigned long bytesAfter;
++	Atom actualType = None;
++	int actualFormat = 0;
++	unsigned long bytesAfter = 0;
 +	unsigned char* data = NULL;
 +
 +	*count = 0;
-+	if (XGetWindowProperty(display, window, property, 0, 1024, False, type, &actualType, &actualFormat,
-+			count, &bytesAfter, &data) != Success || actualType == None || *count == 0)
++	if (formatOut)
++		*formatOut = 0;
++	if (XGetWindowProperty(display, window, property, 0, maxWords, False, type, &actualType, &actualFormat,
++			count, &bytesAfter, &data) != Success || actualType != type || *count == 0)
 +	{
 +		if (data)
 +			XFree(data);
 +		*count = 0;
 +		return NULL;
 +	}
++	if (formatOut)
++		*formatOut = actualFormat;
 +	return data;
++}
++
++static unsigned long darlingContainerTag(void)
++{
++	struct stat procStat;
++	if (stat("/proc", &procStat) == 0 && procStat.st_dev != 0)
++		return (unsigned long)(uint32_t)procStat.st_dev;
++	return 1UL;
++}
++
++static BOOL parseDarlingWindowOwner(const unsigned long* owner, unsigned long count,
++		unsigned long expectedTag, pid_t* pidOut)
++{
++	if (!owner || count < 2)
++		return NO;
++	if (owner[1] != expectedTag)
++		return NO;
++	if (owner[0] == 0 || owner[0] > (unsigned long)INT_MAX)
++		return NO;
++	*pidOut = (pid_t)owner[0];
++	return YES;
++}
++
++static BOOL windowListContains(const Window* list, unsigned long count, Window target)
++{
++	for (unsigned long i = 0; i < count; i++)
++	{
++		if (list[i] == target)
++			return YES;
++	}
++	return NO;
++}
++
++static NSDictionary* describeDarlingWindow(Display* display, Window root, Window window,
++		Atom ownerAtom, Atom netWmName, Atom utf8String, unsigned long expectedTag)
++{
++	XWindowAttributes attributes;
++	unsigned long length = 0;
++	int format = 0;
++
++	if (!XGetWindowAttributes(display, window, &attributes))
++		return nil;
++
++	// Only report windows owned by processes in this Darling container. Host X11/XWayland
++	// windows carry host PIDs that do not belong to the guest PID namespace.
++	unsigned char* ownerData = ownerAtom != None
++		? windowProperty(display, window, ownerAtom, XA_CARDINAL, 2, &format, &length)
++		: NULL;
++	if (!ownerData)
++		return nil;
++
++	pid_t pid = 0;
++	BOOL ownedHere = (format == 32) &&
++		parseDarlingWindowOwner((const unsigned long*)ownerData, length, expectedTag, &pid);
++	XFree(ownerData);
++	if (!ownedHere)
++		return nil;
++	if (kill(pid, 0) != 0 && errno != EPERM)
++		return nil;
++
++	// Translate to root coordinates so reparented windows under WM frames do not report
++	// frame-relative offsets.
++	int rootX = attributes.x;
++	int rootY = attributes.y;
++	Window childReturn = None;
++	XTranslateCoordinates(display, window, root, 0, 0, &rootX, &rootY, &childReturn);
++
++	NSMutableDictionary* description = [NSMutableDictionary dictionary];
++	description[(NSString*) kCGWindowNumber] = @((long) window);
++	description[(NSString*) kCGWindowOwnerPID] = @((long) pid);
++	description[(NSString*) kCGWindowLayer] = @0;
++	description[(NSString*) kCGWindowAlpha] = @1.0;
++	description[(NSString*) kCGWindowIsOnscreen] = @(attributes.map_state == IsViewable);
++	description[(NSString*) kCGWindowBounds] = @{
++		@"X": @(rootX), @"Y": @(rootY),
++		@"Width": @(attributes.width), @"Height": @(attributes.height),
++	};
++
++	XClassHint classHint = {NULL, NULL};
++	if (XGetClassHint(display, window, &classHint))
++	{
++		if (classHint.res_class)
++			description[(NSString*) kCGWindowOwnerName] = [NSString stringWithUTF8String: classHint.res_class];
++		if (classHint.res_name)
++			XFree(classHint.res_name);
++		if (classHint.res_class)
++			XFree(classHint.res_class);
++	}
++
++	unsigned char* name = netWmName != None
++		? windowProperty(display, window, netWmName, utf8String, 1024, &format, &length)
++		: NULL;
++	if (name)
++	{
++		if (format == 8)
++		{
++			NSString* title = [[NSString alloc] initWithBytes: name length: length encoding: NSUTF8StringEncoding];
++			if (title)
++				description[(NSString*) kCGWindowName] = title;
++			[title release];
++		}
++		XFree(name);
++	}
++	else
++	{
++		char* legacyName = NULL;
++		if (XFetchName(display, window, &legacyName) && legacyName)
++		{
++			NSString* title = [[NSString alloc] initWithCString: legacyName encoding: NSISOLatin1StringEncoding];
++			if (title)
++				description[(NSString*) kCGWindowName] = title;
++			[title release];
++			XFree(legacyName);
++		}
++	}
++
++	return description;
 +}
 +
 +-(NSArray<NSDictionary*>*) copyWindowDescriptions
@@ -11588,76 +11750,61 @@ index 7af8bd9..90420b6 100644
 +	NSMutableArray<NSDictionary*>* result = [[NSMutableArray alloc] init];
 +
 +	Window root = DefaultRootWindow(_display), rootReturn, parentReturn, *children = NULL;
-+	unsigned int count = 0;
-+
-+	if (!XQueryTree(_display, root, &rootReturn, &parentReturn, &children, &count))
++	unsigned int treeCount = 0;
++	Atom ownerAtom = XInternAtom(_display, "_DARLING_WINDOW_OWNER", True);
++	if (ownerAtom == None)
 +		return result;
 +
-+	Atom netWmPid = XInternAtom(_display, "_NET_WM_PID", True);
++	Atom stackingAtom = XInternAtom(_display, "_NET_CLIENT_LIST_STACKING", True);
 +	Atom netWmName = XInternAtom(_display, "_NET_WM_NAME", True);
 +	Atom utf8String = XInternAtom(_display, "UTF8_STRING", True);
++	unsigned long expectedTag = darlingContainerTag();
 +
-+	// XQueryTree lists children bottom to top, CGWindowList is front to back
-+	for (int i = (int) count - 1; i >= 0; i--)
++	// Reparenting window managers place managed client windows inside WM frames rather
++	// than directly under root, so read _NET_CLIENT_LIST_STACKING for managed windows
++	// and XQueryTree(root) for unmanaged override-redirect windows (menus/popups).
++	// Unmanaged popups sit above managed windows, so emit them first (front to back).
++	unsigned long stackingCount = 0;
++	int stackingFormat = 0;
++	Window* stacking = NULL;
++	if (stackingAtom != None)
 +	{
-+		Window window = children[i];
-+		XWindowAttributes attributes;
-+		unsigned long length;
-+
-+		if (!XGetWindowAttributes(_display, window, &attributes))
-+			continue;
-+
-+		// Windows of clients that do not name their process (window manager helpers) are skipped
-+		unsigned char* pidData = netWmPid != None ? windowProperty(_display, window, netWmPid, XA_CARDINAL, &length) : NULL;
-+		if (!pidData)
-+			continue;
-+		long pid = *(long*) pidData;
-+		XFree(pidData);
-+
-+		NSMutableDictionary* description = [NSMutableDictionary dictionary];
-+		description[(NSString*) kCGWindowNumber] = @((long) window);
-+		description[(NSString*) kCGWindowOwnerPID] = @(pid);
-+		description[(NSString*) kCGWindowLayer] = @0;
-+		description[(NSString*) kCGWindowAlpha] = @1.0;
-+		description[(NSString*) kCGWindowIsOnscreen] = @(attributes.map_state == IsViewable);
-+		description[(NSString*) kCGWindowBounds] = @{
-+			@"X": @(attributes.x), @"Y": @(attributes.y),
-+			@"Width": @(attributes.width), @"Height": @(attributes.height),
-+		};
-+
-+		XClassHint classHint = {NULL, NULL};
-+		if (XGetClassHint(_display, window, &classHint))
-+		{
-+			if (classHint.res_class)
-+				description[(NSString*) kCGWindowOwnerName] = [NSString stringWithUTF8String: classHint.res_class];
-+			if (classHint.res_name)
-+				XFree(classHint.res_name);
-+			if (classHint.res_class)
-+				XFree(classHint.res_class);
-+		}
-+
-+		unsigned char* name = netWmName != None ? windowProperty(_display, window, netWmName, utf8String, &length) : NULL;
-+		if (name)
-+		{
-+			NSString* title = [[NSString alloc] initWithBytes: name length: length encoding: NSUTF8StringEncoding];
-+			if (title)
-+				description[(NSString*) kCGWindowName] = title;
-+			[title release];
-+			XFree(name);
-+		}
++		unsigned char* raw = windowProperty(_display, root, stackingAtom, XA_WINDOW, 4096,
++			&stackingFormat, &stackingCount);
++		if (raw && stackingFormat == 32)
++			stacking = (Window*) raw;
 +		else
 +		{
-+			char* legacyName = NULL;
-+			if (XFetchName(_display, window, &legacyName) && legacyName)
-+			{
-+				description[(NSString*) kCGWindowName] = [NSString stringWithUTF8String: legacyName];
-+				XFree(legacyName);
-+			}
++			if (raw)
++				XFree(raw);
++			stackingCount = 0;
 +		}
-+
-+		[result addObject: description];
 +	}
 +
++	if (XQueryTree(_display, root, &rootReturn, &parentReturn, &children, &treeCount))
++	{
++		for (int i = (int) treeCount - 1; i >= 0; i--)
++		{
++			Window window = children[i];
++			if (stacking && windowListContains(stacking, stackingCount, window))
++				continue;
++			NSDictionary* description = describeDarlingWindow(_display, root, window,
++				ownerAtom, netWmName, utf8String, expectedTag);
++			if (description)
++				[result addObject: description];
++		}
++	}
++
++	for (long i = (long) stackingCount - 1; i >= 0; i--)
++	{
++		NSDictionary* description = describeDarlingWindow(_display, root, stacking[i],
++			ownerAtom, netWmName, utf8String, expectedTag);
++		if (description)
++			[result addObject: description];
++	}
++
++	if (stacking)
++		XFree(stacking);
 +	if (children)
 +		XFree(children);
 +	return result;

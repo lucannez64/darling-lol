@@ -8,7 +8,7 @@
       "revision": "60ba801decee7a00782f74f6be4c8ffb013f79ff",
       "repository": "https://github.com/darlinghq/darling.git",
       "patch": "patches/darling.patch",
-      "modified_files": 117,
+      "modified_files": 123,
       "new_files": [
         "src/CoreAudio/CoreAudio/AudioConverterShim.c",
         "src/CoreAudio/AudioTrace.h",
@@ -34,7 +34,8 @@
         "src/startup/mldr/include/dc_mseal.h",
         "src/startup/mldr/include/dc_image_snapshot.h",
         "src/startup/mldr/include/dc_macho_slice.h",
-        "src/CoreAudio/CoreAudio/AudioHardwareBlocks.mm"
+        "src/CoreAudio/CoreAudio/AudioHardwareBlocks.mm",
+        "src/frameworks/CoreServices/src/LaunchServices/launchservicesd/lsregister.m"
       ]
     },
     {
@@ -42,7 +43,7 @@
       "revision": "534684e6748dffbd875c6cd1942477a52b66a077",
       "repository": "https://github.com/darlinghq/darling-iokituser.git",
       "patch": "patches/IOKitUser.patch",
-      "modified_files": 1,
+      "modified_files": 3,
       "new_files": []
     },
     {
@@ -124,7 +125,7 @@
       "revision": "a3640a77410cf1825f7855172b1551ae7917c461",
       "repository": "https://github.com/darlinghq/darling-corefoundation.git",
       "patch": "patches/corefoundation.patch",
-      "modified_files": 10,
+      "modified_files": 11,
       "new_files": [
         "NSConstantCollections.m"
       ]
@@ -163,7 +164,7 @@
       "revision": "63f667cf06d7ed59553adebb0c8d70a117135ac9",
       "repository": "https://github.com/darlinghq/darling-dyld.git",
       "patch": "patches/dyld.patch",
-      "modified_files": 2,
+      "modified_files": 11,
       "new_files": [
         "src/dc_image_snapshot.h"
       ]
@@ -204,7 +205,10 @@
         "src/IOEthernetInterface.mm",
         "src/HostSecureBoot.h",
         "src/IODTNVRAM.h",
-        "src/IODTNVRAM.mm"
+        "src/IODTNVRAM.mm",
+        "src/HostUSBDevices.h",
+        "src/IOUSBHostDevice.h",
+        "src/IOUSBHostDevice.mm"
       ]
     },
     {
@@ -236,7 +240,7 @@
       "revision": "b0795a2e1dab5331116770139bfea8d832478f5f",
       "repository": "https://github.com/darlinghq/darling-libkqueue.git",
       "patch": "patches/libkqueue.patch",
-      "modified_files": 13,
+      "modified_files": 17,
       "new_files": []
     },
     {
@@ -268,7 +272,7 @@
       "revision": "5a3e5b529d25c70257dcfa97e94f1826e71e9f40",
       "repository": "https://github.com/darlinghq/darling-libplatform.git",
       "patch": "patches/libplatform.patch",
-      "modified_files": 6,
+      "modified_files": 7,
       "new_files": [
         "private/platform/string_avx2.h"
       ]
@@ -278,7 +282,7 @@
       "revision": "f07f265bfbcf071c1adfc808de971e053ea5edc5",
       "repository": "https://github.com/darlinghq/darling-libpthread.git",
       "patch": "patches/libpthread.patch",
-      "modified_files": 1,
+      "modified_files": 2,
       "new_files": []
     },
     {
@@ -331,7 +335,7 @@
       "revision": "1a12df76d12bfc9fdfffadb290f7742763568765",
       "repository": "https://github.com/darlinghq/darling-objc4.git",
       "patch": "patches/objc4.patch",
-      "modified_files": 3,
+      "modified_files": 4,
       "new_files": []
     },
     {
@@ -353,7 +357,7 @@
       "revision": "fa29287aa2f0115271e091f1031f53c9e024005d",
       "repository": "https://github.com/darlinghq/darling-xnu.git",
       "patch": "patches/xnu.patch",
-      "modified_files": 102,
+      "modified_files": 114,
       "new_files": [
         "darling/src/libsystem_kernel/emulation/include/common/cpu_topology.h",
         "darling/src/libsystem_kernel/emulation/include/common/private_mutex.h",
@@ -374,7 +378,9 @@
         "darling/src/libsystem_kernel/emulation/include/common/cpu_identity.h",
         "darling/src/libsystem_kernel/emulation/src/common/cpu_identity.c",
         "darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/thread_selfusage.h",
-        "darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c"
+        "darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c",
+        "darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/darwin_syscall_trap.h",
+        "darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c"
       ]
     },
     {

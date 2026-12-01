@@ -40,6 +40,7 @@ VERBOSE=0
 USE_TOOLBOX=0
 CONTAINER_INSTALL=0
 INSIDE_TOOLBOX=0
+CONTAINER_BACKEND=''
 TOOLBOX_RELEASE=''
 # 1 when the hidden League/Riot Client window entries were requested
 # (--window-entries or DARLING_LOL_WINDOW_ENTRIES=1); never created by default.
@@ -60,9 +61,21 @@ LOCALE=''
 LOCALE_EXPLICIT=0
 BG_PID=''
 SUDO_PID=''
+DIGEST_CACHE=''
+WORKER_PIDS=()
 
-if [[ -f /run/.toolboxenv || ${DARLING_LOL_TOOLBOX:-0} == 1 ]]; then
+# Distrobox comes first: its init also creates /run/.toolboxenv, so only
+# CONTAINER_ID (set by distrobox create/enter) tells the two apart.
+if [[ -n ${CONTAINER_ID:-} && -f ${DARLING_CONTAINER_ENV:-/run/.containerenv} ]]; then
   INSIDE_TOOLBOX=1
+  CONTAINER_BACKEND=${DARLING_LOL_TOOLBOX_BACKEND:-distrobox}
+  TOOLBOX_NAME=${DARLING_LOL_TOOLBOX_NAME:-$CONTAINER_ID}
+elif [[ -f ${DARLING_TOOLBOX_ENV:-/run/.toolboxenv} ]]; then
+  INSIDE_TOOLBOX=1
+  CONTAINER_BACKEND=${DARLING_LOL_TOOLBOX_BACKEND:-toolbox}
+elif [[ ${DARLING_LOL_TOOLBOX:-0} == 1 ]]; then
+  INSIDE_TOOLBOX=1
+  CONTAINER_BACKEND=${DARLING_LOL_TOOLBOX_BACKEND:-toolbox}
 fi
 
 if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
@@ -118,6 +131,18 @@ cleanup() {
   fi
   if [[ -n $SUDO_PID ]]; then
     kill "$SUDO_PID" 2>/dev/null || true
+  fi
+  if (( ${#WORKER_PIDS[@]} )); then
+    local worker_pid
+    for worker_pid in "${WORKER_PIDS[@]}"; do
+      kill_tree "$worker_pid"
+      wait "$worker_pid" 2>/dev/null || true
+    done
+    WORKER_PIDS=()
+  fi
+  if [[ -n $DIGEST_CACHE ]]; then
+    rm -f -- "$DIGEST_CACHE" 2>/dev/null || true
+    DIGEST_CACHE=''
   fi
   if [[ -t 1 ]]; then
     printf '\e[?25h'
@@ -244,7 +269,7 @@ Install Darling-LoL build dependencies, compile the project and install its runt
 
 Options:
   -v, --verbose       Show all command output
-  -t, --toolbox       Build inside a Fedora Toolbox container (any host with toolbox and podman)
+  -t, --toolbox       Build inside a Fedora Toolbx container (falls back to Distrobox when Toolbx is unavailable)
   -y, --yes           Skip confirmations (required for non-interactive use)
       --no-confirm     Skip the INSTALL confirmation only (used by the Toolbox re-exec; does not imply --yes)
       --region CODE   Riot server region: $(region_codes)
@@ -407,7 +432,7 @@ detect_distribution() {
     # identity is informational and never gates the install.
     case "$ids" in
       *' fedora '*) FAMILY=fedora ;;
-      *' arch '*) FAMILY=arch ;;
+      *' arch '*|*' artix '*) FAMILY=arch ;;
       *' debian '*|*' ubuntu '*) FAMILY=debian ;;
       *) FAMILY=other ;;
     esac
@@ -432,7 +457,8 @@ detect_distribution() {
         fail 'Fedora 44 or newer is required (FFmpeg 8 or 9).'
       FAMILY=fedora
       ;;
-    *' arch '*|*' omarchy '*)
+    # Artix ships ID=artix without ID_LIKE=arch; it uses the Arch package names.
+    *' arch '*|*' artix '*|*' omarchy '*)
       FAMILY=arch
       if [[ $ids == *' omarchy '* ]] || command -v omarchy-pkg-add >/dev/null 2>&1; then
         IS_OMARCHY=1
@@ -458,7 +484,7 @@ detect_distribution() {
       FAMILY=debian
       ;;
     *)
-      fail 'Supported distributions: Fedora 44+, Arch Linux, Debian 14+ and Ubuntu 26.04+.'
+      fail 'Supported distributions: Fedora 44+, Arch Linux (and Artix), Debian 14+ and Ubuntu 26.04+.'
       ;;
   esac
 
@@ -466,7 +492,7 @@ detect_distribution() {
     fedora)
       PACKAGE_MANAGER=dnf
       PACKAGES=(
-        gcc gcc-c++ make cmake ninja-build clang lld llvm llvm-devel
+        gcc gcc-c++ make cmake clang lld llvm llvm-devel
         bison flex git git-lfs curl unzip ca-certificates
         python3 python3-pip python3-devel
         pkgconf-pkg-config glibc-devel glibc-devel.i686
@@ -501,7 +527,7 @@ detect_distribution() {
     debian)
       PACKAGE_MANAGER=apt-get
       PACKAGES=(
-        build-essential cmake make ninja-build clang lld llvm-dev llvm-runtime
+        build-essential cmake make clang lld llvm-dev llvm-runtime
         bison flex xz-utils libfuse-dev libudev-dev pkg-config libc6-dev-i386
         libcap2-bin git git-lfs curl unzip ca-certificates python3 python3-dev
         python3-venv python3-pip libglu1-mesa-dev libcairo2-dev
@@ -657,6 +683,16 @@ check_podman_storage_space() {
     fail "Podman storage '$graph_root' is on a filesystem with less than ${MIN_FREE_GIB_CONTAINER} GiB free. Container images live outside the repository checkout; free space there before installing."
 }
 
+# Toolbx (containers/toolbox) prints "toolbox version <semver>" on --version
+# before touching Podman or a pager. Incompatible scripts sharing the name
+# (notably openSUSE's microos-toolbox) reject --version or print something else.
+is_toolbx_cli() {
+  local version=''
+  command -v toolbox >/dev/null 2>&1 || return 1
+  version=$(toolbox --version </dev/null 2>/dev/null) || version=''
+  [[ $version == 'toolbox version '* ]]
+}
+
 check_toolbox_support() {
   # Package-manager hint follows the host distribution identified by
   # detect_distribution; unset/unknown families get a generic fallback.
@@ -667,21 +703,68 @@ check_toolbox_support() {
     debian) hint='sudo apt install podman-toolbox' ;;
     *) hint='the toolbox and podman packages from your distribution' ;;
   esac
-  command -v toolbox >/dev/null 2>&1 ||
-    fail "Toolbox is not installed. Install it with '${hint}'."
+  if is_toolbx_cli; then
+    CONTAINER_BACKEND=toolbox
+  elif command -v distrobox >/dev/null 2>&1; then
+    CONTAINER_BACKEND=distrobox
+    if command -v toolbox >/dev/null 2>&1; then
+      info "'toolbox' is not Toolbx (containers/toolbox); using Distrobox instead."
+    else
+      info 'Toolbx is unavailable; using Distrobox instead.'
+    fi
+  elif command -v toolbox >/dev/null 2>&1; then
+    local distrobox_hint='install distrobox and podman'
+    local os_release=${DARLING_OS_RELEASE:-/etc/os-release}
+    if [[ -r $os_release ]]; then
+      local os_line
+      while IFS= read -r os_line; do
+        case ${os_line,,} in
+          id=*suse*|id_like=*suse*)
+            distrobox_hint='sudo zypper install distrobox podman'
+            break
+            ;;
+        esac
+      done < "$os_release"
+    fi
+    fail "'toolbox' is not Toolbx (containers/toolbox) and Distrobox is not installed. Install Distrobox and Podman (${distrobox_hint}) and re-run with --toolbox."
+  else
+    fail "Toolbox is not installed. Install it with '${hint}' (or install distrobox and podman)."
+  fi
   command -v podman >/dev/null 2>&1 ||
     fail "Podman is not installed. Install it with '${hint}'."
   check_podman_storage_space
 }
 
+# RPM Fusion's ffmpeg-libs conflicts with Fedora's libav*-free libraries, so
+# the *-free-devel packages cannot be installed next to it (issue #399).
+# RPM Fusion's ffmpeg-devel ships the same pkg-config modules instead.
+fedora_has_rpmfusion_ffmpeg() {
+  [[ $FAMILY == fedora ]] && rpm -q ffmpeg-libs >/dev/null 2>&1
+}
+
+# Swap the Fedora *-free-devel FFmpeg packages for ffmpeg-devel when RPM
+# Fusion's ffmpeg-libs is installed. verify_ffmpeg still checks the ABI.
+use_installed_ffmpeg_devel() {
+  fedora_has_rpmfusion_ffmpeg || return 0
+  local package kept=()
+  for package in "${PACKAGES[@]}"; do
+    case "$package" in
+      libavcodec-free-devel|libavformat-free-devel|libavutil-free-devel|libswresample-free-devel) ;;
+      *) kept+=("$package") ;;
+    esac
+  done
+  PACKAGES=("${kept[@]}" ffmpeg-devel)
+}
+
 check_repo_ffmpeg() {
-  local candidate='' upstream='' major=''
+  local candidate='' upstream='' major='' devel=libavcodec-free-devel
 
   case "$FAMILY" in
     fedora)
-      candidate=$(dnf repoquery --latest-limit=1 --qf '%{version}' libavcodec-free-devel 2>/dev/null | head -n 1 || true)
+      if fedora_has_rpmfusion_ffmpeg; then devel=ffmpeg-devel; fi
+      candidate=$(sudo dnf repoquery --latest-limit=1 --qf '%{version}' "$devel" 2>/dev/null | head -n 1 || true)
       if [[ -z $candidate ]]; then
-        candidate=$(rpm -q --qf '%{VERSION}' libavcodec-free-devel 2>/dev/null || true)
+        candidate=$(rpm -q --qf '%{VERSION}' "$devel" 2>/dev/null || true)
       fi
       ;;
     debian)
@@ -740,22 +823,10 @@ verify_ffmpeg() {
 }
 
 install_toolbox() {
-  local create_args=(--assumeyes --distro fedora)
   # TOOLBOX_RELEASE is resolved in detect_distribution (override > host Fedora
   # release when it meets the minimum > minimum supported). The env override
   # is honored here too so the create call stays self-contained.
-  create_args+=(--release "${DARLING_LOL_TOOLBOX_RELEASE:-${TOOLBOX_RELEASE:-$DEFAULT_FEDORA_RELEASE}}")
-
-  if ! podman container exists "$TOOLBOX_NAME"; then
-    run "Creating Toolbox container '$TOOLBOX_NAME'" \
-      toolbox create "${create_args[@]}" "$TOOLBOX_NAME"
-  else
-    info "Toolbox '$TOOLBOX_NAME' already exists."
-  fi
-
-  info "Entering Toolbox '$TOOLBOX_NAME'..."
-  printf '\n'
-
+  local release=${DARLING_LOL_TOOLBOX_RELEASE:-${TOOLBOX_RELEASE:-$DEFAULT_FEDORA_RELEASE}}
   local args=(--no-confirm --region "$REGION" --locale "$LOCALE")
   if (( YES )); then args+=(--yes); fi
   if (( VERBOSE )); then args+=(--verbose); fi
@@ -767,6 +838,45 @@ install_toolbox() {
   if [[ -n ${DARLING_LOL_DESKTOP_ENTRY+x} ]]; then
     inner_env+=(DARLING_LOL_DESKTOP_ENTRY="$DARLING_LOL_DESKTOP_ENTRY")
   fi
+
+  if [[ $CONTAINER_BACKEND == distrobox ]]; then
+    local image="registry.fedoraproject.org/fedora-toolbox:${release}"
+    if ! podman container exists "$TOOLBOX_NAME"; then
+      run "Creating Distrobox container '$TOOLBOX_NAME'" \
+        env DBX_CONTAINER_MANAGER=podman distrobox create --yes --name "$TOOLBOX_NAME" --image "$image"
+    else
+      local manager=''
+      manager=$(podman container inspect --format '{{index .Config.Labels "manager"}}' "$TOOLBOX_NAME" 2>/dev/null) || manager=''
+      if [[ $manager != distrobox ]]; then
+        fail "Container '$TOOLBOX_NAME' already exists in Podman, but was not created by Distrobox. Remove it with 'podman rm -f $TOOLBOX_NAME' (or set DARLING_LOL_TOOLBOX_NAME to another name) and re-run this script."
+      fi
+      info "Distrobox '$TOOLBOX_NAME' already exists."
+    fi
+
+    info "Entering Distrobox '$TOOLBOX_NAME'..."
+    printf '\n'
+
+    inner_env+=(DARLING_LOL_TOOLBOX_BACKEND=distrobox)
+    local enter_args=(--name "$TOOLBOX_NAME")
+    if [[ ! -t 0 ]]; then
+      enter_args=(--no-tty "${enter_args[@]}")
+    fi
+
+    exec env DBX_CONTAINER_MANAGER=podman distrobox enter "${enter_args[@]}" -- \
+      "${inner_env[@]}" bash "$SCRIPT_PATH" "${args[@]}"
+  fi
+
+  local create_args=(--assumeyes --distro fedora --release "$release")
+
+  if ! podman container exists "$TOOLBOX_NAME"; then
+    run "Creating Toolbox container '$TOOLBOX_NAME'" \
+      toolbox create "${create_args[@]}" "$TOOLBOX_NAME"
+  else
+    info "Toolbox '$TOOLBOX_NAME' already exists."
+  fi
+
+  info "Entering Toolbox '$TOOLBOX_NAME'..."
+  printf '\n'
 
   exec toolbox run --container "$TOOLBOX_NAME" \
     "${inner_env[@]}" bash "$SCRIPT_PATH" "${args[@]}"
@@ -796,7 +906,11 @@ show_banner() {
 
   distribution="Distribution: $FAMILY"
   if (( CONTAINER_INSTALL )); then
-    distribution="Toolbox Distribution: Fedora ${TOOLBOX_RELEASE:-$DEFAULT_FEDORA_RELEASE}"
+    if [[ $CONTAINER_BACKEND == distrobox ]]; then
+      distribution="Distrobox Distribution: Fedora ${TOOLBOX_RELEASE:-$DEFAULT_FEDORA_RELEASE}"
+    else
+      distribution="Toolbox Distribution: Fedora ${TOOLBOX_RELEASE:-$DEFAULT_FEDORA_RELEASE}"
+    fi
   fi
 
   printf '\n%s%sDarling-LoL installer%s\n' "$BOLD" "$CYAN" "$RESET"
@@ -983,7 +1097,12 @@ confirm_arch_upgrade() {
 install_packages() {
   case "$FAMILY" in
     fedora)
-      sudo dnf install -y "${PACKAGES[@]}" || return $?
+      use_installed_ffmpeg_devel
+      local dnf_opts=(install -y)
+      if (( INSIDE_TOOLBOX )); then
+        dnf_opts+=(--setopt=install_weak_deps=False)
+      fi
+      sudo dnf "${dnf_opts[@]}" "${PACKAGES[@]}" || return $?
       ;;
     arch)
       if (( IS_OMARCHY )); then
@@ -1021,6 +1140,41 @@ prepare_python_env() {
     build/venv/bin/python -m pip install --disable-pip-version-check -r requirements.txt
 }
 
+prepare_signing_tools() {
+  if [[ ! -x $TARGET_DIR/tools/dc-codesign/dc-codesign && -f $TARGET_DIR/tools/dc-codesign/Makefile ]]; then
+    make -s -C "$TARGET_DIR/tools/dc-codesign" dc-codesign ||
+      warning 'dc-codesign did not build (it needs the OpenSSL headers); signing will retry later.'
+  fi
+  if [[ -f $TARGET_DIR/tools/install-rcodesign.sh ]]; then
+    sh "$TARGET_DIR/tools/install-rcodesign.sh" >/dev/null ||
+      warning 'rcodesign could not be prepared ahead of time; signing will retry later.'
+  fi
+  return 0
+}
+
+prepare_host_tools() {
+  local py_pid sign_pid py_rc=0
+  prepare_python_env &
+  py_pid=$!
+  WORKER_PIDS=("$py_pid")
+  prepare_signing_tools &
+  sign_pid=$!
+  WORKER_PIDS=("$py_pid" "$sign_pid")
+  wait "$py_pid" || py_rc=$?
+  WORKER_PIDS=("$sign_pid")
+  wait "$sign_pid" || true
+  WORKER_PIDS=()
+  return "$py_rc"
+}
+
+init_digest_cache() {
+  DIGEST_CACHE=$(mktemp -- "${TMPDIR:-/tmp}/darling-lol-checkout-digest.XXXXXXXX" 2>/dev/null) || DIGEST_CACHE=''
+  if [[ -n $DIGEST_CACHE ]]; then
+    rm -f -- "$DIGEST_CACHE"
+    export RCLOL_CHECKOUT_DIGEST_CACHE="$DIGEST_CACHE"
+  fi
+}
+
 configure_project() {
   cd "$TARGET_DIR" &&
     python3 scripts/configure.py \
@@ -1031,7 +1185,7 @@ configure_project() {
 
 compile_project() {
   cd "$TARGET_DIR" &&
-    sh scripts/build.sh
+    RCLOL_SKIP_PREFLIGHT=1 RCLOL_SKIP_CONFIGURE=1 sh scripts/build.sh
 }
 
 ensure_no_active_session() {
@@ -1056,12 +1210,20 @@ PY
 }
 
 install_system_components() {
-  cd "$TARGET_DIR" &&
-    sudo cmake --install build/darling-src/build
+  cd "$TARGET_DIR" || return $?
+  sudo cmake --install build/darling-src/build || return $?
+  if [[ -f build/runtime/tools/darling-install-stamp.py ]]; then
+    python3 build/runtime/tools/darling-install-stamp.py --root "$TARGET_DIR" record ||
+      warning 'Install stamp not recorded; the next update reinstalls the system components.'
+  fi
 }
 
 install_user_runtime() {
   cd "$TARGET_DIR" &&
+    RCLOL_SKIP_PREFLIGHT=1 \
+    RCLOL_SKIP_CONFIGURE=1 \
+    RCLOL_SKIP_CMAKE_SUBTARGETS=1 \
+    RCLOL_SKIP_DARLINGSERVER_INSTALL=1 \
     sh scripts/install-runtime.sh
 }
 
@@ -1109,6 +1271,10 @@ sign_sdk_runtime() {
   info 'Signing Darling system components'
   if sudo env RCODESIGN="$rcodesign_bin" sh "$TARGET_DIR/tools/sign-darling-runtime.sh" --sdk --quiet; then
     success 'Signing Darling system components'
+    if [[ -f $TARGET_DIR/build/runtime/tools/sdk-sign-stamp.py ]]; then
+      python3 "$TARGET_DIR/build/runtime/tools/sdk-sign-stamp.py" --root "$TARGET_DIR" --sdk "$sdk_dir" record ||
+        warning 'Signing stamp not recorded; the next update signs the system components again.'
+    fi
   else
     warning "Base Darling SDK signing failed; re-run: sudo env RCODESIGN=\"$rcodesign_bin\" sh tools/sign-darling-runtime.sh --sdk"
   fi
@@ -1132,7 +1298,11 @@ create_desktop_entry() {
   fi
 
   if (( INSIDE_TOOLBOX )); then
-    args+=(--toolbox "$TOOLBOX_NAME")
+    if [[ $CONTAINER_BACKEND == distrobox ]]; then
+      args+=(--distrobox "$TOOLBOX_NAME")
+    else
+      args+=(--toolbox "$TOOLBOX_NAME")
+    fi
   fi
   if (( WINDOW_ENTRIES )); then
     args+=(--window-entries)
@@ -1269,7 +1439,11 @@ finish() {
   if (( ! shortcut_ready )); then
     printf 'To start the runtime:\n'
     if (( INSIDE_TOOLBOX )); then
-      printf '  toolbox enter %s\n' "$TOOLBOX_NAME"
+      if [[ $CONTAINER_BACKEND == distrobox ]]; then
+        printf '  distrobox enter %s\n' "$TOOLBOX_NAME"
+      else
+        printf '  toolbox enter %s\n' "$TOOLBOX_NAME"
+      fi
     fi
     printf '  cd "%s"\n' "$TARGET_DIR"
     printf '  RCLOL_REGION=%s RCLOL_LOCALE=%s sh scripts/run.sh\n\n' \
@@ -1303,7 +1477,11 @@ main() {
   fi
 
   if (( INSIDE_TOOLBOX )); then
-    info "Running inside Toolbox '$TOOLBOX_NAME'."
+    if [[ $CONTAINER_BACKEND == distrobox ]]; then
+      info "Running inside Distrobox '$TOOLBOX_NAME'."
+    else
+      info "Running inside Toolbox '$TOOLBOX_NAME'."
+    fi
   fi
 
   detect_distribution
@@ -1346,8 +1524,9 @@ main() {
   command -v python3 >/dev/null 2>&1 || fail 'Python 3 is required.'
   run 'Checking FFmpeg compatibility' verify_ffmpeg
   run 'Running project preflight checks' python3 "$TARGET_DIR/scripts/preflight.py"
-  run 'Preparing Python environment' prepare_python_env
+  run 'Preparing Python and signing tools' prepare_host_tools
   run 'Configuring Darling-LoL' configure_project
+  init_digest_cache
   run 'Building Darling-LoL (this may take a while)' compile_project
   ensure_no_active_session
   run 'Installing Darling system components' install_system_components
@@ -1375,13 +1554,18 @@ main() {
     # the build cache and the installed runtime belong to this container.
     mkdir -p "$TARGET_DIR/build"
     printf '%s\n' "${DARLING_LOL_TOOLBOX_NAME:-$TOOLBOX_NAME}" > "$TARGET_DIR/build/toolbox-container"
+    if [[ $CONTAINER_BACKEND == distrobox ]]; then
+      printf 'distrobox\n' > "$TARGET_DIR/build/toolbox-backend"
+    else
+      rm -f "$TARGET_DIR/build/toolbox-backend"
+    fi
     rm -f "$TARGET_DIR/build/native-install"
   elif [[ $INSIDE_TOOLBOX != 1 ]]; then
     # Explicitly native install: record it so scripts/update.sh never re-execs
     # into a container, and drop a stale Toolbox marker.
     mkdir -p "$TARGET_DIR/build"
     : > "$TARGET_DIR/build/native-install"
-    rm -f "$TARGET_DIR/build/toolbox-container"
+    rm -f "$TARGET_DIR/build/toolbox-container" "$TARGET_DIR/build/toolbox-backend"
   fi
 
   finish

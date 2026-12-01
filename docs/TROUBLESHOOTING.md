@@ -113,7 +113,23 @@ toolbox create --distro fedora --release 44 darling-lol
 bash scripts/install-native.sh --toolbox
 ```
 
-If `toolbox` keeps pulling an old image, create the container from an explicit registry tag (for example `toolbox create --image registry.fedoraproject.org/fedora-toolbox:44 darling-lol`). The same requirements apply when you enter the container manually later (Distrobox included): run `DARLING_LOL_TOOLBOX=1 bash scripts/install-native.sh` from the checkout inside the container.
+If `toolbox` keeps pulling an old image, create the container from an explicit registry tag (for example `toolbox create --image registry.fedoraproject.org/fedora-toolbox:44 darling-lol`). The same requirements apply when you enter a Toolbx container manually later: run `DARLING_LOL_TOOLBOX=1 bash scripts/install-native.sh` from the checkout inside the container. (For Distrobox, see the next section.)
+
+## Toolbox install fails on openSUSE or with an incompatible `toolbox` command
+
+`--toolbox` uses **Toolbx** (`containers/toolbox`, packaged as `toolbox` on Fedora and Arch Linux and as `podman-toolbox` on Debian and Ubuntu), and automatically falls back to **Distrobox** when Toolbx is unavailable.
+
+The Distrobox path requires Podman. Every Distrobox call runs with `DBX_CONTAINER_MANAGER=podman`, and the scripts look the container up with `podman`, so a Docker-only Distrobox setup is not supported.
+
+On openSUSE (Tumbleweed, Leap, MicroOS), `zypper install toolbox` installs `microos-toolbox`, a different script that uses an incompatible set of CLI flags. If `distrobox` and `podman` are installed, `scripts/install-native.sh --toolbox` skips `microos-toolbox` and uses Distrobox automatically; if `distrobox` is not installed yet, it fails before starting the install and tells you how to install it:
+
+```sh
+sudo zypper install distrobox podman
+podman rm -f darling-lol   # remove the container if microos-toolbox created one earlier
+bash scripts/install-native.sh --toolbox
+```
+
+Once installed with Distrobox, `scripts/update.sh`, `scripts/clean-prefix.sh`, `scripts/uninstall.sh`, the desktop shortcuts, and the session supervisor all detect `build/toolbox-backend` and re-enter the Distrobox container automatically. You can also enter a Fedora 44 Distrobox container manually (`distrobox create --name darling-lol --image registry.fedoraproject.org/fedora-toolbox:44`, then `distrobox enter darling-lol` and `DARLING_LOL_TOOLBOX=1 bash scripts/install-native.sh`).
 
 ## Update says the Toolbox container is not reachable
 
@@ -408,7 +424,29 @@ is no terminal), then stops the runtime, saves the Riot logs under
 and keeps the Darling runtime (overlays, certificate store) and the Mesa shader
 cache. `--keep-game` keeps the game and its product metadata instead of
 removing it, and `--all` removes the whole prefix. Only a Darling prefix is
-accepted; any other directory is refused.
+accepted; any other directory is refused. On a Toolbox install, run it from the
+host as usual: it finds the recorded container (`build/toolbox-container`) and
+runs itself inside it with the same options.
+
+### Remove darling-lol completely
+
+To remove the prefix with the runtime, the Riot Client and the game, run from
+the checkout (on the host, also for a Toolbox install):
+
+```sh
+sh scripts/uninstall.sh --all
+```
+
+A Toolbox install also keeps Darling and the build tools in its container.
+Remove the container after the prefix (the default name is `darling-lol`; the
+one in use is in `build/toolbox-container`):
+
+```sh
+toolbox rm --force darling-lol
+```
+
+Then remove the shortcuts with `sh scripts/create-shortcuts.sh --remove` and
+delete the checkout.
 
 ### Clean prefix logs, local state and platform identity
 
@@ -1322,7 +1360,10 @@ become `AMD Radeon Pro 5500M` and Intel becomes `Intel UHD Graphics 630`, the
 MacBookPro16,1's two GPUs; set `compat.gpu.name=host` to keep the real card name
 with the rest of the compat profile. NVIDIA-specific runtime tuning keys on the
 real Vulkan vendor, not on the reported name.
-The working set is still the host's. `DARLING_METAL_MAC_GPU_NAME=0` and
+A device named as the 5500M reports `compat.gpu.vram` (4096 MB by default) as its
+working set, and one named as the UHD 630 reports 1536 MB, the shared memory that
+model lists for it; `compat.gpu.vram=host` keeps the host's working set for the
+5500M. `DARLING_METAL_MAC_GPU_NAME=0` and
 `DARLING_METAL_GPU_NAME` remain lower-level per-process overrides.
 
 `registryID` is a non-zero value derived from the card's PCI IDs; iokitd publishes
@@ -1757,6 +1798,43 @@ lower) and `python3 tools/doctor.py`. Note that lowering
 `kernel.perf_event_paranoid` relaxes a host hardening setting for unprivileged
 users; granting `CAP_PERFMON` to the relevant account or loader is a narrower
 alternative if you prefer to keep `perf_event_paranoid` restricted.
+
+### Experimental: fault mode (`fault=1`)
+
+The breakpoints cover a few `cpuid` sites of the game; every other `cpuid`
+instruction in the process still returns the host's words. On a CPU and kernel
+with CPUID faulting (`grep -m1 -o cpuid_fault /proc/cpuinfo` prints the flag:
+Intel CPUs, and recent AMD ones on recent kernels) the tracer can trap every
+`cpuid` of the process instead. It needs neither `perf_event_open` nor per-version site addresses. It
+is off by default. To try it:
+
+```sh
+echo 'fault=1' > /tmp/rclol-cpuid-trace
+```
+
+Only the exact token `fault=1` turns it on. Every client and game process that
+starts while the file is in this `/tmp` reads it, so it is a diagnostic for
+short test sessions: remove the file when you are done. The file is read when a
+process starts: to go back to the breakpoints, remove it and restart the client
+and the game. `/tmp/rclol-cpuid-trace.log` then has
+`cpuid-trace: fault mode on` and one `cpuid-fault ... rip=0x...` line for each
+of the first 4096 `cpuid` instructions. Each distinct address (up to 512) also
+gets one `cpuid-site rip=0x... off=0x... guest file=<name>` line naming the
+mapped file that holds it, which shows where the process runs them. Sites
+marked `host` (the host's own ELF libraries, such as the GPU driver) and
+`emulation` (the sysctl code, which applies the compat view itself) keep the
+host's answer; only `guest` sites get the compat view. Without CPUID faulting,
+or where a sandbox refuses the `arch_prctl` call, the log says
+`fault mode unavailable` and the breakpoints are armed as usual.
+
+Known limits: a thread that runs `cpuid` while it has `SIGSEGV` blocked is
+killed by the kernel, and the process with it. Guest signal masks, including
+the mask a guest signal handler runs with, are kept clear of `SIGSEGV` in this
+mode, but a host library thread that blocks every signal and then runs `cpuid`
+is not protected. If the kernel refuses to turn faulting back on for a thread
+after serving one of its `cpuid` instructions, the log says
+`cannot restore faulting tid=...` once, and that thread's later `cpuid`
+instructions return the host's values. That is why the mode is opt-in.
 
 ### A sandbox refuses `perf_event_open`
 
