@@ -729,6 +729,21 @@ class UpdateToolboxTests(unittest.TestCase):
         self.assertEqual(len(logs), 1)
         self.assertIn(f'Full log: {logs[0]}', result.stderr)
 
+    def test_quiet_update_shows_the_first_error_of_a_parallel_build(self):
+        # issue #404: the compiler error scrolled out of the 25-line tail behind targets that kept building
+        self.prepare_stub_update()
+        self.stub(self.repo / 'scripts/build.sh',
+                  'echo "vim/os_mac_conv.c:2:10: fatal error: missing header"\n'
+                  'i=0; while [ $i -lt 40 ]; do echo "[100%] Built target other$i"; i=$((i + 1)); done\n'
+                  'echo "make: *** [Makefile:136: all] Error 2"\nexit 2')
+        result = self.run_update(XDG_CACHE_HOME=str(self.home / '.cache'))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        first, _, tail = result.stderr.partition('Last log lines:')
+        self.assertIn('First errors:', first)
+        self.assertIn('fatal error: missing header', first)
+        self.assertIn('make: *** [Makefile:136: all] Error 2', first)
+        self.assertNotIn('missing header', tail)
+
     def test_quiet_update_streams_failure_if_cache_cannot_be_created(self):
         self.prepare_stub_update(build_exit=23)
         result = self.run_update(XDG_CACHE_HOME='/dev/null/no-cache')

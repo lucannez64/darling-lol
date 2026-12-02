@@ -114,6 +114,50 @@ class CliSmokeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class FailedStepOutputTests(unittest.TestCase):
+    """A failed step shows the error that stopped it, not only the log tail (issue #404)."""
+
+    def run_step(self, body, previous_log=''):
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        log = Path(cache.name) / 'darling-lol-install.log'
+        log.write_text(previous_log)
+        step = Path(cache.name) / 'step.sh'
+        step.write_text(body)
+        return run_sourced(f'source "$INSTALLER"\nrun "Building Darling-LoL" bash {step}',
+                           XDG_CACHE_HOME=cache.name)
+
+    def test_the_first_error_is_shown_above_the_parallel_build_tail(self):
+        result = self.run_step(
+            'echo "src/vim/os_mac_conv.c:2:10: fatal error: \'SoftLinking/WeakLinking.h\' file not found"\n'
+            'for i in $(seq 40); do echo "[100%] Built target other$i"; done\n'
+            'echo "make: *** [Makefile:136: all] Error 2"\n'
+            'exit 2\n',
+            previous_log='old.c:1:1: error: from an earlier run\n')
+        self.assertNotEqual(result.returncode, 0)
+        first, _, tail = result.stderr.partition('Last log lines:')
+        self.assertIn('First errors:', first)
+        self.assertIn("fatal error: 'SoftLinking/WeakLinking.h' file not found", first)
+        self.assertIn('make: *** [Makefile:136: all] Error 2', first)
+        # an error a previous run left in the log is not this step's
+        self.assertNotIn('from an earlier run', first)
+        # the compiler error scrolled out of the 25-line tail; only the summary shows it
+        self.assertNotIn('WeakLinking.h', tail)
+        self.assertIn('Full log:', tail)
+
+    def test_a_failure_without_error_lines_prints_no_error_heading(self):
+        result = self.run_step('echo "Killed"\nexit 137\n')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('First errors:', result.stderr)
+        self.assertIn('Killed', result.stderr)
+
+    def test_a_successful_step_prints_no_log(self):
+        result = self.run_step('echo "foo.c:1:1: error: not fatal here"\nexit 0\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('First errors:', result.stderr)
+        self.assertNotIn('Last log lines:', result.stderr)
+
+
 class RegionAndArgumentTests(unittest.TestCase):
     def test_every_documented_region_is_valid(self):
         snippet = '\n'.join([
