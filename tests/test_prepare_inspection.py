@@ -130,8 +130,9 @@ class SkippedSubmoduleLinkTests(unittest.TestCase):
         skipped = next(ast.literal_eval(node.value) for node in tree.body
                        if isinstance(node, ast.Assign)
                        and any(getattr(t, 'id', '') == 'SUBMODULE_SKIP_FETCH' for t in node.targets))
-        listing = subprocess.run(['git', '-C', str(SOURCE), 'ls-files', '-s', '--', 'src'],
-                                 text=True, capture_output=True, check=True).stdout
+        # prepare.py's scrubbed environment: a hook's GIT_INDEX_FILE must not pick the index.
+        listing = load_prepare()['git_run'](['git', '-C', str(SOURCE), 'ls-files', '-s', '--', 'src'],
+                                            text=True, capture_output=True, check=True).stdout
         offenders = []
         for line in listing.splitlines():
             mode, _, rest = line.partition(' ')
