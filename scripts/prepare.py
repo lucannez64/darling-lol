@@ -42,14 +42,16 @@ LFS_FILTERS=['-c','filter.lfs.required=true','-c','filter.lfs.smudge=git-lfs smu
 LFS_POINTER=b'version https://git-lfs.github.com/spec/v1\n'
 # Submodules no CMake target ever references under COMPONENTS=stock (WebCore,
 # xcbuild, OpenAL, TextEdit and glut are commented out upstream; JavaScriptCore,
-# WTF, bmalloc and gnutar are gated behind optional components we never enable):
+# bmalloc and gnutar are gated behind optional components we never enable):
 # fetching them costs download time and a multi-GB checkout for nothing.
 # mDNSResponder stays in the fetch because the generated SDK symlinks
-# usr/include/dns_sd.h into it for libresolv. Set RCLOL_FETCH_ALL_SUBMODULES=1
-# to restore a full fetch.
+# usr/include/dns_sd.h into it for libresolv. WTF stays too: the tracked
+# src/softlinking/include/SoftLinking/WeakLinking.h links into it, and vim,
+# configd and mDNSResponder include that header (issue #404). Set
+# RCLOL_FETCH_ALL_SUBMODULES=1 to restore a full fetch.
 SUBMODULE_SKIP_FETCH=('src/external/WebCore','src/external/xcbuild',
                       'src/external/OpenAL','src/external/TextEdit','src/external/glut',
-                      'src/external/JavaScriptCore','src/external/WTF',
+                      'src/external/JavaScriptCore',
                       'src/external/bmalloc','src/external/gnutar')
 def fetch_pathspecs(checkout):
     """Positive pathspecs limiting `submodule update --init` to used submodules."""

@@ -108,13 +108,43 @@ class FetchPathspecsTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop('RCLOL_FETCH_ALL_SUBMODULES', None)
             self.assertEqual(self.namespace['fetch_pathspecs'](self.checkout),
-                             ['src/external/xnu'])
+                             ['src/external/xnu', 'src/external/WTF'])
         with patch.dict(os.environ, {'RCLOL_FETCH_ALL_SUBMODULES': '1'}):
             self.assertEqual(
                 self.namespace['fetch_pathspecs'](self.checkout),
                 ['src/external/xnu', 'src/external/JavaScriptCore',
                  'src/external/WTF', 'src/external/bmalloc', 'src/external/gnutar'],
             )
+
+
+SOURCE = Path(__file__).resolve().parents[1] / 'build/darling-src'
+
+
+@unittest.skipUnless(shutil.which('git') and (SOURCE / '.git').exists(),
+                     'prepared Darling checkout required')
+class SkippedSubmoduleLinkTests(unittest.TestCase):
+    """A tracked source symlink into a skipped submodule breaks a fresh build (issue #404)."""
+
+    def test_no_tracked_source_link_points_into_a_skipped_submodule(self):
+        tree = ast.parse((Path(__file__).resolve().parents[1] / 'scripts/prepare.py').read_text())
+        skipped = next(ast.literal_eval(node.value) for node in tree.body
+                       if isinstance(node, ast.Assign)
+                       and any(getattr(t, 'id', '') == 'SUBMODULE_SKIP_FETCH' for t in node.targets))
+        listing = subprocess.run(['git', '-C', str(SOURCE), 'ls-files', '-s', '--', 'src'],
+                                 text=True, capture_output=True, check=True).stdout
+        offenders = []
+        for line in listing.splitlines():
+            mode, _, rest = line.partition(' ')
+            if mode != '120000':
+                continue
+            path = rest.split('\t', 1)[1]
+            target = os.readlink(SOURCE / path) if (SOURCE / path).is_symlink() else None
+            if target is None:
+                continue
+            resolved = os.path.normpath(os.path.join(os.path.dirname(path), target))
+            if any(resolved == s or resolved.startswith(s + '/') for s in skipped):
+                offenders.append(f'{path} -> {resolved}')
+        self.assertEqual(offenders, [])
 
 
 @unittest.skipUnless(shutil.which('git') and shutil.which('git-lfs'),
