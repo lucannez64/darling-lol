@@ -337,6 +337,16 @@ parse_args() {
   fi
 }
 
+# The first error lines a failed step wrote to the log after byte offset $1. The
+# build runs make in parallel, so the compiler error that stopped it usually sits
+# far above the last lines, behind targets that kept building after it.
+step_errors() {
+  local offset=$1
+  [[ -f $LOG ]] || return 0
+  tail -c +"$((offset + 1))" "$LOG" 2>/dev/null \
+    | grep -E -m 12 '[Ee]rror:|ERROR:|CMake Error|\*\*\* \[' || true
+}
+
 run() {
   local description=$1
   local rc=0
@@ -344,8 +354,12 @@ run() {
   local elapsed
   local frame=0
   local spin=0
+  local log_offset=0
+  local errors
 
   shift
+  # The log keeps earlier runs; only what this step writes counts as its errors.
+  if [[ -f $LOG ]]; then log_offset=$(wc -c <"$LOG"); fi
 
   if (( VERBOSE )); then
     printf '\n%s%s %s%s\n' "$BOLD$CYAN" "$ICON_INFO" "$description" "$RESET"
@@ -376,6 +390,10 @@ run() {
   if (( rc != 0 )); then
     printf '%s%s%s %s\n' "$RED" "$ICON_ERR" "$RESET" "$description" >&2
     if (( ! VERBOSE )); then
+      errors=$(step_errors "$log_offset")
+      if [[ -n $errors ]]; then
+        printf '\n%sFirst errors:%s\n%s\n' "$BOLD" "$RESET" "$errors" >&2
+      fi
       printf '\n%sLast log lines:%s\n' "$BOLD" "$RESET" >&2
       tail -n 25 "$LOG" >&2 || true
       printf '\nFull log: %s\n' "$LOG" >&2
