@@ -133,15 +133,24 @@ class SkippedSubmoduleLinkTests(unittest.TestCase):
         # prepare.py's scrubbed environment: a hook's GIT_INDEX_FILE must not pick the index.
         listing = load_prepare()['git_run'](['git', '-C', str(SOURCE), 'ls-files', '-s', '--', 'src'],
                                             text=True, capture_output=True, check=True).stdout
-        offenders = []
+        links = []
         for line in listing.splitlines():
-            mode, _, rest = line.partition(' ')
-            if mode != '120000':
-                continue
-            path = rest.split('\t', 1)[1]
-            target = os.readlink(SOURCE / path) if (SOURCE / path).is_symlink() else None
-            if target is None:
-                continue
+            meta, path = line.split('\t', 1)
+            mode, blob, _ = meta.split(' ')
+            if mode == '120000':
+                links.append((path, blob))
+        # The index holds the link target, so a link missing from the worktree is still checked.
+        targets = load_prepare()['git_run'](
+            ['git', '-C', str(SOURCE), 'cat-file', '--batch'],
+            input=''.join(blob + '\n' for _, blob in links).encode(),
+            capture_output=True, check=True).stdout
+        offenders = []
+        offset = 0
+        for path, _ in links:
+            header_end = targets.index(b'\n', offset)
+            size = int(targets[offset:header_end].split()[2])
+            target = targets[header_end + 1:header_end + 1 + size].decode()
+            offset = header_end + 1 + size + 1
             resolved = os.path.normpath(os.path.join(os.path.dirname(path), target))
             if any(resolved == s or resolved.startswith(s + '/') for s in skipped):
                 offenders.append(f'{path} -> {resolved}')
