@@ -108,13 +108,53 @@ class FetchPathspecsTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop('RCLOL_FETCH_ALL_SUBMODULES', None)
             self.assertEqual(self.namespace['fetch_pathspecs'](self.checkout),
-                             ['src/external/xnu'])
+                             ['src/external/xnu', 'src/external/WTF'])
         with patch.dict(os.environ, {'RCLOL_FETCH_ALL_SUBMODULES': '1'}):
             self.assertEqual(
                 self.namespace['fetch_pathspecs'](self.checkout),
                 ['src/external/xnu', 'src/external/JavaScriptCore',
                  'src/external/WTF', 'src/external/bmalloc', 'src/external/gnutar'],
             )
+
+
+SOURCE = Path(__file__).resolve().parents[1] / 'build/darling-src'
+
+
+@unittest.skipUnless(shutil.which('git') and (SOURCE / '.git').exists(),
+                     'prepared Darling checkout required')
+class SkippedSubmoduleLinkTests(unittest.TestCase):
+    """A tracked source symlink into a skipped submodule breaks a fresh build (issue #404)."""
+
+    def test_no_tracked_source_link_points_into_a_skipped_submodule(self):
+        tree = ast.parse((Path(__file__).resolve().parents[1] / 'scripts/prepare.py').read_text())
+        skipped = next(ast.literal_eval(node.value) for node in tree.body
+                       if isinstance(node, ast.Assign)
+                       and any(getattr(t, 'id', '') == 'SUBMODULE_SKIP_FETCH' for t in node.targets))
+        # prepare.py's scrubbed environment: a hook's GIT_INDEX_FILE must not pick the index.
+        listing = load_prepare()['git_run'](['git', '-C', str(SOURCE), 'ls-files', '-s', '--', 'src'],
+                                            text=True, capture_output=True, check=True).stdout
+        links = []
+        for line in listing.splitlines():
+            meta, path = line.split('\t', 1)
+            mode, blob, _ = meta.split(' ')
+            if mode == '120000':
+                links.append((path, blob))
+        # The index holds the link target, so a link missing from the worktree is still checked.
+        targets = load_prepare()['git_run'](
+            ['git', '-C', str(SOURCE), 'cat-file', '--batch'],
+            input=''.join(blob + '\n' for _, blob in links).encode(),
+            capture_output=True, check=True).stdout
+        offenders = []
+        offset = 0
+        for path, _ in links:
+            header_end = targets.index(b'\n', offset)
+            size = int(targets[offset:header_end].split()[2])
+            target = targets[header_end + 1:header_end + 1 + size].decode()
+            offset = header_end + 1 + size + 1
+            resolved = os.path.normpath(os.path.join(os.path.dirname(path), target))
+            if any(resolved == s or resolved.startswith(s + '/') for s in skipped):
+                offenders.append(f'{path} -> {resolved}')
+        self.assertEqual(offenders, [])
 
 
 @unittest.skipUnless(shutil.which('git') and shutil.which('git-lfs'),
