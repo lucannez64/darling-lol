@@ -225,6 +225,25 @@ def runtime_dir(env=None):
     return next((candidate for candidate in candidates if candidate.is_dir()), candidates[0])
 
 
+# Darling's install links <runtime>/dev to the host's /dev, seen from the guest at this path.
+GUEST_HOST_DEV = '/Volumes/SystemRoot/dev'
+
+
+def runtime_dev_state(runtime):
+    """What <runtime>/dev is: the link Darling installs, or something that replaced it."""
+    dev = Path(runtime) / 'dev'
+    if dev.is_symlink():
+        try:
+            return {'kind': 'link', 'target': os.readlink(dev)}
+        except OSError:
+            return {'kind': 'link', 'target': ''}
+    if dev.is_dir():
+        return {'kind': 'dir', 'target': ''}
+    if dev.exists():
+        return {'kind': 'file', 'target': ''}
+    return {'kind': 'missing', 'target': ''}
+
+
 # Built by the runtime build when the host Wayland packages exist (docs/SETUP.md).
 WAYLAND_LIBRARY = Path('build/libdarling-wayland.so')
 
@@ -437,6 +456,7 @@ def gather(prefix=None, env=None, proc_root=Path('/proc'), sys_root=Path('/sys')
         'runtime_dir': str(runtime_bin),
         'prefix_exists': prefix.is_dir(),
         'prefix_launchd': (runtime_bin / 'sbin/launchd').is_file(),
+        'runtime_dev': runtime_dev_state(runtime_bin),
         'prefix_socket': socket.exists(),
         'prefix_state': prefix_state(prefix, proc_root),
         'psr': read_text(sys_root / 'module/i915/parameters/enable_psr').strip(),
@@ -676,6 +696,32 @@ def check_prefix(facts):
     return 'ok', facts['prefix']
 
 
+def check_runtime_dev(facts):
+    """Inside Darling /dev is <runtime>/dev, which must be the host's /dev (issue #404).
+
+    Without it there is no /dev/shm, so IOSurfaces fall back to private memory: the Riot
+    Client's GPU process draws every frame where the window cannot see it (a black or white
+    window), and without /dev/dri Mesa cannot reach the GPU.
+    """
+    if not facts.get('prefix_launchd'):
+        return 'ok', 'Runtime not installed yet'
+    dev = str(Path(facts.get('runtime_dir', '/usr/local/libexec/darling')) / 'dev')
+    state = facts.get('runtime_dev') or {'kind': 'missing', 'target': ''}
+    if state['kind'] == 'link' and state['target'].rstrip('/') == GUEST_HOST_DEV:
+        return 'ok', '%s links to the host /dev' % dev
+    sudo = 'sudo ' if dev.startswith('/usr/') else ''
+    fix = ('close the clients, then run `%srm -rf %s && %sln -s %s %s`'
+           % (sudo, dev, sudo, GUEST_HOST_DEV, dev))
+    found = {
+        'link': 'links to %s' % (state['target'] or 'an unreadable target'),
+        'dir': 'is a directory',
+        'file': 'is a regular file',
+        'missing': 'is missing',
+    }[state['kind']]
+    return 'fail', ('%s %s instead of linking to %s, so Darling has no /dev/shm or /dev/dri: client '
+                    'windows stay black or white and the GPU is not used; %s' % (dev, found, GUEST_HOST_DEV, fix))
+
+
 def check_runtime(facts):
     state = facts['prefix_state']
     if state['state'] == 'running':
@@ -710,6 +756,7 @@ CHECKS = (
     ('platform_identity', 'Platform identity', check_platform_identity),
     ('runtime_signing', 'Runtime signing', check_runtime_signing),
     ('prefix', 'Darling prefix', check_prefix),
+    ('runtime_dev', 'Darling /dev', check_runtime_dev),
     ('runtime', 'Darling runtime', check_runtime),
     ('markers', 'Runtime markers', check_stale_markers),
 )

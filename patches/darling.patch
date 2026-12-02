@@ -6109,12 +6109,14 @@ index d8aed37f1..dd6266cad 100644
 +
  #endif
 diff --git a/src/frameworks/IOSurface/src/IOSurfaceObjC.m b/src/frameworks/IOSurface/src/IOSurfaceObjC.m
-index 7821ba7a4..951810c92 100644
+index 7821ba7a4..72f1fcdd0 100644
 --- a/src/frameworks/IOSurface/src/IOSurfaceObjC.m
 +++ b/src/frameworks/IOSurface/src/IOSurfaceObjC.m
-@@ -23,6 +23,20 @@
+@@ -22,7 +22,22 @@
+ #import <IOSurface/IOSurfacePriv.h>
  #import <Foundation/Foundation.h>
  #import <IOKit/IOCFSerialize.h>
++#include <errno.h>
  #include <stdatomic.h>
 +#include <stdlib.h>
 +
@@ -6133,7 +6135,7 @@ index 7821ba7a4..951810c92 100644
  
  static io_service_t g_surfaceService;
  
-@@ -30,22 +44,69 @@ typedef struct
+@@ -30,22 +45,69 @@ typedef struct
  {
  	struct _IOSurfaceObjectRetval* surface;
  	_Atomic int32_t localUseCount;
@@ -6211,7 +6213,7 @@ index 7821ba7a4..951810c92 100644
  	}
  }
  
-@@ -56,6 +117,10 @@ typedef struct
+@@ -56,6 +118,10 @@ typedef struct
  	memcpy(idata->surface, bytes, length);
  
  	idata->localUseCount = 0;
@@ -6222,7 +6224,7 @@ index 7821ba7a4..951810c92 100644
  	self->_impl = idata;
  
  	return self;
-@@ -63,6 +128,10 @@ typedef struct
+@@ -63,6 +129,10 @@ typedef struct
  
  - (nullable instancetype)initWithProperties:(NSDictionary <IOSurfacePropertyKey, id> *)properties
  {
@@ -6233,7 +6235,7 @@ index 7821ba7a4..951810c92 100644
  	CFDataRef data = IOCFSerialize((CFTypeRef) properties, kIOCFSerializeToBinary);
  	uint8_t responseBuffer[3500];
  
-@@ -75,11 +144,183 @@ typedef struct
+@@ -75,11 +145,195 @@ typedef struct
  
  	if (ret != kIOSurfaceSuccess)
  	{
@@ -6299,6 +6301,7 @@ index 7821ba7a4..951810c92 100644
 +	static _Atomic unsigned shmCounter = 0;
 +
 +	shmName[0] = '\0';
++	int shmError = 0;
 +	{
 +		_Atomic unsigned counter = ++shmCounter;
 +		unsigned attempt;
@@ -6310,6 +6313,7 @@ index 7821ba7a4..951810c92 100644
 +			shm_fd = shm_open(shmName, O_RDWR | O_CREAT | O_EXCL, 0600);
 +			if (shm_fd >= 0)
 +				break;
++			shmError = errno;
 +			/* EEXIST -> next name; any other error releases the loop
 +			 * via the post-check below. */
 +			shm_fd = -1;
@@ -6341,6 +6345,16 @@ index 7821ba7a4..951810c92 100644
 +
 +	if (shm_fd < 0)
 +	{
++		/* darling-lol (#404): say so once. A surface another process draws
++		 * into or shows (Chromium's GPU and browser processes) never reaches
++		 * the other side, so its window stays black or white with no other
++		 * error. The usual cause is a /dev without /dev/shm: Darling's
++		 * libexec/darling/dev must link to /Volumes/SystemRoot/dev. */
++		static _Atomic int warnedPrivate = 0;
++		if (!atomic_exchange(&warnedPrivate, 1))
++			NSLog(@"IOSurface: no shared memory under /dev/shm (%s); surfaces stay private to this process "
++			      "and other processes cannot show them. Check that libexec/darling/dev links to "
++			      "/Volumes/SystemRoot/dev (darling-lol --doctor).", strerror(shmError ? shmError : errno));
 +		/* No shared memory available: plain private allocation (in-process
 +		 * only; IOSurfaceCreateMachPort has nothing to hand off). */
 +		shmSize = allocSize;
@@ -6418,7 +6432,7 @@ index 7821ba7a4..951810c92 100644
  }
  
  - (nullable instancetype)initWithSurfaceID:(IOSurfaceID)surfaceID
-@@ -88,10 +329,19 @@ typedef struct
+@@ -88,10 +342,19 @@ typedef struct
  	size_t responseLength = sizeof(responseBuffer);
  
  	uint64_t scalar = surfaceID;
@@ -6439,7 +6453,7 @@ index 7821ba7a4..951810c92 100644
  		[self release];
  		return nil;
  	}
-@@ -99,18 +349,74 @@ typedef struct
+@@ -99,18 +362,74 @@ typedef struct
  	return [self initWithResponse: responseBuffer length: responseLength];
  }
  
@@ -6515,7 +6529,7 @@ index 7821ba7a4..951810c92 100644
  		free(data);
  	}
  	[super dealloc];
-@@ -236,11 +542,56 @@ typedef struct
+@@ -236,11 +555,56 @@ typedef struct
  	return (void*)(data->surface->address + data->surface->planes[planeIndex].memoryOffset);
  }
  
@@ -6572,7 +6586,7 @@ index 7821ba7a4..951810c92 100644
  		uint64_t scalar = data->surface->surfaceID;
  		IOConnectCallMethod(g_surfaceService, kIOSurfaceMethodIncrementUseCount, &scalar, 1, NULL, 0, NULL, 0, NULL, 0);
  	}
-@@ -251,6 +602,8 @@ typedef struct
+@@ -251,6 +615,8 @@ typedef struct
  	ImplData* data = (ImplData*) _impl;
  	if (--data->localUseCount == 0)
  	{
@@ -6581,7 +6595,7 @@ index 7821ba7a4..951810c92 100644
  		uint64_t scalar = data->surface->surfaceID;
  		IOConnectCallMethod(g_surfaceService, kIOSurfaceMethodDecrementUseCount, &scalar, 1, NULL, 0, NULL, 0, NULL, 0);
  	}
-@@ -262,6 +615,188 @@ typedef struct
+@@ -262,6 +628,188 @@ typedef struct
  	return data->localUseCount;
  }
  
@@ -6770,7 +6784,7 @@ index 7821ba7a4..951810c92 100644
  - (kern_return_t)lockWithOptions:(IOSurfaceLockOptions)options seed:(nullable uint32_t *)seed
  {
  	ImplData* data = (ImplData*) _impl;
-@@ -269,6 +804,12 @@ typedef struct
+@@ -269,6 +817,12 @@ typedef struct
  		.surfaceID = data->surface->surfaceID,
  		.options = options,
  	};
@@ -6783,7 +6797,7 @@ index 7821ba7a4..951810c92 100644
  	return IOConnectCallMethod(g_surfaceService, kIOSurfaceMethodLock, NULL, 0, &args, sizeof(args), NULL, 0, NULL, 0);
  }
  
-@@ -279,6 +820,8 @@ typedef struct
+@@ -279,6 +833,8 @@ typedef struct
  		.surfaceID = data->surface->surfaceID,
  		.options = options,
  	};
@@ -6792,7 +6806,7 @@ index 7821ba7a4..951810c92 100644
  	return IOConnectCallMethod(g_surfaceService, kIOSurfaceMethodUnlock, NULL, 0, &args, sizeof(args), NULL, 0, NULL, 0);
  }
  
-@@ -291,3 +834,8 @@ typedef struct
+@@ -291,3 +847,8 @@ typedef struct
  }
  
  @end
