@@ -339,12 +339,14 @@ parse_args() {
 
 # The first error lines a failed step wrote to the log after byte offset $1. The
 # build runs make in parallel, so the compiler error that stopped it usually sits
-# far above the last lines, behind targets that kept building after it.
+# far above the last lines, behind targets that kept building after it. Only
+# diagnostics count ("file:1:2: error: ..."): a Foundation warning that names a
+# selector such as range:error: is not an error.
 step_errors() {
   local offset=$1
   [[ -f $LOG ]] || return 0
   tail -c +"$((offset + 1))" "$LOG" 2>/dev/null \
-    | grep -E -m 12 '[Ee]rror:|ERROR:|CMake Error|\*\*\* \[' || true
+    | grep -E -m 12 '(^|: )(fatal )?[Ee]rror: |^ERROR: |CMake Error|\*\*\* \[' || true
 }
 
 run() {

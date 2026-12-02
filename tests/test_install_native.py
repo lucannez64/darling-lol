@@ -145,6 +145,22 @@ class FailedStepOutputTests(unittest.TestCase):
         self.assertNotIn('WeakLinking.h', tail)
         self.assertIn('Full log:', tail)
 
+    def test_only_diagnostics_count_as_errors(self):
+        # issue #404: a grep for "error:" only found Foundation warnings naming selectors like range:error:
+        result = self.run_step(
+            "echo \"src/foundation/src/NSDateFormatter.m:18:17: warning: method definition for "
+            "'getObjectValue:forString:range:error:' not found [-Wincomplete-implementation]\"\n"
+            "echo \"   31 | - (BOOL)getObjectValue:(out id *)obj forString:(NSString *)string "
+            "range:(inout NSRange *)rangep error:(out NSError **)error;\"\n"
+            'echo "ld: error: undefined symbol: _missing"\n'
+            'echo "CMake Error at src/CMakeLists.txt:3 (add_library):"\n'
+            'exit 1\n')
+        first, _, _ = result.stderr.partition('Last log lines:')
+        self.assertIn('ld: error: undefined symbol: _missing', first)
+        self.assertIn('CMake Error at src/CMakeLists.txt:3', first)
+        self.assertNotIn('getObjectValue', first)
+        self.assertNotIn('NSError', first)
+
     def test_a_failure_without_error_lines_prints_no_error_heading(self):
         result = self.run_step('echo "Killed"\nexit 137\n')
         self.assertNotEqual(result.returncode, 0)
