@@ -133,7 +133,12 @@ bash scripts/update.sh
 Never create fake ABI symlinks such as `libavformat.so.61 -> libavformat.so.62`:
 the two ABIs differ and the guest crashes later instead of sooner. On a native
 install, `scripts/install-native.sh` prints the pinned major once when it is not
-the newest supported one.
+the newest supported one, and `scripts/update.sh` names the SONAMEs each rebuild
+binds (`FFmpeg 7 detected: this update rebuilds the Darling AV wrappers against
+libav*.so.61 and friends`). The update warns and continues when the installed
+majors are not one supported set, so a partial upgrade is visible before the
+build rather than after it. The rootless Nix path builds against the FFmpeg the
+flake pins and is unaffected.
 
 Debian's own package names changed across releases (the Mesa stubs became
 `libgl-dev`, `libegl-dev` and `libglu-dev`; `libfreetype6-dev` became

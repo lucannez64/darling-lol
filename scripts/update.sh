@@ -75,6 +75,10 @@ case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
 	;;
 esac
 
+# Supported FFmpeg releases as 'release:avcodec/avformat/avutil/swresample' ABI
+# majors, kept in sync with FFMPEG_ABI_SETS in scripts/install-native.sh.
+FFMPEG_ABI_SETS='7:61/61/59/5 8:62/62/60/6 9:63/63/61/7'
+
 info() {
 	printf '%s%s%s %s\n' "$CYAN" "$ICON_INFO" "$RESET" "$*"
 }
@@ -279,6 +283,40 @@ run() {
 	printf '%s%s%s %s %s(%dm%02ds)%s\n' \
 		"$GREEN" "$ICON_OK" "$RESET" "$description" "$DIM" \
 		"$((elapsed / 60))" "$((elapsed % 60))" "$RESET"
+}
+
+# The Darling AV wrappers bake the DT_SONAME of the FFmpeg libraries the build
+# finds, so an FFmpeg major upgrade on the host leaves the installed wrappers
+# pointing at libraries that are gone ('Cannot load libavformat.so.61 (ELF)')
+# until an update regenerates them. Report which SONAMEs this rebuild binds,
+# and warn before the long build when the installed libraries are not one
+# supported release, because those wrappers cannot load either. The rootless
+# Nix path builds against the FFmpeg the flake pins, so it does not check.
+check_ffmpeg() {
+	command -v pkg-config >/dev/null 2>&1 || return 0
+	ffmpeg_abi=''
+	for ffmpeg_lib in libavcodec libavformat libavutil libswresample; do
+		ffmpeg_version=$(pkg-config --modversion "$ffmpeg_lib" 2>/dev/null || true)
+		ffmpeg_major=${ffmpeg_version%%.*}
+		case "$ffmpeg_major" in
+		'' | *[!0-9]*)
+			warning "Could not read the ABI major version of $ffmpeg_lib; skipping the FFmpeg check."
+			return 0
+			;;
+		esac
+		ffmpeg_abi="${ffmpeg_abi:+$ffmpeg_abi/}$ffmpeg_major"
+	done
+	for ffmpeg_set in $FFMPEG_ABI_SETS; do
+		if [ "${ffmpeg_set#*:}" = "$ffmpeg_abi" ]; then
+			info "FFmpeg ${ffmpeg_set%%:*} detected: this update rebuilds the Darling AV wrappers against libav*.so.${ffmpeg_abi%%/*} and friends."
+			return 0
+		fi
+	done
+	ffmpeg_expected=''
+	for ffmpeg_set in $FFMPEG_ABI_SETS; do
+		ffmpeg_expected="${ffmpeg_expected:+$ffmpeg_expected, }FFmpeg ${ffmpeg_set%%:*} (${ffmpeg_set#*:})"
+	done
+	warning "The installed FFmpeg ABI majors ($ffmpeg_abi) are not one supported release ($ffmpeg_expected), so the rebuilt AV wrappers may not load. Align your FFmpeg development packages, then run this update again."
 }
 
 prepare_output() {
@@ -865,6 +903,7 @@ prepare_output
 init_digest_cache
 printf '\n%s%sUpdating Darling-LoL%s\n' "$BOLD" "$CYAN" "$RESET"
 
+check_ffmpeg
 run 'Building Darling-LoL' ./scripts/build.sh
 run 'Stopping the running runtime' python3 build/runtime/tools/stop-darling-runtime.py
 install_system_components sudo cmake --install build/darling-src/build

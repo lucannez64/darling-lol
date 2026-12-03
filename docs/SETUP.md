@@ -126,6 +126,11 @@ DARLING_LOL_WINDOW_ENTRIES=0 scripts/create-desktop-entry.sh   # same as --no-wi
 `scripts/create-shortcuts.sh` still asks before creating them in an interactive
 GNOME session, and takes the same two flags to skip the question.
 
+`scripts/update.sh` rebuilds and reinstalls the runtime and never rewrites
+shortcuts, so an installation made before these entries existed, or made from
+another session, picks them up by running `scripts/create-shortcuts.sh` or
+`scripts/create-desktop-entry.sh` once in the GNOME session.
+
 These three files carry third-party product names, so they are only ever
 generated locally, never shipped: the launcher entry itself stays neutral and
 the repository commits no entry at all (see `docs/COMPLIANCE.md`; the Nix package
