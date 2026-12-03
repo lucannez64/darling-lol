@@ -371,6 +371,29 @@ def trust_store(env):
     return next((str(path) for path in candidates if path.exists()), '')
 
 
+# The hidden window entries scripts/create-shortcuts.sh installs. gnome-shell
+# matches a window to its entry by StartupWMClass; no other session can, so
+# entries left behind outside GNOME do nothing. Kept in step with
+# tools/desktop-entry.py.
+WINDOW_ENTRY_FILES = (
+    'darling-league-client.desktop',
+    'darling-league-game.desktop',
+    'darling-riot-client.desktop',
+)
+
+
+def window_entries(env):
+    """The names of the installed window entries, in WINDOW_ENTRY_FILES order."""
+    data_home = env.get('XDG_DATA_HOME')
+    if data_home:
+        folder = Path(data_home) / 'applications'
+    elif env.get('HOME'):
+        folder = Path(env['HOME']) / '.local/share/applications'
+    else:
+        return []
+    return [name for name in WINDOW_ENTRY_FILES if (folder / name).is_file()]
+
+
 def rootless_namespace(proc_root=Path('/proc')):
     """True in a rootless user namespace (Toolbox, the Nix runtime).
 
@@ -465,6 +488,7 @@ def gather(prefix=None, env=None, proc_root=Path('/proc'), sys_root=Path('/sys')
         'platform_identity': platform_identity_state(prefix) if prefix.is_dir() else 'missing',
         'trust_store': trust_store(env),
         'rootless_namespace': rootless_namespace(proc_root),
+        'window_entries': window_entries(env),
         'core_limit': _core_limit(),
         'environment': {key: env[key] for key in ENV_ALLOWLIST if key in env},
         'trace_env': sorted(key for key, value in env.items() if value and TRACE_ENV.match(key)),
@@ -576,6 +600,23 @@ def check_session(facts):
     if session['display']:
         return 'ok', 'X11 (%s)' % session['display']
     return 'warn', 'No X11 DISPLAY; start the launcher from a desktop session'
+
+
+def check_desktop(facts):
+    """The desktop environment. Only GNOME can use the hidden window entries."""
+    desktop = facts['session']['desktop'] or 'unknown'
+    entries = facts.get('window_entries') or []
+    if 'gnome' in desktop.lower():
+        if entries:
+            return 'ok', 'GNOME (%s); %d window entries name the client windows' % (
+                desktop, len(entries))
+        return 'ok', ('GNOME (%s); no window entries '
+                      '(scripts/create-shortcuts.sh adds them)' % desktop)
+    if entries:
+        return 'warn', ('%s session; the %d installed window entries only work in GNOME '
+                        '(remove them with scripts/create-shortcuts.sh --no-window-entries)'
+                        % (desktop, len(entries)))
+    return 'ok', '%s session; GNOME window entries not used' % desktop
 
 
 def check_wayland(facts):
@@ -746,6 +787,7 @@ CHECKS = (
     ('vulkan', 'Vulkan driver', check_vulkan),
     ('hybrid', 'Hybrid graphics', check_hybrid),
     ('session', 'Display session', check_session),
+    ('desktop', 'Desktop environment', check_desktop),
     ('wayland', 'Experimental Wayland game window', check_wayland),
     ('hud', 'Overlay layer', check_hud),
     ('switches', 'Diagnostic switches', check_switches),

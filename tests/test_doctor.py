@@ -41,6 +41,7 @@ def facts(**overrides):
         'core_limit': '0',
         'environment': {},
         'trace_env': [],
+        'window_entries': [],
         'switches': {'diagnostic': [], 'tuning': []},
         'tools': {},
     }
@@ -93,6 +94,49 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(doctor.check_session(x11)[0], 'ok')
         bare = facts(session={'type': '', 'desktop': '', 'display': '', 'wayland_display': ''})
         self.assertEqual(doctor.check_session(bare)[0], 'warn')
+
+    def test_desktop_reports_gnome_and_its_window_entries(self):
+        gnome = facts(session={'type': 'wayland', 'desktop': 'ubuntu:GNOME',
+                               'display': ':0', 'wayland_display': 'wayland-0'})
+        status, message = doctor.check_desktop(gnome)
+        self.assertEqual(status, 'ok')
+        self.assertIn('no window entries', message)
+
+        installed = dict(gnome, window_entries=['darling-league-client.desktop',
+                                                'darling-riot-client.desktop'])
+        status, message = doctor.check_desktop(installed)
+        self.assertEqual(status, 'ok')
+        self.assertIn('2 window entries', message)
+
+    def test_desktop_warns_about_window_entries_outside_gnome(self):
+        stale = facts(window_entries=['darling-league-client.desktop'])
+        status, message = doctor.check_desktop(stale)
+        self.assertEqual(status, 'warn')
+        self.assertIn('only work in GNOME', message)
+        self.assertIn('--no-window-entries', message)
+
+        self.assertEqual(doctor.check_desktop(facts())[0], 'ok')
+        unknown = facts(session={'type': 'x11', 'desktop': '', 'display': ':0',
+                                 'wayland_display': ''})
+        self.assertIn('unknown session', doctor.check_desktop(unknown)[1])
+
+    def test_window_entries_are_read_from_the_data_home(self):
+        with tempfile.TemporaryDirectory(prefix='doctor window entries ') as folder:
+            home = Path(folder)
+            applications = home / '.local/share/applications'
+            applications.mkdir(parents=True)
+            self.assertEqual(doctor.window_entries({'HOME': str(home)}), [])
+            (applications / 'darling-riot-client.desktop').write_text('[Desktop Entry]\n')
+            (applications / 'darling-league-client.desktop').write_text('[Desktop Entry]\n')
+            # Reported in WINDOW_ENTRY_FILES order, never the directory's.
+            self.assertEqual(doctor.window_entries({'HOME': str(home)}),
+                             ['darling-league-client.desktop', 'darling-riot-client.desktop'])
+
+            data_home = home / 'data'
+            (data_home / 'applications').mkdir(parents=True)
+            self.assertEqual(
+                doctor.window_entries({'HOME': str(home), 'XDG_DATA_HOME': str(data_home)}), [])
+            self.assertEqual(doctor.window_entries({}), [])
 
     def test_mangohud_is_a_failure(self):
         self.assertEqual(doctor.check_hud(facts(environment={'MANGOHUD': '1'}))[0], 'fail')

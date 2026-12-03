@@ -98,6 +98,74 @@ python3 scripts/preflight.py --json
 
 If a required check is stricter than your setup, `RCLOL_SKIP_PREFLIGHT=1 ./scripts/build.sh` (and the same for `scripts/install-runtime.sh`) skips the gate for that run. Include the preflight output when reporting a setup failure, and keep `--json` output when a tool needs to parse it.
 
+## Debian 13 (trixie) and the FFmpeg major
+
+A native install needs Debian 13 (trixie) or newer; Debian 12 (bookworm) ships
+FFmpeg 5, which the AudioToolbox audio converter cannot build against, and the
+installer stops with `Debian 13 (trixie) or newer is required (FFmpeg 7, 8 or
+9)`. Use `bash scripts/install-native.sh --toolbox` on an older release.
+
+Three FFmpeg majors are accepted, each as a consistent ABI set:
+
+| FFmpeg | `libavcodec`/`libavformat`/`libavutil`/`libswresample` | Ships on |
+|---|---|---|
+| 7 | 61/61/59/5 | Debian 13 (trixie) |
+| 8 | 62/62/60/6 | Fedora 44, Debian 14 (forky), Ubuntu 26.04 |
+| 9 | 63/63/61/7 | Arch Linux, Fedora 45+ |
+
+A mixed set (for example an FFmpeg 7 `libavcodec` next to an FFmpeg 8
+`libavutil`, from an interrupted partial upgrade) is refused with
+`Incompatible or mismatched FFmpeg libraries detected`. Align the four
+development packages instead of downgrading unrelated system packages.
+
+Darling generates its `/usr/lib/native/libav*.dylib` wrappers from the
+`DT_SONAME` of the libraries present at build time, so a build on FFmpeg 7 binds
+`libavcodec.so.61` and friends. After a host FFmpeg major upgrade — a Debian
+trixie to forky upgrade, for example — the client aborts with
+`Cannot load libavformat.so.61 (ELF)`. Rebuild the wrappers against the new
+libraries:
+
+```sh
+git pull
+bash scripts/update.sh
+```
+
+Never create fake ABI symlinks such as `libavformat.so.61 -> libavformat.so.62`:
+the two ABIs differ and the guest crashes later instead of sooner. On a native
+install, `scripts/install-native.sh` prints the pinned major once when it is not
+the newest supported one.
+
+Debian's own package names changed across releases (the Mesa stubs became
+`libgl-dev`, `libegl-dev` and `libglu-dev`; `libfreetype6-dev` became
+`libfreetype-dev`), so the installer carries both names per entry and keeps the
+one `apt-cache policy` can install. A release that renames another package fails
+in `apt-get install` with that package named; add its new name next to the old
+one in `scripts/install-native.sh`.
+
+## GNOME sessions
+
+- **The session line.** Every launch prints one `session: <desktop> (<type>)`
+  line on stderr, for example `session: ubuntu:GNOME (wayland)`. Include it when
+  reporting a window, focus or input problem.
+- **Named client windows.** The hidden window entries are created in a GNOME
+  session and skipped elsewhere, because only `gnome-shell` matches a window to
+  a desktop entry by `StartupWMClass`. See
+  [setup](SETUP.md#named-windows-in-the-gnome-overview-gnome-default).
+  `darling-lol --doctor` reports them under *Desktop environment*, and warns
+  when entries are installed in a session that cannot use them; remove them with
+  `scripts/create-shortcuts.sh --no-window-entries`.
+- **Xwayland.** The clients and the game use X11 unless `RCLOL_WAYLAND=1` moves
+  the client windows to the compositor. GNOME starts Xwayland by default; in a
+  Wayland session without `DISPLAY` the launcher warns, because the clients
+  cannot appear. Reopen the client after creating window entries: the shell
+  matches a window to its entry when the window is created.
+- **Mutter limits with `RCLOL_WAYLAND=1`.** A client window cannot take focus
+  without recent user input, and GNOME implements no tearing control, so "VSync
+  off" does not reach native Wayland windows. The launcher prints both as one
+  `session:` note. `RCLOL_WAYLAND=game` keeps the clients on Xwayland and is the
+  recommended Wayland mode; see
+  [experimental native Wayland](#experimental-native-wayland-windows-rclol_wayland).
+
 ## Toolbox install fails with an old Fedora container
 
 With `--toolbox`, the installer validates the distribution and the FFmpeg libraries inside the container, and requires Fedora 44 or newer there. Two ways the created container can end up older than that:

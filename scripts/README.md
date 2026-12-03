@@ -24,7 +24,7 @@ sources in `tools/` and `scripts/`, never the generated copies.
 | `run.sh` | Thin launch wrapper: takes no arguments, optionally uses `gamemoderun`, delegates to the rendered `run-riot-client.sh`. |
 | `desktop-run.sh` | Menu entry: logs to `build/desktop-launch.log`, then runs `run.sh`. |
 | `launch-shortcut.sh` | Menu first run: installs the client when missing, otherwise hands off to `desktop-run.sh`. |
-| `create-desktop-entry.sh` | Non-interactive launcher, icon and opt-in GNOME window entries. |
+| `create-desktop-entry.sh` | Non-interactive launcher, icon and GNOME window entries (created in a GNOME session; `--no-window-entries` skips them). |
 | `create-shortcuts.sh` | Interactive shortcut manager: name, window entries, launch flags, icon and Toolbox target. |
 | `open-guest-url.sh` | `riotclient://` handler for sign-in links opened on the host. |
 | `hide-league-splash-window.sh` | Opt-in helper that unmaps the 512x216 League splash window. |

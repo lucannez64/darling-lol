@@ -34,9 +34,14 @@ TOOLBOX_FLAG=0
 DISTROBOX_SET=0
 CONTAINER_BACKEND=''
 # 1 when the hidden League/Riot Client window entries were requested
-# (--window-entries or DARLING_LOL_WINDOW_ENTRIES=1); never created by default.
+# (--window-entries or DARLING_LOL_WINDOW_ENTRIES=1), or answered for; a GNOME
+# session defaults to creating them, every other session to skipping them.
 WINDOW_ENTRIES=0
-if [[ ${DARLING_LOL_WINDOW_ENTRIES:-0} == 1 ]]; then WINDOW_ENTRIES=1; fi
+WINDOW_ENTRIES_EXPLICIT=0
+case ${DARLING_LOL_WINDOW_ENTRIES:-} in
+  1) WINDOW_ENTRIES=1; WINDOW_ENTRIES_EXPLICIT=1 ;;
+  0) WINDOW_ENTRIES=0; WINDOW_ENTRIES_EXPLICIT=1 ;;
+esac
 ENV_FLAGS=()
 # 1 when --env supplied the launch flags: they replace the automatic
 # RCLOL_REGION/RCLOL_LOCALE pair derived from the system locale.
@@ -129,9 +134,10 @@ Options:
                      (falls back to Distrobox when available); an empty value
                      runs it on the host
   --distrobox NAME   Run the shortcut through the given Distrobox container
-  --window-entries   Also create the hidden entries that name and icon the
-                     League client, game and Riot Client windows in the GNOME
-                     overview (GNOME only; the question is skipped elsewhere)
+  --window-entries   Create the hidden entries that name and icon the League
+                     client, game and Riot Client windows in the GNOME overview
+                     without asking (they only work in GNOME)
+  --no-window-entries  Never create them; removes ones created before
   --env VAR=VALUE    Launch flag written into the Exec line; repeatable.
                      When given, the flags replace the automatic
                      RCLOL_REGION/RCLOL_LOCALE pair offered from the
@@ -143,7 +149,8 @@ Options:
   -h, --help         Show this help
 
 Environment:
-  DARLING_LOL_WINDOW_ENTRIES   Same as --window-entries when set to 1
+  DARLING_LOL_WINDOW_ENTRIES   Same as --window-entries when set to 1, same as
+                               --no-window-entries when set to 0
   DARLING_LOL_TOOLBOX_NAME     Toolbox container name when running inside one
   NO_COLOR                     Disable colored output
 EOF
@@ -194,7 +201,8 @@ parse_args() {
       --distrobox=*)
         TOOLBOX=${1#--distrobox=}; TOOLBOX_SET=1; DISTROBOX_SET=1
         ;;
-      --window-entries) WINDOW_ENTRIES=1 ;;
+      --window-entries) WINDOW_ENTRIES=1; WINDOW_ENTRIES_EXPLICIT=1 ;;
+      --no-window-entries) WINDOW_ENTRIES=0; WINDOW_ENTRIES_EXPLICIT=1 ;;
       --env)
         (( $# >= 2 )) || fail '--env requires a NAME=VALUE value.'
         add_env_flag "$2" '--env'
@@ -453,7 +461,8 @@ is_gnome_session() {
 
 choose_window_entries() {
   local reply
-  if (( WINDOW_ENTRIES )); then
+  # A flag or DARLING_LOL_WINDOW_ENTRIES already answered the question.
+  if (( WINDOW_ENTRIES_EXPLICIT )); then
     return 0
   fi
   if ! is_gnome_session; then

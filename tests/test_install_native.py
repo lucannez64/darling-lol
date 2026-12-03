@@ -23,6 +23,8 @@ def installer_env(**extra):
     env.pop('DARLING_LOL_DESKTOP_ENTRY', None)
     # Window entries stay off unless a test asks for them, even if exported.
     env.pop('DARLING_LOL_WINDOW_ENTRIES', None)
+    # The session decides the window entries, so never inherit the real one.
+    env.pop('XDG_CURRENT_DESKTOP', None)
     # Keep default-release cases hermetic unless a test overrides it.
     env.pop('DARLING_LOL_TOOLBOX_RELEASE', None)
     # Keep locale detection deterministic unless a test overrides it.
@@ -205,6 +207,44 @@ class RegionAndArgumentTests(unittest.TestCase):
         self.assertEqual(env.stdout.strip(), '1')
         default = run_sourced('source "$INSTALLER"\nparse_args --yes\necho "$WINDOW_ENTRIES"')
         self.assertEqual(default.stdout.strip(), '0')
+
+    def resolve_window_entries(self, *args, **env):
+        """parse_args + resolve_window_entries, printing the resolved value."""
+        flags = ' '.join(args)
+        return run_sourced(
+            f'source "$INSTALLER"\nparse_args {flags}\nresolve_window_entries\n'
+            'echo "$WINDOW_ENTRIES"',
+            **env)
+
+    def test_a_gnome_session_creates_the_window_entries_by_default(self):
+        for desktop in ('GNOME', 'ubuntu:GNOME', 'GNOME-Classic:GNOME', 'pop:GNOME'):
+            with self.subTest(desktop=desktop):
+                result = self.resolve_window_entries(XDG_CURRENT_DESKTOP=desktop)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), '1')
+
+    def test_other_sessions_keep_the_window_entries_off(self):
+        for desktop in ('KDE', 'XFCE', 'Hyprland', ''):
+            with self.subTest(desktop=desktop):
+                result = self.resolve_window_entries(XDG_CURRENT_DESKTOP=desktop)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), '0')
+
+    def test_an_explicit_choice_beats_the_gnome_default(self):
+        off = self.resolve_window_entries('--no-window-entries', XDG_CURRENT_DESKTOP='GNOME')
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertEqual(off.stdout.strip(), '0')
+
+        off_env = self.resolve_window_entries(XDG_CURRENT_DESKTOP='GNOME',
+                                              DARLING_LOL_WINDOW_ENTRIES='0')
+        self.assertEqual(off_env.stdout.strip(), '0')
+
+        on = self.resolve_window_entries('--window-entries', XDG_CURRENT_DESKTOP='KDE')
+        self.assertEqual(on.stdout.strip(), '1')
+
+        on_env = self.resolve_window_entries(XDG_CURRENT_DESKTOP='KDE',
+                                             DARLING_LOL_WINDOW_ENTRIES='1')
+        self.assertEqual(on_env.stdout.strip(), '1')
 
     def test_parse_args_rejects_an_unknown_region(self):
         result = run_sourced('source "$INSTALLER"\nparse_args --region XX')
@@ -562,6 +602,11 @@ class DetectDistributionTests(unittest.TestCase):
     FEDORA_47 = 'ID=fedora\nID_LIKE="rhel fedora"\nVERSION_ID="47"\n'
     UBUNTU_2404 = 'ID=ubuntu\nID_LIKE=debian\nVERSION_ID="24.04"\n'
     ZORIN_17 = 'ID=zorin\nID_LIKE="ubuntu debian"\nVERSION_ID="17"\n'
+    DEBIAN_12 = 'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n'
+    DEBIAN_13 = 'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n'
+    # Testing and unstable carry no VERSION_ID, only a codename.
+    DEBIAN_12_CODENAME = 'ID=debian\nVERSION_CODENAME=bookworm\n'
+    DEBIAN_13_CODENAME = 'ID=debian\nVERSION_CODENAME=trixie\n'
     OPENSUSE_LEAP = 'ID=opensuse-leap\nID_LIKE="suse opensuse"\nVERSION_ID="16.0"\n'
 
     def detect(self, os_release, *, container=0, release=''):
@@ -628,6 +673,20 @@ class DetectDistributionTests(unittest.TestCase):
         result = self.detect(self.OPENSUSE_LEAP)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Supported distributions', result.stderr)
+
+    def test_debian_13_trixie_is_supported_natively(self):
+        for release in (self.DEBIAN_13, self.DEBIAN_13_CODENAME):
+            with self.subTest(release=release.splitlines()[-1]):
+                result = self.detect(release)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('FAMILY=debian', result.stdout)
+
+    def test_debian_12_bookworm_is_still_rejected(self):
+        for release in (self.DEBIAN_12, self.DEBIAN_12_CODENAME):
+            with self.subTest(release=release.splitlines()[-1]):
+                result = self.detect(release)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Debian 13 (trixie)', result.stderr)
 
     def test_a_derivative_keeps_its_debian_family(self):
         result = self.detect(self.ZORIN_17, container=1)
@@ -2351,3 +2410,170 @@ install_packages
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FFmpegAbiSetTests(unittest.TestCase):
+    """Debian 13 (trixie) ships FFmpeg 7; the installer accepts 7, 8 and 9."""
+
+    SETS = {
+        '7': ('61.19.100', '61.7.100', '59.39.100', '5.3.100'),
+        '8': ('62.11.100', '62.3.100', '60.8.100', '6.1.100'),
+        '9': ('63.24.100', '63.16.100', '61.19.100', '7.6.100'),
+    }
+    LIBS = ('libavcodec', 'libavformat', 'libavutil', 'libswresample')
+
+    def verify(self, versions, *, family='debian'):
+        """Run verify_ffmpeg against a stubbed pkg-config reporting these versions."""
+        table = ' '.join(f'{name}={value}' for name, value in zip(self.LIBS, versions))
+        snippet = (
+            'source "$INSTALLER"\n'
+            f'FAMILY={family}\n'
+            f'VERSIONS="{table}"\n'
+            'pkg-config() {\n'
+            '  local pair\n'
+            '  case "$1" in\n'
+            '    --exists)\n'
+            '      for pair in $VERSIONS; do\n'
+            '        [ "${pair%%=*}" = "$2" ] && return 0\n'
+            '      done\n'
+            '      return 1 ;;\n'
+            '    --modversion)\n'
+            '      for pair in $VERSIONS; do\n'
+            '        [ "${pair%%=*}" = "$2" ] && printf "%s\\n" "${pair#*=}"\n'
+            '      done ;;\n'
+            '  esac\n'
+            '}\n'
+            'verify_ffmpeg && printf "ACCEPTED\\n"\n'
+        )
+        return run_sourced(snippet)
+
+    def test_every_supported_release_is_accepted(self):
+        for release, versions in self.SETS.items():
+            with self.subTest(ffmpeg=release):
+                result = self.verify(versions)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('ACCEPTED', result.stdout)
+
+    def test_ffmpeg_6_is_still_rejected(self):
+        result = self.verify(('60.31.102', '60.16.100', '58.29.100', '4.12.100'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('FFmpeg 7 (61/61/59/5)', result.stderr)
+        self.assertIn('FFmpeg 9 (63/63/61/7)', result.stderr)
+
+    def test_a_mixed_installation_is_rejected(self):
+        # libavutil from FFmpeg 8 next to an FFmpeg 7 libavcodec: a partial
+        # upgrade, which the wrappers cannot bind consistently.
+        result = self.verify(('61.19.100', '61.7.100', '60.8.100', '5.3.100'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Incompatible or mismatched FFmpeg libraries', result.stderr)
+
+    def test_repository_check_accepts_a_trixie_candidate(self):
+        snippet = (
+            'source "$INSTALLER"\n'
+            'FAMILY=debian\n'
+            'apt-cache() { printf "  Candidate: 7:7.1.4-0+deb13u1\\n"; }\n'
+            'check_repo_ffmpeg && printf "ACCEPTED\\n"\n'
+        )
+        result = run_sourced(snippet)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('ACCEPTED', result.stdout)
+
+    def test_repository_check_rejects_bookworm_ffmpeg_by_name(self):
+        snippet = (
+            'source "$INSTALLER"\n'
+            'FAMILY=debian\n'
+            'apt-cache() { printf "  Candidate: 7:5.1.6-0+deb12u1\\n"; }\n'
+            'check_repo_ffmpeg\n'
+        )
+        result = run_sourced(snippet)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('FFmpeg 7 (ABI 61), FFmpeg 8 (ABI 62) or FFmpeg 9 (ABI 63)', result.stderr)
+
+    def test_an_older_supported_ffmpeg_reports_the_soname_pin(self):
+        def report(version):
+            snippet = (
+                'source "$INSTALLER"\n'
+                f'pkg-config() {{ printf "{version}\\n"; }}\n'
+                'report_ffmpeg_soname_pin\n'
+            )
+            return run_sourced(snippet)
+
+        pinned = report('61.19.100')
+        self.assertEqual(pinned.returncode, 0, pinned.stderr)
+        self.assertIn('FFmpeg 7 detected', pinned.stdout + pinned.stderr)
+        self.assertIn('scripts/update.sh', pinned.stdout + pinned.stderr)
+
+        # The newest supported major needs no upgrade warning.
+        newest = report('63.24.100')
+        self.assertEqual(newest.returncode, 0, newest.stderr)
+        self.assertNotIn('detected', newest.stdout + newest.stderr)
+
+
+class DebianPackageAlternativeTests(unittest.TestCase):
+    """The Debian list carries 'preferred|fallback' names for renamed packages."""
+
+    def resolve(self, packages, available):
+        known = ' '.join(available)
+        snippet = (
+            'source "$INSTALLER"\n'
+            f'AVAILABLE="{known}"\n'
+            'apt-cache() {\n'
+            '  local name=$3 known\n'
+            '  for known in $AVAILABLE; do\n'
+            '    [ "$known" = "$name" ] && { printf "  Candidate: 1.0-1\\n"; return 0; }\n'
+            '  done\n'
+            '  printf "  Candidate: (none)\\n"\n'
+            '}\n'
+            f'PACKAGES=({" ".join(repr(name) for name in packages)})\n'
+            'resolve_debian_alternatives\n'
+            'printf "%s\\n" "${PACKAGES[@]}"\n'
+        )
+        result = run_sourced(snippet)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.split()
+
+    def test_the_preferred_name_wins_when_apt_knows_it(self):
+        self.assertEqual(
+            self.resolve(['cmake', 'libfreetype-dev|libfreetype6-dev'],
+                         ['cmake', 'libfreetype-dev', 'libfreetype6-dev']),
+            ['cmake', 'libfreetype-dev'])
+
+    def test_the_fallback_is_used_when_the_preferred_name_is_gone(self):
+        self.assertEqual(
+            self.resolve(['libgl1-mesa-dev|libgl-dev'], ['libgl-dev']),
+            ['libgl-dev'])
+
+    def test_an_unknown_alternative_keeps_the_first_name_for_apts_own_error(self):
+        self.assertEqual(
+            self.resolve(['libegl1-mesa-dev|libegl-dev'], []),
+            ['libegl1-mesa-dev'])
+
+    def test_the_shipped_debian_list_resolves_on_trixie(self):
+        # Every alternative in the real list must resolve to the trixie name
+        # when apt only knows the names trixie actually carries.
+        trixie = ['libglu1-mesa-dev', 'libgl1-mesa-dev', 'libfreetype-dev',
+                  'libegl1-mesa-dev']
+        with tempfile.TemporaryDirectory(prefix='install-native-trixie ') as folder:
+            release_file = Path(folder) / 'os-release'
+            release_file.write_text('ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n')
+            snippet = (
+                'source "$INSTALLER"\n'
+                f'AVAILABLE="{" ".join(trixie)}"\n'
+                'apt-cache() {\n'
+                '  local name=$3 known\n'
+                '  for known in $AVAILABLE; do\n'
+                '    [ "$known" = "$name" ] && { printf "  Candidate: 1.0-1\\n"; return 0; }\n'
+                '  done\n'
+                '  printf "  Candidate: (none)\\n"\n'
+                '}\n'
+                'CONTAINER_INSTALL=0\n'
+                'detect_distribution\n'
+                'resolve_debian_alternatives\n'
+                'printf "%s\\n" "${PACKAGES[@]}"\n'
+            )
+            result = run_sourced(snippet, DARLING_OS_RELEASE=str(release_file))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        packages = result.stdout.split()
+        for name in trixie:
+            self.assertIn(name, packages)
+        self.assertFalse([name for name in packages if '|' in name], packages)
