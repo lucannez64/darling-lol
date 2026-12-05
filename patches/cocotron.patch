@@ -6776,7 +6776,7 @@ index 5ae29bf41..a0d4c1279 100644
 +    /* macOS flags keypad keys; Chromium reports them as keypad events
 +     * only with this flag, and the client's Ctrl+KP_Add/Subtract zoom
 +     * shortcuts require it. */
-+    if (keySym >= XK_KP_Space && keySym <= XK_KP_9)
++    if (keySym >= XK_KP_Space && keySym <= XK_KP_Equal)
 +        modifierFlags |= NSNumericPadKeyMask;
 +
 +    /* Host clipboard shortcuts use Control; the guest app expects Command.

@@ -29,7 +29,7 @@ class KeypadFlagChecks(unittest.TestCase):
         method = body(source, '- (void) postKeyEventDown: (BOOL) down keyCode: (unsigned int) keyCode keySym: (KeySym) keySym\n'
                               '                     utf8: (const char *) utf8 modifierFlags: (NSEventModifierFlags) modifierFlags\n'
                               '                 location: (NSPoint) location isARepeat: (BOOL) isARepeat window: (id) delegate')
-        self.assertIn('if (keySym >= XK_KP_Space && keySym <= XK_KP_9)\n        modifierFlags |= NSNumericPadKeyMask;', method)
+        self.assertIn('if (keySym >= XK_KP_Space && keySym <= XK_KP_Equal)\n        modifierFlags |= NSNumericPadKeyMask;', method)
         # The flag must be set before the Control-to-Command remap reads the flags.
         self.assertLess(method.index('NSNumericPadKeyMask'), method.index('NSControlKeyMask'))
 
