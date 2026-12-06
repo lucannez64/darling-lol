@@ -8298,10 +8298,10 @@ index bfe3839..8d7d1cb 100644
  - (void) frameChanged;
  - (void) setLastKnownCursorPosition: (CGPoint) point;
 diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
-index f4925b66e..f2969ff9f 100644
+index f4925b6..11d87d2 100644
 --- a/AppKit/X11.backend/X11Window.m
 +++ b/AppKit/X11.backend/X11Window.m
-@@ -18,11 +18,14 @@
+@@ -18,13 +18,17 @@
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE. */
  
@@ -8315,8 +8315,11 @@ index f4925b66e..f2969ff9f 100644
 +#import <AppKit/NSScreen.h>
  #import <Foundation/NSBundle.h>
  #import <Foundation/NSException.h>
++#import <Foundation/NSIndexSet.h>
  #import <Foundation/NSMutableData.h>
-@@ -33,11 +36,101 @@
+ #import <Foundation/NSProcessInfo.h>
+ #import <Onyx2D/O2BitmapContext.h>
+@@ -33,11 +37,101 @@
  #import <Onyx2D/O2Surface.h>
  #import <QuartzCore/CAWindowOpenGLContext.h>
  
@@ -8418,7 +8421,147 @@ index f4925b66e..f2969ff9f 100644
  
  @implementation X11Window
  
-@@ -158,53 +251,88 @@ static NSData *makeWindowIcon() {
+@@ -66,18 +160,47 @@
+     return ret;
+ }
+ 
++/* darling-lol: largest edge published in _NET_WM_ICON. Panels and switchers
++ * draw at most 256 px; a 1024 px PNG entry alone would be a 4 MiB property on
++ * every window of the process. */
++enum { kMaxWindowIconEdge = 256 };
++
++/* One premultiplied 0xAARRGGBB pixel as the non-premultiplied ARGB value
++ * EWMH specifies for _NET_WM_ICON. */
++static unsigned long windowIconPixel(uint32_t argb) {
++    uint32_t a = argb >> 24;
++    if (a == 0)
++        return 0;
++    if (a == 0xFF)
++        return argb;
++    uint32_t r = ((argb >> 16) & 0xFF) * 0xFF / a;
++    uint32_t g = ((argb >> 8) & 0xFF) * 0xFF / a;
++    uint32_t b = (argb & 0xFF) * 0xFF / a;
++    r = r > 0xFF ? 0xFF : r;
++    g = g > 0xFF ? 0xFF : g;
++    b = b > 0xFF ? 0xFF : b;
++    return ((unsigned long) a << 24) | (r << 16) | (g << 8) | b;
++}
++
+ static NSData *makeWindowIcon() {
+     static NSMutableData *res;
++    static BOOL tried;
+ 
+-    if (res != nil)
++    if (tried)
+         return res;
++    tried = YES;
+ 
+-    // Figure out the path.
++    // Figure out the path. Asset-catalog apps name the icon through
++    // CFBundleIconName and still ship a matching .icns.
+     NSBundle *bundle = [NSBundle mainBundle];
+     NSString *name = [bundle objectForInfoDictionaryKey: @"CFBundleIconFile"];
++    if (name == nil || [name length] == 0)
++        name = [bundle objectForInfoDictionaryKey: @"CFBundleIconName"];
+     if (name == nil || [name length] == 0)
+         return nil;
+     NSString *path = [bundle pathForImageResource: name];
++    if (path == nil)
++        path = [bundle pathForResource: name ofType: @"icns"];
+     if (path == nil) {
+         NSLog(@"Cannot find an icon file named %@", name);
+         return nil;
+@@ -91,16 +214,42 @@ static NSData *makeWindowIcon() {
+         return nil;
+     }
+ 
+-    res = [[NSMutableData alloc] initWithCapacity: 32 * 32 * 4 + 2];
++    // Keep one image per size, at most kMaxWindowIconEdge, or only the
++    // smallest image when every entry is larger.
++    NSUInteger count = [imageSource count];
++    NSMutableIndexSet *sizes = [NSMutableIndexSet indexSet];
++    NSUInteger smallest = NSNotFound, smallestEdge = NSUIntegerMax;
++    for (NSUInteger i = 0; i < count; i++) {
++        O2Image *image = [imageSource createImageAtIndex: i options: nil];
++        if (image == nil)
++            continue;
++        NSUInteger edge = MAX(O2ImageGetWidth(image), O2ImageGetHeight(image));
++        if (edge > 0 && edge < smallestEdge) {
++            smallestEdge = edge;
++            smallest = i;
++        }
++        [image release];
++    }
++
++    NSMutableData *icon = [[NSMutableData alloc] init];
+     O2ColorSpace *colorSpace = O2ColorSpaceCreateDeviceRGB();
+ 
+     // Go over the images, turning them into the required format
+-    // and appending them to res.
+-    for (NSUInteger i = 0; i < [imageSource count]; i++) {
++    // and appending them to icon.
++    for (NSUInteger i = 0; i < count; i++) {
+ 
+         O2Image *image = [imageSource createImageAtIndex: i options: nil];
++        if (image == nil)
++            continue;
+         NSUInteger width = O2ImageGetWidth(image);
+         NSUInteger height = O2ImageGetHeight(image);
++        NSUInteger edge = MAX(width, height);
++        if (width == 0 || height == 0 || [sizes containsIndex: edge] ||
++            (edge > kMaxWindowIconEdge && i != smallest)) {
++            [image release];
++            continue;
++        }
++        [sizes addIndex: edge];
+ 
+         // Render the image in ARGB.
+         O2BitmapContext *context = (O2BitmapContext *) O2BitmapContextCreate(
+@@ -108,22 +257,22 @@ static NSData *makeWindowIcon() {
+                 kO2ImageAlphaPremultipliedFirst | kO2BitmapByteOrder32Host);
+ 
+         [context drawImage: image inRect: O2RectMake(0, 0, width, height)];
+-        int *imageData = O2BitmapContextGetData(context);
++        uint32_t *imageData = O2BitmapContextGetData(context);
+ 
+-        // Convert to the format accepted by Xlib.
++        // Convert to the format accepted by Xlib: one long per pixel holding
++        // non-premultiplied ARGB, as EWMH specifies for _NET_WM_ICON.
+         NSMutableData *data =
+                 [NSMutableData dataWithLength: width * height * sizeof(long)];
+         long *dataPtr = (long *) [data mutableBytes];
+-        int count = width * height;
+-        for (int i = 0; i < count; i++) {
+-            dataPtr[i] = imageData[i];
+-        }
++        NSUInteger pixels = width * height;
++        for (NSUInteger p = 0; p < pixels; p++)
++            dataPtr[p] = (long) windowIconPixel(imageData[p]);
+ 
+         struct {
+             long w, h;
+         } size = {width, height};
+-        [res appendBytes: &size length: sizeof(size)];
+-        [res appendData: data];
++        [icon appendBytes: &size length: sizeof(size)];
++        [icon appendData: data];
+ 
+         [context release];
+         [image release];
+@@ -132,6 +281,12 @@ static NSData *makeWindowIcon() {
+     [colorSpace release];
+     [imageSource release];
+ 
++    // No decodable image: publish no property rather than an empty one.
++    if ([icon length] == 0) {
++        [icon release];
++        return nil;
++    }
++    res = icon;
+     return res;
+ }
+ 
+@@ -158,53 +313,88 @@ static NSData *makeWindowIcon() {
      X11Display* x11disp = (X11Display *) [NSDisplay currentDisplay];
      _display = [x11disp display];
  
@@ -8544,7 +8687,7 @@ index f4925b66e..f2969ff9f 100644
  
      [self syncDelegateProperties];
  
-@@ -217,7 +345,20 @@ static NSData *makeWindowIcon() {
+@@ -217,7 +407,20 @@ static NSData *makeWindowIcon() {
                              .res_class = (char *) name};
      XSetClassHint(_display, _window, &classHint);
  
@@ -8566,7 +8709,7 @@ index f4925b66e..f2969ff9f 100644
  
      _isModal = [delegate isSheet] || [NSApp modalWindow] == delegate;
      // FIXME: There should be no need for this.
-@@ -245,7 +386,9 @@ static NSData *makeWindowIcon() {
+@@ -245,7 +448,9 @@ static NSData *makeWindowIcon() {
      if (isTransient && [NSApp mainWindow]) {
          X11Window *mainWindow =
                  (X11Window *) [[NSApp mainWindow] platformWindow];
@@ -8577,7 +8720,7 @@ index f4925b66e..f2969ff9f 100644
      }
  
      _xic = XCreateIC(x11disp->_xim,
-@@ -254,19 +397,96 @@ static NSData *makeWindowIcon() {
+@@ -254,19 +459,96 @@ static NSData *makeWindowIcon() {
          XNFocusWindow, _window,
          NULL);
  
@@ -8680,7 +8823,7 @@ index f4925b66e..f2969ff9f 100644
  }
  
  - (void) dealloc {
-@@ -279,24 +499,72 @@ static NSData *makeWindowIcon() {
+@@ -279,24 +561,72 @@ static NSData *makeWindowIcon() {
      return _styleMask;
  }
  
@@ -8730,7 +8873,7 @@ index f4925b66e..f2969ff9f 100644
 +                                      (mask & NSTitledWindowMask) != 0,
 +                                      coversMonitor);
 +}
-+
+ 
 +/* Keep the game on one opaque managed surface. Mutter's VRR frame clock
 + * follows that surface's repaint events, not an independently swapped child.
 + * _VARIABLE_REFRESH also advertises eligibility to X11 drivers that use it. */
@@ -8747,7 +8890,7 @@ index f4925b66e..f2969ff9f 100644
 +- (void *) layerDrawableFor: (id) owner {
 +    return (!_layerDrawableOwner || _layerDrawableOwner == owner) && !_hasAlpha && X11IsLeagueGameWindow(_display, _window, _delegate) ? _cglWindow : NULL;
 +}
- 
++
 +- (void) acquireLayerDrawable: (id) owner {
 +    if (_layerDrawableOwner && _layerDrawableOwner != owner) return;
 +    _layerDrawableOwner = owner;
@@ -8769,7 +8912,7 @@ index f4925b66e..f2969ff9f 100644
      if (!_mapped) {
          long states[2];
          int states_cnt = 0;
-@@ -304,7 +572,7 @@ static NSData *makeWindowIcon() {
+@@ -304,7 +634,7 @@ static NSData *makeWindowIcon() {
              states[states_cnt++] =
                      (long) XInternAtom(_display, "_NET_WM_STATE_MODAL", False);
          }
@@ -8778,7 +8921,7 @@ index f4925b66e..f2969ff9f 100644
              states[states_cnt++] = (long) XInternAtom(
                      _display, "_NET_WM_STATE_FULLSCREEN", False);
          }
-@@ -312,14 +580,13 @@ static NSData *makeWindowIcon() {
+@@ -312,14 +642,13 @@ static NSData *makeWindowIcon() {
                          XInternAtom(_display, "_NET_WM_STATE", False), XA_ATOM,
                          32, PropModeReplace, (const unsigned char *) states,
                          states_cnt);
@@ -8795,7 +8938,7 @@ index f4925b66e..f2969ff9f 100644
          event.data.l[1] =
                  (long) XInternAtom(_display, "_NET_WM_STATE_FULLSCREEN", False);
          event.data.l[3] = 1;
-@@ -327,6 +594,48 @@ static NSData *makeWindowIcon() {
+@@ -327,6 +656,48 @@ static NSData *makeWindowIcon() {
                     SubstructureNotifyMask | SubstructureRedirectMask,
                     (XEvent *) &event);
      }
@@ -8844,7 +8987,7 @@ index f4925b66e..f2969ff9f 100644
  }
  
  - (void) setStyleMask: (NSUInteger) mask {
-@@ -338,7 +647,6 @@ static NSData *makeWindowIcon() {
+@@ -338,7 +709,6 @@ static NSData *makeWindowIcon() {
  }
  
  + (void) removeDecorationForWindow: (Window) w onDisplay: (Display *) dpy {
@@ -8852,7 +8995,7 @@ index f4925b66e..f2969ff9f 100644
      struct {
          unsigned long flags;
          unsigned long functions;
-@@ -356,11 +664,25 @@ static NSData *makeWindowIcon() {
+@@ -356,11 +726,25 @@ static NSData *makeWindowIcon() {
  
  - (void) ensureMapped {
      if (!_mapped) {
@@ -8878,7 +9021,7 @@ index f4925b66e..f2969ff9f 100644
  - (void) showWindowWithoutActivation {
      [self ensureMapped];
  }
-@@ -377,15 +699,27 @@ static NSData *makeWindowIcon() {
+@@ -377,15 +761,27 @@ static NSData *makeWindowIcon() {
  - (void) syncDelegateProperties {
      long mask = KeyPressMask | KeyReleaseMask | ExposureMask |
                  StructureNotifyMask | EnterWindowMask | LeaveWindowMask |
@@ -8911,7 +9054,7 @@ index f4925b66e..f2969ff9f 100644
      // TODO: background color
  }
  
-@@ -393,6 +727,24 @@ static NSData *makeWindowIcon() {
+@@ -393,6 +789,24 @@ static NSData *makeWindowIcon() {
      // This is essentially dealloc; we release our contexts
      // and windows, but unlike dealloc, this method can be called
      // several times, so set everything to nil/NULL/0.
@@ -8936,7 +9079,7 @@ index f4925b66e..f2969ff9f 100644
      [_context release];
      _context = nil;
  
-@@ -421,10 +773,254 @@ static NSData *makeWindowIcon() {
+@@ -421,10 +835,254 @@ static NSData *makeWindowIcon() {
      }
  }
  
@@ -9191,7 +9334,7 @@ index f4925b66e..f2969ff9f 100644
  - (O2Context *) createCGContextIfNeeded {
      if (_context == nil) {
          O2ColorSpaceRef colorSpace = O2ColorSpaceCreateDeviceRGB();
-@@ -470,14 +1066,32 @@ static NSData *makeWindowIcon() {
+@@ -470,14 +1128,32 @@ static NSData *makeWindowIcon() {
      const char *text = [title cString];
      XStringListToTextProperty((char **) &text, 1, &prop);
      XSetWMName(_display, _window, &prop);
@@ -9225,7 +9368,7 @@ index f4925b66e..f2969ff9f 100644
  }
  
  - (void) setHasShadow: (BOOL) value {
-@@ -488,6 +1102,25 @@ static NSData *makeWindowIcon() {
+@@ -488,6 +1164,25 @@ static NSData *makeWindowIcon() {
      _level = value;
  }
  
@@ -9251,7 +9394,7 @@ index f4925b66e..f2969ff9f 100644
  - (void) setOpaque: (BOOL) value {
      _isOpaque = value;
  }
-@@ -516,9 +1149,15 @@ static NSData *makeWindowIcon() {
+@@ -516,9 +1211,15 @@ static NSData *makeWindowIcon() {
      _mapped = NO;
  }
  
@@ -9269,7 +9412,7 @@ index f4925b66e..f2969ff9f 100644
  
      if (!other) {
          XRaiseWindow(_display, _window);
-@@ -529,8 +1168,8 @@ static NSData *makeWindowIcon() {
+@@ -529,8 +1230,8 @@ static NSData *makeWindowIcon() {
  }
  
  - (void) placeBelowWindow: (NSInteger) otherNumber {
@@ -9280,7 +9423,7 @@ index f4925b66e..f2969ff9f 100644
  
      if (!other) {
          XLowerWindow(_display, _window);
-@@ -541,8 +1180,23 @@ static NSData *makeWindowIcon() {
+@@ -541,8 +1242,23 @@ static NSData *makeWindowIcon() {
  }
  
  - (void) makeKey {
@@ -9305,7 +9448,7 @@ index f4925b66e..f2969ff9f 100644
  }
  
  - (void) makeMain {
-@@ -559,7 +1213,29 @@ static NSData *makeWindowIcon() {
+@@ -559,7 +1275,29 @@ static NSData *makeWindowIcon() {
      XRaiseWindow(_display, _window);
  }
  
@@ -9335,7 +9478,7 @@ index f4925b66e..f2969ff9f 100644
      Atom wmState = XInternAtom(_display, "_NET_WM_STATE", FALSE);
      Atom hiddenState = XInternAtom(_display, "_NET_WM_STATE_HIDDEN", FALSE);
  
-@@ -593,8 +1269,10 @@ static NSData *makeWindowIcon() {
+@@ -593,8 +1331,10 @@ static NSData *makeWindowIcon() {
      if (_cglContext == NULL) {
          CGLError error;
  
@@ -9348,7 +9491,7 @@ index f4925b66e..f2969ff9f 100644
              NSLog(@"CGLCreateContext failed at %s %d with error %d", __FILE__,
                    __LINE__, error);
  
-@@ -615,6 +1293,14 @@ static NSData *makeWindowIcon() {
+@@ -615,6 +1355,14 @@ static NSData *makeWindowIcon() {
  }
  
  - (void) openGLFlushBuffer {
@@ -9363,7 +9506,7 @@ index f4925b66e..f2969ff9f 100644
      CGLError error;
  
      CGLContextObj prevContext = CGLGetCurrentContext();
-@@ -652,7 +1338,7 @@ static NSData *makeWindowIcon() {
+@@ -652,7 +1400,7 @@ static NSData *makeWindowIcon() {
  }
  
  - (O2Rect) frame {
@@ -9372,7 +9515,7 @@ index f4925b66e..f2969ff9f 100644
  }
  
  static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
-@@ -666,6 +1352,7 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
+@@ -666,6 +1414,7 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
  }
  
  - (void) frameChanged {
@@ -9380,7 +9523,7 @@ index f4925b66e..f2969ff9f 100644
      XErrorHandler previousHandler = XSetErrorHandler(ignoreBadWindow);
      @try {
          Window root, parent;
-@@ -710,19 +1397,13 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
+@@ -710,19 +1459,13 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
      [_deviceDictionary addEntriesFromDictionary: entries];
  }
  
@@ -20081,3 +20224,74 @@ index 48693da0c..536e06df2 100644
  
  - (void)prepareRender;
  
+diff --git a/Onyx2D/O2ImageSource_ICNS.m b/Onyx2D/O2ImageSource_ICNS.m
+index d2ecdf3..5d25dbe 100644
+--- a/Onyx2D/O2ImageSource_ICNS.m
++++ b/Onyx2D/O2ImageSource_ICNS.m
+@@ -21,6 +21,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <Onyx2D/O2DataProvider.h>
+ #import <Onyx2D/O2Image.h>
+ #import <Onyx2D/O2ImageSource_ICNS.h>
++#include <string.h>
+ 
+ typedef struct O2ICNSNode {
+     struct O2ICNSNode *next;
+@@ -232,9 +233,58 @@ static uint32_t nextUnsigned32(O2ImageSource_ICNS *self) {
+     return result;
+ }
+ 
++/* darling-lol: icons written by iconutil and Xcode since OS X 10.7 store PNG
++ * data in these entries instead of the classic RLE bitmaps; an .icns holding
++ * only them used to decode to no image at all, so windows had no icon. */
++static bool isPNGIconType(uint32_t type) {
++    switch (type) {
++    case BigEndianOSType('i', 'c', 'p', '4'):
++    case BigEndianOSType('i', 'c', 'p', '5'):
++    case BigEndianOSType('i', 'c', 'p', '6'):
++    case BigEndianOSType('i', 'c', '0', '7'):
++    case BigEndianOSType('i', 'c', '0', '8'):
++    case BigEndianOSType('i', 'c', '0', '9'):
++    case BigEndianOSType('i', 'c', '1', '0'):
++    case BigEndianOSType('i', 'c', '1', '1'):
++    case BigEndianOSType('i', 'c', '1', '2'):
++    case BigEndianOSType('i', 'c', '1', '3'):
++    case BigEndianOSType('i', 'c', '1', '4'):
++        return true;
++    default:
++        return false;
++    }
++}
++
++- (void) addPNGImageWithBytes: (const uint8_t *) bytes length: (NSUInteger) length {
++    NSData *data = [[NSData alloc] initWithBytes: bytes length: length];
++    O2ImageSource *source = [O2ImageSource newImageSourceWithData: (CFDataRef) data
++                                                          options: NULL];
++    [data release];
++    if (source == nil)
++        return;
++    if ([source count] > 0) {
++        O2Image *image = [source createImageAtIndex: 0 options: nil];
++        if (image != nil) {
++            [_images addObject: image];
++            O2ImageRelease(image);
++        }
++    }
++    [source release];
++}
++
+ - (void) parseIcon {
++    static const uint8_t pngSignature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+     uint32_t type = nextUnsigned32(self);
+     uint32_t length = nextUnsigned32(self) - 8;
++
++    // JPEG 2000 data in ic08-ic10 is not decoded and falls through below.
++    if (isPNGIconType(type) && length >= sizeof(pngSignature) &&
++        length <= _length - _position &&
++        memcmp(_bytes + _position, pngSignature, sizeof(pngSignature)) == 0) {
++        [self addPNGImageWithBytes: _bytes + _position length: length];
++        _position += length;
++        return;
++    }
+     uint32_t width = 0;
+     uint32_t height = 0;
+     uint32_t bitsPerPixel = 0;
