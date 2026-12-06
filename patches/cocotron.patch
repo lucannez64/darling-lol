@@ -20225,25 +20225,255 @@ index 48693da0c..536e06df2 100644
  - (void)prepareRender;
  
 diff --git a/Onyx2D/O2ImageSource_ICNS.m b/Onyx2D/O2ImageSource_ICNS.m
-index d2ecdf3..5d25dbe 100644
+index d2ecdf3..8f8ecd5 100644
 --- a/Onyx2D/O2ImageSource_ICNS.m
 +++ b/Onyx2D/O2ImageSource_ICNS.m
-@@ -21,6 +21,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+@@ -21,6 +21,237 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
  #import <Onyx2D/O2DataProvider.h>
  #import <Onyx2D/O2Image.h>
  #import <Onyx2D/O2ImageSource_ICNS.h>
 +#include <string.h>
++#include <stdlib.h>
++
++/* darling-lol: JPEG 2000 entries. Older iconutil and Icon Composer releases
++ * wrote ic08-ic10 as JPEG 2000, and many shipping applications still carry
++ * such an .icns. They are decoded with the host's OpenJPEG 2.x through
++ * Darling's native wrapper, loaded on first use; without it they are skipped
++ * as before. Only the stable public API is declared here: the decoder
++ * parameters are an opaque block that OpenJPEG fills itself. */
++typedef struct ICNSOpenJPEGComponent {
++    uint32_t dx, dy, w, h, x0, y0, prec, bpp, sgnd, resno_decoded, factor;
++    int32_t *data;
++    uint16_t alpha;
++} ICNSOpenJPEGComponent;
++
++typedef struct ICNSOpenJPEGImage {
++    uint32_t x0, y0, x1, y1;
++    uint32_t numcomps;
++    int color_space;
++    ICNSOpenJPEGComponent *comps;
++    uint8_t *icc_profile_buf;
++    uint32_t icc_profile_len;
++} ICNSOpenJPEGImage;
++
++typedef struct ICNSOpenJPEG {
++    void *(*create_decompress)(int format);
++    void (*set_default_decoder_parameters)(void *parameters);
++    int (*setup_decoder)(void *codec, void *parameters);
++    void *(*stream_default_create)(int isInput);
++    void (*stream_set_read_function)(void *stream, size_t (*read)(void *, size_t, void *));
++    void (*stream_set_skip_function)(void *stream, int64_t (*skip)(int64_t, void *));
++    void (*stream_set_seek_function)(void *stream, int (*seek)(int64_t, void *));
++    void (*stream_set_user_data)(void *stream, void *data, void (*free)(void *));
++    void (*stream_set_user_data_length)(void *stream, uint64_t length);
++    int (*read_header)(void *stream, void *codec, ICNSOpenJPEGImage **image);
++    int (*decode)(void *codec, void *stream, ICNSOpenJPEGImage *image);
++    int (*end_decompress)(void *codec, void *stream);
++    void (*stream_destroy)(void *stream);
++    void (*destroy_codec)(void *codec);
++    void (*image_destroy)(ICNSOpenJPEGImage *image);
++} ICNSOpenJPEG;
++
++enum {
++    kICNSOpenJPEGCodecJ2K = 0,
++    kICNSOpenJPEGCodecJP2 = 2,
++    // sizeof(opj_dparameters_t) is about 9 KiB in OpenJPEG 2.x.
++    kICNSOpenJPEGParametersSize = 64 * 1024,
++    kICNSMaxJPEG2000Edge = 1024,
++};
++
++typedef struct ICNSJPEG2000Stream {
++    const uint8_t *bytes;
++    size_t length;
++    size_t offset;
++} ICNSJPEG2000Stream;
++
++static size_t icnsJPEG2000Read(void *buffer, size_t count, void *user) {
++    ICNSJPEG2000Stream *stream = user;
++    size_t left = stream->length - stream->offset;
++    if (left == 0)
++        return (size_t) -1;
++    if (count > left)
++        count = left;
++    memcpy(buffer, stream->bytes + stream->offset, count);
++    stream->offset += count;
++    return count;
++}
++
++static int64_t icnsJPEG2000Skip(int64_t count, void *user) {
++    ICNSJPEG2000Stream *stream = user;
++    if (count < 0) {
++        if ((uint64_t) -count > stream->offset)
++            return -1;
++    } else if ((uint64_t) count > stream->length - stream->offset) {
++        count = (int64_t) (stream->length - stream->offset);
++    }
++    stream->offset += count;
++    return count;
++}
++
++static int icnsJPEG2000Seek(int64_t offset, void *user) {
++    ICNSJPEG2000Stream *stream = user;
++    if (offset < 0 || (uint64_t) offset > stream->length)
++        return 0;
++    stream->offset = (size_t) offset;
++    return 1;
++}
++
++static uint8_t icnsJPEG2000Sample(const ICNSOpenJPEGComponent *component, size_t index) {
++    int32_t value = component->data[index];
++    if (component->sgnd && component->prec > 0 && component->prec <= 31)
++        value += 1 << (component->prec - 1);
++    if (value < 0)
++        value = 0;
++    if (component->prec > 8 && component->prec <= 31)
++        value >>= component->prec - 8;
++    else if (component->prec > 0 && component->prec < 8)
++        value = value * 255 / ((1 << component->prec) - 1);
++    return value > 255 ? 255 : (uint8_t) value;
++}
++
++/* Premultiplied R, G, B, A bytes of a JPEG 2000 icon, or NULL. The caller
++ * frees the result. Gray, gray+alpha, RGB and RGBA images are accepted. */
++static uint8_t *icnsDecodeJPEG2000(const ICNSOpenJPEG *opj, const uint8_t *bytes,
++                                   size_t length, uint32_t *width, uint32_t *height)
++{
++    static const uint8_t jp2Signature[12] = {0, 0, 0, 0x0C, 'j', 'P', ' ', ' ',
++                                             0x0D, 0x0A, 0x87, 0x0A};
++    static const uint8_t j2kSignature[4] = {0xFF, 0x4F, 0xFF, 0x51};
++    int format;
++
++    if (length >= sizeof(jp2Signature) && memcmp(bytes, jp2Signature, sizeof(jp2Signature)) == 0)
++        format = kICNSOpenJPEGCodecJP2;
++    else if (length >= sizeof(j2kSignature) && memcmp(bytes, j2kSignature, sizeof(j2kSignature)) == 0)
++        format = kICNSOpenJPEGCodecJ2K;
++    else
++        return NULL;
++
++    uint8_t *result = NULL;
++    ICNSOpenJPEGImage *image = NULL;
++    ICNSJPEG2000Stream source = {bytes, length, 0};
++    void *parameters = calloc(1, kICNSOpenJPEGParametersSize);
++    void *codec = opj->create_decompress(format);
++    void *stream = opj->stream_default_create(1);
++
++    if (parameters == NULL || codec == NULL || stream == NULL)
++        goto done;
++    opj->set_default_decoder_parameters(parameters);
++    if (!opj->setup_decoder(codec, parameters))
++        goto done;
++    opj->stream_set_read_function(stream, icnsJPEG2000Read);
++    opj->stream_set_skip_function(stream, icnsJPEG2000Skip);
++    opj->stream_set_seek_function(stream, icnsJPEG2000Seek);
++    opj->stream_set_user_data(stream, &source, NULL);
++    opj->stream_set_user_data_length(stream, length);
++    if (!opj->read_header(stream, codec, &image) || image == NULL)
++        goto done;
++    if (!opj->decode(codec, stream, image) || !opj->end_decompress(codec, stream))
++        goto done;
++
++    uint32_t count = image->numcomps;
++    if (count < 1 || count > 4 || image->comps == NULL)
++        goto done;
++    uint32_t w = image->comps[0].w, h = image->comps[0].h;
++    if (w == 0 || h == 0 || w > kICNSMaxJPEG2000Edge || h > kICNSMaxJPEG2000Edge)
++        goto done;
++    for (uint32_t c = 0; c < count; c++) {
++        const ICNSOpenJPEGComponent *component = &image->comps[c];
++        if (component->w != w || component->h != h || component->data == NULL)
++            goto done;
++    }
++
++    // Gray or RGB, optionally followed by alpha.
++    const ICNSOpenJPEGComponent *red = &image->comps[0];
++    const ICNSOpenJPEGComponent *green = count >= 3 ? &image->comps[1] : red;
++    const ICNSOpenJPEGComponent *blue = count >= 3 ? &image->comps[2] : red;
++    const ICNSOpenJPEGComponent *alpha =
++            (count == 2 || count == 4) ? &image->comps[count - 1] : NULL;
++
++    result = malloc((size_t) w * h * 4);
++    if (result == NULL)
++        goto done;
++    for (size_t i = 0, pixels = (size_t) w * h; i < pixels; i++) {
++        uint32_t a = alpha ? icnsJPEG2000Sample(alpha, i) : 0xFF;
++        result[i * 4 + 0] = (uint8_t) (icnsJPEG2000Sample(red, i) * a / 0xFF);
++        result[i * 4 + 1] = (uint8_t) (icnsJPEG2000Sample(green, i) * a / 0xFF);
++        result[i * 4 + 2] = (uint8_t) (icnsJPEG2000Sample(blue, i) * a / 0xFF);
++        result[i * 4 + 3] = (uint8_t) a;
++    }
++    *width = w;
++    *height = h;
++
++done:
++    if (image != NULL)
++        opj->image_destroy(image);
++    if (stream != NULL)
++        opj->stream_destroy(stream);
++    if (codec != NULL)
++        opj->destroy_codec(codec);
++    free(parameters);
++    return result;
++}
++
++#ifdef DARLING
++#include <elfcalls.h>
++extern const struct elf_calls *_elfcalls;
++#else
++#include <dlfcn.h>
++#endif
++
++/* OpenJPEG from the host, or NULL when it is not installed. Looked up once;
++ * a missing library or symbol only disables JPEG 2000 icons. */
++static const ICNSOpenJPEG *icnsOpenJPEG(void) {
++    static ICNSOpenJPEG api;
++    static int state; // 0: not tried, 1: loaded, -1: unavailable
++
++    if (state != 0)
++        return state > 0 ? &api : NULL;
++    state = -1;
++#ifdef DARLING
++    void *library = _elfcalls->dlopen("libopenjp2.so.7");
++#define ICNS_OPENJPEG_SYMBOL(name) _elfcalls->dlsym(library, name)
++#else
++    void *library = dlopen("libopenjp2.so.7", RTLD_NOW | RTLD_LOCAL);
++#define ICNS_OPENJPEG_SYMBOL(name) dlsym(library, name)
++#endif
++    if (library == NULL)
++        return NULL;
++#define ICNS_OPENJPEG_LOAD(field, name)                                        \
++    if ((*(void **) &api.field = ICNS_OPENJPEG_SYMBOL(name)) == NULL)          \
++        return NULL;
++    ICNS_OPENJPEG_LOAD(create_decompress, "opj_create_decompress")
++    ICNS_OPENJPEG_LOAD(set_default_decoder_parameters, "opj_set_default_decoder_parameters")
++    ICNS_OPENJPEG_LOAD(setup_decoder, "opj_setup_decoder")
++    ICNS_OPENJPEG_LOAD(stream_default_create, "opj_stream_default_create")
++    ICNS_OPENJPEG_LOAD(stream_set_read_function, "opj_stream_set_read_function")
++    ICNS_OPENJPEG_LOAD(stream_set_skip_function, "opj_stream_set_skip_function")
++    ICNS_OPENJPEG_LOAD(stream_set_seek_function, "opj_stream_set_seek_function")
++    ICNS_OPENJPEG_LOAD(stream_set_user_data, "opj_stream_set_user_data")
++    ICNS_OPENJPEG_LOAD(stream_set_user_data_length, "opj_stream_set_user_data_length")
++    ICNS_OPENJPEG_LOAD(read_header, "opj_read_header")
++    ICNS_OPENJPEG_LOAD(decode, "opj_decode")
++    ICNS_OPENJPEG_LOAD(end_decompress, "opj_end_decompress")
++    ICNS_OPENJPEG_LOAD(stream_destroy, "opj_stream_destroy")
++    ICNS_OPENJPEG_LOAD(destroy_codec, "opj_destroy_codec")
++    ICNS_OPENJPEG_LOAD(image_destroy, "opj_image_destroy")
++#undef ICNS_OPENJPEG_LOAD
++#undef ICNS_OPENJPEG_SYMBOL
++    state = 1;
++    return &api;
++}
  
  typedef struct O2ICNSNode {
      struct O2ICNSNode *next;
-@@ -232,9 +233,58 @@ static uint32_t nextUnsigned32(O2ImageSource_ICNS *self) {
+@@ -232,9 +463,100 @@ static uint32_t nextUnsigned32(O2ImageSource_ICNS *self) {
      return result;
  }
  
-+/* darling-lol: icons written by iconutil and Xcode since OS X 10.7 store PNG
++/* darling-lol: icons written by iconutil and Xcode store PNG or JPEG 2000
 + * data in these entries instead of the classic RLE bitmaps; an .icns holding
 + * only them used to decode to no image at all, so windows had no icon. */
-+static bool isPNGIconType(uint32_t type) {
++static bool isModernIconType(uint32_t type) {
 +    switch (type) {
 +    case BigEndianOSType('i', 'c', 'p', '4'):
 +    case BigEndianOSType('i', 'c', 'p', '5'):
@@ -20279,19 +20509,61 @@ index d2ecdf3..5d25dbe 100644
 +    [source release];
 +}
 +
++/* Takes ownership of malloc'ed premultiplied R, G, B, A bytes. */
++- (void) addRGBAImage: (uint8_t *) pixels width: (uint32_t) width height: (uint32_t) height {
++    O2ColorSpaceRef colorSpace = O2ColorSpaceCreateDeviceRGB();
++    NSData *bitmap = [[NSData alloc] initWithBytesNoCopy: pixels
++                                                  length: (NSUInteger) width * height * 4
++                                            freeWhenDone: YES];
++    O2DataProvider *provider = O2DataProviderCreateWithCFData((CFDataRef) bitmap);
++    O2Image *image = [[O2Image alloc]
++               initWithWidth: width
++                      height: height
++            bitsPerComponent: 8
++                bitsPerPixel: 32
++                 bytesPerRow: width * 4
++                  colorSpace: colorSpace
++                  bitmapInfo: kO2BitmapByteOrder32Big | kO2ImageAlphaPremultipliedLast
++                     decoder: NULL
++                    provider: provider
++                      decode: NULL
++                 interpolate: NO
++             renderingIntent: kO2RenderingIntentDefault];
++
++    O2ColorSpaceRelease(colorSpace);
++    O2DataProviderRelease(provider);
++    [bitmap release];
++    if (image != nil) {
++        [_images addObject: image];
++        O2ImageRelease(image);
++    }
++}
++
  - (void) parseIcon {
 +    static const uint8_t pngSignature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
      uint32_t type = nextUnsigned32(self);
      uint32_t length = nextUnsigned32(self) - 8;
 +
-+    // JPEG 2000 data in ic08-ic10 is not decoded and falls through below.
-+    if (isPNGIconType(type) && length >= sizeof(pngSignature) &&
++    if (isModernIconType(type) && length >= sizeof(pngSignature) &&
 +        length <= _length - _position &&
 +        memcmp(_bytes + _position, pngSignature, sizeof(pngSignature)) == 0) {
 +        [self addPNGImageWithBytes: _bytes + _position length: length];
 +        _position += length;
 +        return;
 +    }
++
++    if (isModernIconType(type) && length > 0 && length <= _length - _position &&
++        icnsOpenJPEG() != NULL) {
++        uint32_t width = 0, height = 0;
++        uint8_t *pixels = icnsDecodeJPEG2000(icnsOpenJPEG(), _bytes + _position,
++                                             length, &width, &height);
++        if (pixels != NULL) {
++            [self addRGBAImage: pixels width: width height: height];
++            _position += length;
++            return;
++        }
++    }
++
      uint32_t width = 0;
      uint32_t height = 0;
      uint32_t bitsPerPixel = 0;
