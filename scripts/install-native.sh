@@ -637,7 +637,8 @@ darling_footprint_kib() {
 }
 
 gib_display() {
-  awk -v kib="$1" 'BEGIN { printf "%.1f", kib / 1024 / 1024 }'
+  # The messages are English; keep a decimal point under locales such as es_ES.
+  LC_ALL=C awk -v kib="$1" 'BEGIN { printf "%.1f", kib / 1024 / 1024 }'
 }
 
 preflight() {
