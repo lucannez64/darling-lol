@@ -1,2 +1,0 @@
-# Sections written with more context than git's default (docs/PATCH_QUEUE.md).
-darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c

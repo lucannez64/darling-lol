@@ -842,7 +842,7 @@ index 0000000000000000000000000000000000000000..c512444abab799f4356063f84208b7e9
 +
 +#endif // __x86_64__
 diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
-index fc75f1cad31b182ac963123d56bae14781871619..6528c2717601bff85a577eab78018928e82d1fd8 100644
+index fb4cb302ff629f4f6903b4181bd7956311d5ec8f..6a57a64c8cb69f9151b832479247a0e85a598a91 100644
 --- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
 +++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
 @@ -19,6 +19,7 @@
@@ -861,7 +861,33 @@ index fc75f1cad31b182ac963123d56bae14781871619..6528c2717601bff85a577eab78018928
  #endif
  
  #ifdef VARIANT_DYLD
-@@ -985,6 +987,8 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+@@ -626,13 +628,18 @@ static void install_sigexc_handler(int linux_signum, bool restart, bool onstack)
+ {
+ 	struct linux_sigaction sa;
+ 	sa.sa_sigaction = (linux_sig_handler*) sigexc_handler;
+-	sa.sa_mask = 0x7fffffff; // all other standard Unix signals should be blocked while the handler is run
+-	sa.sa_mask |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
+-	sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO;
+-	if (restart)
+-		sa.sa_flags |= LINUX_SA_RESTART;
+-	if (onstack)
+-		sa.sa_flags |= LINUX_SA_ONSTACK;
++	if (linux_signum == LINUX_SIGSYS) {
++		sa.sa_mask = 0;
++		sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_NODEFER;
++	} else {
++		sa.sa_mask = 0x7fffffff & ~(1ull << (LINUX_SIGSYS - 1));
++		sa.sa_mask |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
++		sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO;
++		if (restart)
++			sa.sa_flags |= LINUX_SA_RESTART;
++		if (onstack)
++			sa.sa_flags |= LINUX_SA_ONSTACK;
++	}
+ 	sa.sa_restorer = sig_restorer;
+ 
+ 	LINUX_SYSCALL(__NR_rt_sigaction, linux_signum,
+@@ -985,6 +992,8 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
  		return;
  	if (linux_signum == LINUX_SIGSEGV && rclol_cpuid_fault_handle(info, ctxt))
  		return;
@@ -870,6 +896,14 @@ index fc75f1cad31b182ac963123d56bae14781871619..6528c2717601bff85a577eab78018928
  #endif
  #if defined(__aarch64__) || defined(__arm64__)
  	// Consume the emulated register reads before RPC and Mach exception delivery.
+@@ -1177,6 +1186,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 				set |= (1ull << (linux_signum-1));
+ #ifdef __x86_64__
+ 			set = rclol_cpuid_fault_mask(set);
++			set = rclol_darwin_syscall_mask(set);
+ #endif
+ 
+ 			// The guard covers only Darling's own handler code. The
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
 index a81554ddc0546a5a081b6d863b674dc4ede1c55d..7f0f1e96fb370bf8438ee0b5cc0d326d88dd0567 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c

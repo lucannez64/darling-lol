@@ -82,6 +82,11 @@ if [ "$profile" = compat ] && [ -z "${DARLING_SIP_ENFORCE+x}" ]; then
   export DARLING_SIP_ENFORCE=1
  fi
 fi
+# Upstream XNU gates Mach VM max-protection enforcement behind this variable
+# (darling-xnu 4b917bd0); keep it active unless the caller overrides it.
+if [ -z "${DARLING_ENFORCE_MAX_PROTECTION+x}" ]; then
+ export DARLING_ENFORCE_MAX_PROTECTION=1
+fi
 [ -z "$cpu_brand" ] || export RCLOL_CPU_BRAND="$cpu_brand"
 case "$memory_bytes" in ''|*[!0-9]*) ;; *) export RCLOL_MEMORY_BYTES="$memory_bytes";; esac
 export RCLOL_GPU_NAME="$gpu_name"
@@ -386,6 +391,13 @@ if [ "$wayland_mode" != 0 ]; then
   echo "wayland: RCLOL_WAYLAND=$wayland_mode but no Wayland socket at $wayland_path; the game stays on X11" >&2
  fi
 fi
+# Upstream Cocotron auto-selects Wayland whenever WAYLAND_DISPLAY is set; keep X11 explicit
+# unless RCLOL_WAYLAND enabled Wayland or the caller overrode DARLING_APPKIT_BACKEND.
+if [ -n "$wayland_socket" ]; then
+ appkit_backend=${DARLING_APPKIT_BACKEND:-wayland}
+else
+ appkit_backend=${DARLING_APPKIT_BACKEND:-x11}
+fi
 # The client saves its locale in RiotClientSettings.yaml and prefers it over --locale, so
 # an explicit RCLOL_LOCALE is ignored once a session has run in another language. The
 # in-client language switch needs a self-restart, which closes the client under Darling,
@@ -631,6 +643,9 @@ exec python3 "$runner_dir/session-supervisor.py" --prefix "$prefix" \
   ${wayland_socket:+RCLOL_WAYLAND_SOCKET="$wayland_socket"} \
   ${wayland_socket:+RCLOL_WAYLAND_SCOPE="$wayland_scope"} \
   ${wayland_socket:+DARLING_WAYLAND_LIBRARY="$wayland_library"} \
+  ${wayland_socket:+WAYLAND_DISPLAY="$wayland_socket"} \
+  DARLING_APPKIT_BACKEND="$appkit_backend" \
+  ${wayland_token:+XDG_ACTIVATION_TOKEN="$wayland_token"} \
   ${wayland_token:+RCLOL_WAYLAND_ACTIVATION_TOKEN="$wayland_token"} \
   "$darling_bin" "$A" --region="${RCLOL_REGION:-@REGION@}" --locale="${RCLOL_LOCALE:-@LOCALE@}" \
     "$@" \

@@ -2478,7 +2478,7 @@ index 0000000000000000000000000000000000000000..d0b137237030861062ed96bc3fc33c3a
 +
 +#endif // __x86_64__
 diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
-index d1da85d570aa2e806bb98149a228144349ed2183..fc75f1cad31b182ac963123d56bae14781871619 100644
+index d1da85d570aa2e806bb98149a228144349ed2183..fb4cb302ff629f4f6903b4181bd7956311d5ec8f 100644
 --- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
 +++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
 @@ -18,6 +18,7 @@
@@ -2513,6 +2513,16 @@ index d1da85d570aa2e806bb98149a228144349ed2183..fc75f1cad31b182ac963123d56bae147
  #if defined(__aarch64__) || defined(__arm64__)
  	// Consume the emulated register reads before RPC and Mach exception delivery.
  	if (linux_signum == LINUX_SIGILL && info && emulate_arm64_sigill(info, ctxt))
+@@ -1164,6 +1175,9 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 			// (sig_flags holds the Darwin flags given to sigaction())
+ 			if (!(sig_flags[linux_signum] & BSD_SA_NODEFER))
+ 				set |= (1ull << (linux_signum-1));
++#ifdef __x86_64__
++			set = rclol_cpuid_fault_mask(set);
++#endif
+ 
+ 			// The guard covers only Darling's own handler code. The
+ 			// application's handler may fault on purpose (and handle that
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
 index 4b42d6c35f08bceb97678250d3a594cde39d3522..c4fbb42a534051ab5f5858084f7db0c079d8de7b 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
