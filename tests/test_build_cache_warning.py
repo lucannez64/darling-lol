@@ -18,7 +18,7 @@ STUB = '''#!/bin/sh
 printf '%s\\n' "$*" >> "${BUILD_STUB_LOG:?}"
 printf '%s\\n' "$PWD" >> "${BUILD_STUB_LOG:?}.pwd"
 case "$*" in
-  *llvm_tools.py*compilers*) printf '%s\\n' "${BUILD_STUB_CC:-/usr/bin/clang}" "${BUILD_STUB_CXX:-/usr/bin/clang++}"; exit "${BUILD_STUB_COMPILERS_STATUS:-0}" ;;
+  *llvm_tools.py*compilers*) printf '%s\\n' "${BUILD_STUB_CC:-/usr/bin/clang}" "${BUILD_STUB_CXX:-/usr/bin/clang++}" "${BUILD_STUB_CFLAGS:-}" "${BUILD_STUB_CXXFLAGS:-}"; exit "${BUILD_STUB_COMPILERS_STATUS:-0}" ;;
   *build-configure-stamp.py*check*) [ "${BUILD_STUB_STAMP_CURRENT:-0}" = 1 ] || exit 1 ;;
   *darling-build-stamp.py*check*) [ "${BUILD_STUB_BUILD_CURRENT:-0}" = 1 ] || exit 1 ;;
 esac
@@ -195,6 +195,18 @@ class BuildCacheWarningTests(unittest.TestCase):
         self.assertEqual(len(configure), 1, configure)
         self.assertIn('-DCMAKE_C_COMPILER=/opt/llvm/bin/clang-19', configure[0])
         self.assertIn('-DCMAKE_CXX_COMPILER=/opt/llvm/bin/clang++-19', configure[0])
+
+    def test_forwards_extra_compiler_flags_from_cc_and_cxx(self):
+        self.env['BUILD_STUB_CC'] = '/opt/llvm/bin/clang-19'
+        self.env['BUILD_STUB_CXX'] = '/opt/llvm/bin/clang++-19'
+        self.env['BUILD_STUB_CFLAGS'] = '--gcc-toolchain=/opt/gcc'
+        self.env['BUILD_STUB_CXXFLAGS'] = '-fcolor-diagnostics'
+        result = self.run_build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        configure = [line for line in self.log.read_text().splitlines() if line.startswith('-S ')]
+        self.assertEqual(len(configure), 1, configure)
+        self.assertIn('-DCMAKE_C_FLAGS=-O3 -march=native -mtune=generic -pipe --gcc-toolchain=/opt/gcc', configure[0])
+        self.assertIn('-DCMAKE_CXX_FLAGS=-O3 -march=native -mtune=generic -pipe -fcolor-diagnostics', configure[0])
 
     def test_missing_clang_stops_before_cmake(self):
         self.env['BUILD_STUB_COMPILERS_STATUS'] = '1'

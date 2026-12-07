@@ -191,6 +191,40 @@ esac'''.replace('LLVM_BINDIR', str(self.llvm_bindir)))
         self.assertIn(f'CC={custom} (clang 22)', result.stdout)
 
 
+    def test_cc_compiler_arguments_are_probed_and_emitted(self):
+        marker = Path(self.tmp.name) / 'probe-args'
+        custom = self.stub(
+            'my-clang',
+            f'printf "%s\\n" "$*" > "{marker}"\n'
+            'printf "#define __clang__ 1\\n#define __clang_major__ 22\\n"',
+        )
+        env = dict(os.environ, PATH=str(self.bin), CC='my-clang --gcc-toolchain=/opt/gcc')
+        env.pop('CXX', None)
+        result = subprocess.run(
+            [sys.executable, str(PREFLIGHT.parent.parent / 'tools/llvm_tools.py'), 'compilers'],
+            env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            str(custom), str(self.bin / 'clang++'), '--gcc-toolchain=/opt/gcc', '',
+        ])
+        self.assertIn('--gcc-toolchain=/opt/gcc', marker.read_text())
+
+
+    def test_discovered_compilers_from_relative_path_are_absolute(self):
+        env = dict(os.environ, PATH='.')
+        env.pop('CC', None)
+        env.pop('CXX', None)
+        result = subprocess.run(
+            [sys.executable, str(PREFLIGHT.parent.parent / 'tools/llvm_tools.py'), 'compilers'],
+            cwd=str(self.bin), env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines, [str(self.bin / 'clang'), str(self.bin / 'clang++')])
+        self.assertTrue(all(os.path.isabs(line) for line in lines))
+
+
     def test_clang_older_than_darling_minimum_stops(self):
         self.clang('clang', 10)
         result = self.preflight()

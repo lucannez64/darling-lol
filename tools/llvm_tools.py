@@ -7,6 +7,7 @@ PATH, then the highest versioned name on PATH, then the directory llvm-config
 reports. Nothing here runs a guest process.
 """
 import os
+import shlex
 import subprocess
 
 TIMEOUT = 30  # A probe that hangs must not stall the preflight or the build.
@@ -113,9 +114,9 @@ def config(*arguments):
 COMPILERS = (('CC', 'clang', 'c'), ('CXX', 'clang++', 'c++'))
 
 
-def clang_major(compiler, language='c'):
+def clang_major(compiler, language='c', args=()):
     """Clang major version of a compiler, or None when it is not clang."""
-    result, _ = _run([compiler, '-dM', '-E', '-x', language, os.devnull])
+    result, _ = _run([compiler, *args, '-dM', '-E', '-x', language, os.devnull])
     if result is None or result.returncode:
         return None
     major = None
@@ -140,8 +141,21 @@ def _resolve(command):
     return None
 
 
-def compilers():
-    """([(variable, path, major)], problem): the clang C and C++ compilers.
+def _split_override(value):
+    """(program, extra_args) from CC/CXX, matching CMake's whole-value-first rule."""
+    if not value:
+        return '', []
+    if _resolve(value):
+        return value, []
+    try:
+        parts = shlex.split(value)
+    except ValueError:
+        parts = value.split()
+    return (parts[0], parts[1:]) if parts else ('', [])
+
+
+def compiler_specs():
+    """([(variable, path, args, major)], problem): clang C/C++ compilers and extra flags.
 
     CC and CXX win when set; otherwise clang/clang++ are found like the LLVM
     tools (unversioned, highest clang-<N>, then `llvm-config --bindir`).
@@ -150,9 +164,9 @@ def compilers():
     found = []
     for variable, name, language in COMPILERS:
         # Like CMake: the whole value when it names a program, else its first word
-        # (CC='clang -fcolor-diagnostics').
+        # plus trailing arguments (CC='clang --gcc-toolchain=/opt/gcc').
         value = os.environ.get(variable, '').strip()
-        override = value.split() and (value if _resolve(value) else value.split()[0])
+        override, extra = _split_override(value)
         if override:
             path = _resolve(override)
             if not path:
@@ -164,13 +178,22 @@ def compilers():
                                '`llvm-config --bindir`. Install clang (for example the clang '
                                'package); the default cc is not used because Darling only builds '
                                'with clang.')
-        major = clang_major(path, language)
+            # Keep symlink names (e.g. clang++, nix-compiler.sh) while ensuring CMake
+            # never sees a relative PATH entry like ./clang.
+            path = os.path.abspath(path)
+        major = clang_major(path, language, extra)
         if major is None:
             source = f'{variable}={path}' if override else path
             return found, (f'{source} is not clang; Darling only builds with clang. '
                            f'Install clang or set {variable} to {name}.')
-        found.append((variable, path, major))
+        found.append((variable, path, extra, major))
     return found, None
+
+
+def compilers():
+    """([(variable, path, major)], problem): the clang C and C++ compilers."""
+    found, problem = compiler_specs()
+    return [(variable, path, major) for variable, path, _, major in found], problem
 
 
 def main(argv=None):
@@ -178,11 +201,14 @@ def main(argv=None):
     arguments = sys.argv[1:] if argv is None else argv
     if arguments != ['compilers']:
         raise SystemExit('usage: llvm_tools.py compilers')
-    found, problem = compilers()
+    found, problem = compiler_specs()
     if problem:
         raise SystemExit(f'error: {problem}')
-    for _, path, _ in found:
+    for _, path, _, _ in found:
         print(path)
+    if any(extra for _, _, extra, _ in found):
+        for _, _, extra, _ in found:
+            print(shlex.join(extra))
 
 
 if __name__ == '__main__':
