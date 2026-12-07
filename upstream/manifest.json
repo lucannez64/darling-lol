@@ -243,30 +243,11 @@
     },
     {
       "path": "src/external/metal/deps/indium",
-      "revision": "8423a7d2f053167030d2bc4a227f96243c740667",
+      "revision": "0b82f1118444fd8327ba4bb61106153dca0aa403",
       "repository": "https://github.com/darlinghq/indium.git",
       "series": "patches/metal--deps--indium/series",
-      "modified_files": 42,
-      "new_files": [
-        "private-include/indium/counters.private.hpp",
-        "private-include/indium/deferred-render-encoder.private.hpp",
-        "private-include/indium/gpu-timing.private.hpp",
-        "private-include/indium/memory-pool.private.hpp",
-        "private-include/indium/outline-chain.private.hpp",
-        "private-include/indium/render-pass-key.private.hpp",
-        "private-include/indium/resource-owner-cache.private.hpp",
-        "private-include/indium/retirement-queue.private.hpp",
-        "private-include/indium/submission-batch.private.hpp",
-        "private-include/indium/submit-batch.private.hpp",
-        "private-include/indium/submit-thread.private.hpp",
-        "private-include/indium/deferred-blit-encoder.private.hpp",
-        "private-include/indium/waits.private.hpp",
-        "private-include/indium/completion-spin.private.hpp",
-        "private-include/indium/black-trace.private.hpp",
-        "private-include/indium/slow-log.private.hpp",
-        "private-include/indium/vertex-input.private.hpp",
-        "private-include/indium/texture-sync.private.hpp"
-      ]
+      "modified_files": 2,
+      "new_files": []
     }
   ],
   "omitted": [
