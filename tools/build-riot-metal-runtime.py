@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Build the Metal resource/command bridges and their GPU regression check."""
 from pathlib import Path
+import os
 import shlex
 import subprocess
+import sys
 root = Path(__file__).resolve().parent.parent
 folder = root / 'build/darling-src/build/src/external/metal'
 source = root / 'build/darling-src/src/external/metal/src/Metal'
@@ -30,6 +32,8 @@ for name in ('MTLBuffer', 'MTLTexture', 'MTLDevice', 'MTLSamplerDescriptor', 'MT
         link.append(str(obj))
 link[link.index('-o') + 1] = str(root / 'build/riot-Metal')
 subprocess.run(link, cwd=folder, check=True)
+if os.environ.get('RCLOL_SKIP_PROBES') == '1':
+    sys.exit(0)
 obj = root / 'build/riot-metal-sampler-check.o'
 subprocess.run(['clang++', *flags['CXX_DEFINES'], *flags['CXX_INCLUDES'],
                 *flags['CXX_FLAGS'], '-c', str(root / 'tools/riot-metal-sampler-check.mm'),
