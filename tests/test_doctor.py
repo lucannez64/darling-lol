@@ -31,6 +31,7 @@ def facts(**overrides):
         'prefix_exists': True,
         'prefix_launchd': True,
         'runtime_dev': {'kind': 'link', 'target': '/Volumes/SystemRoot/dev'},
+        'overlay_stamp': {'path': '/home/user/darling-lol/build/runtime/overlay-stamp.json', 'found': True},
         'prefix_socket': True,
         'prefix_state': {'pid': 0, 'state': 'absent', 'stale_markers': 0},
         'psr': '0',
@@ -277,6 +278,45 @@ class HybridAndSwitchTests(unittest.TestCase):
         self.assertEqual(status, 'warn')
         self.assertIn('/tmp/metal-gpu', message)
 
+    def test_toolbox_nvidia_egl_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker, container, host = root / 'toolboxenv', root / 'container', root / 'host'
+            where = lambda: doctor.nvidia_egl_location(marker, container, host)
+            self.assertEqual(where(), 'not-toolbox')
+            marker.touch()
+            self.assertEqual(where(), 'missing')
+            (host / 'usr/lib64').mkdir(parents=True)
+            (host / 'usr/lib64/libEGL_nvidia.so.0').touch()
+            self.assertEqual(where(), 'host')
+            (container / 'usr/lib/x86_64-linux-gnu').mkdir(parents=True)
+            (container / 'usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0').touch()
+            self.assertEqual(where(), 'container-library')
+            (container / 'usr/share/glvnd/egl_vendor.d').mkdir(parents=True)
+            (container / 'usr/share/glvnd/egl_vendor.d/10_nvidia.json').touch()
+            self.assertEqual(where(), 'container')
+
+    def test_toolbox_nvidia_egl_reports_a_host_only_library(self):
+        check = doctor.check_toolbox_nvidia_egl
+        self.assertEqual(check(facts(gpus=[NVIDIA]))[0], 'ok')
+        self.assertEqual(check(facts(nvidia_egl='host'))[0], 'ok')
+        self.assertEqual(check(facts(gpus=[NVIDIA], nvidia_egl='container'))[0], 'ok')
+        status, message = check(facts(gpus=[NVIDIA], nvidia_egl='container-library'))
+        self.assertEqual(status, 'ok')
+        self.assertIn('without a glvnd manifest', message)
+        status, message = check(facts(gpus=[NVIDIA], nvidia_egl='host'))
+        self.assertEqual(status, 'warn')
+        self.assertIn('only on the host side', message)
+        self.assertIn('must also exist in the container', message)
+        status, message = check(facts(gpus=[NVIDIA], nvidia_egl='missing'))
+        self.assertEqual(status, 'warn')
+        self.assertIn('llvmpipe', message)
+
+    def test_toolbox_nvidia_egl_skips_hybrid_hosts_like_the_launcher(self):
+        status, message = doctor.check_toolbox_nvidia_egl(facts(gpus=[INTEL, NVIDIA], nvidia_egl='host'))
+        self.assertEqual(status, 'ok')
+        self.assertIn('Not an NVIDIA-only host', message)
+
     def test_switches_report_diagnostics_before_tuning(self):
         self.assertEqual(doctor.check_switches(facts())[0], 'ok')
         traced = facts(switches={'diagnostic': ['rclol-input-trace'], 'tuning': ['rclol-core-isolation']})
@@ -432,6 +472,48 @@ class RuntimeDevTests(unittest.TestCase):
     def test_skipped_before_the_runtime_is_installed(self):
         status, _ = doctor.check_runtime_dev(facts(prefix_launchd=False, runtime_dev={'kind': 'dir', 'target': ''}))
         self.assertEqual(status, 'ok')
+
+
+class OverlayStampTests(unittest.TestCase):
+    """Issue #417: an interrupted update left the 16.23-crashing Metal overlay installed."""
+
+    def test_installed_overlays_pass(self):
+        self.assertEqual(doctor.check_overlays(facts())[0], 'ok')
+
+    def test_missing_stamp_warns_and_names_the_update(self):
+        status, message = doctor.check_overlays(facts(overlay_stamp={'path': '/c/build/runtime/overlay-stamp.json',
+                                                                     'found': False}))
+        self.assertEqual(status, 'warn')
+        self.assertIn('/c/build/runtime/overlay-stamp.json', message)
+        self.assertIn('scripts/update.sh', message)
+
+    def test_skipped_before_the_runtime_is_installed(self):
+        status, _ = doctor.check_overlays(facts(prefix_launchd=False, overlay_stamp={'path': '', 'found': False}))
+        self.assertEqual(status, 'ok')
+
+    def test_stamp_is_found_next_to_the_rendered_copy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            checkout = Path(folder)
+            rendered = checkout / 'build/runtime/tools/doctor.py'
+            rendered.parent.mkdir(parents=True)
+            rendered.write_text('')
+            missing = doctor.checkout_file({}, doctor.OVERLAY_STAMP, rendered)
+            self.assertEqual(missing, checkout / doctor.OVERLAY_STAMP)
+            self.assertFalse(missing.is_file())
+            (checkout / doctor.OVERLAY_STAMP).write_text('{}')
+            self.assertEqual(doctor.checkout_file({}, doctor.OVERLAY_STAMP, rendered),
+                             checkout / doctor.OVERLAY_STAMP)
+
+    def test_gather_reports_the_workspace_stamp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder) / 'workspace'
+            (workspace / doctor.OVERLAY_STAMP).parent.mkdir(parents=True)
+            (workspace / doctor.OVERLAY_STAMP).write_text('{}')
+            data = doctor.gather(prefix=Path(folder), env={'DARLING_WORKSPACE': str(workspace)},
+                                 host_tmp=Path(folder), which=lambda name: None,
+                                 perf_probe=lambda: 'ok')
+            self.assertEqual(data['overlay_stamp'], {'path': str(workspace / doctor.OVERLAY_STAMP),
+                                                     'found': True})
 
 
 class GpuAndVulkanTests(unittest.TestCase):

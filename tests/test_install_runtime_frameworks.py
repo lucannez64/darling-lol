@@ -95,8 +95,10 @@ class InstallRuntimeFrameworkTests(unittest.TestCase):
 
     def test_overlay_batch_runs_only_when_the_stamp_is_stale(self):
         check = self.script.index('runtime-overlay-stamp.py --root "$repo" check')
+        clear = self.script.index('rm -f -- "$overlay_state"')
         call = self.script.index('\n  install_overlay_batch\n')
-        self.assertLess(check, call)
+        self.assertLess(check, clear)
+        self.assertLess(clear, call)
         self.assertIn('RCLOL_FORCE_OVERLAY_REBUILD', self.script)
 
     def test_validation_mirror_and_signing_run_outside_overlay_batch(self):

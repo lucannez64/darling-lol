@@ -113,7 +113,46 @@ spin_line() {
 	8) char=$SPIN8 ;;
 	9) char=$SPIN9 ;;
 	esac
-	printf '\r%s%s%s %s' "$CYAN" "$char" "$RESET" "$2"
+	printf '\r%s%s%s %s\033[K' "$CYAN" "$char" "$RESET" "$2"
+}
+
+# Width of the terminal the spinner draws on; the spinner line must fit one row,
+# because \r cannot return past a wrapped line.
+terminal_columns() {
+	columns=$(tput cols 2>/dev/null) || columns=''
+	case "$columns" in
+	'' | 0 | *[!0-9]*) columns=${COLUMNS:-80} ;;
+	esac
+	case "$columns" in
+	'' | 0 | *[!0-9]*) columns=80 ;;
+	esac
+	printf '%s' "$columns"
+}
+
+# Spinner text: the step, its elapsed time and the last line it logged. The GPU
+# overlay builders compile for minutes when the overlay stamp is missing and log
+# little, and a spinner that only named the step looked hung (issue #417).
+# $1 description, $2 start (seconds), $3 log offset of the step, $4 columns.
+step_status() {
+	elapsed=$(($(now_seconds) - $2))
+	[ "$elapsed" -ge 0 ] || elapsed=0
+	text=$(printf '%s (%dm%02ds)' "$1" "$((elapsed / 60))" "$((elapsed % 60))")
+	last=''
+	if [ -n "$LOG" ]; then
+		size=$(wc -c <"$LOG" 2>/dev/null || echo 0)
+		size=$((size + 0))
+		if [ "$size" -gt "$3" ]; then
+			bytes=$((size - $3))
+			[ "$bytes" -le 4096 ] || bytes=4096
+			# Only printable ASCII survives, so cutting at a byte count cannot split a character.
+			last=$(tail -c "$bytes" "$LOG" 2>/dev/null | tr '\r' '\n' | LC_ALL=C tr -cd ' -~\n' |
+				sed -e 's/^[[:space:]]*//' -e '/^$/d' | tail -n 1)
+		fi
+	fi
+	[ -z "$last" ] || text="$text: $last"
+	budget=$(($4 - 3))
+	[ "$budget" -gt 0 ] || return 0
+	LC_ALL=C printf "%.${budget}s" "$text"
 }
 
 # The running step's process-group ID, but only when it leads its own group, so
@@ -240,8 +279,14 @@ run() {
 		if [ "$spin" = 1 ]; then
 			printf '\033[?25l'
 			frame=0
+			spin_text=$description
 			while kill -0 "$BG_PID" 2>/dev/null; do
-				spin_line "$frame" "$description"
+				# About once a second: the status costs a few short-lived processes.
+				if [ $((frame % 8)) -eq 0 ]; then
+					columns=$(terminal_columns)
+					spin_text=$(step_status "$description" "$start" "$log_offset" "$columns")
+				fi
+				spin_line "$frame" "$spin_text"
 				frame=$((frame + 1))
 				sleep 0.12
 			done
