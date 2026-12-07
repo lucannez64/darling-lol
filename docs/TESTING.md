@@ -277,7 +277,7 @@ After installing and activating CarbonCore, run the independent `build/riot-gest
 
 ## Standalone guest probes
 
-Build and install the base/runtime first. Native probes are built by the incremental runtime scripts. With the default guest username, run a probe like this (replace `me` and the host checkout path):
+Build and install the base/runtime first. Default runtime installs skip standalone probe binaries (`RCLOL_SKIP_PROBES=1`), so build probes either by running the matching overlay builder directly or by installing with `RCLOL_SKIP_PROBES=0`. With the default guest username, run a probe like this (replace `me` and the host checkout path):
 
 ```sh
 darling shell env \
@@ -297,7 +297,7 @@ Useful probes (build tokenized Python helpers from `build/runtime/tools/`):
 - `riot-launchservices-null-error-check`: nullable LaunchServices error outputs must not crash, and a supplied empty output must receive an error. Build with `build-riot-launchservices-check.py`; expected `nullable_outputs=1 error_populated=1 missing_handlers=1`.
 - `riot-appkit-pump-check`: every queued callback must arrive in its own event poll; expected `events=200 callbacks=200 late_polls=0`.
 - `riot-runloop-idle-check`: an idle main thread waiting in `-nextEventMatchingMask:untilDate:` makes few run-loop passes, and a main-queue block, a signalled run-loop source with `CFRunLoopWakeUp`, and a timer each end the wait promptly; expected `idle_passes_per_s` below 150, `dispatch_ms`, `source_ms` and `timer_late_ms` below 8, and `ok=1`. A timer that never fires fails the probe. Uses main's AppKit port wait; `RCLOL_APPKIT_PORT_WAIT=0` restores polling.
-- `riot-event-coalescing-check`: preserve key events and latest mouse motion.
+- `riot-event-coalescing-check`: preserve key events and latest mouse motion. Build with `build-riot-appkit-runtime.py` (or reinstall with `RCLOL_SKIP_PROBES=0`).
 - `m327-cgl-resolver-check`: first calls through dynamically looked-up GL functions retain floating-point arguments; expected `first_sampler_linear=1 first_color_arguments=1 errors=0,0`. Build with `build-m58f327-opengl.py` and run with `run-riot-native-check.py m327-cgl-resolver-check`.
 - `m327-cgl-direct-check`: with `RCLOL_GPU_DIRECT_OTHER_WINDOW_TEST=1` and an owned 337x339 native target, interleave 338x339 fallback surfaces; expected `active_presenter_preserved=1 fallback_frames=357`. This needs the native presentation fixture; it is not a `run-riot-native-check.py` choice.
 - `riot-metal-presentation-check`: Vulkan clear reaches the GL texture, including late window/context attachment. Set `RIOT_PRESENTATION_NESTED=1` to place the Metal layer beneath two ordinary layers and verify that its drawables are still presented and recycled past the three-drawable pool limit.

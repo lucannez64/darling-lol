@@ -86,6 +86,7 @@ Use the [setup instructions](SETUP.md) from the repository root as your ordinary
 - **kernel** 5.14 or newer for `MADV_POPULATE_WRITE`.
 - **llvm** 16 or newer; 22 or 23 is what the patches are tested with. Iridium calls `LLVMGetVersion`, which LLVM 15 does not export, so an LLVM 15 runtime aborts as soon as Riot creates a Metal device ([#139](https://github.com/lucannez64/darling-lol/issues/139)). LLVM 16-21 builds with a warning.
 - **llvm-tools**: `llvm-objdump` and `llvm-nm`. They are now resolved as an unversioned name, as `llvm-<tool>-<N>`, or from `llvm-config --bindir`, so Ubuntu's `llvm-15-dev` no longer needs symlinks in `/usr/local/bin`.
+- **clang**: the C and C++ compilers must be clang 11 or newer, as Darling's `clang_version_check` requires. `CC`/`CXX` win when set; otherwise `clang`/`clang++` are resolved like the LLVM tools (including `clang-<N>`). `scripts/build.sh` passes the result to CMake as `CMAKE_C_COMPILER`/`CMAKE_CXX_COMPILER`, and drops a `CMakeCache.txt` configured with another compiler, so a host whose `cc` is GCC (Debian, Ubuntu) no longer fails with `Not running on a clang compiler!` ([#409](https://github.com/lucannez64/darling-lol/issues/409)).
 - **vulkan** API 1.3 and timeline semaphores. Indium rejects older devices, so this stops the setup unless one device reports both the version and the semaphores, as `vulkaninfo` shows per GPU. An installed `vulkaninfo` that fails or times out is also required to be fixed, because the loader or the ICD files are then broken; without `vulkaninfo` at all it only warns, because the tool may be missing even when the driver is fine.
 - **x11** only warns: `DISPLAY` is probed with `xdpyinfo`, and the GL/EGL vendor is reported when a probe is installed. An inaccessible display is what made `iokitd` restart in a loop before [#140](https://github.com/lucannez64/darling-lol/issues/140); export `XAUTHORITY` from servers and SSH sessions. A build without a display is still valid.
 
@@ -906,6 +907,12 @@ The client starts, takes focus and mouse input, and its log reaches `AppRouter: 
 sudo rm -rf /usr/local/libexec/darling/dev
 sudo ln -s /Volumes/SystemRoot/dev /usr/local/libexec/darling/dev
 ```
+
+## Task bar shows a generic X11 icon for the Riot and League windows
+
+Each window publishes the icon of its own application bundle as `_NET_WM_ICON`, read from the bundle's `CFBundleIconFile` at run time, as macOS does; nothing is extracted or written to disk. Cocotron used to decode only the classic `.icns` bitmaps, while the Riot Client and League bundles carry modern entries: PNG (`RiotClientServices`) or JPEG 2000 (the `Riot Client` window, `LeagueClientUx` and the game). Those decoded to no image, so KDE, GNOME and other task bars fell back to a generic icon.
+
+PNG entries are decoded by Onyx2D itself. JPEG 2000 entries are decoded with the host's OpenJPEG (`libopenjp2.so.7`: `libopenjp2-7` on Debian/Ubuntu, `openjpeg2` on Fedora and Arch), loaded through Darling's ELF bridge the first time such an icon is read. FFmpeg already depends on it on these distributions. Without it the window keeps the generic icon; nothing else changes. Check a window with `xprop _NET_WM_ICON` (click the window): `not found` means no decodable icon. The opt-in `--window-entries` desktop entries described in [SETUP](SETUP.md#named-windows-in-the-gnome-overview-opt-in) still take precedence where a shell matches windows by `StartupWMClass`.
 
 ## Language dropdown closes Riot, or client resize leaves a clipped UI
 

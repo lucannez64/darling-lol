@@ -6443,7 +6443,7 @@ index 5ae29bf41..a0d4c1279 100644
  }
  
  - (NSEventModifierFlags) modifierFlagsForState: (unsigned int) state {
-@@ -1005,22 +2118,441 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1005,22 +2118,447 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          [result addObject: @([win windowNumber])];
      }
  
@@ -6773,6 +6773,12 @@ index 5ae29bf41..a0d4c1279 100644
 +    char buf[20] = {0};
 +    strncpy(buf, utf8 ? utf8 : "", sizeof(buf) - 1);
 +
++    /* macOS flags keypad keys; Chromium reports them as keypad events
++     * only with this flag, and the client's Ctrl+KP_Add/Subtract zoom
++     * shortcuts require it. */
++    if (keySym >= XK_KP_Space && keySym <= XK_KP_Equal)
++        modifierFlags |= NSNumericPadKeyMask;
++
 +    /* Host clipboard shortcuts use Control; the guest app expects Command.
 +     * Preserve other Control bindings, AltGr and explicit Super shortcuts. */
 +    if ((modifierFlags & NSControlKeyMask) &&
@@ -6887,7 +6893,7 @@ index 5ae29bf41..a0d4c1279 100644
          NSEventModifierFlags modifierFlags = [self modifierFlagsForState: ev->xkey.state];
          char buf[20] = {0};
          KeySym keySym;
-@@ -1030,7 +2562,11 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1030,7 +2568,11 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
              break;
  
          if (ev->type == KeyPress) {
@@ -6900,7 +6906,7 @@ index 5ae29bf41..a0d4c1279 100644
              buf[strLen] = 0;
          } else {
              // Xutf8LookupString() may not be used with KeyRelease
-@@ -1038,18 +2574,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1038,18 +2580,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
              buf[strLen] = 0;
          }
  
@@ -6919,7 +6925,7 @@ index 5ae29bf41..a0d4c1279 100644
          BOOL isARepeat = NO;
  
          if (ev->type == KeyPress) {
-@@ -1059,24 +2586,32 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1059,24 +2592,32 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
              _lastKeySym = 0;
          }
  
@@ -6967,7 +6973,7 @@ index 5ae29bf41..a0d4c1279 100644
          NSTimeInterval now = [[NSDate date] timeIntervalSinceReferenceDate];
  
          if (now - lastClickTimeStamp < [self doubleClickInterval]) {
-@@ -1086,8 +2621,8 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1086,8 +2627,8 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          }
          lastClickTimeStamp = now;
  
@@ -6978,7 +6984,7 @@ index 5ae29bf41..a0d4c1279 100644
  
          switch (ev->xbutton.button) {
          case Button1:
-@@ -1096,10 +2631,6 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1096,10 +2637,6 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          case Button3:
              type = NSRightMouseDown;
              break;
@@ -6989,7 +6995,7 @@ index 5ae29bf41..a0d4c1279 100644
          default:
              type = NSOtherMouseDown;
          }
-@@ -1113,14 +2644,22 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1113,14 +2650,22 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
                          clickCount: clickCount
                              deltaX: 0.0
                              deltaY: 0.0];
@@ -7016,7 +7022,7 @@ index 5ae29bf41..a0d4c1279 100644
          CGFloat deltaY = 0.0;
  
          switch (ev->xbutton.button) {
-@@ -1130,14 +2669,6 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1130,14 +2675,6 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          case Button3:
              type = NSRightMouseUp;
              break;
@@ -7031,7 +7037,7 @@ index 5ae29bf41..a0d4c1279 100644
          default:
              type = NSOtherMouseUp;
          }
-@@ -1151,7 +2682,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1151,7 +2688,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
                          clickCount: clickCount
                              deltaX: 0.0
                              deltaY: deltaY];
@@ -7042,7 +7048,7 @@ index 5ae29bf41..a0d4c1279 100644
          [self postEvent: event atStart: NO];
          break;
  
-@@ -1160,49 +2693,95 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1160,49 +2699,95 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
              // ev->xmotion.x, ev->xmotion.y, ev->xmotion.x_root,
              // ev->xmotion.y_root);
  
@@ -7164,7 +7170,7 @@ index 5ae29bf41..a0d4c1279 100644
                      mouseEventWithType: type
                                location: pos
                           modifierFlags:
-@@ -1211,28 +2790,58 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1211,28 +2796,58 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
                              clickCount: 1
                                  deltaX: deltaX
                                  deltaY: deltaY];
@@ -7225,7 +7231,7 @@ index 5ae29bf41..a0d4c1279 100644
          NSLog(@"FocusIn");
          if ([delegate attachedSheet]) {
              [[delegate attachedSheet] makeKeyAndOrderFront: delegate];
-@@ -1243,28 +2852,62 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1243,28 +2858,62 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
                                   checkForAppDeactivation: NO];
              lastFocusedWindow = nil;
          }
@@ -7290,7 +7296,7 @@ index 5ae29bf41..a0d4c1279 100644
          O2Rect rect = NSMakeRect(ev->xexpose.x, ev->xexpose.y,
                                   ev->xexpose.width, ev->xexpose.height);
  
-@@ -1301,11 +2944,23 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1301,11 +2950,23 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          break;
  
      case UnmapNotify:
@@ -7318,7 +7324,7 @@ index 5ae29bf41..a0d4c1279 100644
          break;
  
      case MapRequest:
-@@ -1317,10 +2972,21 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1317,10 +2978,21 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          break;
  
      case ConfigureNotify:
@@ -7340,7 +7346,7 @@ index 5ae29bf41..a0d4c1279 100644
          break;
  
      case ConfigureRequest:
-@@ -1344,6 +3010,8 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1344,6 +3016,8 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          break;
  
      case PropertyNotify:
@@ -7349,7 +7355,7 @@ index 5ae29bf41..a0d4c1279 100644
          if ([window respondsToSelector: @selector(propertyNotify:)]) {
              [window propertyNotify: &ev->xproperty];
          }
-@@ -1392,6 +3060,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1392,6 +3066,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
  
      case MappingNotify:
          NSLog(@"MappingNotify");
@@ -7359,7 +7365,7 @@ index 5ae29bf41..a0d4c1279 100644
          break;
  
      case GenericEvent:
-@@ -1399,7 +3070,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1399,7 +3076,9 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          break;
  
      default:
@@ -7370,7 +7376,7 @@ index 5ae29bf41..a0d4c1279 100644
              [self _invalidateRRCache];
              break;
          }
-@@ -1426,6 +3099,11 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1426,6 +3105,11 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
          else
              [self postXEvent: &e];
      }
@@ -7382,7 +7388,7 @@ index 5ae29bf41..a0d4c1279 100644
  }
  
  - (int) handleError: (XErrorEvent *) errorEvent {
-@@ -1433,6 +3111,10 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+@@ -1433,6 +3117,10 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
      NSLog(@"Request code: %d:%d", errorEvent->request_code,
            errorEvent->minor_code);
      NSLog(@"Error code: %d", errorEvent->error_code);
@@ -7393,7 +7399,7 @@ index 5ae29bf41..a0d4c1279 100644
      return 0;
  }
  
-@@ -1476,54 +3158,299 @@ void CGNativeBorderFrameWidthsForStyle(NSUInteger styleMask, CGFloat *top,
+@@ -1476,54 +3164,299 @@ void CGNativeBorderFrameWidthsForStyle(NSUInteger styleMask, CGFloat *top,
      return frame;
  }
  
@@ -8298,10 +8304,10 @@ index bfe3839..8d7d1cb 100644
  - (void) frameChanged;
  - (void) setLastKnownCursorPosition: (CGPoint) point;
 diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
-index f4925b66e..f2969ff9f 100644
+index f4925b6..2e39c16 100644
 --- a/AppKit/X11.backend/X11Window.m
 +++ b/AppKit/X11.backend/X11Window.m
-@@ -18,11 +18,14 @@
+@@ -18,13 +18,17 @@
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE. */
  
@@ -8315,8 +8321,11 @@ index f4925b66e..f2969ff9f 100644
 +#import <AppKit/NSScreen.h>
  #import <Foundation/NSBundle.h>
  #import <Foundation/NSException.h>
++#import <Foundation/NSIndexSet.h>
  #import <Foundation/NSMutableData.h>
-@@ -33,11 +36,101 @@
+ #import <Foundation/NSProcessInfo.h>
+ #import <Onyx2D/O2BitmapContext.h>
+@@ -33,11 +37,101 @@
  #import <Onyx2D/O2Surface.h>
  #import <QuartzCore/CAWindowOpenGLContext.h>
  
@@ -8418,7 +8427,147 @@ index f4925b66e..f2969ff9f 100644
  
  @implementation X11Window
  
-@@ -158,53 +251,88 @@ static NSData *makeWindowIcon() {
+@@ -66,18 +160,47 @@
+     return ret;
+ }
+ 
++/* darling-lol: largest edge published in _NET_WM_ICON. Panels and switchers
++ * draw at most 256 px; a 1024 px PNG entry alone would be a 4 MiB property on
++ * every window of the process. */
++enum { kMaxWindowIconEdge = 256 };
++
++/* One premultiplied 0xAARRGGBB pixel as the non-premultiplied ARGB value
++ * EWMH specifies for _NET_WM_ICON. */
++static unsigned long windowIconPixel(uint32_t argb) {
++    uint32_t a = argb >> 24;
++    if (a == 0)
++        return 0;
++    if (a == 0xFF)
++        return argb;
++    uint32_t r = ((argb >> 16) & 0xFF) * 0xFF / a;
++    uint32_t g = ((argb >> 8) & 0xFF) * 0xFF / a;
++    uint32_t b = (argb & 0xFF) * 0xFF / a;
++    r = r > 0xFF ? 0xFF : r;
++    g = g > 0xFF ? 0xFF : g;
++    b = b > 0xFF ? 0xFF : b;
++    return ((unsigned long) a << 24) | (r << 16) | (g << 8) | b;
++}
++
+ static NSData *makeWindowIcon() {
+     static NSMutableData *res;
++    static BOOL tried;
+ 
+-    if (res != nil)
++    if (tried)
+         return res;
++    tried = YES;
+ 
+-    // Figure out the path.
++    // Figure out the path. Asset-catalog apps name the icon through
++    // CFBundleIconName and still ship a matching .icns.
+     NSBundle *bundle = [NSBundle mainBundle];
+     NSString *name = [bundle objectForInfoDictionaryKey: @"CFBundleIconFile"];
++    if (name == nil || [name length] == 0)
++        name = [bundle objectForInfoDictionaryKey: @"CFBundleIconName"];
+     if (name == nil || [name length] == 0)
+         return nil;
+     NSString *path = [bundle pathForImageResource: name];
++    if (path == nil)
++        path = [bundle pathForResource: name ofType: @"icns"];
+     if (path == nil) {
+         NSLog(@"Cannot find an icon file named %@", name);
+         return nil;
+@@ -91,16 +214,42 @@ static NSData *makeWindowIcon() {
+         return nil;
+     }
+ 
+-    res = [[NSMutableData alloc] initWithCapacity: 32 * 32 * 4 + 2];
++    // Keep one image per size, at most kMaxWindowIconEdge, or only the
++    // smallest image when every entry is larger.
++    NSUInteger count = [imageSource count];
++    NSMutableIndexSet *sizes = [NSMutableIndexSet indexSet];
++    NSUInteger smallest = NSNotFound, smallestEdge = NSUIntegerMax;
++    for (NSUInteger i = 0; i < count; i++) {
++        O2Image *image = [imageSource createImageAtIndex: i options: nil];
++        if (image == nil)
++            continue;
++        NSUInteger edge = MAX(O2ImageGetWidth(image), O2ImageGetHeight(image));
++        if (edge > 0 && edge < smallestEdge) {
++            smallestEdge = edge;
++            smallest = i;
++        }
++        [image release];
++    }
++
++    NSMutableData *icon = [[NSMutableData alloc] init];
+     O2ColorSpace *colorSpace = O2ColorSpaceCreateDeviceRGB();
+ 
+     // Go over the images, turning them into the required format
+-    // and appending them to res.
+-    for (NSUInteger i = 0; i < [imageSource count]; i++) {
++    // and appending them to icon.
++    for (NSUInteger i = 0; i < count; i++) {
+ 
+         O2Image *image = [imageSource createImageAtIndex: i options: nil];
++        if (image == nil)
++            continue;
+         NSUInteger width = O2ImageGetWidth(image);
+         NSUInteger height = O2ImageGetHeight(image);
++        NSUInteger edge = MAX(width, height);
++        if (width == 0 || height == 0 || [sizes containsIndex: edge] ||
++            (edge > kMaxWindowIconEdge && i != smallest)) {
++            [image release];
++            continue;
++        }
++        [sizes addIndex: edge];
+ 
+         // Render the image in ARGB.
+         O2BitmapContext *context = (O2BitmapContext *) O2BitmapContextCreate(
+@@ -108,22 +257,22 @@ static NSData *makeWindowIcon() {
+                 kO2ImageAlphaPremultipliedFirst | kO2BitmapByteOrder32Host);
+ 
+         [context drawImage: image inRect: O2RectMake(0, 0, width, height)];
+-        int *imageData = O2BitmapContextGetData(context);
++        uint32_t *imageData = O2BitmapContextGetData(context);
+ 
+-        // Convert to the format accepted by Xlib.
++        // Convert to the format accepted by Xlib: one long per pixel holding
++        // non-premultiplied ARGB, as EWMH specifies for _NET_WM_ICON.
+         NSMutableData *data =
+                 [NSMutableData dataWithLength: width * height * sizeof(long)];
+         long *dataPtr = (long *) [data mutableBytes];
+-        int count = width * height;
+-        for (int i = 0; i < count; i++) {
+-            dataPtr[i] = imageData[i];
+-        }
++        NSUInteger pixels = width * height;
++        for (NSUInteger p = 0; p < pixels; p++)
++            dataPtr[p] = (long) windowIconPixel(imageData[p]);
+ 
+         struct {
+             long w, h;
+         } size = {width, height};
+-        [res appendBytes: &size length: sizeof(size)];
+-        [res appendData: data];
++        [icon appendBytes: &size length: sizeof(size)];
++        [icon appendData: data];
+ 
+         [context release];
+         [image release];
+@@ -132,6 +281,12 @@ static NSData *makeWindowIcon() {
+     [colorSpace release];
+     [imageSource release];
+ 
++    // No decodable image: publish no property rather than an empty one.
++    if ([icon length] == 0) {
++        [icon release];
++        return nil;
++    }
++    res = icon;
+     return res;
+ }
+ 
+@@ -158,53 +313,88 @@ static NSData *makeWindowIcon() {
      X11Display* x11disp = (X11Display *) [NSDisplay currentDisplay];
      _display = [x11disp display];
  
@@ -8544,7 +8693,7 @@ index f4925b66e..f2969ff9f 100644
  
      [self syncDelegateProperties];
  
-@@ -217,7 +345,20 @@ static NSData *makeWindowIcon() {
+@@ -217,7 +407,20 @@ static NSData *makeWindowIcon() {
                              .res_class = (char *) name};
      XSetClassHint(_display, _window, &classHint);
  
@@ -8566,7 +8715,7 @@ index f4925b66e..f2969ff9f 100644
  
      _isModal = [delegate isSheet] || [NSApp modalWindow] == delegate;
      // FIXME: There should be no need for this.
-@@ -245,7 +386,9 @@ static NSData *makeWindowIcon() {
+@@ -245,7 +448,9 @@ static NSData *makeWindowIcon() {
      if (isTransient && [NSApp mainWindow]) {
          X11Window *mainWindow =
                  (X11Window *) [[NSApp mainWindow] platformWindow];
@@ -8577,7 +8726,7 @@ index f4925b66e..f2969ff9f 100644
      }
  
      _xic = XCreateIC(x11disp->_xim,
-@@ -254,19 +397,96 @@ static NSData *makeWindowIcon() {
+@@ -254,19 +459,96 @@ static NSData *makeWindowIcon() {
          XNFocusWindow, _window,
          NULL);
  
@@ -8680,7 +8829,7 @@ index f4925b66e..f2969ff9f 100644
  }
  
  - (void) dealloc {
-@@ -279,24 +499,72 @@ static NSData *makeWindowIcon() {
+@@ -279,24 +561,72 @@ static NSData *makeWindowIcon() {
      return _styleMask;
  }
  
@@ -8730,7 +8879,7 @@ index f4925b66e..f2969ff9f 100644
 +                                      (mask & NSTitledWindowMask) != 0,
 +                                      coversMonitor);
 +}
-+
+ 
 +/* Keep the game on one opaque managed surface. Mutter's VRR frame clock
 + * follows that surface's repaint events, not an independently swapped child.
 + * _VARIABLE_REFRESH also advertises eligibility to X11 drivers that use it. */
@@ -8747,7 +8896,7 @@ index f4925b66e..f2969ff9f 100644
 +- (void *) layerDrawableFor: (id) owner {
 +    return (!_layerDrawableOwner || _layerDrawableOwner == owner) && !_hasAlpha && X11IsLeagueGameWindow(_display, _window, _delegate) ? _cglWindow : NULL;
 +}
- 
++
 +- (void) acquireLayerDrawable: (id) owner {
 +    if (_layerDrawableOwner && _layerDrawableOwner != owner) return;
 +    _layerDrawableOwner = owner;
@@ -8769,7 +8918,7 @@ index f4925b66e..f2969ff9f 100644
      if (!_mapped) {
          long states[2];
          int states_cnt = 0;
-@@ -304,7 +572,7 @@ static NSData *makeWindowIcon() {
+@@ -304,7 +634,7 @@ static NSData *makeWindowIcon() {
              states[states_cnt++] =
                      (long) XInternAtom(_display, "_NET_WM_STATE_MODAL", False);
          }
@@ -8778,7 +8927,7 @@ index f4925b66e..f2969ff9f 100644
              states[states_cnt++] = (long) XInternAtom(
                      _display, "_NET_WM_STATE_FULLSCREEN", False);
          }
-@@ -312,14 +580,13 @@ static NSData *makeWindowIcon() {
+@@ -312,14 +642,13 @@ static NSData *makeWindowIcon() {
                          XInternAtom(_display, "_NET_WM_STATE", False), XA_ATOM,
                          32, PropModeReplace, (const unsigned char *) states,
                          states_cnt);
@@ -8795,7 +8944,7 @@ index f4925b66e..f2969ff9f 100644
          event.data.l[1] =
                  (long) XInternAtom(_display, "_NET_WM_STATE_FULLSCREEN", False);
          event.data.l[3] = 1;
-@@ -327,6 +594,48 @@ static NSData *makeWindowIcon() {
+@@ -327,6 +656,48 @@ static NSData *makeWindowIcon() {
                     SubstructureNotifyMask | SubstructureRedirectMask,
                     (XEvent *) &event);
      }
@@ -8844,7 +8993,7 @@ index f4925b66e..f2969ff9f 100644
  }
  
  - (void) setStyleMask: (NSUInteger) mask {
-@@ -338,7 +647,6 @@ static NSData *makeWindowIcon() {
+@@ -338,7 +709,6 @@ static NSData *makeWindowIcon() {
  }
  
  + (void) removeDecorationForWindow: (Window) w onDisplay: (Display *) dpy {
@@ -8852,7 +9001,7 @@ index f4925b66e..f2969ff9f 100644
      struct {
          unsigned long flags;
          unsigned long functions;
-@@ -356,11 +664,25 @@ static NSData *makeWindowIcon() {
+@@ -356,11 +726,25 @@ static NSData *makeWindowIcon() {
  
  - (void) ensureMapped {
      if (!_mapped) {
@@ -8878,7 +9027,7 @@ index f4925b66e..f2969ff9f 100644
  - (void) showWindowWithoutActivation {
      [self ensureMapped];
  }
-@@ -377,15 +699,27 @@ static NSData *makeWindowIcon() {
+@@ -377,15 +761,27 @@ static NSData *makeWindowIcon() {
  - (void) syncDelegateProperties {
      long mask = KeyPressMask | KeyReleaseMask | ExposureMask |
                  StructureNotifyMask | EnterWindowMask | LeaveWindowMask |
@@ -8911,7 +9060,7 @@ index f4925b66e..f2969ff9f 100644
      // TODO: background color
  }
  
-@@ -393,6 +727,24 @@ static NSData *makeWindowIcon() {
+@@ -393,6 +789,24 @@ static NSData *makeWindowIcon() {
      // This is essentially dealloc; we release our contexts
      // and windows, but unlike dealloc, this method can be called
      // several times, so set everything to nil/NULL/0.
@@ -8936,7 +9085,7 @@ index f4925b66e..f2969ff9f 100644
      [_context release];
      _context = nil;
  
-@@ -421,10 +773,254 @@ static NSData *makeWindowIcon() {
+@@ -421,10 +835,254 @@ static NSData *makeWindowIcon() {
      }
  }
  
@@ -9191,7 +9340,7 @@ index f4925b66e..f2969ff9f 100644
  - (O2Context *) createCGContextIfNeeded {
      if (_context == nil) {
          O2ColorSpaceRef colorSpace = O2ColorSpaceCreateDeviceRGB();
-@@ -470,14 +1066,32 @@ static NSData *makeWindowIcon() {
+@@ -470,14 +1128,33 @@ static NSData *makeWindowIcon() {
      const char *text = [title cString];
      XStringListToTextProperty((char **) &text, 1, &prop);
      XSetWMName(_display, _window, &prop);
@@ -9205,12 +9354,9 @@ index f4925b66e..f2969ff9f 100644
 +    frame = [(X11Display *) [NSDisplay currentDisplay] rootRectForFrame: frame];
 +    BOOL fullscreen = [self wantsFullscreenWithStyleMask:_styleMask rootFrame:frame];
 +    if (!fullscreen) [self requestFullscreen:NO force:NO];
-     XMoveResizeWindow(_display, _window, frame.origin.x, frame.origin.y,
-                       frame.size.width, frame.size.height);
-     [self invalidateContextWithNewSize: frame.size];
-     _frame = frame;
 +    // Nonresizable windows can be created at 1x1 and enlarged before display.
-+    // Refresh the constraints so a managing compositor sees the current size.
++    // Mutter checks XMoveResizeWindow against the current WM_NORMAL_HINTS, so
++    // fixed min/max hints must carry the new size before the request is sent.
 +    if (!(_styleMask & NSWindowStyleMaskResizable)) {
 +        if (!X11IsLeagueGameWindow(_display, _window, _delegate)) {
 +            XSizeHints hints = {0};
@@ -9220,12 +9366,16 @@ index f4925b66e..f2969ff9f 100644
 +            XSetWMSizeHints(_display, _window, &hints, XA_WM_NORMAL_HINTS);
 +        }
 +    }
+     XMoveResizeWindow(_display, _window, frame.origin.x, frame.origin.y,
+                       frame.size.width, frame.size.height);
+     [self invalidateContextWithNewSize: frame.size];
+     _frame = frame;
 +    if (fullscreen) [self requestFullscreen:YES force:NO];
 +    [(X11Display *)[NSDisplay currentDisplay] updateMouseConfinementForWindow:self];
  }
  
  - (void) setHasShadow: (BOOL) value {
-@@ -488,6 +1102,25 @@ static NSData *makeWindowIcon() {
+@@ -488,6 +1165,25 @@ static NSData *makeWindowIcon() {
      _level = value;
  }
  
@@ -9251,7 +9401,7 @@ index f4925b66e..f2969ff9f 100644
  - (void) setOpaque: (BOOL) value {
      _isOpaque = value;
  }
-@@ -516,9 +1149,15 @@ static NSData *makeWindowIcon() {
+@@ -516,9 +1212,15 @@ static NSData *makeWindowIcon() {
      _mapped = NO;
  }
  
@@ -9269,7 +9419,7 @@ index f4925b66e..f2969ff9f 100644
  
      if (!other) {
          XRaiseWindow(_display, _window);
-@@ -529,8 +1168,8 @@ static NSData *makeWindowIcon() {
+@@ -529,8 +1231,8 @@ static NSData *makeWindowIcon() {
  }
  
  - (void) placeBelowWindow: (NSInteger) otherNumber {
@@ -9280,7 +9430,7 @@ index f4925b66e..f2969ff9f 100644
  
      if (!other) {
          XLowerWindow(_display, _window);
-@@ -541,8 +1180,23 @@ static NSData *makeWindowIcon() {
+@@ -541,8 +1243,23 @@ static NSData *makeWindowIcon() {
  }
  
  - (void) makeKey {
@@ -9305,7 +9455,7 @@ index f4925b66e..f2969ff9f 100644
  }
  
  - (void) makeMain {
-@@ -559,7 +1213,29 @@ static NSData *makeWindowIcon() {
+@@ -559,7 +1276,29 @@ static NSData *makeWindowIcon() {
      XRaiseWindow(_display, _window);
  }
  
@@ -9335,7 +9485,7 @@ index f4925b66e..f2969ff9f 100644
      Atom wmState = XInternAtom(_display, "_NET_WM_STATE", FALSE);
      Atom hiddenState = XInternAtom(_display, "_NET_WM_STATE_HIDDEN", FALSE);
  
-@@ -593,8 +1269,10 @@ static NSData *makeWindowIcon() {
+@@ -593,8 +1332,10 @@ static NSData *makeWindowIcon() {
      if (_cglContext == NULL) {
          CGLError error;
  
@@ -9348,7 +9498,7 @@ index f4925b66e..f2969ff9f 100644
              NSLog(@"CGLCreateContext failed at %s %d with error %d", __FILE__,
                    __LINE__, error);
  
-@@ -615,6 +1293,14 @@ static NSData *makeWindowIcon() {
+@@ -615,6 +1356,14 @@ static NSData *makeWindowIcon() {
  }
  
  - (void) openGLFlushBuffer {
@@ -9363,7 +9513,7 @@ index f4925b66e..f2969ff9f 100644
      CGLError error;
  
      CGLContextObj prevContext = CGLGetCurrentContext();
-@@ -652,7 +1338,7 @@ static NSData *makeWindowIcon() {
+@@ -652,7 +1401,7 @@ static NSData *makeWindowIcon() {
  }
  
  - (O2Rect) frame {
@@ -9372,7 +9522,7 @@ index f4925b66e..f2969ff9f 100644
  }
  
  static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
-@@ -666,6 +1352,7 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
+@@ -666,6 +1415,7 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
  }
  
  - (void) frameChanged {
@@ -9380,7 +9530,7 @@ index f4925b66e..f2969ff9f 100644
      XErrorHandler previousHandler = XSetErrorHandler(ignoreBadWindow);
      @try {
          Window root, parent;
-@@ -710,19 +1397,13 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
+@@ -710,19 +1460,13 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
      [_deviceDictionary addEntriesFromDictionary: entries];
  }
  
@@ -20081,3 +20231,346 @@ index 48693da0c..536e06df2 100644
  
  - (void)prepareRender;
  
+diff --git a/Onyx2D/O2ImageSource_ICNS.m b/Onyx2D/O2ImageSource_ICNS.m
+index d2ecdf3..8f8ecd5 100644
+--- a/Onyx2D/O2ImageSource_ICNS.m
++++ b/Onyx2D/O2ImageSource_ICNS.m
+@@ -21,6 +21,237 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <Onyx2D/O2DataProvider.h>
+ #import <Onyx2D/O2Image.h>
+ #import <Onyx2D/O2ImageSource_ICNS.h>
++#include <string.h>
++#include <stdlib.h>
++
++/* darling-lol: JPEG 2000 entries. Older iconutil and Icon Composer releases
++ * wrote ic08-ic10 as JPEG 2000, and many shipping applications still carry
++ * such an .icns. They are decoded with the host's OpenJPEG 2.x through
++ * Darling's native wrapper, loaded on first use; without it they are skipped
++ * as before. Only the stable public API is declared here: the decoder
++ * parameters are an opaque block that OpenJPEG fills itself. */
++typedef struct ICNSOpenJPEGComponent {
++    uint32_t dx, dy, w, h, x0, y0, prec, bpp, sgnd, resno_decoded, factor;
++    int32_t *data;
++    uint16_t alpha;
++} ICNSOpenJPEGComponent;
++
++typedef struct ICNSOpenJPEGImage {
++    uint32_t x0, y0, x1, y1;
++    uint32_t numcomps;
++    int color_space;
++    ICNSOpenJPEGComponent *comps;
++    uint8_t *icc_profile_buf;
++    uint32_t icc_profile_len;
++} ICNSOpenJPEGImage;
++
++typedef struct ICNSOpenJPEG {
++    void *(*create_decompress)(int format);
++    void (*set_default_decoder_parameters)(void *parameters);
++    int (*setup_decoder)(void *codec, void *parameters);
++    void *(*stream_default_create)(int isInput);
++    void (*stream_set_read_function)(void *stream, size_t (*read)(void *, size_t, void *));
++    void (*stream_set_skip_function)(void *stream, int64_t (*skip)(int64_t, void *));
++    void (*stream_set_seek_function)(void *stream, int (*seek)(int64_t, void *));
++    void (*stream_set_user_data)(void *stream, void *data, void (*free)(void *));
++    void (*stream_set_user_data_length)(void *stream, uint64_t length);
++    int (*read_header)(void *stream, void *codec, ICNSOpenJPEGImage **image);
++    int (*decode)(void *codec, void *stream, ICNSOpenJPEGImage *image);
++    int (*end_decompress)(void *codec, void *stream);
++    void (*stream_destroy)(void *stream);
++    void (*destroy_codec)(void *codec);
++    void (*image_destroy)(ICNSOpenJPEGImage *image);
++} ICNSOpenJPEG;
++
++enum {
++    kICNSOpenJPEGCodecJ2K = 0,
++    kICNSOpenJPEGCodecJP2 = 2,
++    // sizeof(opj_dparameters_t) is about 9 KiB in OpenJPEG 2.x.
++    kICNSOpenJPEGParametersSize = 64 * 1024,
++    kICNSMaxJPEG2000Edge = 1024,
++};
++
++typedef struct ICNSJPEG2000Stream {
++    const uint8_t *bytes;
++    size_t length;
++    size_t offset;
++} ICNSJPEG2000Stream;
++
++static size_t icnsJPEG2000Read(void *buffer, size_t count, void *user) {
++    ICNSJPEG2000Stream *stream = user;
++    size_t left = stream->length - stream->offset;
++    if (left == 0)
++        return (size_t) -1;
++    if (count > left)
++        count = left;
++    memcpy(buffer, stream->bytes + stream->offset, count);
++    stream->offset += count;
++    return count;
++}
++
++static int64_t icnsJPEG2000Skip(int64_t count, void *user) {
++    ICNSJPEG2000Stream *stream = user;
++    if (count < 0) {
++        if ((uint64_t) -count > stream->offset)
++            return -1;
++    } else if ((uint64_t) count > stream->length - stream->offset) {
++        count = (int64_t) (stream->length - stream->offset);
++    }
++    stream->offset += count;
++    return count;
++}
++
++static int icnsJPEG2000Seek(int64_t offset, void *user) {
++    ICNSJPEG2000Stream *stream = user;
++    if (offset < 0 || (uint64_t) offset > stream->length)
++        return 0;
++    stream->offset = (size_t) offset;
++    return 1;
++}
++
++static uint8_t icnsJPEG2000Sample(const ICNSOpenJPEGComponent *component, size_t index) {
++    int32_t value = component->data[index];
++    if (component->sgnd && component->prec > 0 && component->prec <= 31)
++        value += 1 << (component->prec - 1);
++    if (value < 0)
++        value = 0;
++    if (component->prec > 8 && component->prec <= 31)
++        value >>= component->prec - 8;
++    else if (component->prec > 0 && component->prec < 8)
++        value = value * 255 / ((1 << component->prec) - 1);
++    return value > 255 ? 255 : (uint8_t) value;
++}
++
++/* Premultiplied R, G, B, A bytes of a JPEG 2000 icon, or NULL. The caller
++ * frees the result. Gray, gray+alpha, RGB and RGBA images are accepted. */
++static uint8_t *icnsDecodeJPEG2000(const ICNSOpenJPEG *opj, const uint8_t *bytes,
++                                   size_t length, uint32_t *width, uint32_t *height)
++{
++    static const uint8_t jp2Signature[12] = {0, 0, 0, 0x0C, 'j', 'P', ' ', ' ',
++                                             0x0D, 0x0A, 0x87, 0x0A};
++    static const uint8_t j2kSignature[4] = {0xFF, 0x4F, 0xFF, 0x51};
++    int format;
++
++    if (length >= sizeof(jp2Signature) && memcmp(bytes, jp2Signature, sizeof(jp2Signature)) == 0)
++        format = kICNSOpenJPEGCodecJP2;
++    else if (length >= sizeof(j2kSignature) && memcmp(bytes, j2kSignature, sizeof(j2kSignature)) == 0)
++        format = kICNSOpenJPEGCodecJ2K;
++    else
++        return NULL;
++
++    uint8_t *result = NULL;
++    ICNSOpenJPEGImage *image = NULL;
++    ICNSJPEG2000Stream source = {bytes, length, 0};
++    void *parameters = calloc(1, kICNSOpenJPEGParametersSize);
++    void *codec = opj->create_decompress(format);
++    void *stream = opj->stream_default_create(1);
++
++    if (parameters == NULL || codec == NULL || stream == NULL)
++        goto done;
++    opj->set_default_decoder_parameters(parameters);
++    if (!opj->setup_decoder(codec, parameters))
++        goto done;
++    opj->stream_set_read_function(stream, icnsJPEG2000Read);
++    opj->stream_set_skip_function(stream, icnsJPEG2000Skip);
++    opj->stream_set_seek_function(stream, icnsJPEG2000Seek);
++    opj->stream_set_user_data(stream, &source, NULL);
++    opj->stream_set_user_data_length(stream, length);
++    if (!opj->read_header(stream, codec, &image) || image == NULL)
++        goto done;
++    if (!opj->decode(codec, stream, image) || !opj->end_decompress(codec, stream))
++        goto done;
++
++    uint32_t count = image->numcomps;
++    if (count < 1 || count > 4 || image->comps == NULL)
++        goto done;
++    uint32_t w = image->comps[0].w, h = image->comps[0].h;
++    if (w == 0 || h == 0 || w > kICNSMaxJPEG2000Edge || h > kICNSMaxJPEG2000Edge)
++        goto done;
++    for (uint32_t c = 0; c < count; c++) {
++        const ICNSOpenJPEGComponent *component = &image->comps[c];
++        if (component->w != w || component->h != h || component->data == NULL)
++            goto done;
++    }
++
++    // Gray or RGB, optionally followed by alpha.
++    const ICNSOpenJPEGComponent *red = &image->comps[0];
++    const ICNSOpenJPEGComponent *green = count >= 3 ? &image->comps[1] : red;
++    const ICNSOpenJPEGComponent *blue = count >= 3 ? &image->comps[2] : red;
++    const ICNSOpenJPEGComponent *alpha =
++            (count == 2 || count == 4) ? &image->comps[count - 1] : NULL;
++
++    result = malloc((size_t) w * h * 4);
++    if (result == NULL)
++        goto done;
++    for (size_t i = 0, pixels = (size_t) w * h; i < pixels; i++) {
++        uint32_t a = alpha ? icnsJPEG2000Sample(alpha, i) : 0xFF;
++        result[i * 4 + 0] = (uint8_t) (icnsJPEG2000Sample(red, i) * a / 0xFF);
++        result[i * 4 + 1] = (uint8_t) (icnsJPEG2000Sample(green, i) * a / 0xFF);
++        result[i * 4 + 2] = (uint8_t) (icnsJPEG2000Sample(blue, i) * a / 0xFF);
++        result[i * 4 + 3] = (uint8_t) a;
++    }
++    *width = w;
++    *height = h;
++
++done:
++    if (image != NULL)
++        opj->image_destroy(image);
++    if (stream != NULL)
++        opj->stream_destroy(stream);
++    if (codec != NULL)
++        opj->destroy_codec(codec);
++    free(parameters);
++    return result;
++}
++
++#ifdef DARLING
++#include <elfcalls.h>
++extern const struct elf_calls *_elfcalls;
++#else
++#include <dlfcn.h>
++#endif
++
++/* OpenJPEG from the host, or NULL when it is not installed. Looked up once;
++ * a missing library or symbol only disables JPEG 2000 icons. */
++static const ICNSOpenJPEG *icnsOpenJPEG(void) {
++    static ICNSOpenJPEG api;
++    static int state; // 0: not tried, 1: loaded, -1: unavailable
++
++    if (state != 0)
++        return state > 0 ? &api : NULL;
++    state = -1;
++#ifdef DARLING
++    void *library = _elfcalls->dlopen("libopenjp2.so.7");
++#define ICNS_OPENJPEG_SYMBOL(name) _elfcalls->dlsym(library, name)
++#else
++    void *library = dlopen("libopenjp2.so.7", RTLD_NOW | RTLD_LOCAL);
++#define ICNS_OPENJPEG_SYMBOL(name) dlsym(library, name)
++#endif
++    if (library == NULL)
++        return NULL;
++#define ICNS_OPENJPEG_LOAD(field, name)                                        \
++    if ((*(void **) &api.field = ICNS_OPENJPEG_SYMBOL(name)) == NULL)          \
++        return NULL;
++    ICNS_OPENJPEG_LOAD(create_decompress, "opj_create_decompress")
++    ICNS_OPENJPEG_LOAD(set_default_decoder_parameters, "opj_set_default_decoder_parameters")
++    ICNS_OPENJPEG_LOAD(setup_decoder, "opj_setup_decoder")
++    ICNS_OPENJPEG_LOAD(stream_default_create, "opj_stream_default_create")
++    ICNS_OPENJPEG_LOAD(stream_set_read_function, "opj_stream_set_read_function")
++    ICNS_OPENJPEG_LOAD(stream_set_skip_function, "opj_stream_set_skip_function")
++    ICNS_OPENJPEG_LOAD(stream_set_seek_function, "opj_stream_set_seek_function")
++    ICNS_OPENJPEG_LOAD(stream_set_user_data, "opj_stream_set_user_data")
++    ICNS_OPENJPEG_LOAD(stream_set_user_data_length, "opj_stream_set_user_data_length")
++    ICNS_OPENJPEG_LOAD(read_header, "opj_read_header")
++    ICNS_OPENJPEG_LOAD(decode, "opj_decode")
++    ICNS_OPENJPEG_LOAD(end_decompress, "opj_end_decompress")
++    ICNS_OPENJPEG_LOAD(stream_destroy, "opj_stream_destroy")
++    ICNS_OPENJPEG_LOAD(destroy_codec, "opj_destroy_codec")
++    ICNS_OPENJPEG_LOAD(image_destroy, "opj_image_destroy")
++#undef ICNS_OPENJPEG_LOAD
++#undef ICNS_OPENJPEG_SYMBOL
++    state = 1;
++    return &api;
++}
+ 
+ typedef struct O2ICNSNode {
+     struct O2ICNSNode *next;
+@@ -232,9 +463,100 @@ static uint32_t nextUnsigned32(O2ImageSource_ICNS *self) {
+     return result;
+ }
+ 
++/* darling-lol: icons written by iconutil and Xcode store PNG or JPEG 2000
++ * data in these entries instead of the classic RLE bitmaps; an .icns holding
++ * only them used to decode to no image at all, so windows had no icon. */
++static bool isModernIconType(uint32_t type) {
++    switch (type) {
++    case BigEndianOSType('i', 'c', 'p', '4'):
++    case BigEndianOSType('i', 'c', 'p', '5'):
++    case BigEndianOSType('i', 'c', 'p', '6'):
++    case BigEndianOSType('i', 'c', '0', '7'):
++    case BigEndianOSType('i', 'c', '0', '8'):
++    case BigEndianOSType('i', 'c', '0', '9'):
++    case BigEndianOSType('i', 'c', '1', '0'):
++    case BigEndianOSType('i', 'c', '1', '1'):
++    case BigEndianOSType('i', 'c', '1', '2'):
++    case BigEndianOSType('i', 'c', '1', '3'):
++    case BigEndianOSType('i', 'c', '1', '4'):
++        return true;
++    default:
++        return false;
++    }
++}
++
++- (void) addPNGImageWithBytes: (const uint8_t *) bytes length: (NSUInteger) length {
++    NSData *data = [[NSData alloc] initWithBytes: bytes length: length];
++    O2ImageSource *source = [O2ImageSource newImageSourceWithData: (CFDataRef) data
++                                                          options: NULL];
++    [data release];
++    if (source == nil)
++        return;
++    if ([source count] > 0) {
++        O2Image *image = [source createImageAtIndex: 0 options: nil];
++        if (image != nil) {
++            [_images addObject: image];
++            O2ImageRelease(image);
++        }
++    }
++    [source release];
++}
++
++/* Takes ownership of malloc'ed premultiplied R, G, B, A bytes. */
++- (void) addRGBAImage: (uint8_t *) pixels width: (uint32_t) width height: (uint32_t) height {
++    O2ColorSpaceRef colorSpace = O2ColorSpaceCreateDeviceRGB();
++    NSData *bitmap = [[NSData alloc] initWithBytesNoCopy: pixels
++                                                  length: (NSUInteger) width * height * 4
++                                            freeWhenDone: YES];
++    O2DataProvider *provider = O2DataProviderCreateWithCFData((CFDataRef) bitmap);
++    O2Image *image = [[O2Image alloc]
++               initWithWidth: width
++                      height: height
++            bitsPerComponent: 8
++                bitsPerPixel: 32
++                 bytesPerRow: width * 4
++                  colorSpace: colorSpace
++                  bitmapInfo: kO2BitmapByteOrder32Big | kO2ImageAlphaPremultipliedLast
++                     decoder: NULL
++                    provider: provider
++                      decode: NULL
++                 interpolate: NO
++             renderingIntent: kO2RenderingIntentDefault];
++
++    O2ColorSpaceRelease(colorSpace);
++    O2DataProviderRelease(provider);
++    [bitmap release];
++    if (image != nil) {
++        [_images addObject: image];
++        O2ImageRelease(image);
++    }
++}
++
+ - (void) parseIcon {
++    static const uint8_t pngSignature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+     uint32_t type = nextUnsigned32(self);
+     uint32_t length = nextUnsigned32(self) - 8;
++
++    if (isModernIconType(type) && length >= sizeof(pngSignature) &&
++        length <= _length - _position &&
++        memcmp(_bytes + _position, pngSignature, sizeof(pngSignature)) == 0) {
++        [self addPNGImageWithBytes: _bytes + _position length: length];
++        _position += length;
++        return;
++    }
++
++    if (isModernIconType(type) && length > 0 && length <= _length - _position &&
++        icnsOpenJPEG() != NULL) {
++        uint32_t width = 0, height = 0;
++        uint8_t *pixels = icnsDecodeJPEG2000(icnsOpenJPEG(), _bytes + _position,
++                                             length, &width, &height);
++        if (pixels != NULL) {
++            [self addRGBAImage: pixels width: width height: height];
++            _position += length;
++            return;
++        }
++    }
++
+     uint32_t width = 0;
+     uint32_t height = 0;
+     uint32_t bitsPerPixel = 0;
