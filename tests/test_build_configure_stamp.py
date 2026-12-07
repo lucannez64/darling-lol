@@ -1,12 +1,14 @@
 """Exercise the configure stamp that lets scripts/build.sh skip `cmake -S -B`."""
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
@@ -140,6 +142,38 @@ class ConfigureStampTests(unittest.TestCase):
                 [sys.executable, str(ROOT / 'tools/build-configure-stamp.py'),
                  '--root', str(self.root), '--state', str(self.state), command],
                 capture_output=True).returncode)
+
+    def test_build_option_env_overrides_invalidate_stamp(self):
+        baseline = {
+            'RCLOL_DARLING_COMPONENTS': '',
+            'RCLOL_SKIP_LEGACY_LIBRESSL': '',
+            'RCLOL_SKIP_OPENJDK': '',
+            'RCLOL_FAST_STUBS': '',
+        }
+        with mock.patch.dict(os.environ, baseline):
+            self.assertEqual(0, self.record())
+            self.assertEqual(0, self.check())
+            for name, override in (
+                ('RCLOL_DARLING_COMPONENTS', 'stock'),
+                ('RCLOL_SKIP_LEGACY_LIBRESSL', 'OFF'),
+                ('RCLOL_SKIP_OPENJDK', 'OFF'),
+                ('RCLOL_FAST_STUBS', 'OFF'),
+            ):
+                with self.subTest(name=name), mock.patch.dict(os.environ, {name: override}):
+                    self.assertEqual(1, self.check())
+            self.assertEqual(0, self.check())
+
+    def test_darling_patch_exposes_component_and_fast_stub_gates(self):
+        patch_text = (ROOT / 'patches/darling.patch').read_text()
+        self.assertIn('option(DARLING_SKIP_LEGACY_LIBRESSL', patch_text)
+        self.assertIn('option(DARLING_SKIP_OPENJDK', patch_text)
+        self.assertIn('option(DARLING_FAST_STUBS', patch_text)
+        self.assertIn('diff --git a/src/frameworks/CMakeLists.txt b/src/frameworks/CMakeLists.txt', patch_text)
+        self.assertIn('diff --git a/src/private-frameworks/CMakeLists.txt b/src/private-frameworks/CMakeLists.txt', patch_text)
+        # Accelerate holds real vDSP and must be added before DARLING_FAST_STUBS -O0.
+        frameworks_section = patch_text.split('diff --git a/src/frameworks/CMakeLists.txt', 1)[1].split('diff --git ', 1)[0]
+        self.assertLess(frameworks_section.index('add_subdirectory(Accelerate)'),
+                        frameworks_section.index('if (DARLING_FAST_STUBS)'))
 
 
 if __name__ == '__main__':
