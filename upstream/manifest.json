@@ -182,24 +182,11 @@
     },
     {
       "path": "src/external/metal",
-      "revision": "ae20248dc144beab899e38752f5a530f28a0ea56",
+      "revision": "0041872abe14bc960f28b9c4c045c2a097b08188",
       "repository": "https://github.com/darlinghq/darling-metal.git",
       "series": "patches/metal/series",
-      "modified_files": 29,
-      "new_files": [
-        "include/Metal/MTLArgument.h",
-        "include/Metal/MTLBlitCommandEncoder.h",
-        "include/Metal/MTLExceptionBridge.h",
-        "include/Metal/MTLTrace.h",
-        "private-include/Metal/MTLArgumentInternal.h",
-        "private-include/Metal/MTLBlitCommandEncoderInternal.h",
-        "private-include/Metal/MTLDepthStencilInternal.h",
-        "private-include/Metal/MTLSamplerStateInternal.h",
-        "private-include/Metal/MTLVertexDescriptorInternal.h",
-        "src/Metal/MTLArgument.mm",
-        "src/Metal/MTLBlitCommandEncoder.mm",
-        "private-include/Metal/MTLDeviceInfo.h"
-      ]
+      "modified_files": 2,
+      "new_files": []
     },
     {
       "path": "src/external/objc4",
