@@ -20243,10 +20243,10 @@ index 48693da0c..536e06df2 100644
  - (void)prepareRender;
  
 diff --git a/Onyx2D/O2ImageSource_ICNS.m b/Onyx2D/O2ImageSource_ICNS.m
-index d2ecdf3..7e5212b 100644
+index d2ecdf3..1a8b2f7 100644
 --- a/Onyx2D/O2ImageSource_ICNS.m
 +++ b/Onyx2D/O2ImageSource_ICNS.m
-@@ -21,6 +21,256 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+@@ -21,6 +21,261 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
  #import <Onyx2D/O2DataProvider.h>
  #import <Onyx2D/O2Image.h>
  #import <Onyx2D/O2ImageSource_ICNS.h>
@@ -20405,6 +20405,11 @@ index d2ecdf3..7e5212b 100644
 +    }
 +    if (!opj->decode(codec, stream, image) || !opj->end_decompress(codec, stream))
 +        goto done;
++    // A JP2 palette (pclr) is expanded during decode: OpenJPEG then replaces
++    // image->comps and image->numcomps, so read and check them again.
++    count = image->numcomps;
++    if (count < 1 || count > 4 || image->comps == NULL)
++        goto done;
 +
 +    uint32_t w = image->comps[0].w, h = image->comps[0].h;
 +    if (w == 0 || h == 0 || w > kICNSMaxJPEG2000Edge || h > kICNSMaxJPEG2000Edge)
@@ -20503,7 +20508,7 @@ index d2ecdf3..7e5212b 100644
  
  typedef struct O2ICNSNode {
      struct O2ICNSNode *next;
-@@ -232,9 +482,132 @@ static uint32_t nextUnsigned32(O2ImageSource_ICNS *self) {
+@@ -232,9 +487,132 @@ static uint32_t nextUnsigned32(O2ImageSource_ICNS *self) {
      return result;
  }
  

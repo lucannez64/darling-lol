@@ -9,6 +9,7 @@ bridge on first use.
 """
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -24,6 +25,26 @@ SAMPLE_JP2 = bytes.fromhex(
 # 1024 px limit, so it must be refused from its header, before decoding.
 WIDE_JP2 = bytes.fromhex(
     '0000000c6a5020200d0a870a00000014667479706a703220000000006a7032200000002d6a703268000000166968647200000001000008000001070700000000000f636f6c7201000000000011000006d16a703263ff4fff510029000000000800000000010000000000000000000008000000000100000000000000000001070101ff52000c00000001000004040001ff5c00044040ff640025000143726561746564206279204f70656e4a5045472076657273696f6e20322e352e34ff90000a00000000065f0001ff93feff7037bed2cd7d44ff5a6bff606f7da59afa89ff34d7ff7037bed2cd7d44ff5a6bff606f7da59afa89ff34d7ff7c0defb4b35f513fed35ff7037bed2cd7d44ff5a6bff781bdf6966bea27fda6bff606f7da59afa89ff34d407f6275739c49d60308f8bcd9c9b569fb11cd816bab84eb7d6d2ead8dbe6f9be6f9be6f9be6266739ce739ce739ce7548480000000000107f627348aa4a7ce5096bd00fd6d23648e8bc8f9be6f9be6f9bed7118e739ce739ce739fe4a94000000000074ceca1f9f072ee66695bd06cd0712c03ea7979797973c5562aaaaaaaaaac15080000000000007f02aff21e6018483c66d00c0829ed28f3605aeae13adf5b4bab636f9be6f9be6f9be6f98999ce739ce739ce739d521200000000000307f6275739c49d60308f8bcd9c9b569fb11cd816bab84eb7d6d2ead8dbe6f9be6f9be6f9be6266739ce739ce739ce7548480000000000107f627348aa4a7ce5096bd00fd6d23648e8bc8f9be6f9be6f9bed7118e739ce739ce739fe4a94000000000074ceca1f9f072ee66695bd06cd0712c03ea7979797973c5562aaaaaaaaaac15080000000000007f02aff21e6018483c66d00c0829ed28f3605aeae13adf5b4bab636f9be6f9be6f9be6f98999ce739ce739ce739d521200000000000307f6275739c49d60308f8bcd9c9b569fb11cd816bab84eb7d6d2ead8dbe6f9be6f9be6f9be6266739ce739ce739ce7548480000000000107f627348aa4a7ce5096bd00fd6d23648e8bc8f9be6f9be6f9bed7118e739ce739ce739fe4a94000000000074ceca1f9f072ee66695bd06cd0712c03ea7979797973c5562aaaaaaaaaac15080000000000007f02aff21e6018483c66d00c0829ed28f3605aeae13adf5b4bab636f9be6f9be6f9be6f98999ce739ce739ce739d521200000000000307f6275739c49d60308f8bcd9c9b569fb11cd816bab84eb7d6d2ead8dbe6f9be6f9be6f9be6266739ce739ce739ce7548480000000000107f627348aa4a7ce5096bd00fd6d23648e8bc8f9be6f9be6f9bed7118e739ce739ce739fe4a94000000000074ceca1f9f072ee66695bd06cd0712c03ea7979797973c5562aaaaaaaaaac15080000000000007f02aff21e6018483c66d00c0829ed28f3605aeae13adf5b4bab636f9be6f9be6f9be6f98999ce739ce739ce739d521200000000000307f6275739c49d60308f8bcd9c9b569fb11cd816bab84eb7d6d2ead8dbe6f9be6f9be6f9be6266739ce739ce739ce7548480000000000107f627348aa4a7ce5096bd00fd6d23648e8bc8f9be6f9be6f9bed7118e739ce739ce739fe4a94000000000074ceca1f9f072ee66695bd06cd0712c03ea7979797973c5562aaaaaaaaaac15080000000000007f02aff21e6018483c66d00c0829ed28f3605aeae13adf5b4bab636f9be6f9be6f9be6f98999ce739ce739ce739d521200000000000307f6275739c49d60308f8bcd9c9b569fb11cd816bab84eb7d6d2ead8dbe6f9be6f9be6f9be6266739ce739ce739ce7548480000000000107f627348aa4a7ce5096bd00fd6d23648e8bc8f9be6f9be6f9bed7118e739ce739ce739fe4a94000000000074ceca1f9f072ee66695bd06cd0712c03ea7979797973c5562aaaaaaaaaac15080000000000007f02aff21e6018483c66d00c0829ed28f3605aeae13adf5b4bab636f9be6f9be6f9be6f98999ce739ce739ce739d521200000000000307f6275739c49d60308f8bcd9c9b569fb11cd816bab84eb7d6d2ead8dbe6f9be6f9be6f9be6266739ce739ce739ce7548480000000000107f627348aa4a7ce5096bd00fd6d23648e8bc8f9be6f9be6f9bed7118e739ce739ce739fe4a94000000000074ceca1f9f072ee66695bd06cd0712c03ea7979797973c5562aaaaaaaaaac15080000000000007f02aff21e6018483c66d00c0829ed28f3605aeae13adf5b4bab636f9be6f9be6f9be6f98999ce739ce739ce739d521200000000000307f6275739c49d60308f8bcd9c9b569fb11cd816bab84eb7d6d2ead8dbe6f9be6f9be6f9be6266739ce739ce739ce7548480000000000107f627348aa4a7ce5096bd00fd6d23648e8bc8f9be6f9be6f9bed7118e739ce739ce739fe4a94000000000074ceca1f9f072ee66695bd06cd0712c03ea7979797973c5562aaaaaaaaaac15080000000000007f02aff21e6018483c66d00c0829ed28f3605aeae13adf5b4bab636f9be6f9be6f9be6f98999ce739ce739ce739d5212000000000003ffd9')
+
+# A lossless 4x1 J2K codestream of one 8-bit component holding the indices 0-3.
+INDEX_J2K = bytes.fromhex(
+    'ff4fff510029000000000004000000010000000000000000000000040000000100000000000000000001070101ff52000c00000001000004040001ff5c00044040ff640025000143726561746564206279204f70656e4a5045472076657273696f6e20322e352e34ff90000a0000000000170001ff93df8030065ea9b3787fffd9')
+
+
+def jp2_box(kind, payload):
+    return struct.pack('>I', 8 + len(payload)) + kind + payload
+
+
+def palette_jp2(codestream, width, height, entries):
+    """A JP2 whose single index component maps to RGB through pclr and cmap."""
+    ihdr = jp2_box(b'ihdr', struct.pack('>IIHBBBB', height, width, 1, 7, 7, 0, 0))
+    colr = jp2_box(b'colr', struct.pack('>BBBI', 1, 0, 0, 16))
+    pclr = jp2_box(b'pclr', struct.pack('>HB', len(entries), 3) + bytes([7, 7, 7]) +
+                   b''.join(bytes(rgb) for rgb in entries))
+    cmap = jp2_box(b'cmap', b''.join(struct.pack('>HBB', 0, 1, channel) for channel in range(3)))
+    return (bytes.fromhex('0000000c6a5020200d0a870a') +
+            jp2_box(b'ftyp', b'jp2 ' + bytes(4) + b'jp2 ') +
+            jp2_box(b'jp2h', ihdr + colr + pclr + cmap) + jp2_box(b'jp2c', codestream))
 
 
 def openjpeg_available():
@@ -221,6 +242,8 @@ int main(void) {{
                           '#ifdef DARLING')
         sample = ', '.join(str(byte) for byte in SAMPLE_JP2)
         wide = ', '.join(str(byte) for byte in WIDE_JP2)
+        palette = ', '.join(str(byte) for byte in palette_jp2(
+            INDEX_J2K, 4, 1, [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)]))
         harness = f"""
 #include <assert.h>
 #include <dlfcn.h>
@@ -233,6 +256,7 @@ int main(void) {{
 
 static const uint8_t sample[] = {{{sample}}};
 static const uint8_t wide[] = {{{wide}}};
+static const uint8_t palette[] = {{{palette}}};
 
 static int (*real_decode)(void *, void *, ICNSOpenJPEGImage *);
 static int decodes;
@@ -281,6 +305,15 @@ int main(void) {{
     assert(icnsDecodeJPEG2000(&opj, png, sizeof(png), &width, &height) == NULL);
     assert(icnsDecodeJPEG2000(&opj, sample, 40, &width, &height) == NULL);
     assert(icnsDecodeJPEG2000(&opj, sample, sizeof(sample) / 2, &width, &height) == NULL);
+
+    /* A palette (pclr) expands one index component into RGB during decode, which
+     * replaces image->comps and image->numcomps: the colors must survive. */
+    pixels = icnsDecodeJPEG2000(&opj, palette, sizeof(palette), &width, &height);
+    assert(pixels != NULL && width == 4 && height == 1);
+    const uint8_t mapped[16] = {{255, 0, 0, 255,  0, 255, 0, 255,  0, 0, 255, 255,
+                                 255, 255, 255, 255}};
+    assert(memcmp(pixels, mapped, sizeof(mapped)) == 0);
+    free(pixels);
 
     /* Oversized: refused from the header, before OpenJPEG decodes anything. */
     decodes = 0;
