@@ -43,7 +43,7 @@
     },
     {
       "path": "src/external/IOKitUser",
-      "revision": "534684e6748dffbd875c6cd1942477a52b66a077",
+      "revision": "2198ea74427414ea343a87c6119d9fa66efaff98",
       "repository": "https://github.com/darlinghq/darling-iokituser.git",
       "patch": "patches/IOKitUser.patch",
       "modified_files": 3,
@@ -51,7 +51,7 @@
     },
     {
       "path": "src/external/Libinfo",
-      "revision": "93d242ce3f86d1de67522279edb3a2dcb23f30c7",
+      "revision": "f24cfd7d136571d3e6e8c7f4ed8bcfe323a35092",
       "repository": "https://github.com/darlinghq/darling-Libinfo.git",
       "patch": "patches/Libinfo.patch",
       "modified_files": 1,
@@ -125,17 +125,15 @@
     },
     {
       "path": "src/external/corefoundation",
-      "revision": "a3640a77410cf1825f7855172b1551ae7917c461",
+      "revision": "0958a4a0693830d115fb5d119826dd9412fcc779",
       "repository": "https://github.com/darlinghq/darling-corefoundation.git",
       "patch": "patches/corefoundation.patch",
-      "modified_files": 11,
-      "new_files": [
-        "NSConstantCollections.m"
-      ]
+      "modified_files": 2,
+      "new_files": []
     },
     {
       "path": "src/external/curl",
-      "revision": "92f54fd7eceabed2c2382a4acc0f7293dedd92ff",
+      "revision": "098513685a84ac6a7c1500ef448017b265694e20",
       "repository": "https://github.com/darlinghq/darling-curl.git",
       "patch": "patches/curl.patch",
       "modified_files": 1,
@@ -216,7 +214,7 @@
     },
     {
       "path": "src/external/libcxx",
-      "revision": "c47677d3ba33bdabbfb07e75f531831579355a2d",
+      "revision": "df392543c42c6eb9e149331d1ed4c767f685d14e",
       "repository": "https://github.com/darlinghq/darling-libcxx.git",
       "patch": "patches/libcxx.patch",
       "modified_files": 1,
@@ -224,7 +222,7 @@
     },
     {
       "path": "src/external/libcxxabi",
-      "revision": "c9c851718eb304a9aefa097aeaaf8c3bd1dff1bc",
+      "revision": "f4921c6fb955624bbc86bf81a65e06d23198c54b",
       "repository": "https://github.com/darlinghq/darling-libcxxabi.git",
       "patch": "patches/libcxxabi.patch",
       "modified_files": 1,
@@ -232,10 +230,10 @@
     },
     {
       "path": "src/external/libdispatch",
-      "revision": "380f03c180b80d940134fb35783ddc714784a53a",
+      "revision": "820e37e0e7937d8649e384bf5804f34365ae3646",
       "repository": "https://github.com/darlinghq/darling-libdispatch.git",
       "patch": "patches/libdispatch.patch",
-      "modified_files": 2,
+      "modified_files": 1,
       "new_files": []
     },
     {
@@ -248,7 +246,7 @@
     },
     {
       "path": "src/external/libmalloc",
-      "revision": "a57991e2651226a675654bd96e5d9ab6bec288c5",
+      "revision": "85451d4de94a600ea42c259112292b62ffffb20d",
       "repository": "https://github.com/darlinghq/darling-libmalloc.git",
       "patch": "patches/libmalloc.patch",
       "modified_files": 2,
@@ -335,10 +333,10 @@
     },
     {
       "path": "src/external/objc4",
-      "revision": "1a12df76d12bfc9fdfffadb290f7742763568765",
+      "revision": "2ebd9edd046f1bb8b986fb08b5cf21877354a39c",
       "repository": "https://github.com/darlinghq/darling-objc4.git",
       "patch": "patches/objc4.patch",
-      "modified_files": 4,
+      "modified_files": 1,
       "new_files": []
     },
     {
@@ -351,8 +349,8 @@
         "OSX/libsecurity_codesigning/lib/rclol_signing_trace.h",
         "OSX/sec/Security/DarlingKeychain.h",
         "OSX/sec/Security/DarlingKeychain.m",
-        "OSX/sec/Security/DarlingP256.c",
-        "OSX/sec/Security/DarlingP256.h"
+        "OSX/sec/Security/DarlingP256.h",
+        "OSX/sec/Security/DarlingP256.c"
       ]
     },
     {

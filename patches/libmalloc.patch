@@ -23,7 +23,7 @@ index 28eb2ef..c2c0435 100644
  	return _os_cpu_number();
  #endif
 diff --git a/src/malloc.c b/src/malloc.c
-index c6c2a5a..b882aba 100644
+index a1de8fd..40e2493 100644
 --- a/src/malloc.c
 +++ b/src/malloc.c
 @@ -23,6 +23,38 @@
