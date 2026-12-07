@@ -1,174 +1,23 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Kalah <58551020+lucannez64@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 13:24:43 +0100
-Subject: fix(appkit): show application icons from PNG and JPEG 2000 .icns
- files
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 16:00:24 +0100
+Subject: fix(appkit): decode JPEG 2000 .icns icon entries via OpenJPEG
 
 Origin: other, darling-lol pull request #419 (merged as f809af3060e9)
+
 Forwarded: no
 
-diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
-index 8f2edaaa954bdf020ff7d6e79650913e4e66bfed..2e39c16341a51ab2aefda7f7b67ed87ecaf8f95f 100644
---- a/AppKit/X11.backend/X11Window.m
-+++ b/AppKit/X11.backend/X11Window.m
-@@ -28,6 +28,7 @@
- #import <AppKit/NSScreen.h>
- #import <Foundation/NSBundle.h>
- #import <Foundation/NSException.h>
-+#import <Foundation/NSIndexSet.h>
- #import <Foundation/NSMutableData.h>
- #import <Foundation/NSProcessInfo.h>
- #import <Onyx2D/O2BitmapContext.h>
-@@ -159,18 +160,47 @@ static BOOL windowPropertyHasAtom(Display *display, Window window, Atom property
-     return ret;
- }
- 
-+/* darling-lol: largest edge published in _NET_WM_ICON. Panels and switchers
-+ * draw at most 256 px; a 1024 px PNG entry alone would be a 4 MiB property on
-+ * every window of the process. */
-+enum { kMaxWindowIconEdge = 256 };
-+
-+/* One premultiplied 0xAARRGGBB pixel as the non-premultiplied ARGB value
-+ * EWMH specifies for _NET_WM_ICON. */
-+static unsigned long windowIconPixel(uint32_t argb) {
-+    uint32_t a = argb >> 24;
-+    if (a == 0)
-+        return 0;
-+    if (a == 0xFF)
-+        return argb;
-+    uint32_t r = ((argb >> 16) & 0xFF) * 0xFF / a;
-+    uint32_t g = ((argb >> 8) & 0xFF) * 0xFF / a;
-+    uint32_t b = (argb & 0xFF) * 0xFF / a;
-+    r = r > 0xFF ? 0xFF : r;
-+    g = g > 0xFF ? 0xFF : g;
-+    b = b > 0xFF ? 0xFF : b;
-+    return ((unsigned long) a << 24) | (r << 16) | (g << 8) | b;
-+}
-+
- static NSData *makeWindowIcon() {
-     static NSMutableData *res;
-+    static BOOL tried;
- 
--    if (res != nil)
-+    if (tried)
-         return res;
-+    tried = YES;
- 
--    // Figure out the path.
-+    // Figure out the path. Asset-catalog apps name the icon through
-+    // CFBundleIconName and still ship a matching .icns.
-     NSBundle *bundle = [NSBundle mainBundle];
-     NSString *name = [bundle objectForInfoDictionaryKey: @"CFBundleIconFile"];
-+    if (name == nil || [name length] == 0)
-+        name = [bundle objectForInfoDictionaryKey: @"CFBundleIconName"];
-     if (name == nil || [name length] == 0)
-         return nil;
-     NSString *path = [bundle pathForImageResource: name];
-+    if (path == nil)
-+        path = [bundle pathForResource: name ofType: @"icns"];
-     if (path == nil) {
-         NSLog(@"Cannot find an icon file named %@", name);
-         return nil;
-@@ -184,16 +214,42 @@ static NSData *makeWindowIcon() {
-         return nil;
-     }
- 
--    res = [[NSMutableData alloc] initWithCapacity: 32 * 32 * 4 + 2];
-+    // Keep one image per size, at most kMaxWindowIconEdge, or only the
-+    // smallest image when every entry is larger.
-+    NSUInteger count = [imageSource count];
-+    NSMutableIndexSet *sizes = [NSMutableIndexSet indexSet];
-+    NSUInteger smallest = NSNotFound, smallestEdge = NSUIntegerMax;
-+    for (NSUInteger i = 0; i < count; i++) {
-+        O2Image *image = [imageSource createImageAtIndex: i options: nil];
-+        if (image == nil)
-+            continue;
-+        NSUInteger edge = MAX(O2ImageGetWidth(image), O2ImageGetHeight(image));
-+        if (edge > 0 && edge < smallestEdge) {
-+            smallestEdge = edge;
-+            smallest = i;
-+        }
-+        [image release];
-+    }
-+
-+    NSMutableData *icon = [[NSMutableData alloc] init];
-     O2ColorSpace *colorSpace = O2ColorSpaceCreateDeviceRGB();
- 
-     // Go over the images, turning them into the required format
--    // and appending them to res.
--    for (NSUInteger i = 0; i < [imageSource count]; i++) {
-+    // and appending them to icon.
-+    for (NSUInteger i = 0; i < count; i++) {
- 
-         O2Image *image = [imageSource createImageAtIndex: i options: nil];
-+        if (image == nil)
-+            continue;
-         NSUInteger width = O2ImageGetWidth(image);
-         NSUInteger height = O2ImageGetHeight(image);
-+        NSUInteger edge = MAX(width, height);
-+        if (width == 0 || height == 0 || [sizes containsIndex: edge] ||
-+            (edge > kMaxWindowIconEdge && i != smallest)) {
-+            [image release];
-+            continue;
-+        }
-+        [sizes addIndex: edge];
- 
-         // Render the image in ARGB.
-         O2BitmapContext *context = (O2BitmapContext *) O2BitmapContextCreate(
-@@ -201,22 +257,22 @@ static NSData *makeWindowIcon() {
-                 kO2ImageAlphaPremultipliedFirst | kO2BitmapByteOrder32Host);
- 
-         [context drawImage: image inRect: O2RectMake(0, 0, width, height)];
--        int *imageData = O2BitmapContextGetData(context);
-+        uint32_t *imageData = O2BitmapContextGetData(context);
- 
--        // Convert to the format accepted by Xlib.
-+        // Convert to the format accepted by Xlib: one long per pixel holding
-+        // non-premultiplied ARGB, as EWMH specifies for _NET_WM_ICON.
-         NSMutableData *data =
-                 [NSMutableData dataWithLength: width * height * sizeof(long)];
-         long *dataPtr = (long *) [data mutableBytes];
--        int count = width * height;
--        for (int i = 0; i < count; i++) {
--            dataPtr[i] = imageData[i];
--        }
-+        NSUInteger pixels = width * height;
-+        for (NSUInteger p = 0; p < pixels; p++)
-+            dataPtr[p] = (long) windowIconPixel(imageData[p]);
- 
-         struct {
-             long w, h;
-         } size = {width, height};
--        [res appendBytes: &size length: sizeof(size)];
--        [res appendData: data];
-+        [icon appendBytes: &size length: sizeof(size)];
-+        [icon appendData: data];
- 
-         [context release];
-         [image release];
-@@ -225,6 +281,12 @@ static NSData *makeWindowIcon() {
-     [colorSpace release];
-     [imageSource release];
- 
-+    // No decodable image: publish no property rather than an empty one.
-+    if ([icon length] == 0) {
-+        [icon release];
-+        return nil;
-+    }
-+    res = icon;
-     return res;
- }
- 
+
 diff --git a/Onyx2D/O2ImageSource_ICNS.m b/Onyx2D/O2ImageSource_ICNS.m
-index d2ecdf342f054ebf50cf06911bf796ddbe713437..8f8ecd515b0f55afa84701f3b25f13b6f57226ff 100644
+index 722aeb334d391d145dee1f65abfdfa4b5d8f320a..77a1849547fee4d9f3671dc9df44330250fd92ea 100644
 --- a/Onyx2D/O2ImageSource_ICNS.m
 +++ b/Onyx2D/O2ImageSource_ICNS.m
-@@ -21,6 +21,237 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
- #import <Onyx2D/O2DataProvider.h>
+@@ -22,6 +22,237 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
  #import <Onyx2D/O2Image.h>
  #import <Onyx2D/O2ImageSource_ICNS.h>
-+#include <string.h>
+ #import <Onyx2D/O2ImageSource_PNG.h>
 +#include <stdlib.h>
++#include <string.h>
 +
 +/* darling-lol: JPEG 2000 entries. Older iconutil and Icon Composer releases
 + * wrote ic08-ic10 as JPEG 2000, and many shipping applications still carry
@@ -401,49 +250,10 @@ index d2ecdf342f054ebf50cf06911bf796ddbe713437..8f8ecd515b0f55afa84701f3b25f13b6
  
  typedef struct O2ICNSNode {
      struct O2ICNSNode *next;
-@@ -232,9 +463,100 @@ static uint32_t nextUnsigned32(O2ImageSource_ICNS *self) {
-     return result;
+@@ -275,6 +506,36 @@ static bool isPNGElementType(uint32_t type) {
+     return added;
  }
  
-+/* darling-lol: icons written by iconutil and Xcode store PNG or JPEG 2000
-+ * data in these entries instead of the classic RLE bitmaps; an .icns holding
-+ * only them used to decode to no image at all, so windows had no icon. */
-+static bool isModernIconType(uint32_t type) {
-+    switch (type) {
-+    case BigEndianOSType('i', 'c', 'p', '4'):
-+    case BigEndianOSType('i', 'c', 'p', '5'):
-+    case BigEndianOSType('i', 'c', 'p', '6'):
-+    case BigEndianOSType('i', 'c', '0', '7'):
-+    case BigEndianOSType('i', 'c', '0', '8'):
-+    case BigEndianOSType('i', 'c', '0', '9'):
-+    case BigEndianOSType('i', 'c', '1', '0'):
-+    case BigEndianOSType('i', 'c', '1', '1'):
-+    case BigEndianOSType('i', 'c', '1', '2'):
-+    case BigEndianOSType('i', 'c', '1', '3'):
-+    case BigEndianOSType('i', 'c', '1', '4'):
-+        return true;
-+    default:
-+        return false;
-+    }
-+}
-+
-+- (void) addPNGImageWithBytes: (const uint8_t *) bytes length: (NSUInteger) length {
-+    NSData *data = [[NSData alloc] initWithBytes: bytes length: length];
-+    O2ImageSource *source = [O2ImageSource newImageSourceWithData: (CFDataRef) data
-+                                                          options: NULL];
-+    [data release];
-+    if (source == nil)
-+        return;
-+    if ([source count] > 0) {
-+        O2Image *image = [source createImageAtIndex: 0 options: nil];
-+        if (image != nil) {
-+            [_images addObject: image];
-+            O2ImageRelease(image);
-+        }
-+    }
-+    [source release];
-+}
-+
 +/* Takes ownership of malloc'ed premultiplied R, G, B, A bytes. */
 +- (void) addRGBAImage: (uint8_t *) pixels width: (uint32_t) width height: (uint32_t) height {
 +    O2ColorSpaceRef colorSpace = O2ColorSpaceCreateDeviceRGB();
@@ -475,30 +285,23 @@ index d2ecdf342f054ebf50cf06911bf796ddbe713437..8f8ecd515b0f55afa84701f3b25f13b6
 +}
 +
  - (void) parseIcon {
-+    static const uint8_t pngSignature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
      uint32_t type = nextUnsigned32(self);
-     uint32_t length = nextUnsigned32(self) - 8;
-+
-+    if (isModernIconType(type) && length >= sizeof(pngSignature) &&
-+        length <= _length - _position &&
-+        memcmp(_bytes + _position, pngSignature, sizeof(pngSignature)) == 0) {
-+        [self addPNGImageWithBytes: _bytes + _position length: length];
-+        _position += length;
-+        return;
-+    }
-+
-+    if (isModernIconType(type) && length > 0 && length <= _length - _position &&
-+        icnsOpenJPEG() != NULL) {
-+        uint32_t width = 0, height = 0;
+     uint32_t elementLength = nextUnsigned32(self);
+@@ -301,6 +562,17 @@ static bool isPNGElementType(uint32_t type) {
+         return;
+     }
+ 
++    if (isPNGElementType(type) && length > 0 && icnsOpenJPEG() != NULL) {
++        uint32_t jp2Width = 0, jp2Height = 0;
 +        uint8_t *pixels = icnsDecodeJPEG2000(icnsOpenJPEG(), _bytes + _position,
-+                                             length, &width, &height);
++                                             length, &jp2Width, &jp2Height);
 +        if (pixels != NULL) {
-+            [self addRGBAImage: pixels width: width height: height];
++            [self addRGBAImage: pixels width: jp2Width height: jp2Height];
 +            _position += length;
 +            return;
 +        }
 +    }
 +
-     uint32_t width = 0;
-     uint32_t height = 0;
-     uint32_t bitsPerPixel = 0;
+     switch (type) {
+ 
+     case BigEndianOSType('I', 'C', 'O', 'N'):
