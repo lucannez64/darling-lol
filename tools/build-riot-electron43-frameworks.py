@@ -29,6 +29,7 @@ Sources are compiled with the AppKit target's own configured flags, which is
 what makes the Cocotron/SDK headers resolve without re-deriving them here.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -116,8 +117,13 @@ def guest_home():
 
 def build():
     flags = compiled_flags()
+    config = configuration()
+    sdk = config['sdk']
+    sdk_lib = str(Path(sdk) / 'usr/lib')
     OUTPUT.mkdir(parents=True, exist_ok=True)
-    for name, (extra, _) in FRAMEWORKS.items():
+
+    def build_one(item):
+        name, (extra, required) = item
         source = SOURCES / f'{name}.m'
         bundle = OUTPUT / f'{name}.framework'
         binary = bundle / name
@@ -129,15 +135,19 @@ def build():
         ], check=True)
         subprocess.run([
             'clang', '-target', 'x86_64-apple-darwin20', '-fuse-ld=lld', '-nostdlib',
-            '-isysroot', configuration()['sdk'],
-            '-L', str(Path(configuration()['sdk']) / 'usr/lib'),
+            '-isysroot', sdk, '-L', sdk_lib,
             str(obj), '-lSystem', '-lobjc', *extra, '-framework', 'Foundation',
             '-dynamiclib', '-install_name',
             f'/System/Library/Frameworks/{name}.framework/Versions/A/{name}',
             '-o', str(binary),
         ], check=True)
         link_versions(bundle, name)
-        verify(binary, FRAMEWORKS[name][1])
+        verify(binary, required)
+
+    items = list(FRAMEWORKS.items())
+    workers = min(len(items), max(1, os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(build_one, items))
     return [OUTPUT / f'{name}.framework' for name in FRAMEWORKS]
 
 
