@@ -43,10 +43,12 @@ LFS_POINTER=b'version https://git-lfs.github.com/spec/v1\n'
 # Submodules no CMake target ever references (WebCore, xcbuild, OpenAL, TextEdit
 # and glut are commented out upstream): fetching them costs download time and a
 # multi-GB checkout for nothing. Component-gated submodules (gnutar,
-# JavaScriptCore, WTF, bmalloc, language runtimes, legacy libressl, openjdk)
+# JavaScriptCore, bmalloc, language runtimes, legacy libressl, openjdk)
 # are skipped in fetch_pathspecs unless enabled by RCLOL_DARLING_COMPONENTS or
 # the RCLOL_SKIP_* overrides. mDNSResponder stays in the fetch because the
-# generated SDK symlinks usr/include/dns_sd.h into it for libresolv. Set
+# generated SDK symlinks usr/include/dns_sd.h into it for libresolv. WTF stays
+# too: the tracked src/softlinking/include/SoftLinking/WeakLinking.h links into
+# it, and vim, configd and mDNSResponder include that header (issue #404). Set
 # RCLOL_FETCH_ALL_SUBMODULES=1 to restore a full fetch.
 SUBMODULE_SKIP_FETCH=('src/external/WebCore','src/external/xcbuild',
                       'src/external/OpenAL','src/external/TextEdit','src/external/glut')
@@ -69,7 +71,7 @@ def fetch_pathspecs(checkout):
     if not ({'all','jsc'}&tokens):
         skip.add('src/external/JavaScriptCore')
     if not ({'all','jsc','webkit'}&tokens):
-        skip.update(('src/external/WTF','src/external/bmalloc'))
+        skip.add('src/external/bmalloc')
     if not ({'stock','all','python','cli_dev'}&tokens):
         skip.update(('src/external/python','src/external/python_modules','src/external/pyobjc'))
     if not ({'stock','all','ruby','cli_dev'}&tokens):

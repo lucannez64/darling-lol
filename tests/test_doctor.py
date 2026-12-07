@@ -30,6 +30,7 @@ def facts(**overrides):
         'prefix': '/tmp/prefix',
         'prefix_exists': True,
         'prefix_launchd': True,
+        'runtime_dev': {'kind': 'link', 'target': '/Volumes/SystemRoot/dev'},
         'prefix_socket': True,
         'prefix_state': {'pid': 0, 'state': 'absent', 'stale_markers': 0},
         'psr': '0',
@@ -382,6 +383,55 @@ class RuntimeDirTests(unittest.TestCase):
             self.assertEqual(doctor.runtime_dir({'DARLING_WORKSPACE': '/nonexistent'}),
                              Path('/nonexistent/usr-local/libexec/darling'))
             self.assertEqual(doctor.runtime_dir({}), Path('/usr/local/libexec/darling'))
+
+
+class RuntimeDevTests(unittest.TestCase):
+    """<runtime>/dev must be Darling's link to the host /dev (issue #404)."""
+
+    def state(self, make):
+        with tempfile.TemporaryDirectory() as folder:
+            make(Path(folder) / 'dev')
+            return doctor.runtime_dev_state(folder)
+
+    def test_states(self):
+        self.assertEqual(self.state(lambda dev: dev.symlink_to('/Volumes/SystemRoot/dev')),
+                         {'kind': 'link', 'target': '/Volumes/SystemRoot/dev'})
+        # a link that only resolves inside the guest still reads as a link
+        self.assertEqual(self.state(lambda dev: dev.symlink_to('/nonexistent/dev'))['kind'], 'link')
+        self.assertEqual(self.state(lambda dev: dev.mkdir())['kind'], 'dir')
+        self.assertEqual(self.state(lambda dev: dev.write_text(''))['kind'], 'file')
+        self.assertEqual(self.state(lambda dev: None)['kind'], 'missing')
+
+    def test_the_installed_link_passes(self):
+        status, message = doctor.check_runtime_dev(facts(runtime_dir='/usr/local/libexec/darling'))
+        self.assertEqual(status, 'ok', message)
+        status, _ = doctor.check_runtime_dev(facts(runtime_dev={'kind': 'link', 'target': '/Volumes/SystemRoot/dev/'}))
+        self.assertEqual(status, 'ok')
+
+    def test_a_directory_fails_with_the_relink_commands(self):
+        status, message = doctor.check_runtime_dev(facts(runtime_dir='/usr/local/libexec/darling',
+                                                         runtime_dev={'kind': 'dir', 'target': ''}))
+        self.assertEqual(status, 'fail')
+        self.assertIn('/usr/local/libexec/darling/dev is a directory', message)
+        self.assertIn('/dev/shm', message)
+        self.assertIn('sudo rm -rf /usr/local/libexec/darling/dev && '
+                      'sudo ln -s /Volumes/SystemRoot/dev /usr/local/libexec/darling/dev', message)
+
+    def test_a_workspace_runtime_needs_no_sudo(self):
+        status, message = doctor.check_runtime_dev(facts(runtime_dir='/home/u/ws/usr-local/libexec/darling',
+                                                         runtime_dev={'kind': 'missing', 'target': ''}))
+        self.assertEqual(status, 'fail')
+        self.assertIn('is missing', message)
+        self.assertNotIn('sudo', message)
+
+    def test_a_link_elsewhere_fails(self):
+        status, message = doctor.check_runtime_dev(facts(runtime_dev={'kind': 'link', 'target': '/dev'}))
+        self.assertEqual(status, 'fail')
+        self.assertIn('links to /dev', message)
+
+    def test_skipped_before_the_runtime_is_installed(self):
+        status, _ = doctor.check_runtime_dev(facts(prefix_launchd=False, runtime_dev={'kind': 'dir', 'target': ''}))
+        self.assertEqual(status, 'ok')
 
 
 class GpuAndVulkanTests(unittest.TestCase):

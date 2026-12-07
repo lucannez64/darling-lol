@@ -83,6 +83,7 @@ while [ $# -gt 0 ]; do
 		    "$prefix_root"/Users/*/RuntimeFrameworks \
 		    "$prefix_root"/usr/lib \
 		    "$prefix_root"/System/Library/Frameworks \
+		    "$prefix_root"/System/Library/Components \
 		    "$prefix_root"/Users/*/Library/Audio/Plug-Ins/Components \
 		    "$prefix_root"/Users/*/libDarlingXShm.dylib \
 		    "$prefix_root"/Users/*/libDarlingWayland.dylib; do
@@ -116,6 +117,7 @@ if [ "$explicit" -eq 0 ]; then
 	    "$prefix_root"/Users/*/RuntimeFrameworks \
 	    "$prefix_root"/usr/lib \
 	    "$prefix_root"/System/Library/Frameworks \
+	    "$prefix_root"/System/Library/Components \
 	    "$prefix_root"/Users/*/Library/Audio/Plug-Ins/Components \
 	    "$prefix_root"/Users/*/libDarlingXShm.dylib \
 	    "$prefix_root"/Users/*/libDarlingWayland.dylib; do

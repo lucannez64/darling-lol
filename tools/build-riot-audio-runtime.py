@@ -63,6 +63,8 @@ for line in (toolbox/'CMakeFiles/AudioToolbox.dir/flags.make').read_text().split
     if line.startswith('CXX_') and ' = ' in line:
         key,value=line.split(' = ',1);toolbox_flags[key]=shlex.split(value)
 link=shlex.split((toolbox/'CMakeFiles/AudioToolbox.dir/link.txt').read_text())
+ffmpeg_libs=('libavformat.dylib','libswresample.dylib','libavcodec.dylib','libavutil.dylib')
+link=[token for token in link if not any(token.endswith(name) for name in ffmpeg_libs)]
 for name in ['AudioComponentManager.mm','AudioConverter.cpp','AudioConverterImpl.cpp','AUGraph.cpp','AUComponent.cpp','AudioFileComponent.cpp']:
     obj=project/f'build/riot-toolbox-{Path(name).stem}.o'
     subprocess.run(['clang++',*toolbox_flags['CXX_DEFINES'],*toolbox_flags['CXX_INCLUDES'],

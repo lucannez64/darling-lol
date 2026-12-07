@@ -184,17 +184,31 @@ install_system_components() {
 }
 
 # Run one update step. Privileged steps and steps without a log keep the terminal.
+# The first error lines a failed step wrote to the update log after byte offset $1.
+# The build runs make in parallel, so the compiler error that stopped it usually sits
+# far above the last lines, behind targets that kept building after it. Only
+# diagnostics count ("file:1:2: error: ..."): a Foundation warning that names a
+# selector such as range:error: is not an error.
+step_errors() {
+	[ -f "$LOG" ] || return 0
+	tail -c +"$(($1 + 1))" "$LOG" 2>/dev/null \
+		| grep -E -m 12 '(^|: )(fatal )?[Ee]rror: |^ERROR: |CMake Error|\*\*\* \[' || true
+}
+
 run() {
 	description=$1
 	shift
 	rc=0
 	spin=0
 	start=$(now_seconds)
+	log_offset=0
 
 	if [ -n "$LOG" ]; then
 		printf '\n=== %s | %s ===\n' "$(date -Is 2>/dev/null || printf 'unknown time')" "$description" \
 			2>/dev/null >>"$LOG" || LOG=''
 	fi
+	# Only what this step writes counts as its errors.
+	if [ -n "$LOG" ]; then log_offset=$(wc -c <"$LOG"); fi
 	if [ "$VERBOSE" = 0 ] && [ "$1" = sudo ] && [ -n "$LOG" ]; then
 		# Ask for the password on the terminal first, then log the quiet step.
 		# The step must not use setsid: sudo's cached credentials are per tty.
@@ -244,6 +258,10 @@ run() {
 	if [ "$rc" -ne 0 ]; then
 		printf '%s%s%s %s\n' "$RED" "$ICON_ERR" "$RESET" "$description" >&2
 		if [ -n "$LOG" ] && { [ "$1" != sudo ] || [ "$nosetsid" = 1 ]; }; then
+			step_error_lines=$(step_errors "$log_offset")
+			if [ -n "$step_error_lines" ]; then
+				printf '\n%sFirst errors:%s\n%s\n' "$BOLD" "$RESET" "$step_error_lines" >&2
+			fi
 			printf '\n%sLast log lines:%s\n' "$BOLD" "$RESET" >&2
 			tail -n 25 "$LOG" >&2 || true
 			printf '\nFull log: %s\n' "$LOG" >&2

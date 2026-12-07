@@ -896,6 +896,17 @@ On affected setups, including the reported NixOS installation, the client window
 
 The launcher defaults `MAC_CHROMIUM_TMPDIR` to `/private/tmp`, preserving a non-empty override. `scripts/install-runtime.sh` creates that guest directory with mode `1777`. Verify directory creation and temporary-file writes with a standalone guest probe, then launch the client normally and check whether its UI loads. Do not run diagnostic scripts through Riot's executable. This workaround addresses temporary-file failures; an actually missing or damaged archive needs separate investigation.
 
+## Riot Client window stays black (X11) or white (Wayland) from the first launch
+
+The client starts, takes focus and mouse input, and its log reaches `AppRouter: isAppReady -> true`, but the window never shows anything ([issue #404](https://github.com/lucannez64/darling-lol/issues/404)). Check `/usr/local/libexec/darling/dev` (in a Nix workspace, `usr-local/libexec/darling/dev`): Darling's install makes it a link to `/Volumes/SystemRoot/dev`, the host `/dev`. When it is a real directory instead, Darling has no `/dev/shm`, and the IOSurfaces that carry each frame from the client's GPU process to its window fall back to memory only one process can see; without `/dev/dri` Mesa cannot use the GPU either. The same directory explains an installer that fails with `random_device got EOF`. Reinstalling does not repair it, because the install's symlink step does not replace an existing directory.
+
+`darling-lol --doctor` reports it under "Darling /dev". The client log also shows `IOSurface: no shared memory under /dev/shm` once per process. With the clients closed:
+
+```sh
+sudo rm -rf /usr/local/libexec/darling/dev
+sudo ln -s /Volumes/SystemRoot/dev /usr/local/libexec/darling/dev
+```
+
 ## Language dropdown closes Riot, or client resize leaves a clipped UI
 
 The [report in issue #1](https://github.com/lucannez64/darling-lol/issues/1#issuecomment-6194498757) contains an Electron renderer abort with `Symbol not found: _CTFontDescriptorCreateMatchingFontDescriptors`. CoreText now exports font-descriptor matching and localized-attribute lookup, and enumerates installed font families through fontconfig instead of returning a null stub. Localized lookup currently falls back to canonical font names. The standalone font-list check exercises Chromium's sequence, including mandatory family matching and retained results.
@@ -1060,6 +1071,23 @@ session supervisor pin every game thread to the performance cores the kernel lis
 in `/sys/devices/cpu_core/cpus` when the game starts; the clients keep every core.
 On a CPU without that file it logs that it has nothing to pin. Its FPS effect has
 not been measured over a whole match yet.
+
+## Clients use CPU the game needs
+
+The Riot Client and the League client keep compositing and decoding video while the
+game runs. On a CPU with few cores this competes with the game.
+
+| Variable | Effect |
+|---|---|
+| `RCLOL_CLIENT_REFRESH_HZ=<1-1000>` | display rate the clients pace their display link, GL presenter and Metal presents to. The game ignores it and keeps `RCLOL_REFRESH_HZ`, the display rate the launcher detects. `30` roughly halved the Riot Client's video decode load on a 4-core i5-3470. Unset: the clients use `RCLOL_REFRESH_HZ` too. |
+| `RCLOL_METAL_PRESENT_PACING=0` | turn off the Metal present admission in the clients. With it on (the default), a client that presents faster than the display rate is held to one present per display tick; the first present after an idle period is not delayed. The game is never paced by it. |
+
+With `RCLOL_GPU_DIRECT_VSYNC=1` the GL presenter follows the real display and does not
+apply `RCLOL_CLIENT_REFRESH_HZ`.
+
+Set either one in the environment of `scripts/run.sh`. If a client window animates
+unevenly or stops updating after this change, try `RCLOL_METAL_PRESENT_PACING=0`
+first and report which client it was.
 
 ## darlingserver message loop and idle-wait switches
 
