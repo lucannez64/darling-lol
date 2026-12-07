@@ -920,6 +920,12 @@ sudo rm -rf /usr/local/libexec/darling/dev
 sudo ln -s /Volumes/SystemRoot/dev /usr/local/libexec/darling/dev
 ```
 
+## Task bar shows a generic X11 icon for the Riot and League windows
+
+Each window publishes the icon of its own application bundle as `_NET_WM_ICON`, read from the bundle's `CFBundleIconFile` at run time, as macOS does; nothing is extracted or written to disk. Cocotron used to decode only the classic `.icns` bitmaps, while the Riot Client and League bundles carry modern entries: PNG (`RiotClientServices`) or JPEG 2000 (the `Riot Client` window, `LeagueClientUx` and the game). Those decoded to no image, so KDE, GNOME and other task bars fell back to a generic icon.
+
+PNG entries are decoded by Onyx2D itself. JPEG 2000 entries are decoded with the host's OpenJPEG (`libopenjp2.so.7`: `libopenjp2-7` on Debian/Ubuntu, `openjpeg2` on Fedora and Arch), loaded through Darling's ELF bridge the first time such an icon is read. FFmpeg already depends on it on these distributions. Without it the window keeps the generic icon; nothing else changes. Check a window with `xprop _NET_WM_ICON` (click the window): `not found` means no decodable icon. The opt-in `--window-entries` desktop entries described in [SETUP](SETUP.md#named-windows-in-the-gnome-overview-opt-in) still take precedence where a shell matches windows by `StartupWMClass`.
+
 ## Language dropdown closes Riot, or client resize leaves a clipped UI
 
 The [report in issue #1](https://github.com/lucannez64/darling-lol/issues/1#issuecomment-6194498757) contains an Electron renderer abort with `Symbol not found: _CTFontDescriptorCreateMatchingFontDescriptors`. CoreText now exports font-descriptor matching and localized-attribute lookup, and enumerates installed font families through fontconfig instead of returning a null stub. Localized lookup currently falls back to canonical font names. The standalone font-list check exercises Chromium's sequence, including mandatory family matching and retained results.
@@ -1149,6 +1155,44 @@ AIR vertex-input names, indices and types, and Metal exposes them through
 the practice game renders after installing both changes. A separate warning
 about an unbound constant buffer at slot 29 remains and needs investigation;
 this successful observation does not establish that every scene works.
+
+### NVIDIA in Toolbox
+
+In a Toolbox container the NVIDIA userspace driver can exist only on the host
+side, under `/run/host/usr`. The privileged `darling` executable drops
+`LD_LIBRARY_PATH`, so EGL manifests that name the library without a path do
+not load there: OpenGL falls back to Mesa `llvmpipe` while Vulkan runs on the
+NVIDIA GPU, and League aborts on the loading screen when the drawable import
+fails (`0x505`, [issue #361](https://github.com/lucannez64/darling-lol/issues/361)).
+
+When `/run/.toolboxenv` exists, every DRM card is NVIDIA and the container has
+no NVIDIA EGL manifest and library of its own, the launcher writes manifests
+with absolute library paths to `$XDG_RUNTIME_DIR/darling-lol-nvidia-egl/` and
+exports `__EGL_VENDOR_LIBRARY_FILENAMES` (for `libEGL_nvidia.so.0`) and
+`__EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES` (for the `libnvidia-egl-wayland`,
+`-xcb` and `-xlib` platform libraries it finds). It looks in `usr/lib64`,
+`usr/lib/x86_64-linux-gnu` and `usr/lib` of the container first, then of
+`/run/host`. The platform list replaces the system one, so it is exported
+only when an xcb or xlib platform library was found. When the container has
+no NVIDIA Vulkan ICD, the host's 64-bit
+`/run/host/usr/share/vulkan/icd.d/nvidia_icd.x86_64.json` (or
+`nvidia_icd.json`) is pinned as well, so Vulkan and OpenGL stay on the same
+GPU; a 32-bit `nvidia_icd.i686.json` is never pinned.
+
+The manifests only fix where the first library is found. NVIDIA's own
+libraries (`libEGL_nvidia.so.0` and the Vulkan ICD's `libGLX_nvidia.so.0`)
+load their other NVIDIA libraries by bare name, and the darling executable
+drops `LD_LIBRARY_PATH`, so a driver that exists only under `/run/host` is
+not enough: install the NVIDIA userspace libraries of the host's exact driver
+version inside the container as well. Setting any of
+`__EGL_VENDOR_LIBRARY_FILENAMES`, `__EGL_VENDOR_LIBRARY_DIRS`,
+`__EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES` or
+`__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS` turns the EGL part off, and
+`VK_ICD_FILENAMES` or `VK_DRIVER_FILES` the Vulkan part. `darling-lol --doctor`
+reports, under "Toolbox NVIDIA EGL", whether the vendor library was found in
+the container (with or without its own manifest), only on the host side, or
+not at all. Check the result with the `presenting GL` line described in
+[Vulkan device or ICD selection](#vulkan-device-or-icd-selection).
 
 ## Vulkan device or ICD selection
 

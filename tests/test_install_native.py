@@ -839,7 +839,7 @@ class DiskSpaceTests(unittest.TestCase):
 
     GIB_KIB = 1024 * 1024
 
-    def run_preflight(self, *, free_kib, prefix_kib=0, other_device=False):
+    def run_preflight(self, *, free_kib, prefix_kib=0, other_device=False, **extra_env):
         with tempfile.TemporaryDirectory(prefix='install-native-disk ') as folder:
             home = Path(folder, 'home')
             (home / '.darling').mkdir(parents=True)
@@ -870,7 +870,7 @@ class DiskSpaceTests(unittest.TestCase):
                 f'DU_KIB={prefix_kib}',
                 'preflight',
             ])
-            return run_sourced(snippet)
+            return run_sourced(snippet, **extra_env)
 
     def test_existing_darling_data_covers_the_shortfall(self):
         # 30 GiB free is not enough alone, but the 25 GiB guest prefix already
@@ -896,6 +896,20 @@ class DiskSpaceTests(unittest.TestCase):
     def test_the_shortfall_is_reported_when_existing_data_is_too_small(self):
         result = self.run_preflight(free_kib=30 * self.GIB_KIB,
                                     prefix_kib=1 * self.GIB_KIB)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('30.0 GiB free', result.stderr)
+        self.assertIn('1.0 GiB already used by Darling-LoL', result.stderr)
+
+    def test_sizes_keep_a_decimal_point_under_a_comma_locale(self):
+        # es_ES and de_DE print 30,0 through awk's printf; the message is English.
+        comma = next((name for name in subprocess.run(
+            ['locale', '-a'], capture_output=True, text=True, check=False).stdout.split()
+            if name.lower().replace('-', '') in ('es_es.utf8', 'de_de.utf8')), None)
+        if comma is None:
+            self.skipTest('no es_ES or de_DE locale installed')
+        result = self.run_preflight(free_kib=30 * self.GIB_KIB,
+                                    prefix_kib=1 * self.GIB_KIB,
+                                    LC_ALL=comma, LANG=comma)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('30.0 GiB free', result.stderr)
         self.assertIn('1.0 GiB already used by Darling-LoL', result.stderr)
