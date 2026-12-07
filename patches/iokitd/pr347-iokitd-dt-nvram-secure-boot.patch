@@ -8,13 +8,13 @@ Origin: other, darling-lol pull request #347 (merged as 06420562a390)
 Forwarded: no
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 40a44e948b7c2c3fc5c6c867de477a1a23e24db9..70479c53280051697b5eec8ad2a202521a742398 100644
+index fe2aa81fe95784e9ed81c2d40db36896dc5d323a..1abad757bff601425e3691a73c514cdba5f04171 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -41,6 +41,7 @@ set(iokitd_sources
+@@ -58,6 +58,7 @@ set(iokitd_sources
+ 	src/PowerAssertions.mm
  	src/PowerSources.mm
  	src/PowerAssertionsX11.mm
- 	src/IOPlatformExpertDevice.mm
 +	src/IODTNVRAM.mm
  	src/IOGraphicsAccelerator.mm
  	src/IOEthernetInterface.mm
@@ -217,22 +217,22 @@ index 0000000000000000000000000000000000000000..eb97cc0262f342b0226294dc9cecc2c0
 +	nvram->registerInPlane(kIODeviceTreePlane, "options", IORegistryEntry::root());
 +}
 diff --git a/src/main.mm b/src/main.mm
-index 8614ea72902c5ca2936b1dedc798caba10d29bb1..d2d7ead2df0c69ff0916ae9e3b18b9b07db36318 100644
+index 31b895a0c0baa737f26a5287a0f2b764eb75c3c3..775d9adc1bb3f804874ba23b166b314c76d0a275 100644
 --- a/src/main.mm
 +++ b/src/main.mm
-@@ -35,6 +35,7 @@
+@@ -40,6 +40,7 @@
  #include "IOGraphicsAccelerator.h"
  #include "IOEthernetInterface.h"
  #include "IOPlatformExpertDevice.h"
 +#include "IODTNVRAM.h"
  #include "IOPMrootDomain.h"
+ #include "HostInputMonitor.h"
  
- extern "C" {
-@@ -153,6 +154,7 @@ static void discoverAllDevices()
+@@ -137,6 +138,7 @@ static void discoverAllDevices()
+ 	// Trick to make sure the root object gets instantiated first and gets the lowest ID
  	IORegistryEntry::root();
- 	IODisplayConnectX11::discoverDevices(registry);
  	IOPlatformExpertDevice::registerSelf(registry);
 +	IODTNVRAM::registerSelf(registry);
- 	IOGraphicsAccelerator::registerSelf(registry);
- 	IOEthernetInterface::registerSelf(registry);
- 	IOSurfaceRoot::registerSelf(registry);
+ 	// The connectors of the host's DRM devices are the primary source of displays. XRandR
+ 	// outputs are published only if DRM shows none (Xvfb, a nested or remote X server), so
+ 	// that a display is never published twice.

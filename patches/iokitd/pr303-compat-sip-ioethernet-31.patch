@@ -8,17 +8,17 @@ Origin: other, darling-lol pull request #303 (merged as d837dc593c4c)
 Forwarded: no
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 3c784cb0e1de7ef1759de30330b3f96ffbac2501..40a44e948b7c2c3fc5c6c867de477a1a23e24db9 100644
+index e22ac9ed9b36b0308065edcfc9008c6f9278cb84..fe2aa81fe95784e9ed81c2d40db36896dc5d323a 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -42,6 +42,7 @@ set(iokitd_sources
+@@ -59,6 +59,7 @@ set(iokitd_sources
+ 	src/PowerSources.mm
  	src/PowerAssertionsX11.mm
- 	src/IOPlatformExpertDevice.mm
  	src/IOGraphicsAccelerator.mm
 +	src/IOEthernetInterface.mm
  	src/IOPMrootDomain.mm
- 	src/IOInterestNotification.mm
- 	src/LogindSleep.c
+ 	src/HostBus.c
+ 	src/HostPowerInhibit.c
 diff --git a/src/IOEthernetInterface.h b/src/IOEthernetInterface.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..b3bcc2d7575f1b9b453149d611c82c697dc06095
@@ -192,22 +192,22 @@ index 0000000000000000000000000000000000000000..7c0741399d1cdab7b12ba01304c861bd
 +void IOEthernetInterface::registerSelf(ServiceRegistry* targetServiceRegistry)
 +{
 diff --git a/src/main.mm b/src/main.mm
-index b809b847f782c0696477ebb88044432890bb602b..8614ea72902c5ca2936b1dedc798caba10d29bb1 100644
+index e10262334218d69e72e5c1983691339fbde49cc6..31b895a0c0baa737f26a5287a0f2b764eb75c3c3 100644
 --- a/src/main.mm
 +++ b/src/main.mm
-@@ -33,6 +33,7 @@
+@@ -38,6 +38,7 @@
  #include "PowerAssertions.h"
  #include "IOSurfaceRoot.h"
  #include "IOGraphicsAccelerator.h"
 +#include "IOEthernetInterface.h"
  #include "IOPlatformExpertDevice.h"
  #include "IOPMrootDomain.h"
- 
-@@ -153,6 +154,7 @@ static void discoverAllDevices()
- 	IODisplayConnectX11::discoverDevices(registry);
- 	IOPlatformExpertDevice::registerSelf(registry);
+ #include "HostInputMonitor.h"
+@@ -145,6 +146,7 @@ static void discoverAllDevices()
+ 	// pinned registry IDs matching Metal/Dawn and system_profiler (replacing IOHostGPU
+ 	// so real host GPU IDs are not duplicated or leaked under profile=compat).
  	IOGraphicsAccelerator::registerSelf(registry);
 +	IOEthernetInterface::registerSelf(registry);
+ 	DarlingGPURegistry::registerSelf(registry);
+ 	IOBlockStorageDriver::registerSelf(registry);
  	IOSurfaceRoot::registerSelf(registry);
- 	IOPMrootDomain::registerSelf(registry);
- }
