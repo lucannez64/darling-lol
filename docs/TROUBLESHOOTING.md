@@ -391,6 +391,18 @@ previous behaviour. Reusing the cache removes the repeated compilation; the star
 gain has not been measured separately. Cache entries are keyed by driver and GPU, so a
 driver update recompiles once and caches again.
 
+The NVIDIA proprietary driver has the same problem, silently: its GL and Vulkan
+drivers keep their cache in `__GL_SHADER_DISK_CACHE_PATH`, else below `$XDG_CACHE_HOME`
+or `$HOME/.cache/nvidia`. With the guest `$HOME`, `strace` shows
+`mkdir("/Users/<user>/.cache/nvidia/")` failing with `ENOENT` and no cache file is
+written, so every start recompiled every shader and pipeline. The launcher now sets
+
+```sh
+__GL_SHADER_DISK_CACHE_PATH=${XDG_CACHE_HOME:-$HOME/.cache}/darling-lol/nvidia   # launcher default
+```
+
+and the driver creates `GLCache/` below it. A value you export yourself is kept.
+
 ## Installer exits, cannot write temporary files, or Install appears idle
 
 Use `sh scripts/installer.sh euw` (or your supported region). The first-time launcher must omit the installed client's `--app-root` and pass `--skip-to-install`; the normal wrapper now does this. It also selects `league_of_legends` so the product installation UI appears after login.
