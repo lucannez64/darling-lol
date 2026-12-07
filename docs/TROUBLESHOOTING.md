@@ -1091,6 +1091,24 @@ in `/sys/devices/cpu_core/cpus` when the game starts; the clients keep every cor
 On a CPU without that file it logs that it has nothing to pin. Its FPS effect has
 not been measured over a whole match yet.
 
+## GameMode is used but changes nothing ("Not authorized")
+
+`scripts/run.sh` starts the launcher under `gamemoderun` whenever it is installed (`RCLOL_GAMEMODE=auto`). gamemoded then switches the CPU governor and disables the split-lock mitigation through `pkexec` helpers. GameMode's own polkit policy denies those helpers even to the active session (`allow_active` is `no`), and its `gamemode.rules` allows them only for a privileged group, `gamemode` by default (as packaged on Ubuntu 26.04). The doctor check looks for that rule in `/etc/polkit-1/rules.d` and `/usr/share/polkit-1/rules.d`. A user outside that group gets, in `journalctl --user -u gamemoded`:
+
+```
+Error executing command as another user: Not authorized
+ERROR: Failed to update cpu governor policy
+ERROR: Failed to update split_lock_mitigate
+```
+
+The game still runs under GameMode, but none of those changes happen. `darling-lol --doctor` (or `python3 tools/doctor.py`) reports it as the GameMode check. Fix it once:
+
+```sh
+sudo usermod -aG gamemode "$USER"   # then log out and back in
+```
+
+or set `RCLOL_GAMEMODE=0` to run without GameMode. The `LD_PRELOAD cannot be preloaded` line for `libgamemodeauto.so.0` in `build/desktop-launch.log` is unrelated: processes inside the Darling namespace cannot see the host library path, and GameMode registers the host launcher processes instead.
+
 ## Clients use CPU the game needs
 
 The Riot Client and the League client keep compositing and decoding video while the

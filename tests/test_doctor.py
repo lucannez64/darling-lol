@@ -709,5 +709,56 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(out.stat().st_mode & 0o777, 0o600)
 
 
+class GameModeTests(unittest.TestCase):
+    RULE = 'polkit.addRule(function (action, subject) { if (subject.isInGroup("gamemode")) {} });\n'
+
+    def state(self, *, which='/usr/games/gamemoderun', rule=True, group=None, user='miki',
+              gids=(1000,), env=None):
+        with tempfile.TemporaryDirectory() as folder:
+            rules = Path(folder)
+            if rule:
+                (rules / 'gamemode.rules').write_text(self.RULE)
+            (rules / 'other.rules').write_text('polkit.addRule(function () {});\n')
+            return doctor.gamemode_state(env or {'USER': user}, lambda name: which, rules_dirs=(rules,),
+                                         group=group, user=user, process_gids=gids)
+
+    def test_user_outside_the_required_group_is_warned_with_the_fix(self):
+        state = self.state(group={'gid': 974, 'members': []})
+        self.assertEqual((state['rule_requires_group'], state['group_exists'], state['member']),
+                         (True, True, False))
+        status, message = doctor.check_gamemode(facts(gamemode=state))
+        self.assertEqual(status, 'warn')
+        self.assertIn('sudo usermod -aG gamemode $USER', message)
+        self.assertIn('RCLOL_GAMEMODE=0', message)
+
+    def test_member_of_the_group_is_ok(self):
+        state = self.state(group={'gid': 974, 'members': ['miki']}, gids=(1000, 974))
+        self.assertEqual(doctor.check_gamemode(facts(gamemode=state))[0], 'ok')
+
+    def test_member_added_after_login_is_told_to_log_in_again(self):
+        state = self.state(group={'gid': 974, 'members': ['miki']}, gids=(1000,))
+        status, message = doctor.check_gamemode(facts(gamemode=state))
+        self.assertEqual(status, 'warn')
+        self.assertIn('log out and back in', message)
+
+    def test_no_group_rule_or_no_group_is_ok(self):
+        # Distributions whose policy authorizes the active session need no group.
+        without_rule = self.state(rule=False, group={'gid': 974, 'members': []})
+        self.assertEqual(doctor.check_gamemode(facts(gamemode=without_rule))[0], 'ok')
+        without_group = self.state(group=False)
+        self.assertFalse(without_group['group_exists'])
+        self.assertEqual(doctor.check_gamemode(facts(gamemode=without_group))[0], 'ok')
+
+    def test_not_installed_or_disabled_is_ok(self):
+        missing = self.state(which=None)
+        self.assertEqual(missing['gamemoderun'], '')
+        self.assertIn('not installed', doctor.check_gamemode(facts(gamemode=missing))[1])
+        disabled = self.state(group={'gid': 974, 'members': []}, env={'RCLOL_GAMEMODE': '0'})
+        self.assertEqual(doctor.check_gamemode(facts(gamemode=disabled)),
+                         ('ok', 'GameMode disabled (RCLOL_GAMEMODE=0)'))
+        # Older fact sets without the key stay valid.
+        self.assertEqual(doctor.check_gamemode(facts())[0], 'ok')
+
+
 if __name__ == '__main__':
     unittest.main()
