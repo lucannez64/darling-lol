@@ -59,19 +59,20 @@ class RunParallelTests(unittest.TestCase):
         first = 'i=0; while [ ! -e release ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; [ -e release ]'
         second = 'true'
         env = dict(os.environ, RCLOL_PARALLEL_JOBS='2')
-        pool = subprocess.Popen(['sh', str(SCRIPT)], stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                cwd=self.root, env=env, text=True)
-        pool.stdin.write(first + '\n' + second + '\n')
-        pool.stdin.close()
-        try:
-            line = pool.stdout.readline()
-            self.assertEqual(line.strip(), 'run-parallel.sh: finished: true')
-        finally:
-            (self.root / 'release').write_text('')
-        out, err = pool.communicate(timeout=10)
-        self.assertEqual(pool.returncode, 0, err)
-        self.assertIn('run-parallel.sh: finished: ' + first, out)
+        with subprocess.Popen(['sh', str(SCRIPT)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              cwd=self.root, env=env, text=True) as pool:
+            pool.stdin.write(first + '\n' + second + '\n')
+            pool.stdin.close()
+            try:
+                line = pool.stdout.readline()
+                self.assertEqual(line.strip(), 'run-parallel.sh: finished: true')
+            finally:
+                (self.root / 'release').write_text('')
+            out = pool.stdout.read()
+            err = pool.stderr.read()
+            self.assertEqual(pool.wait(timeout=10), 0, err)
+            self.assertIn('run-parallel.sh: finished: ' + first, out)
 
     def test_a_cancelled_pool_stops_the_job_trees(self):
         # The job's own child records its pid and would write `survived` later.
