@@ -9,6 +9,10 @@ import tempfile
 import unittest
 from itertools import islice
 from unittest.mock import patch
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import patchseries  # noqa: E402
 
 
 def load_prepare(*names, **extra):
@@ -358,7 +362,7 @@ class HistoricalPatchesTests(unittest.TestCase):
         self.applied = self.repo / 'build/applied-patches'
         self.namespace = load_prepare(
             'history_texts', 'previous_patches', ROOT=self.repo, applied=self.applied,
-            render=lambda text: text.replace('@X@', 'x'))
+            render=lambda text: text.replace('@X@', 'x'), combined_path=patchseries.combined_path)
 
     def git(self, *args):
         return subprocess.check_output(['git', '-C', str(self.repo), *args], text=True).strip()

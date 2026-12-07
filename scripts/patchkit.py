@@ -55,6 +55,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from common import ROOT, render  # noqa: E402
+import patchseries  # noqa: E402
 
 DIFF_HEADER_RE = re.compile(r'^diff --git (?:"?[abciow]/)(.+?)"? (?:"?[abciow]/)(.+?)"?$')
 HUNK_HEADER_RE = re.compile(
@@ -448,17 +449,43 @@ def patch_file_inventory(patch_text: str) -> tuple[int, list[str]]:
     return len(modified - set(new_files)), new_files
 
 
+def combined_text(comp: dict[str, Any], root: Path = ROOT) -> str | None:
+    """A component's combined diff (a series composed), or None when its files are missing."""
+    try:
+        if not patchseries.is_series(comp):
+            path = root / comp["patch"]
+            return read_text_exact(path) if path.is_file() else None
+        return patchseries.compose(
+            text for _, text in patchseries.component_patches(comp, root)
+        )
+    except FileNotFoundError:
+        return None
+
+
+def patch_hunk_errors(comp: dict[str, Any], root: Path = ROOT) -> list[str]:
+    """Hunk-count errors of every patch file of a component."""
+    try:
+        patches = patchseries.component_patches(comp, root)
+    except FileNotFoundError:
+        return [f"{patchseries.component_label(comp)}: missing"]
+    errors: list[str] = []
+    for label, text in patches:
+        errors.extend(verify_hunk_counts(text, label))
+    return errors
+
+
 def manifest_drift(manifest: dict[str, Any], root: Path = ROOT) -> list[dict[str, Any]]:
     """Compare manifest modified_files/new_files against actual patches."""
     drifts: list[dict[str, Any]] = []
     for comp in manifest["components"]:
-        patch_path = root / comp["patch"]
-        if not patch_path.is_file():
+        label = patchseries.component_label(comp)
+        text = combined_text(comp, root)
+        if text is None:
             drifts.append(
-                {"component": comp["path"], "patch": comp["patch"], "error": "patch file missing"}
+                {"component": comp["path"], "patch": label, "error": "patch file missing"}
             )
             continue
-        actual_mod, actual_new = patch_file_inventory(read_text_exact(patch_path))
+        actual_mod, actual_new = patch_file_inventory(text)
         exp_mod = comp.get("modified_files")
         exp_new = comp.get("new_files")
         issues: list[str] = []
@@ -477,7 +504,7 @@ def manifest_drift(manifest: dict[str, Any], root: Path = ROOT) -> list[dict[str
             drifts.append(
                 {
                     "component": comp["path"],
-                    "patch": comp["patch"],
+                    "patch": label,
                     "actual_modified": actual_mod,
                     "actual_new": actual_new,
                     "issues": issues,
@@ -492,10 +519,12 @@ def resolve_component(manifest: dict[str, Any], query: str) -> dict[str, Any]:
     matches = []
     for comp in manifest["components"]:
         path = comp["path"]
-        patch_rel = comp["patch"]
-        patch_stem = Path(patch_rel).stem
+        patch_rel = patchseries.combined_path(comp)
+        patch_stem = patchseries.component_name(comp)
         leaf = "darling" if path == "." else Path(path).name
-        if q in (path, patch_rel, Path(patch_rel).name, patch_stem, leaf):
+        names = {path, patch_rel, Path(patch_rel).name, patch_stem, leaf,
+                 patchseries.component_label(comp)}
+        if q in names:
             matches.append(comp)
     if len(matches) == 1:
         return matches[0]
@@ -503,7 +532,7 @@ def resolve_component(manifest: dict[str, Any], query: str) -> dict[str, Any]:
         names = ", ".join(c["path"] for c in matches)
         raise PatchkitError(f"ambiguous component {query!r}; matches: {names}")
     available = ", ".join(
-        f"{Path(c['patch']).stem} ({c['path']})" for c in manifest["components"]
+        f"{patchseries.component_name(c)} ({c['path']})" for c in manifest["components"]
     )
     raise PatchkitError(f"unknown component {query!r}. Known: {available}")
 
@@ -533,15 +562,18 @@ def inspect_component_status(
     comp: dict[str, Any], source: Path, root: Path = ROOT
 ) -> dict[str, Any]:
     """Classify one component checkout and its patch file."""
-    patch_path = root / comp["patch"]
-    patch_raw = read_text_exact(patch_path) if patch_path.is_file() else ""
-    hunk_errors = verify_hunk_counts(patch_raw, comp["patch"]) if patch_raw else [f"{comp['patch']}: missing"]
+    label = patchseries.component_label(comp)
+    try:
+        patch_raw = combined_text(comp, root) or ""
+        hunk_errors = patch_hunk_errors(comp, root) if patch_raw else [f"{label}: missing"]
+    except ValueError as exc:
+        patch_raw, hunk_errors = "", [f"{label}: {exc}"]
     patch_rendered = render(patch_raw) if patch_raw else ""
 
     repo = (source / comp["path"]).resolve()
     info: dict[str, Any] = {
         "component": comp["path"],
-        "patch": comp["patch"],
+        "patch": label,
         "expected_rev": comp["revision"],
         "hunk_errors": hunk_errors,
         "state": "missing",
@@ -1105,16 +1137,22 @@ def cmd_verify(args: argparse.Namespace) -> int:
     warnings: list[str] = []
 
     for comp in manifest["components"]:
-        patch_path = root / comp["patch"]
-        if not patch_path.is_file():
-            errors.append(f"{comp['patch']}: file missing")
+        try:
+            patches = patchseries.component_patches(comp, root)
+        except (FileNotFoundError, ValueError) as exc:
+            errors.append(f"{patchseries.component_label(comp)}: {exc}")
             continue
-        text = read_text_exact(patch_path)
-        errors.extend(verify_hunk_counts(text, comp["patch"]))
-        numstat = git_run(["git", "apply", "--numstat", "-"], input_data=text.encode("utf-8"), text=False)
-        if numstat.returncode != 0:
-            stderr = numstat.stderr.decode("utf-8", errors="replace").strip()
-            errors.append(f"{comp['patch']}: git apply --numstat failed: {stderr}")
+        if patchseries.is_series(comp):
+            try:
+                patchseries.compose(text for _, text in patches)
+            except ValueError as exc:
+                errors.append(f"{comp['series']}: does not compose: {exc}")
+        for label, text in patches:
+            errors.extend(verify_hunk_counts(text, label))
+            numstat = git_run(["git", "apply", "--numstat", "-"], input_data=text.encode("utf-8"), text=False)
+            if numstat.returncode != 0:
+                stderr = numstat.stderr.decode("utf-8", errors="replace").strip()
+                errors.append(f"{label}: git apply --numstat failed: {stderr}")
 
     drifts = manifest_drift(manifest, root)
     for d in drifts:
@@ -1194,6 +1232,11 @@ def cmd_resplice(args: argparse.Namespace) -> int:
     source = args.source.resolve()
     manifest = load_manifest(root)
     comp = resolve_component(manifest, args.component)
+    if patchseries.is_series(comp):
+        raise PatchkitError(
+            f"{comp['path']} is a patch series ({comp['series']}); edit it with "
+            f"`patchkit.py pq import {patchseries.component_name(comp)}`, commit, then `pq export`"
+        )
     repo = (source / comp["path"]).resolve()
     if not (repo / ".git").exists():
         raise PatchkitError(f"component checkout not found: {repo}")
@@ -1253,6 +1296,55 @@ def cmd_resplice(args: argparse.Namespace) -> int:
                 comp["new_files"] = actual_new
             save_manifest(manifest, root)
             print(f"Synced upstream/manifest.json for {comp['path']} (modified={actual_mod}, new={len(actual_new)})")
+    return 0
+
+
+def cmd_pq(args: argparse.Namespace) -> int:
+    import patchqueue
+
+    root = args.root.resolve()
+    manifest = load_manifest(root)
+    comp = resolve_component(manifest, args.component)
+    repo = (args.source.resolve() / comp["path"])
+    if not (repo / ".git").exists():
+        raise PatchkitError(f"component repository not found: {repo}")
+    name = patchseries.component_name(comp)
+    branch = patchqueue.branch_name(comp)
+    try:
+        if args.pq_command == "split":
+            tip, notes = patchqueue.split(comp, repo, args.ref, root, force=args.force)
+            count = git_run(["git", "-C", str(repo), "rev-list", "--count", f"{comp['revision']}..{tip}"]).stdout.strip()
+            for note in notes:
+                print(f"note: {note}")
+            print(f"{branch}: {count} commit(s) from history in {repo}")
+            print(f"Next: patchkit.py pq export {name} --convert")
+        elif args.pq_command == "import":
+            worktree = (args.worktree or root / "build/pq" / name).resolve()
+            tip = patchqueue.import_queue(comp, repo, worktree, root, force=args.force)
+            print(f"{branch} at {tip[:12]} checked out in {worktree}")
+            print(f"Edit and commit there (one commit per change), then: patchkit.py pq export {name}")
+        else:
+            with _file_lock(root / "patches" / f".{name}.pq.lock"):
+                was_series = patchseries.is_series(comp)
+                entries = patchqueue.export(comp, repo, args.base, args.branch, root, convert=args.convert)
+                # Keep the manifest's key order: "series" takes the place of "patch".
+                fields = [(("series", f"patches/{name}/series") if key == "patch" else (key, value))
+                          for key, value in comp.items()]
+                comp.clear()
+                comp.update(fields)
+                if args.base:
+                    comp["revision"] = git_run(["git", "-C", str(repo), "rev-parse", f"{args.base}^{{commit}}"],
+                                               check=True).stdout.strip()
+                mod, new = patch_file_inventory(combined_text(comp, root) or "")
+                if "modified_files" in comp:
+                    comp["modified_files"] = mod
+                if "new_files" in comp:
+                    comp["new_files"] = new
+                save_manifest(manifest, root)
+                verb = "Wrote" if was_series else "Converted to"
+                print(f"{verb} {comp['series']}: {len(entries)} patch(es)")
+    except patchqueue.QueueError as exc:
+        raise PatchkitError(str(exc)) from exc
     return 0
 
 
@@ -1346,6 +1438,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_ov = sub.add_parser("overlay", help="Checksummed runtime overlay install/rollback ledger")
     p_ov.add_argument("--ledger", type=Path, default=ROOT / "build/overlay-ledger.json")
     p_ov.add_argument("--backup-dir", type=Path, default=ROOT / "build/overlay-backups")
+
+    p_pq = sub.add_parser("pq", help="Patch queue: one Git commit per patch on branch pq/<name> (issue #397)")
+    pq_sub = p_pq.add_subparsers(dest="pq_command", required=True)
+    for pq_name, pq_help in (
+        ("split", "Build pq/<name> from this repository's history of patches/<name>.patch"),
+        ("import", "Check the component's patches out as commits in a new worktree"),
+        ("export", "Write pq/<name> back as patches/<name>/series"),
+    ):
+        p = pq_sub.add_parser(pq_name, help=pq_help)
+        p.add_argument("component", help="Component path, leaf name, or patch stem")
+        p.add_argument("--source", type=Path, default=ROOT / "build/darling-src",
+                       help="Darling checkout whose component repository holds the branch")
+        p.set_defaults(func=cmd_pq)
+        if pq_name in ("split", "import"):
+            p.add_argument("--force", action="store_true", help="Replace an existing pq/<name> branch")
+    pq_split = pq_sub.choices["split"]
+    pq_split.add_argument("--ref", default="HEAD", help="darling-lol revision whose history to split")
+    pq_sub.choices["import"].add_argument("--worktree", type=Path, default=None,
+                                          help="Where to check the branch out (default build/pq/<name>)")
+    pq_export = pq_sub.choices["export"]
+    pq_export.add_argument("--convert", action="store_true",
+                           help="Turn a single-patch component into a series and delete its .patch")
+    pq_export.add_argument("--base", default=None,
+                           help="Revision the branch starts from after a rebase; also becomes the pin")
+    pq_export.add_argument("--branch", default=None, help="Branch to export (default pq/<name>)")
     ov_sub = p_ov.add_subparsers(dest="overlay_cmd", required=True)
 
     p_ov_st = ov_sub.add_parser("status", help="List installed overlays and verify on-disk checksums")

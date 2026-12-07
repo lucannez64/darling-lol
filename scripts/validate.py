@@ -4,6 +4,7 @@ import ast,json,re,subprocess,sys
 from pathlib import Path
 from common import ROOT
 import compat_language
+import patchseries
 subprocess.run([sys.executable,str(ROOT/'scripts/configure.py')],check=True)
 try:
     files=subprocess.check_output(['git','-C',str(ROOT),'ls-files','-z'],stderr=subprocess.DEVNULL).decode().split('\0')
@@ -34,14 +35,29 @@ for p in list((ROOT/'scripts').glob('*.sh'))+list((ROOT/'build/runtime/tools').g
     if result.returncode:errors.append(p.name+': shell syntax error')
 manifest=json.loads((ROOT/'upstream/manifest.json').read_text())
 hunk_re=re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+def component_patch_list(c):
+    """(label, text) of each patch of a component, or None after recording why it is unusable."""
+    if ('patch' in c)==('series' in c):
+        errors.append(c['path']+': name exactly one of "patch" or "series"');return None
+    label=patchseries.component_label(c)
+    if not (ROOT/label).is_file():errors.append(c['path']+': '+('series' if 'series' in c else 'patch')+' missing');return None
+    try:patches=patchseries.component_patches(c)
+    except (OSError,ValueError) as e:errors.append(f'{label}: {e}');return None
+    if 'series' in c:
+        listed={str(p.relative_to(ROOT)) for p in patchseries.series_entries(ROOT/c['series'])}
+        for p in sorted((ROOT/c['series']).parent.glob('*.patch')):
+            if str(p.relative_to(ROOT)) not in listed:errors.append(f"{p.relative_to(ROOT)}: not listed in {c['series']}")
+        if not patches:errors.append(c['series']+': empty series')
+        try:patchseries.compose(text for _,text in patches)
+        except ValueError as e:errors.append(f"{c['series']}: does not compose: {e}")
+    return patches
 for c in manifest['components']:
     if not re.fullmatch('[0-9a-f]{40}',c['revision']):errors.append(c['path']+': invalid pinned revision')
-    if not (ROOT/c['patch']).is_file():errors.append(c['path']+': patch missing')
-    else:
-        patch_text=(ROOT/c['patch']).read_text()
+    for label,patch_text in component_patch_list(c) or []:
         parsed=subprocess.run(['git','apply','--numstat','-'],input=patch_text,
                               text=True,capture_output=True)
-        if parsed.returncode:errors.append(c['patch']+': '+parsed.stderr.strip())
+        if parsed.returncode:errors.append(label+': '+parsed.stderr.strip())
+        elif not parsed.stdout.strip():errors.append(label+': changes nothing')
         lines=patch_text.splitlines()
         i=0
         while i<len(lines):
@@ -58,7 +74,7 @@ for c in manifest['components']:
                 elif ln=='' and i+1<len(lines) and not lines[i+1].startswith('diff --git '):old_got+=1;new_got+=1
                 i+=1
             if old_got!=old_exp or new_got!=new_exp:
-                errors.append(f"{c['patch']}:{hunk_line}: hunk count mismatch (header -{old_exp},+{new_exp}, actual -{old_got},+{new_got})")
+                errors.append(f"{label}:{hunk_line}: hunk count mismatch (header -{old_exp},+{new_exp}, actual -{old_got},+{new_got})")
 if errors:
     print('\n'.join(errors));raise SystemExit(1)
 print('PASS: tracked source audit, rendered Python/shell syntax and',len(manifest['components']),'pinned patch entries')
