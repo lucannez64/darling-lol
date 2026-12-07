@@ -48,11 +48,30 @@ class RunParallelTests(unittest.TestCase):
         """Issue #417: the update log must show the silent builders moving."""
         result = self.run_pool(['true', 'touch b', 'exit 4'], jobs=2)
         self.assertNotEqual(result.returncode, 0)
-        lines = [line for line in result.stdout.splitlines() if 'finished' in line]
-        self.assertEqual(lines, ['run-parallel.sh: finished 1 of 2 started: true',
-                                 'run-parallel.sh: finished 2 of 2 started: touch b',
-                                 'run-parallel.sh: finished 3 of 3 started: exit 4'])
+        lines = sorted(line for line in result.stdout.splitlines() if 'finished' in line)
+        self.assertEqual(lines, ['run-parallel.sh: finished: exit 4',
+                                 'run-parallel.sh: finished: touch b',
+                                 'run-parallel.sh: finished: true'])
         self.assertIn('exit 4: exit 4', result.stderr)
+
+    def test_faster_job_reports_completion_while_earlier_job_still_runs(self):
+        """A slow first builder must not hold back completion lines from faster ones."""
+        first = 'i=0; while [ ! -e release ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; [ -e release ]'
+        second = 'true'
+        env = dict(os.environ, RCLOL_PARALLEL_JOBS='2')
+        pool = subprocess.Popen(['sh', str(SCRIPT)], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                cwd=self.root, env=env, text=True)
+        pool.stdin.write(first + '\n' + second + '\n')
+        pool.stdin.close()
+        try:
+            line = pool.stdout.readline()
+            self.assertEqual(line.strip(), 'run-parallel.sh: finished: true')
+        finally:
+            (self.root / 'release').write_text('')
+        out, err = pool.communicate(timeout=10)
+        self.assertEqual(pool.returncode, 0, err)
+        self.assertIn('run-parallel.sh: finished: ' + first, out)
 
     def test_a_cancelled_pool_stops_the_job_trees(self):
         # The job's own child records its pid and would write `survived` later.

@@ -121,12 +121,11 @@ spin_line() {
 terminal_columns() {
 	columns=$(tput cols 2>/dev/null) || columns=''
 	case "$columns" in
-	'' | *[!0-9]*) columns=${COLUMNS:-80} ;;
+	'' | 0 | *[!0-9]*) columns=${COLUMNS:-80} ;;
 	esac
 	case "$columns" in
-	'' | *[!0-9]*) columns=80 ;;
+	'' | 0 | *[!0-9]*) columns=80 ;;
 	esac
-	[ "$columns" -ge 20 ] || columns=20
 	printf '%s' "$columns"
 }
 
@@ -139,13 +138,21 @@ step_status() {
 	[ "$elapsed" -ge 0 ] || elapsed=0
 	text=$(printf '%s (%dm%02ds)' "$1" "$((elapsed / 60))" "$((elapsed % 60))")
 	last=''
-	if [ -n "$LOG" ] && [ "$(wc -c <"$LOG" 2>/dev/null || echo 0)" -gt "$3" ]; then
-		# Only printable ASCII survives, so cutting at a byte count cannot split a character.
-		last=$(tail -c 4096 "$LOG" 2>/dev/null | tr '\r' '\n' | LC_ALL=C tr -cd ' -~\n' |
-			sed -e 's/^[[:space:]]*//' -e '/^$/d' | tail -n 1)
+	if [ -n "$LOG" ]; then
+		size=$(wc -c <"$LOG" 2>/dev/null || echo 0)
+		size=$((size + 0))
+		if [ "$size" -gt "$3" ]; then
+			bytes=$((size - $3))
+			[ "$bytes" -le 4096 ] || bytes=4096
+			# Only printable ASCII survives, so cutting at a byte count cannot split a character.
+			last=$(tail -c "$bytes" "$LOG" 2>/dev/null | tr '\r' '\n' | LC_ALL=C tr -cd ' -~\n' |
+				sed -e 's/^[[:space:]]*//' -e '/^$/d' | tail -n 1)
+		fi
 	fi
 	[ -z "$last" ] || text="$text: $last"
-	LC_ALL=C printf "%.$(($4 - 3))s" "$text"
+	budget=$(($4 - 3))
+	[ "$budget" -gt 0 ] || return 0
+	LC_ALL=C printf "%.${budget}s" "$text"
 }
 
 # The running step's process-group ID, but only when it leads its own group, so
@@ -272,11 +279,11 @@ run() {
 		if [ "$spin" = 1 ]; then
 			printf '\033[?25l'
 			frame=0
-			columns=$(terminal_columns)
 			spin_text=$description
 			while kill -0 "$BG_PID" 2>/dev/null; do
 				# About once a second: the status costs a few short-lived processes.
 				if [ $((frame % 8)) -eq 0 ]; then
+					columns=$(terminal_columns)
 					spin_text=$(step_status "$description" "$start" "$log_offset" "$columns")
 				fi
 				spin_line "$frame" "$spin_text"

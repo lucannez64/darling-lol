@@ -260,8 +260,11 @@ def checkout_file(env, relative, here=None):
     """`relative` under the workspace or the checkout around this file, the first that has it."""
     here = Path(here or __file__).resolve()
     roots = [Path(env['DARLING_WORKSPACE'])] if env.get('DARLING_WORKSPACE') else []
-    # tools/doctor.py -> checkout (parents[1]); build/runtime/tools/doctor.py -> checkout (parents[3]).
-    roots += [parent for index, parent in enumerate(here.parents) if index in (1, 3)]
+    # build/runtime/tools/doctor.py -> checkout (parents[3]); tools/doctor.py -> checkout (parents[1]).
+    if here.parts[-4:-1] == ('build', 'runtime', 'tools') and len(here.parents) > 3:
+        roots.append(here.parents[3])
+    roots += [parent for index, parent in enumerate(here.parents)
+              if index in (1, 3) and parent not in roots]
     for root in roots:
         if (root / relative).is_file():
             return root / relative

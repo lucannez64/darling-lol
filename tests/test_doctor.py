@@ -458,7 +458,9 @@ class OverlayStampTests(unittest.TestCase):
             rendered = checkout / 'build/runtime/tools/doctor.py'
             rendered.parent.mkdir(parents=True)
             rendered.write_text('')
-            self.assertFalse(doctor.checkout_file({}, doctor.OVERLAY_STAMP, rendered).is_file())
+            missing = doctor.checkout_file({}, doctor.OVERLAY_STAMP, rendered)
+            self.assertEqual(missing, checkout / doctor.OVERLAY_STAMP)
+            self.assertFalse(missing.is_file())
             (checkout / doctor.OVERLAY_STAMP).write_text('{}')
             self.assertEqual(doctor.checkout_file({}, doctor.OVERLAY_STAMP, rendered),
                              checkout / doctor.OVERLAY_STAMP)
