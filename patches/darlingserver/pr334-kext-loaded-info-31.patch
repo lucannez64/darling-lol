@@ -8,17 +8,17 @@ Origin: other, darling-lol pull request #334 (merged as 725cb83283ac)
 Forwarded: no
 
 diff --git a/duct-tape/CMakeLists.txt b/duct-tape/CMakeLists.txt
-index cf4f1baa8c852bbc9041489ca0062eea8a2d265b..97833a25f962c5792fa73dd7d37d024606403a07 100644
+index 972366d5707ef10222673b29bb38638a6564eef6..1d43a453672f5308ad45bc4ffe63fd6e4206658f 100644
 --- a/duct-tape/CMakeLists.txt
 +++ b/duct-tape/CMakeLists.txt
-@@ -269,6 +269,7 @@ add_library(darlingserver_duct_tape STATIC
+@@ -288,6 +288,7 @@ add_library(darlingserver_duct_tape STATIC
  	src/semaphore.c
  	src/psynch.c
- 	src/fileport.c
+ 	src/eventlink.c
 +	src/kext_info.c
  	src/condvar.c
  	src/debug.c
- 
+ 	src/fileport.c
 diff --git a/duct-tape/src/kext_info.c b/duct-tape/src/kext_info.c
 new file mode 100644
 index 0000000000000000000000000000000000000000..6dd46c4321e9bd5e7b742f478962043e129f2abc
@@ -2061,19 +2061,19 @@ index 0000000000000000000000000000000000000000..6dd46c4321e9bd5e7b742f478962043e
 +
 +#endif /* DTAPE_KEXT_INFO_STANDALONE */
 diff --git a/duct-tape/src/stubs.c b/duct-tape/src/stubs.c
-index 39a8c8d27d53e54ec8fd6f8584ad64b08e33f9ed..3783f82e7633d7f8d8bb30c3b2a6ac781adf33df 100644
+index b7df321a4d9380768a46de400ab03d563a2cae91..8634c0c0e28cc61923ac57a33d61c32d5c2b7492 100644
 --- a/duct-tape/src/stubs.c
 +++ b/duct-tape/src/stubs.c
-@@ -218,11 +218,7 @@ kern_return_t kmod_get_info(host_t host, kmod_info_array_t* kmod_list, mach_msg_
+@@ -210,11 +210,7 @@ kern_return_t kmod_get_info(host_t host, kmod_info_array_t* kmod_list, mach_msg_
  	return KERN_NOT_SUPPORTED;
  };
  
 -kern_return_t kext_request(host_priv_t hostPriv, uint32_t clientLogSpec, vm_offset_t requestIn, mach_msg_type_number_t requestLengthIn, vm_offset_t* responseOut, mach_msg_type_number_t* responseLengthOut, vm_offset_t* logDataOut, mach_msg_type_number_t* logDataLengthOut, kern_return_t* op_result) {
--	// there are no kernel extensions to query or load; fail the request
+-	// there are no kernel extensions to query or load
 -	dtape_stub_safe();
 -	return KERN_NOT_SUPPORTED;
 -};
 +/* kext_request() is implemented in src/kext_info.c */
  
- uint32_t PE_i_can_has_debugger(uint32_t* something) {
- 	// No kernel debugger capability is provided by this runtime.
+ uint32_t PE_i_can_has_debugger(uint32_t* debug_flags) {
+ 	// there is no kernel debugger

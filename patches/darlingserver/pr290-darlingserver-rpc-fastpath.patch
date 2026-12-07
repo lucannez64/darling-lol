@@ -8,7 +8,7 @@ Origin: other, darling-lol pull request #290 (merged as 7b1b31312127)
 Forwarded: no
 
 diff --git a/internal-include/darlingserver/message.hpp b/internal-include/darlingserver/message.hpp
-index eba72a107a535aad3b42835f9aa45ecb7f8ea7c6..0052d2e4199711e43fcc0ab4126817f4b9ea435d 100644
+index 3795bf5b4de90914b1c9b54c314698c83e70ccdd..dd1bc18cf31cae179d90ec254a953bb725a2ef5b 100644
 --- a/internal-include/darlingserver/message.hpp
 +++ b/internal-include/darlingserver/message.hpp
 @@ -22,8 +22,10 @@
@@ -188,10 +188,10 @@ index eba72a107a535aad3b42835f9aa45ecb7f8ea7c6..0052d2e4199711e43fcc0ab4126817f4
  		void _initWithOther(Message&&);
  		void _cleanupSelf();
  
-@@ -77,6 +225,11 @@ namespace DarlingServer {
- 		 * users retain live credentials unless they explicitly initialize this cache.
- 		 */
- 		static void initializeServerCredentials();
+@@ -72,6 +220,11 @@ namespace DarlingServer {
+ 		void _ensureDescriptorHeader(size_t descriptorSpace);
+ 
+ 	public:
 +		/**
 +		 * Creates a Message pre-sized for recvmsg/IORING_OP_RECVMSG without outgoing
 +		 * credential lookup or -1 descriptor prefilling.
@@ -200,7 +200,7 @@ index eba72a107a535aad3b42835f9aa45ecb7f8ea7c6..0052d2e4199711e43fcc0ab4126817f4
  		/**
  		 * Default-initializes a Message.
  		 *
-@@ -100,11 +253,11 @@ namespace DarlingServer {
+@@ -105,11 +258,11 @@ namespace DarlingServer {
  		struct msghdr& rawHeader();
  		const struct msghdr& rawHeader() const;
  
@@ -217,30 +217,18 @@ index eba72a107a535aad3b42835f9aa45ecb7f8ea7c6..0052d2e4199711e43fcc0ab4126817f4
  		bool copyCredentialsOut(struct ucred& outputCredentials) const;
  		void copyCredentialsIn(const struct ucred& inputCredentials);
 diff --git a/internal-include/darlingserver/registry.hpp b/internal-include/darlingserver/registry.hpp
-index 26bbb8fd1408550ad95302a809651780190688da..6da624945bf579889a31820b157f94d1733a79e6 100644
+index 9a2d09ec7e37e851393f7ba92768bf63e6b8076a..87b0872492561510b03291c3cea8af7b6cf24e63 100644
 --- a/internal-include/darlingserver/registry.hpp
 +++ b/internal-include/darlingserver/registry.hpp
-@@ -35,48 +35,65 @@
- 
- namespace DarlingServer {
- 	// for our purposes, a simple uint64_t is good enough
- 	using EternalID = uint64_t;
- 	static constexpr EternalID EternalIDInvalid = std::numeric_limits<EternalID>::max();
- 
- 	template<class Entry>
- 	class Registry {
- 	private:
- 		std::unordered_map<typename Entry::ID, std::shared_ptr<Entry>> _map;
- 		std::unordered_map<typename Entry::NSID, std::shared_ptr<Entry>> _nsmap;
- 		std::unordered_map<EternalID, std::shared_ptr<Entry>> _emap;
- 		// this is only accessed with the lock held, so no need for atomics
--		uint64_t _eternalCounter;
-+		uint64_t _eternalCounter = 0;
- 		mutable std::shared_mutex _rwlock;
- 
- 		// sometimes, the factory used with registerIfAbsent needs to be able to look up other entries
- 		// (and the factory is called with the lock held, so trying to acquire the lock again would be a deadlock)
- 		static thread_local bool _registeringWithLockHeld;
+@@ -96,39 +96,48 @@ namespace DarlingServer {
+ 			// remaining pointer moves/copies cannot allocate. Keep any displaced
+ 			// owners alive until the caller has released the registry lock.
+ 			entry->_setEternalID(_eternalCounter++);
+ 			retired = {std::move(byID->second), std::move(byNSID->second), std::move(byEternalID->second)};
+ 			byID->second = entry;
+ 			byNSID->second = entry;
+ 			byEternalID->second = entry;
+ 		}
  
  	public:
  		using ID = typename Entry::ID;
@@ -257,6 +245,8 @@ index 26bbb8fd1408550ad95302a809651780190688da..6da624945bf579889a31820b157f94d1
 +				}
 +			}
 +
+ 			std::shared_ptr<Entry> entry;
+ 			RetiredEntries retired;
  			std::unique_lock lock(_rwlock);
  
  			auto it2 = _nsmap.find(nsid);
@@ -264,38 +254,28 @@ index 26bbb8fd1408550ad95302a809651780190688da..6da624945bf579889a31820b157f94d1
  				return (*it2).second;
  			}
  
--			_registeringWithLockHeld = true;
--			auto entry = entryFactory();
--			_registeringWithLockHeld = false;
-+			struct RegisteringGuard {
-+				bool& flag;
-+				explicit RegisteringGuard(bool& f) : flag(f) {
-+					flag = true;
-+				}
-+				~RegisteringGuard() {
-+					flag = false;
-+				}
-+			} registeringGuard(_registeringWithLockHeld);
-+
-+			auto entry = std::forward<Factory>(entryFactory)();
+ 			{
+ 				FactoryScope registration(this);
+-				entry = entryFactory();
++				entry = std::forward<Factory>(entryFactory)();
+ 			}
  
  			if (!entry) {
  				return nullptr;
  			}
  
- 			entry->_setEternalID(_eternalCounter++);
- 
- 			_map[entry->id()] = entry;
- 			_nsmap[entry->nsid()] = entry;
- 			_emap[entry->eternalID()] = entry;
+ 			_publishEntry(entry, retired);
  
  			return entry;
  		};
+ 
+ 		bool registerEntry(std::shared_ptr<Entry> entry, bool replace = false) {
+ 			RetiredEntries retired;
 diff --git a/internal-include/darlingserver/thread.hpp b/internal-include/darlingserver/thread.hpp
-index fd55feead5045932a4c1667fede8de509eaf1799..837a4ad62cddc7f56baf05de17fdf6352fc6b062 100644
+index 7e80049bc059a6e4dc93c67cc8b9e1667917221a..8401806d156bca6d8a5cea34f70ea7250330b241 100644
 --- a/internal-include/darlingserver/thread.hpp
 +++ b/internal-include/darlingserver/thread.hpp
-@@ -191,7 +191,7 @@ namespace DarlingServer {
+@@ -254,7 +254,7 @@ namespace DarlingServer {
  		EternalID eternalID() const;
  
  		Address address() const;
@@ -305,16 +285,17 @@ index fd55feead5045932a4c1667fede8de509eaf1799..837a4ad62cddc7f56baf05de17fdf635
  		void doWork();
  
 diff --git a/src/message.cpp b/src/message.cpp
-index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba712dc97052 100644
+index 9144f0e5b07c3407f8e69331127940a2391c0ab3..c022134575f8f3fe84230b42c9a2e4f24db9f74d 100644
 --- a/src/message.cpp
 +++ b/src/message.cpp
-@@ -74,14 +74,18 @@ void DarlingServer::Address::setRawSize(size_t newRawSize) {
+@@ -93,15 +93,19 @@ void DarlingServer::Address::setRawSize(size_t newRawSize) {
  DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std::function<void()> sendNotificationCallback):
  	_sendNotificationCallback(sendNotificationCallback)
  {
--	// Allocate the vector first: if it throws, there is no raw control buffer to leak.
+-	// allocate the data buffer first: if that throws, the destructor does not run and would not free the control buffer
 +	// Resize the data buffer first: if it throws, there is no heap control buffer to leak.
  	_buffer.resize(bufferSpace);
+ 
  	size_t controlLen = CMSG_SPACE(sizeof(struct ucred)) + (descriptorSpace > 0 ? CMSG_SPACE(sizeof(int) * descriptorSpace) : 0);
 -	_controlHeader = static_cast<decltype(_controlHeader)>(malloc(controlLen));
 -
@@ -332,7 +313,7 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
  
  	_controlHeader->cmsg_len = CMSG_LEN(sizeof(struct ucred));
  	_controlHeader->cmsg_level = SOL_SOCKET;
-@@ -113,17 +117,74 @@ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std:
+@@ -133,17 +137,74 @@ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std:
  	_dataDescriptor.iov_len = _buffer.size();
  };
  
@@ -410,7 +391,7 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
  	_header.msg_name = &_socketAddress.raw();
  	_header.msg_iov = &_dataDescriptor;
  
-@@ -143,9 +204,13 @@ void DarlingServer::Message::_cleanupSelf() {
+@@ -163,9 +224,13 @@ void DarlingServer::Message::_cleanupSelf() {
  				}
  			}
  		}
@@ -425,7 +406,7 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
  };
  
  struct cmsghdr* DarlingServer::Message::_credentialsHeader() {
-@@ -156,6 +221,10 @@ const struct cmsghdr* DarlingServer::Message::_credentialsHeader() const {
+@@ -176,6 +241,10 @@ const struct cmsghdr* DarlingServer::Message::_credentialsHeader() const {
  	const struct cmsghdr* hdr = CMSG_FIRSTHDR(&_header);
  
  	while (hdr) {
@@ -436,7 +417,7 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
  		if (hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_CREDENTIALS) {
  			return hdr;
  		}
-@@ -174,6 +243,10 @@ const struct cmsghdr* DarlingServer::Message::_descriptorHeader() const {
+@@ -194,6 +263,10 @@ const struct cmsghdr* DarlingServer::Message::_descriptorHeader() const {
  	const struct cmsghdr* hdr = CMSG_FIRSTHDR(&_header);
  
  	while (hdr) {
@@ -447,7 +428,7 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
  		if (hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_RIGHTS) {
  			return hdr;
  		}
-@@ -191,7 +264,12 @@ size_t DarlingServer::Message::_descriptorSpace() const {
+@@ -211,7 +284,12 @@ size_t DarlingServer::Message::_descriptorSpace() const {
  		return 0;
  	}
  
@@ -461,7 +442,7 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
  };
  
  DarlingServer::Message::~Message() {
-@@ -203,12 +281,17 @@ DarlingServer::Message::Message(Message&& other) {
+@@ -223,12 +301,17 @@ DarlingServer::Message::Message(Message&& other) {
  };
  
  DarlingServer::Message& DarlingServer::Message::operator=(Message&& other) {
@@ -479,7 +460,7 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
  	return _header;
  };
  
-@@ -216,19 +299,19 @@ const struct msghdr& DarlingServer::Message::rawHeader() const {
+@@ -236,19 +319,19 @@ const struct msghdr& DarlingServer::Message::rawHeader() const {
  	return _header;
  };
  
@@ -503,7 +484,7 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
  	_socketAddress = address;
  	_header.msg_namelen = _socketAddress.rawSize();
  };
-@@ -311,13 +394,15 @@ int DarlingServer::Message::extractDescriptorAtIndex(size_t index) {
+@@ -331,13 +414,15 @@ int DarlingServer::Message::extractDescriptorAtIndex(size_t index) {
  
  void DarlingServer::Message::replaceDescriptors(const std::vector<int>& newDescriptors) {
  	_ensureDescriptorHeader(newDescriptors.size());
@@ -521,7 +502,7 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
  		memcpy(&outputCredentials, CMSG_DATA(credHeader), sizeof(outputCredentials));
  		return true;
  	} else {
-@@ -338,34 +423,45 @@ void DarlingServer::Message::_ensureCredentialsHeader() {
+@@ -358,34 +443,45 @@ void DarlingServer::Message::_ensureCredentialsHeader() {
  	auto fdHeader = _descriptorHeader();
  	auto descSpace = _descriptorSpace();
  	size_t controlLen = CMSG_SPACE(sizeof(struct ucred)) + (descSpace > 0 ? CMSG_SPACE(sizeof(int) * descSpace) : 0);
@@ -583,7 +564,7 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
  };
  
  void DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace) {
-@@ -374,49 +470,107 @@ void DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace) {
+@@ -394,55 +490,107 @@ void DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace) {
  	}
  
  	auto credHeader = _credentialsHeader();
@@ -605,6 +586,7 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
 -	auto tmp = static_cast<decltype(_controlHeader)>(malloc(controlLen));
 +	bool oldInline = _usingInlineControl();
  	auto old = _controlHeader;
+-	auto oldFdHeader = _descriptorHeader();
 -	struct cmsghdr* fdHeader = nullptr;
 +	size_t copyCount = (newSpace > 0 && oldFdHeader) ? std::min(oldSpace, newSpace) : 0;
 +	static constexpr size_t maxInlineDescriptors = inlineControlCapacity / sizeof(int);
@@ -628,14 +610,14 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
 +		auto target = reinterpret_cast<struct cmsghdr*>(_inlineControl);
 +		memset(target, 0, controlLen);
 +		struct cmsghdr* fdHeader = nullptr;
-+
+ 
 +		if (credHeader) {
 +			memcpy(target, savedCred, savedCredBytes);
 +			fdHeader = reinterpret_cast<struct cmsghdr*>(reinterpret_cast<char*>(target) + CMSG_SPACE(sizeof(struct ucred)));
 +		} else {
 +			fdHeader = target;
 +		}
- 
++
 +		if (newSpace > 0) {
 +			fdHeader->cmsg_len = CMSG_LEN(sizeof(int) * newSpace);
 +			fdHeader->cmsg_level = SOL_SOCKET;
@@ -676,6 +658,11 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
 +		fdHeader = tmp;
  	}
  
+-	// the descriptors pushed so far stay (the new header is written over the same layout below)
+-	if (oldFdHeader && newSpace > 0) {
+-		memcpy(CMSG_DATA(fdHeader), CMSG_DATA(oldFdHeader), sizeof(int) * (oldSpace < newSpace ? oldSpace : newSpace));
+-	}
+-
 -	free(old);
 -
 -	_header.msg_controllen = controlLen;
@@ -705,20 +692,20 @@ index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba71
  };
  
  pid_t DarlingServer::Message::pid() const {
-@@ -630,7 +784,7 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
+@@ -656,7 +804,7 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
  	while (ret >= 0) {
- 		for (size_t i = 0; i < _receiveMessages.size(); ++i) {
- 			if (!_receiveMessages[i]) {
--				_receiveMessages[i].emplace();
-+				_receiveMessages[i].emplace(Message::forReceive());
+ 		for (size_t i = 0; i < _receiveSlots.size(); ++i) {
+ 			if (!_receiveSlots[i]) {
+-				_receiveSlots[i].emplace();
++				_receiveSlots[i].emplace(Message::forReceive());
  			}
- 			mmsgs[i].msg_hdr = _receiveMessages[i]->rawHeader();
+ 			mmsgs[i].msg_hdr = _receiveSlots[i]->rawHeader();
  			mmsgs[i].msg_len = 0;
 diff --git a/src/server.cpp b/src/server.cpp
-index 315397974e37da6176e2f4ebfb508be992e7289c..68368e13f02812c3ccecf707285f12163914b431 100644
+index 45b1719b41af9c4c423829ca5e8b3edcc140af32..33f279adfaf4e7ac11ec0cd1c001d6d700b0c360 100644
 --- a/src/server.cpp
 +++ b/src/server.cpp
-@@ -956,7 +956,7 @@ static struct io_uring_sqe* ringSubmission(DarlingServer::Ring& ring) {
+@@ -1129,7 +1129,7 @@ static struct io_uring_sqe* ringSubmission(DarlingServer::Ring& ring) {
  
  void DarlingServer::Server::_ringArmReceive(size_t index) {
  	auto& slot = _ringReceives[index];
@@ -727,7 +714,7 @@ index 315397974e37da6176e2f4ebfb508be992e7289c..68368e13f02812c3ccecf707285f1216
  	struct io_uring_sqe* sqe = ringSubmission(*_ring);
  	sqe->opcode = IORING_OP_RECVMSG;
  	sqe->fd = _listenerSocket;
-@@ -1094,9 +1094,9 @@ void DarlingServer::Server::_ringComplete(const Ring::Completion& completion) {
+@@ -1267,9 +1267,9 @@ void DarlingServer::Server::_ringComplete(const Ring::Completion& completion) {
  			throw std::system_error(error, std::generic_category(), "Failed to receive messages through socket");
  		}
  
@@ -739,18 +726,18 @@ index 315397974e37da6176e2f4ebfb508be992e7289c..68368e13f02812c3ccecf707285f1216
  
  		// keep the socket draining while this call is handled
 diff --git a/src/thread.cpp b/src/thread.cpp
-index db35cc79a9ca3966ce33325af6a74488097979c1..0078b9af5158a0dfaed5262e10497e8799f20278 100644
+index 1dccac6f4c9e3d0058e289be4284a5ac9da3525e..57ad04d01e4148eaa4f6a7a6be3dc8585d2fa864 100644
 --- a/src/thread.cpp
 +++ b/src/thread.cpp
-@@ -43,6 +43,7 @@
- #include <assert.h>
- 
+@@ -49,6 +49,7 @@
  #include <limits>
+ #include <array>
+ #include <utility>
 +#include <cstring>
  #include <sys/ptrace.h>
  #include <sys/user.h>
  #include <sys/wait.h>
-@@ -422,7 +423,14 @@ DarlingServer::Address DarlingServer::Thread::address() const {
+@@ -522,7 +523,14 @@ DarlingServer::Address DarlingServer::Thread::address() const {
  	return _address;
  };
  

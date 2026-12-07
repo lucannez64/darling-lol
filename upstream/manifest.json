@@ -109,20 +109,11 @@
     },
     {
       "path": "src/external/darlingserver",
-      "revision": "89751e64bc6c2082f7725061824ee0e33395b0de",
+      "revision": "aca01f82cbabec9d07747ca5c027a94bf68bed7c",
       "repository": "https://github.com/darlinghq/darlingserver.git",
       "series": "patches/darlingserver/series",
-      "modified_files": 41,
+      "modified_files": 16,
       "new_files": [
-        "duct-tape/src/fileport.c",
-        "include/darlingserver/cs_state.h",
-        "include/darlingserver/dc_entitlements.h",
-        "internal-include/darlingserver/cs_verify.hpp",
-        "internal-include/darlingserver/trustcache.hpp",
-        "src/cs_verify.cpp",
-        "src/dc_codesign.c",
-        "src/dc_codesign.h",
-        "src/trustcache.cpp",
         "internal-include/darlingserver/uring.hpp",
         "src/uring.cpp",
         "duct-tape/src/kext_info.c"
