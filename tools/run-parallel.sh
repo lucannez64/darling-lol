@@ -20,14 +20,20 @@ if command -v setsid >/dev/null 2>&1; then group=setsid; else group=; fi
 pids=''
 count=0
 status=0
+started=0
+finished=0
 wait_jobs() {
 	for pid in $pids; do
 		code=0
 		wait "$pid" || code=$?
+		finished=$((finished + 1))
+		# The builders log little while they compile: one line per finished job
+		# shows the update's spinner and log that the pool is moving (issue #417).
+		eval "done_cmd=\$cmd_$pid"
+		printf 'run-parallel.sh: finished %s of %s started: %s\n' "$finished" "$started" "$done_cmd"
 		if [ "$code" -ne 0 ]; then
 			status=1
-			eval "failed=\$cmd_$pid"
-			printf 'run-parallel.sh: exit %s: %s\n' "$code" "$failed" >&2
+			printf 'run-parallel.sh: exit %s: %s\n' "$code" "$done_cmd" >&2
 		fi
 	done
 	pids=''
@@ -54,6 +60,7 @@ while IFS= read -r line; do
 	pids="$pids $!"
 	eval "cmd_$!=\$line"
 	count=$((count + 1))
+	started=$((started + 1))
 	[ "$count" -lt "$jobs" ] || wait_jobs
 done
 wait_jobs

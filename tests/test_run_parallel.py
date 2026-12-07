@@ -44,6 +44,16 @@ class RunParallelTests(unittest.TestCase):
         self.assertTrue((self.root / 'after').is_file())
         self.assertIn('exit 3: exit 3', result.stderr)
 
+    def test_each_finished_job_is_reported(self):
+        """Issue #417: the update log must show the silent builders moving."""
+        result = self.run_pool(['true', 'touch b', 'exit 4'], jobs=2)
+        self.assertNotEqual(result.returncode, 0)
+        lines = [line for line in result.stdout.splitlines() if 'finished' in line]
+        self.assertEqual(lines, ['run-parallel.sh: finished 1 of 2 started: true',
+                                 'run-parallel.sh: finished 2 of 2 started: touch b',
+                                 'run-parallel.sh: finished 3 of 3 started: exit 4'])
+        self.assertIn('exit 4: exit 4', result.stderr)
+
     def test_a_cancelled_pool_stops_the_job_trees(self):
         # The job's own child records its pid and would write `survived` later.
         job = 'sh -c "echo \\$\\$ > child.pid; sleep 3; touch survived"; true'
