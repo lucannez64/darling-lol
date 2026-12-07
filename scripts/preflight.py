@@ -22,6 +22,7 @@ import llvm_tools
 MIN_PYTHON = (3, 10)
 MIN_LLVM = 16          # LLVMGetVersion, checked by Iridium at startup, appeared in LLVM 16.
 TESTED_LLVM = 22       # The patch tracks LLVM 22/23.
+MIN_CLANG = 11         # CLANG_RECOMMENDED_MINIMUM_VERSION in the pinned Darling CMakeLists.
 MIN_CMAKE = (3, 20)    # The bundled indium CMakeLists requires 3.20.
 MIN_LFS = (2, 13)      # Debian 11 ships 2.13, the oldest release the setup is tested with.
 MIN_KERNEL = (5, 14)   # MADV_POPULATE_WRITE.
@@ -174,6 +175,17 @@ def check_llvm_tools(report):
            'The runtime install validates Darwin binaries with them.')
 
 
+def check_clang(report):
+    found, problem = llvm_tools.compilers()
+    detail = ', '.join(f'{variable}={path} (clang {major})' for variable, path, major in found)
+    if problem:
+        report('clang', False, detail or 'not found', problem)
+        return
+    old = [f'{path} is clang {major}' for _, path, major in found if major < MIN_CLANG]
+    report('clang', not old, detail,
+           f'Clang {MIN_CLANG} or newer is required by the pinned Darling: ' + '; '.join(old) + '.')
+
+
 def gpu_blocks(text):
     """{index: [lines]} for each `GPUn:` block in vulkaninfo output."""
     blocks = {}
@@ -309,7 +321,7 @@ def main():
                        'detail': detail, 'hint': None if ok else hint})
 
     for check in (check_python, check_cmake, check_git_lfs, check_lfs_pointers, check_kernel,
-                  check_llvm, check_llvm_tools, check_vulkan, check_display):
+                  check_llvm, check_llvm_tools, check_clang, check_vulkan, check_display):
         check(report)
 
     failed = [check for check in checks if check['required'] and not check['ok']]

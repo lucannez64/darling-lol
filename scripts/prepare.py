@@ -40,19 +40,18 @@ LFS_URL='lfs.url=https://github.com/darlinghq/darling-swift.git/info/lfs'
 LFS_FILTERS=['-c','filter.lfs.required=true','-c','filter.lfs.smudge=git-lfs smudge -- %f',
              '-c','filter.lfs.process=git-lfs filter-process','-c','filter.lfs.clean=git-lfs clean -- %f']
 LFS_POINTER=b'version https://git-lfs.github.com/spec/v1\n'
-# Submodules no CMake target ever references under COMPONENTS=stock (WebCore,
-# xcbuild, OpenAL, TextEdit and glut are commented out upstream; JavaScriptCore,
-# bmalloc and gnutar are gated behind optional components we never enable):
-# fetching them costs download time and a multi-GB checkout for nothing.
-# mDNSResponder stays in the fetch because the generated SDK symlinks
-# usr/include/dns_sd.h into it for libresolv. WTF stays too: the tracked
-# src/softlinking/include/SoftLinking/WeakLinking.h links into it, and vim,
-# configd and mDNSResponder include that header (issue #404). Set
+# Submodules no CMake target ever references (WebCore, xcbuild, OpenAL, TextEdit
+# and glut are commented out upstream): fetching them costs download time and a
+# multi-GB checkout for nothing. Component-gated submodules (gnutar,
+# JavaScriptCore, bmalloc, language runtimes, legacy libressl, openjdk)
+# are skipped in fetch_pathspecs unless enabled by RCLOL_DARLING_COMPONENTS or
+# the RCLOL_SKIP_* overrides. mDNSResponder stays in the fetch because the
+# generated SDK symlinks usr/include/dns_sd.h into it for libresolv. WTF stays
+# too: the tracked src/softlinking/include/SoftLinking/WeakLinking.h links into
+# it, and vim, configd and mDNSResponder include that header (issue #404). Set
 # RCLOL_FETCH_ALL_SUBMODULES=1 to restore a full fetch.
 SUBMODULE_SKIP_FETCH=('src/external/WebCore','src/external/xcbuild',
-                      'src/external/OpenAL','src/external/TextEdit','src/external/glut',
-                      'src/external/JavaScriptCore',
-                      'src/external/bmalloc','src/external/gnutar')
+                      'src/external/OpenAL','src/external/TextEdit','src/external/glut')
 def fetch_pathspecs(checkout):
     """Positive pathspecs limiting `submodule update --init` to used submodules."""
     result=git_run(['git','-C',str(checkout),'config','--file','.gitmodules','--get-regexp',
@@ -64,7 +63,31 @@ def fetch_pathspecs(checkout):
         fields=line.split(None,1)
         if len(fields)==2:paths.append(fields[1].strip())
     if os.environ.get('RCLOL_FETCH_ALL_SUBMODULES')=='1' or not paths:return paths
-    return [path for path in paths if path not in SUBMODULE_SKIP_FETCH]
+    skip=set(SUBMODULE_SKIP_FETCH)
+    raw_components=os.environ.get('RCLOL_DARLING_COMPONENTS') or 'cli,gui_frameworks,gui_stubs'
+    tokens={item.strip().lower() for item in raw_components.replace(';',',').split(',') if item.strip()}
+    if not ({'all','cli_extra'}&tokens):
+        skip.add('src/external/gnutar')
+    if not ({'all','jsc'}&tokens):
+        skip.add('src/external/JavaScriptCore')
+    if not ({'all','jsc','webkit'}&tokens):
+        skip.add('src/external/bmalloc')
+    if not ({'stock','all','python','cli_dev'}&tokens):
+        skip.update(('src/external/python','src/external/python_modules','src/external/pyobjc'))
+    if not ({'stock','all','ruby','cli_dev'}&tokens):
+        skip.add('src/external/ruby')
+    if not ({'stock','all','perl','cli_dev'}&tokens):
+        skip.add('src/external/perl')
+    if not ({'stock','all','python','ruby','cli_dev'}&tokens):
+        skip.add('src/external/libffi')
+    def cmake_off(name):
+        value=(os.environ.get(name) or 'ON').strip().lower()
+        return value in ('0','off','false','no','n','ignore','notfound') or value.endswith('-notfound')
+    if not cmake_off('RCLOL_SKIP_LEGACY_LIBRESSL'):
+        skip.update(('src/external/libressl-2.2.9','src/external/libressl-2.5.5','src/external/libressl-2.6.5'))
+    if not cmake_off('RCLOL_SKIP_OPENJDK'):
+        skip.add('src/external/openjdk')
+    return [path for path in paths if path not in skip]
 def submodules(checkout):
     out=git_run(['git','-C',str(checkout),'submodule','status','--recursive'],text=True,capture_output=True,check=True).stdout
     found=[]
