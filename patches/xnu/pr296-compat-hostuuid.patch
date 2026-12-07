@@ -1,24 +1,32 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
-Date: Sat, 21 Nov 2026 18:28:35 +0100
-Subject: fix(compat): align gethostuuid with prefix identity, sign all prefix
- Mach-Os, and mask commpage caps
+Date: Mon, 7 Dec 2026 15:46:10 +0100
+Subject: fix(compat): align gethostuuid with
+ /private/etc/darling-platform.plist
 
-Origin: other, darling-lol pull request #296 (merged as 75d1bf6896eb)
-Forwarded: no
+Origin: other, darling-lol pull request #296
+Forwarded: not-needed
 
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/gethostuuid.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/gethostuuid.c
-index 9b6e94b06f9bc00ddf4b5e540f4fc8fa00b853f7..5c054cf979cbc7dfca95f940be9830b2cd9f591a 100644
+index f01c9c53e3660730aaa22f787fe1c8080b91e46b..8c27d9a2cef341d65f44b53410cf32ac70c7d926 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/gethostuuid.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/gethostuuid.c
-@@ -10,13 +10,116 @@
- #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
- #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
+@@ -1,13 +1,124 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/gethostuuid.h>
  
+ #include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
+ 
+ #include <darling/emulation/xnu_syscall/bsd/helper/misc/platform_identity.h>
+ 
++static int hex2bin(const char* str, unsigned char* uuid_buf);
++
 +#define DARLING_PLATFORM_PLIST_PATH "/private/etc/darling-platform.plist"
 +#define DARLING_PLATFORM_PLIST_MAX 4096
 +
- static int hex2bin(const char* str, unsigned char* uuid_buf);
 +static int read_platform_plist_uuid(unsigned char* uuid_buf);
 +
 +static int is_hex_digit(char c)
@@ -114,17 +122,50 @@ index 9b6e94b06f9bc00ddf4b5e540f4fc8fa00b853f7..5c054cf979cbc7dfca95f940be9830b2
 +		return -1;
 +	return parse_platform_plist_uuid(buf, total, uuid_buf);
 +}
- 
++
++
+ // The host UUID is the platform UUID (IOPlatformUUID), which darlingserver
+ // derives from the Linux machine ID or takes from the configuration.
  long sys_gethostuuid(unsigned char* uuid_buf, void* timeout)
  {
- 	int ret, fd;
- 	char buf[32];
- 
-+	// Prefer the prefix's provisioned IOPlatformUUID so gethostuuid(2) agrees
-+	// with IOKit's IOPlatformExpertDevice and rotates with clean-prefix.sh.
++	// darling-lol: prefer the prefix provisioned IOPlatformUUID so gethostuuid(2)
++	// agrees with IOKit IOPlatformExpertDevice and rotates with clean-prefix.sh.
 +	if (read_platform_plist_uuid(uuid_buf) == 0)
 +		return 0;
 +
- 	fd = sys_open("/Volumes/SystemRoot/etc/machine-id", O_RDONLY, 0);
- 	if (fd < 0)
- 		return fd;
+ 	const dserver_platform_identity_t* identity = platform_identity();
+ 	int i;
+ 
+@@ -26,3 +137,32 @@ long sys_gethostuuid(unsigned char* uuid_buf, void* timeout)
+ 	__builtin_memcpy(uuid_buf, identity->platform_uuid, sizeof(identity->platform_uuid));
+ 	return 0;
+ }
++
++static inline unsigned char hvalue(char c)
++{
++	if (c >= '0' && c <= '9')
++		return c - '0';
++	else if (c >= 'A' && c <= 'F')
++		return 10 + (c - 'A');
++	else if (c >= 'a' && c <= 'f')
++		return 10 + (c - 'a');
++	else
++		return 0;
++}
++
++static int hex2bin(const char* str, unsigned char* uuid_buf)
++{
++	int i;
++
++	for (i = 0; i < 16; i++)
++	{
++		unsigned char v;
++
++		v = hvalue(str[i*2]) << 4;
++		v |= hvalue(str[i*2+1]);
++
++		uuid_buf[i] = v;
++	}
++
++	return 0;
++}

@@ -1,24 +1,23 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
-Date: Mon, 30 Nov 2026 14:34:21 +0100
-Subject: fix(compat): dispatch inline Darwin syscalls and fill
- XNU/IOKit/AppKit parity gaps
+Date: Mon, 7 Dec 2026 15:46:44 +0100
+Subject: fix(compat): dispatch inline Darwin syscalls via seccomp SIGSYS trap
 
 Origin: other, darling-lol pull request #382 (merged as 550a97169d58)
-Forwarded: no
+Forwarded: not-needed
 
 diff --git a/darling/src/libsystem_kernel/emulation/CMakeLists.txt b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
-index e86a749e2e9c848242e9bd825866189f2d229caa..6cdc741d9842d0f31cc8f1c26a5279622cb6b272 100644
+index 4317263f982652a34d49f71550b2db499f8e5223..ee68bf439d3626898633c2ffa0d9565a02c0a099 100644
 --- a/darling/src/libsystem_kernel/emulation/CMakeLists.txt
 +++ b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
-@@ -85,6 +85,7 @@ set(linux_premigration_sources
+@@ -106,6 +106,7 @@ set(linux_premigration_sources
  	src/linux_premigration/signal/sig_restorer.S
  	src/linux_premigration/signal/sigexc.c
  	src/linux_premigration/signal/cpuid_trace.c
 +	src/linux_premigration/signal/darwin_syscall_trap.c
  	src/linux_premigration/elfcalls_wrapper.c
  	src/linux_premigration/linux-syscall.S
- 	src/linux_premigration/vchroot_userspace.c
+ 	src/linux_premigration/name_equivalence.c
 diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/darwin_syscall_trap.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/darwin_syscall_trap.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..97c63703aef84227ca46051d14357afbb7179a79
@@ -843,258 +842,39 @@ index 0000000000000000000000000000000000000000..c512444abab799f4356063f84208b7e9
 +
 +#endif // __x86_64__
 diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
-index d20ce14cae3466f20b9d9a0ac0c3294e2f0a7ee1..78048f645495c1d8a4fe677f2ff2e4bd98d7da09 100644
+index fc75f1cad31b182ac963123d56bae14781871619..6528c2717601bff85a577eab78018928e82d1fd8 100644
 --- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
 +++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
-@@ -16,6 +16,7 @@
+@@ -19,6 +19,7 @@
  #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
  #include <darling/emulation/common/simple.h>
  #include <darling/emulation/linux_premigration/signal/cpuid_trace.h>
 +#include <darling/emulation/linux_premigration/signal/darwin_syscall_trap.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/psynch/psynch_inproc.h>
+ #include <darling/emulation/xnu_syscall/mach/impl/mach_sq.h>
+@@ -497,6 +498,7 @@ void sigexc_setup(void)
  
- #include <darlingserver/rpc.h>
- 
-@@ -127,6 +128,7 @@ void sigexc_setup(void)
- 	 * Still single-threaded here. No-op unless League and the flag file exist. */
  #ifndef VARIANT_DYLD
  	rclol_cpuid_trace_setup();
 +	rclol_darwin_syscall_setup();
  #endif
  
  #ifdef VARIANT_DYLD
-@@ -226,9 +228,17 @@ void darling_sigexc_self(void)
- 
- 		struct linux_sigaction sa;
- 		sa.sa_sigaction = (linux_sig_handler*) sigexc_handler;
--		sa.sa_mask = 0x7fffffff; // all other standard Unix signals should be blocked while the handler is run
--		sa.sa_mask |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
--		sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_ONSTACK;
-+		if (i == LINUX_SIGSYS) {
-+			/* darling-lol: raw Darwin syscall traps run synchronously as
-+			 * SIGSYS on the caller's normal thread stack (not the shared
-+			 * sigexc_altstack) with SIGSYS unblocked and SA_NODEFER. */
-+			sa.sa_mask = 0;
-+			sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_NODEFER;
-+		} else {
-+			sa.sa_mask = 0x7fffffff & ~(1ull << (LINUX_SIGSYS - 1)); // keep SIGSYS deliverable
-+			sa.sa_mask |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
-+			sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_ONSTACK;
-+		}
- 		sa.sa_restorer = sig_restorer;
- 
- 		LINUX_SYSCALL(__NR_rt_sigaction, i,
-@@ -383,6 +393,9 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
- 	/* Fault mode: a cpuid refused by CPUID faulting arrives as SIGSEGV. */
+@@ -985,6 +987,8 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 		return;
  	if (linux_signum == LINUX_SIGSEGV && rclol_cpuid_fault_handle(info, ctxt))
  		return;
-+	/* Raw inline x86-64 Darwin syscall trapped by seccomp(SECCOMP_RET_TRAP). */
 +	if (linux_signum == LINUX_SIGSYS && rclol_darwin_syscall_handle(info, ctxt))
 +		return;
  #endif
- 
- 	int status = dserver_rpc_interrupt_enter();
-@@ -517,8 +530,9 @@ normal:
- 				set |= (1ull << (linux_signum-1));
- 
- 			// darling-lol: the guest's sa_mask (sigfillset, or SIGSEGV itself for
--			// a SIGSEGV handler) must not block the cpuid faults of fault mode.
-+			// a SIGSEGV handler) must not block cpuid faults or raw Darwin syscall traps.
- 			set = rclol_cpuid_fault_mask(set);
-+			set = rclol_darwin_syscall_mask(set);
- 
- 			LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */,
- 				&set, NULL, sizeof(linux_sigset_t));
-diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
-index cffcbe294498b41857bd4a218c80b71f60307527..ed0a52a59b6ee77a809bee91ae09df56f2b28cce 100644
---- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
-+++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
-@@ -119,6 +119,10 @@ sysctl_handler(handle_msgbuf)
- 
- sysctl_handler(handle_proc)
- {
-+	if (nlen < 3)
-+		return -ENOENT;
-+	if (name[2] == KERN_PROC_ALL)
-+		return _sysctl_proc(KERN_PROC_ALL, (nlen >= 4) ? name[3] : 0, (struct kinfo_proc*) old, oldlen);
- 	if (nlen < 4)
- 		return -ENOENT;
- 	return _sysctl_proc(name[2], name[3], (struct kinfo_proc*) old, oldlen);
-diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
-index 87ec832ff36fc6e9dca9d86038efa0a65222adde..ce8ec1c667fdae48365d56f8bb7a153a539999cb 100644
---- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
-+++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
-@@ -48,12 +48,12 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
- 	char dents[1024];
- 	long basep = 0;
- 	int nproc = 0;
-+	unsigned long capacity;
- 	struct kinfo_proc_chain *first = NULL, *last = NULL;
- 
- 	if (buflen == NULL)
- 		return -EFAULT;
--	if (*buflen > 0 && out == NULL)
--		return -EFAULT;
-+	capacity = (out != NULL) ? *buflen : 0;
- 
- 	fd = sys_open_nocancel("/proc", BSD_O_RDONLY | BSD_O_DIRECTORY, 0);
- 	if (fd < 0)
-@@ -76,7 +76,7 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
- 			}
- 
- 			// Avoid loading process info unless really needed
--			if (what != KERN_PROC_ALL || *buflen > 0)
-+			if (what != KERN_PROC_ALL || (out != NULL && capacity > 0))
- 			{
- 				cur = load_proc(dent->d_name, what, flag);
- 
-@@ -99,23 +99,35 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
- 		}
- 	}
- 
--	if (*buflen < nproc*sizeof(struct kinfo_proc))
--	{
--		*buflen = nproc*sizeof(struct kinfo_proc);
--		ret = out ? -ENOSPC : 0;
--	}
--	else
-+	if (ret == 0)
- 	{
--		struct kinfo_proc_chain *next;
--		int i;
-+		if (out == NULL)
-+		{
-+			// Mirror XNU's KERN_PROCSLOP (5 * sizeof(struct kinfo_proc))
-+			// headroom on multi-process queries so processes spawned between
-+			// the size probe and the fetch do not immediately fail.
-+			int slop = (what == KERN_PROC_PID) ? 0 : 5;
-+			*buflen = (unsigned long)(nproc + slop) * sizeof(struct kinfo_proc);
-+			ret = 0;
-+		}
-+		else if (capacity < nproc*sizeof(struct kinfo_proc))
-+		{
-+			*buflen = nproc*sizeof(struct kinfo_proc);
-+			ret = -ENOSPC;
-+		}
-+		else
-+		{
-+			struct kinfo_proc_chain *next;
-+			int i;
- 
--		*buflen = nproc*sizeof(struct kinfo_proc);
-+			*buflen = nproc*sizeof(struct kinfo_proc);
- 
--		next = first;
--		for (i = 0; next != NULL; i++)
--		{
--			memcpy(&out[i], &next->kinfo, sizeof(struct kinfo_proc));
--			next = next->next;
-+			next = first;
-+			for (i = 0; next != NULL; i++)
-+			{
-+				memcpy(&out[i], &next->kinfo, sizeof(struct kinfo_proc));
-+				next = next->next;
-+			}
- 		}
- 	}
- 
-diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
-index bcfd3f1dbd3648f0de0e01d91e3ddc964f764942..a8291c05a3c1b96d07a7d3979c7802169baf0c60 100644
---- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
-+++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
-@@ -228,7 +228,7 @@ static bool parse_smaps_firstline(
- 	uint64_t* vst_ino,
- 	char* vip_path
- );
--static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize);
-+static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize, bool only_vnodes);
- static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsize);
- static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize);
- static long _proc_pidinfo_tbsdinfo(int32_t pid, void* buffer, int32_t bufsize);
-@@ -254,7 +254,11 @@ long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int
- 		// Usage example: https://github.com/fhunleth/android_external_lsof/blob/master/dialects/darwin/libproc/dproc.c
- 		case PROC_PIDREGIONPATHINFO:
- 		{
--			return _proc_pidinfo_regionpathinfo(pid, arg, buffer, bufsize);
-+			return _proc_pidinfo_regionpathinfo(pid, arg, buffer, bufsize, false);
-+		}
-+		case PROC_PIDREGIONPATHINFO2:
-+		{
-+			return _proc_pidinfo_regionpathinfo(pid, arg, buffer, bufsize, true);
- 		}
- 		case PROC_PIDT_SHORTBSDINFO:
- 		{
-@@ -759,7 +763,30 @@ static void unexpand_smaps_path(char* path, __SIZE_TYPE__ path_size)
- 	}
- }
- 
--static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize)
-+// Linux names shared anonymous memory after a pseudo file: MAP_SHARED|MAP_ANONYMOUS
-+// shows up as "/dev/zero (deleted)", SysV shm as "/SYSV<key> (deleted)" and memfd as
-+// "/memfd:<name> (deleted)". None is vnode-backed on macOS, so PROC_PIDREGIONPATHINFO2
-+// must skip them. Real deleted files stay eligible.
-+static bool smaps_path_is_shared_anon(const char* path)
-+{
-+	static const char deleted[] = " (deleted)";
-+	__SIZE_TYPE__ len = strlen(path);
-+	__SIZE_TYPE__ dlen = sizeof(deleted) - 1;
-+
-+	if (len == 9 && strncmp(path, "/dev/zero", 9) == 0)
-+		return true;
-+	if (len < dlen || strncmp(path + len - dlen, deleted, dlen) != 0)
-+		return false;
-+	if (len == 9 + dlen && strncmp(path, "/dev/zero", 9) == 0)
-+		return true;
-+	if (strncmp(path, "/SYSV", 5) == 0)
-+		return true;
-+	if (strncmp(path, "/memfd:", 7) == 0)
-+		return true;
-+	return false;
-+}
-+
-+static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize, bool only_vnodes)
- {
- 	struct rdline_buffer buf;
- 	int fd;
-@@ -794,6 +821,20 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
- 		{
- 			if ((my_rpi.prp_prinfo.pri_address + my_rpi.prp_prinfo.pri_size) > arg)
- 			{
-+				if (only_vnodes)
-+				{
-+					if (my_rpi.prp_vip.vip_path[0] != '/' || smaps_path_is_shared_anon(my_rpi.prp_vip.vip_path))
-+					{
-+						memset(&my_rpi, 0, sizeof(my_rpi));
-+						continue;
-+					}
-+					unexpand_smaps_path(my_rpi.prp_vip.vip_path, sizeof(my_rpi.prp_vip.vip_path));
-+					if (my_rpi.prp_vip.vip_path[0] == '\0')
-+					{
-+						memset(&my_rpi, 0, sizeof(my_rpi));
-+						continue;
-+					}
-+				}
- 				foundRegion = true;
- 				break;
- 			}
-@@ -802,9 +843,11 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
- 	close_internal(fd);
- 
- 	if (!foundRegion)
--		return -ESRCH;
-+		return only_vnodes ? -EINVAL : -ESRCH;
- 
--	unexpand_smaps_path(my_rpi.prp_vip.vip_path, sizeof(my_rpi.prp_vip.vip_path));
-+	if (!only_vnodes)
-+		unexpand_smaps_path(my_rpi.prp_vip.vip_path, sizeof(my_rpi.prp_vip.vip_path));
-+	my_rpi.prp_prinfo.pri_max_protection = my_rpi.prp_prinfo.pri_protection;
- 	memcpy(buffer, &my_rpi, sizeof(my_rpi));
- 	return sizeof(my_rpi);
- }
+ #if defined(__aarch64__) || defined(__arm64__)
+ 	// Consume the emulated register reads before RPC and Mach exception delivery.
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
-index 4b6d175a9e285f1bd2f28c5931b3d20b61834b28..74252816f9a209f234bf391c614f9076fd73829c 100644
+index a81554ddc0546a5a081b6d863b674dc4ede1c55d..7f0f1e96fb370bf8438ee0b5cc0d326d88dd0567 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
-@@ -7,6 +7,7 @@
+@@ -8,6 +8,7 @@
  #include <darling/emulation/conversion/errno.h>
  #include <darling/emulation/common/simple.h>
  #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
@@ -1102,38 +882,48 @@ index 4b6d175a9e285f1bd2f28c5931b3d20b61834b28..74252816f9a209f234bf391c614f9076
  #include <darling/emulation/linux_premigration/signal/sigexc.h>
  
  #include <darlingserver/rpc.h>
-@@ -61,6 +62,7 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
- 			sa.sa_sigaction = (linux_sig_handler*) nsa->sa_sigaction;
- 
- 		sigset_bsd_to_linux(&nsa->sa_mask, &sa.sa_mask);
-+		sa.sa_mask = rclol_darwin_syscall_mask(sa.sa_mask);
+@@ -68,7 +69,7 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
+ 		{
+ 			linux_sigset_t sa_mask;
+ 			sigset_bsd_to_linux(&nsa->sa_mask, &sa_mask);
+-			sa.sa_mask = sa_mask;
++			sa.sa_mask = rclol_darwin_syscall_mask(sa_mask);
+ 		}
  		sa.sa_flags = sigflags_bsd_to_linux(nsa->sa_flags) | LINUX_SA_RESTORER;
  		sa.sa_restorer = sig_restorer;
- 
+@@ -167,7 +168,7 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
+ 		{
+ 			linux_sigset_t sa_mask;
+ 			sigset_bsd_to_linux(&nsa->sa_mask, &sa_mask);
+-			sa.sa_mask = sa_mask;
++			sa.sa_mask = rclol_darwin_syscall_mask(sa_mask);
+ 		}
+ 		sa.sa_flags = sigflags_bsd_to_linux(nsa->sa_flags) | LINUX_SA_RESTORER;
+ 		sa.sa_restorer = sig_restorer;
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigprocmask.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigprocmask.c
-index f613b233e76cea776cd763e8d544bf67ebfd112e..0808a3b288bcdffcceaf6385904a0bc7953320f8 100644
+index c0acf2b7bfd88ca9254cb7ea0a2310be99140e2c..0808a3b288bcdffcceaf6385904a0bc7953320f8 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigprocmask.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigprocmask.c
-@@ -7,6 +7,7 @@
+@@ -6,6 +6,8 @@
+ #include <darling/emulation/conversion/errno.h>
  #include <darling/emulation/conversion/signal/duct_signals.h>
  #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
- #include <darling/emulation/linux_premigration/signal/cpuid_trace.h>
++#include <darling/emulation/linux_premigration/signal/cpuid_trace.h>
 +#include <darling/emulation/linux_premigration/signal/darwin_syscall_trap.h>
  
  static inline int spchow_bsd_to_linux(int how) { return how-1; }
  
-@@ -20,10 +21,12 @@ long sys_sigprocmask(int how, const sigset_t* set, sigset_t* oldset)
+@@ -19,6 +21,13 @@ long sys_sigprocmask(int how, const sigset_t* set, sigset_t* oldset)
  	if (set != NULL)
  		sigset_bsd_to_linux(set, &in);
  
--	// darling-lol: in cpuid fault mode every cpuid arrives as SIGSEGV, and the
--	// kernel kills a process that takes that fault with the signal blocked.
 +	// darling-lol: in cpuid fault mode every cpuid arrives as SIGSEGV, and raw
 +	// Darwin syscall traps arrive as SIGSYS; blocking either kills the process.
- 	if (set != NULL && linux_how != 1 /* LINUX_SIG_UNBLOCK */)
- 		in = rclol_cpuid_fault_mask(in);
++	if (set != NULL && linux_how != 1 /* LINUX_SIG_UNBLOCK */)
++		in = rclol_cpuid_fault_mask(in);
 +	if (set != NULL && linux_how != 1 /* LINUX_SIG_UNBLOCK */)
 +		in = rclol_darwin_syscall_mask(in);
- 
++
  	ret = LINUX_SYSCALL(__NR_rt_sigprocmask, linux_how,
  			(set != NULL) ? &in : NULL, &out, sizeof(linux_sigset_t));
+ 	if (ret < 0)

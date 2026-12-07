@@ -1,0 +1,987 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 15:42:25 +0100
+Subject: perf(xnu): process-local Mach semaphores and local
+ mach_vm_region_recurse
+
+Origin: other, darling-lol pull requests #1, #365
+Forwarded: not-needed
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
+index aaf9c51ea6da1f10fe8269c876c22e605193365e..e6e3f5105c1b5388cc35dcdb8b3e47c02c2781af 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
+@@ -62,6 +62,8 @@ long sys_fork(void)
+ 		// in the child
+ 		psynch_inproc_postfork_child(&psynch_sigmask);
+ 		mach_sq_postfork_child();
++		extern void __darling_local_semaphores_after_fork(void);
++		__darling_local_semaphores_after_fork();
+ 
+ 		/* release the maximum-protection table lock if another, now-gone
+ 		 * thread held it when we forked (see mman.c). */
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
+index c94722b3580ae0275e677f5f859e6f40563ff4c4..372f744bfda89deee24872302b0978a881363367 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
+@@ -18,6 +18,7 @@
+ #include <darling/emulation/linux_premigration/ext/mremap.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/conversion/duct_errno.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/mach/impl/mach_sq.h>
+ #include <darling/emulation/xnu_syscall/mach/impl/mach_time.h>
+ #include <darling/emulation/xnu_syscall/mach/impl/mach_msg_order.h>
+@@ -207,9 +208,837 @@ retry:
+ 	return code;
+ }
+ 
++/* darling-lol: process-local Mach semaphores.
++ *
++ * Every semaphore_wait/semaphore_signal used to be a round trip to darlingserver: the caller sends a message and sleeps
++ * until the server thread has run and answered. League's job system and libdispatch use Mach semaphores to hand work to
++ * threads of the same process (about 19 such round trips per frame on the main thread alone, 2026-10-10), so each
++ * wake-up paid two extra context switches and the caller of semaphore_signal blocked for the server's turnaround.
++ *
++ * A semaphore created by this task (semaphore_create on mach_task_self) is now also kept here as a futex counter and
++ * all traps on it are served locally. The server-side object still exists, so the port name stays valid, but it is
++ * never signalled. Anything the table did not insert itself -- a name it has never seen, a semaphore created by or
++ * for another task, an inherited name in a fork child -- goes to the server path unchanged; the two are never mixed
++ * for one name.
++ *
++ * A slot is (name, generation, value). The generation changes on every assignment and on every destroy, and value+gen
++ * share one atomic word, so a waiter takes a token with a compare-exchange on that word: it can only ever consume a
++ * token of the generation it resolved, and a slot reused after a destroy -- even under the same port name -- is a
++ * different generation, which fails the compare-exchange or one of the generation/name checks every operation makes.
++ * KERN_TERMINATED on a slot that no longer names the resolved object is what Darwin returns for a semaphore that died
++ * while the call was in flight. A fork tombstones the child's copy of the table (see
++ * __darling_local_semaphores_after_fork): the child's IPC space is fresh, no inherited name is valid there.
++ *
++ * LIMITS: a semaphore whose right is sent to another process is signalled through the server on the other side and
++ * never reaches this counter (nothing in the game does this; the counters in build/perf-research/blocking are meant
++ * to prove it before this becomes default); a local wait cannot be interrupted by thread_abort/pthread_cancel (the
++ * server does not know about it), so only a signal, a destroy or its timeout ends one; semaphore_signal_thread with
++ * a specific thread answers KERN_NOT_WAITING. build/perf-research/lsem-fix/REPORT.md has the full list.
++ *
++ * On by default in the League game process only, unless the host file /tmp/rclol-no-local-semaphores exists
++ * (/tmp/rclol-local-semaphores, the former opt-in switch, is now a no-op). While it was on by default in every
++ * process (2026-10-10 22:22-23:50) LeagueClient died ~85 s after start in 3 of 4 checked launches
++ * ("mach_msg_overwrite failed -9", then dserver_rpc_interrupt_enter -9: its RPC descriptor had become invalid) and
++ * the client logged integrity-check errors; that mechanism is not understood, so the clients keep the server path. With the
++ * lifetime fixes above the game ran two full matches with it (2026-10-14: the main thread's server waits fell from
++ * 1.36 to 0.10 ms per frame, 39 to 15 blocks per frame). /tmp/rclol-local-semaphores-all turns it on for every
++ * process (probe tests). Decided once per process and logged
++ * once per game process to /tmp/rclol-game-decisions.log as local_semaphores=0|1. */
++#define LSEM_SLOTS 8192u
++#define LSEM_TOMB 0xffffffffu
++/* What a destroy leaves in the token word: a negative count, so no waiter and no signal can take it for a live
++ * token even if it resolved the slot while the destroy was still in flight (the generation and the name are only
++ * two more loads away from being visible; the value is the one the token compare-exchange goes through). */
++#define LSEM_TOMB_VALUE (-1)
++#define LSEM_FUTEX_WAIT 0
++#define LSEM_FUTEX_WAKE 1
++#define LSEM_FUTEX_PRIVATE 0x80u /* FUTEX_PRIVATE_FLAG: the word is always this process's own memory */
++/* The token count and the generation are one atomic word: lsem_wait takes a token with a compare-exchange on the
++ * pair, so the token can only come from the generation it checked. The low half is the futex word the syscalls
++ * address; every value write is a generation-checked compare-exchange, never a plain add. */
++union lsem_pv {
++	unsigned long long pair;
++	struct {
++		volatile int value;
++		volatile unsigned int gen;
++	} w;
++};
++_Static_assert(sizeof(union lsem_pv) == 8 && _Alignof(union lsem_pv) == 8,
++	"the token and the generation must share one naturally aligned atomic word");
++struct lsem {
++	union lsem_pv pv;
++	volatile unsigned int name;
++	volatile int waiters; /* a hint for the signal wake filter and signal_all's count; the futex protocol carries correctness */
++};
++/* The second semaphore of a combined wait_signal/timedwait_signal trap. XNU registers the wait on the wait semaphore
++ * and only then signals the signal semaphore (even when the wait did not block); a local wait signals it from inside
++ * the loop, at that same point (see lsem_post_signal). */
++struct lsem_post {
++	struct lsem* s; /* 0: not local, signal the name through the server */
++	unsigned int name;
++	unsigned int gen;
++	volatile int done;
++};
++static struct lsem lsems[LSEM_SLOTS];
++static volatile int lsem_state; /* 0 undecided, 1 on, -1 off */
++static volatile int lsem_lock;
++
++extern kern_return_t __darling_rpc_semaphore_create(mach_port_name_t task, mach_port_name_t* semaphore, int policy, int value);
++extern kern_return_t __darling_rpc_semaphore_destroy(mach_port_name_t task, mach_port_name_t semaphore);
++
++static int darling_is_league_game_uncached(void);
++
++/* Read once per process: the answer cannot change, and other processes must not keep opening files for it. */
++static int darling_is_league_game(void)
++{
++	static volatile int cached; /* 0 unknown, 1 yes, -1 no */
++	int value = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
++	if (value == 0) {
++		value = darling_is_league_game_uncached() ? 1 : -1;
++		__atomic_store_n(&cached, value, __ATOMIC_RELEASE);
++	}
++	return value == 1;
++}
++
++static int darling_is_league_game_uncached(void)
++{
++	/* Only the executable path (argv[0], the first NUL-terminated string) counts. The whole command line was searched
++	 * before, so any process that merely had the game's path among its arguments would have been treated as the game. */
++	char buf[512];
++	static const char mark[] = "/Game/LeagueOfLegends.app/Contents/MacOS/";
++	int found = 0;
++	long n = 0;
++	int fd = LINUX_SYSCALL(__NR_open, "/proc/self/cmdline", 0 /* O_RDONLY */, 0);
++	if (fd >= 0) {
++		n = LINUX_SYSCALL(__NR_read, fd, buf, sizeof(buf) - 1);
++		LINUX_SYSCALL(__NR_close, fd);
++		if (n < 0) n = 0;
++		buf[n] = 0;
++		long end = 0;
++		while (end < n && buf[end]) ++end; /* argv[0] */
++		for (long i = 0; i + (long) sizeof(mark) - 1 <= end && !found; ++i) {
++			unsigned long j = 0;
++			while (j < sizeof(mark) - 1 && buf[i + j] == mark[j]) ++j;
++			if (j == sizeof(mark) - 1) found = 1;
++		}
++		/* one line per process in the host file /tmp/rclol-game-decisions.log: which processes asked, and the answer */
++		long log = LINUX_SYSCALL(__NR_open, "/tmp/rclol-game-decisions.log", 02101 /* O_WRONLY|O_CREAT|O_APPEND */, 0666);
++		if (log >= 0) {
++			char line[160];
++			long tail = end > 60 ? end - 60 : 0;
++			int len = __simple_sprintf(line, "pid=%d game=%d argv0=...%s\n", (int) LINUX_SYSCALL(__NR_getpid), found, buf + tail);
++			LINUX_SYSCALL(__NR_write, log, line, len);
++			LINUX_SYSCALL(__NR_close, log);
++		}
++	}
++	return found;
++}
++
++/* for the other emulation files (psynch) */
++__attribute__((visibility("hidden")))
++int __darling_is_league_game(void)
++{
++	return darling_is_league_game();
++}
++
++/* darling-lol: core isolation for the game's initial thread.
++ *
++ * The game's main thread is the bottleneck (~80% of one core) and in the last matches 16% of its running time (up
++ * to 36% in fights) another thread of ours ran on its SMT sibling. Linux core scheduling (CONFIG_SCHED_CORE,
++ * prctl PR_SCHED_CORE, 5.13+) lets a task carry a cookie: tasks with different cookies (an untagged task has
++ * cookie 0) are never scheduled on the same physical core at the same time, the losing sibling is forced idle.
++ * The main thread creates a cookie of its own, so no other thread of the process, no darlingserver thread and no
++ * other process can share its core; the kernel keeps the rest of the system's SMT pairing as it was. On this host
++ * (first run 2026-10-14, build/perf-research/core-isolation/) two threads pinned to the two SMT siblings of one
++ * core did one thread's work when one was tagged and the other was not, and twice that when both were untagged or
++ * shared a cookie.
++ *
++ * A new thread inherits the cookie of the thread that created it (kernel core_sched.c: sched_core_fork()), so a
++ * thread created by the tagged main thread would carry the main cookie and could run on its core again. Every
++ * other thread of the process therefore shares one *other* cookie instead: the first one to start creates it and
++ * remembers its tid, later threads take it over with PR_SCHED_CORE_SHARE_FROM. They stay in one group (they may
++ * still share cores with each other, as before) and only the main thread becomes incompatible with everything
++ * else. Thread pools retire their threads, so if the recorded owner is gone (SHARE_FROM fails) the caller creates
++ * a fresh cookie and takes the role over. A forked child inherits the record as well, and the tid in it can then
++ * name a task of the parent (or of an unrelated process), so the record is only used while it belongs to the
++ * process reading it; a child's first thread takes the worker role over with a cookie of its own.
++ *
++ * Best effort throughout: if the prctl is unavailable (EINVAL/EPERM/ENODEV - host without CONFIG_SCHED_CORE, SMT
++ * off, or a kernel without the feature) nothing changes.
++ *
++ * Opt-in, only with the host file /tmp/rclol-core-isolation: in the first match with it on (2026-10-14, Hexgate,
++ * same minutes compared) the game fell from 118 to 103 fps. The main thread waited for a CPU 12.6% of the time
++ * (1% without) and the other game threads queued as well: forced idle siblings cost more on this busy 6-core host
++ * than the sharing they prevent.
++ * The decision is appended once per process to /tmp/rclol-game-decisions.log as
++ * "core_isolation=0|1 errno=<prctl result, -1 off, -2 registration was not on the initial thread> cookie=<hash>". */
++#define LCORE_PRCTL_SCHED_CORE 62 /* include/uapi/linux/prctl.h */
++#define LCORE_GET 0
++#define LCORE_CREATE 1        /* give the calling thread a cookie of its own */
++#define LCORE_SHARE_FROM 3    /* the calling thread takes over the cookie of the thread at arg3 */
++#define LCORE_SCOPE_THREAD 0
++
++static volatile int lcore_state;      /* 0 undecided, 1 on, -1 off */
++static volatile int lcore_main;       /* 0 not tried, 1 the initial thread has its own cookie, -1 it has none */
++static volatile int lcore_worker_tid; /* tid whose cookie the other threads share, 0 = none yet */
++static volatile int lcore_worker_pid; /* process that tid belongs to; a forked child must not use it */
++
++static void lcore_log(int on, long err, unsigned long long cookie)
++{
++	char line[128];
++	long log = LINUX_SYSCALL(__NR_open, "/tmp/rclol-game-decisions.log", 02101 /* O_WRONLY|O_CREAT|O_APPEND */, 0666);
++	if (log < 0)
++		return;
++	int len = __simple_sprintf(line, "pid=%d core_isolation=%d errno=%ld cookie=%llu\n",
++			(int) LINUX_SYSCALL(__NR_getpid), on, err, cookie);
++	LINUX_SYSCALL(__NR_write, log, line, len);
++	LINUX_SYSCALL(__NR_close, log);
++}
++
++static int lcore_decide(void)
++{
++	int state = __atomic_load_n(&lcore_state, __ATOMIC_ACQUIRE);
++	if (state != 0)
++		return state;
++	if (__darling_is_league_game() && LINUX_SYSCALL(__NR_access, "/tmp/rclol-core-isolation", 0) == 0)
++		state = 1;
++	else
++		state = -1;
++	__atomic_store_n(&lcore_state, state, __ATOMIC_RELEASE);
++	return state;
++}
++
++/* Called from sys_bsdthread_register (libpthread's per-process initialization). */
++__attribute__((visibility("hidden")))
++void __darling_core_isolate_main_thread(void)
++{
++	unsigned long long cookie = 0;
++	int expected = 0;
++	long err;
++
++	/* once per process: a forked child keeps (inherits) whatever the parent's initial thread had */
++	if (!__atomic_compare_exchange_n(&lcore_main, &expected, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++		return;
++
++	if (lcore_decide() != 1) {
++		/* only the game logs its decision; every other Darling process would add a line otherwise */
++		if (__darling_is_league_game())
++			lcore_log(0, -1, 0); /* /tmp/rclol-core-isolation absent */
++		return;
++	}
++	/* Only the process' initial thread may take this cookie: its threads are created with clone() from it and
++	 * the thread entry clears the inherited cookie again. gettid() == getpid() is that initial thread. If
++	 * registration ever ran on another thread, leave everything untagged rather than tag the wrong thread. */
++	if (LINUX_SYSCALL(__NR_gettid) != LINUX_SYSCALL(__NR_getpid)) {
++		lcore_log(0, -2, 0);
++		return;
++	}
++	err = LINUX_SYSCALL5(__NR_prctl, LCORE_PRCTL_SCHED_CORE, LCORE_CREATE, 0, LCORE_SCOPE_THREAD, 0);
++	if (err == 0) {
++		long got = LINUX_SYSCALL5(__NR_prctl, LCORE_PRCTL_SCHED_CORE, LCORE_GET, 0, LCORE_SCOPE_THREAD, &cookie);
++		if (got != 0)
++			cookie = 0;
++		__atomic_store_n(&lcore_main, 1, __ATOMIC_RELEASE);
++	}
++	lcore_log(err == 0, err, cookie);
++}
++
++/* Called from the entry of every new guest thread (pthread_entry_point_wrapper and
++ * wqueue_entry_point_wrapper). */
++__attribute__((visibility("hidden")))
++void __darling_core_isolate_new_thread(void)
++{
++	int pid, me, owner = 0;
++	int expected;
++
++	/* the initial thread was not tagged (not the game, opted out, or the prctl failed): nothing to avoid */
++	if (__atomic_load_n(&lcore_main, __ATOMIC_ACQUIRE) != 1)
++		return;
++
++	pid = (int) LINUX_SYSCALL(__NR_getpid);
++	me = (int) LINUX_SYSCALL(__NR_gettid);
++	if (me == pid)
++		return; /* the initial thread keeps its own cookie */
++
++	if (__atomic_load_n(&lcore_worker_pid, __ATOMIC_ACQUIRE) == pid)
++		owner = __atomic_load_n(&lcore_worker_tid, __ATOMIC_ACQUIRE);
++
++	if (owner == 0) {
++		if (LINUX_SYSCALL5(__NR_prctl, LCORE_PRCTL_SCHED_CORE, LCORE_CREATE, 0, LCORE_SCOPE_THREAD, 0) != 0)
++			return; /* no cookie for this thread; it keeps the one it inherited */
++		expected = 0;
++		if (__atomic_compare_exchange_n(&lcore_worker_tid, &expected, me, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++			__atomic_store_n(&lcore_worker_pid, pid, __ATOMIC_RELEASE);
++			return; /* this thread owns the shared worker cookie from now on */
++		}
++		/* the published owner belongs to a process that no longer is this one (a forked child saw the
++		 * parent's record): it must not be used, the cookie created above becomes the shared one */
++		if (__atomic_load_n(&lcore_worker_pid, __ATOMIC_ACQUIRE) != pid) {
++			__atomic_store_n(&lcore_worker_tid, me, __ATOMIC_RELEASE);
++			__atomic_store_n(&lcore_worker_pid, pid, __ATOMIC_RELEASE);
++			return;
++		}
++		owner = expected; /* another thread of this process published its cookie first: join it */
++	}
++
++	if (owner == me)
++		return;
++	if (LINUX_SYSCALL5(__NR_prctl, LCORE_PRCTL_SCHED_CORE, LCORE_SHARE_FROM, owner, LCORE_SCOPE_THREAD, 0) == 0)
++		return;
++	/* the recorded owner is gone (retired worker, or a parent process after fork): take the role over */
++	if (LINUX_SYSCALL5(__NR_prctl, LCORE_PRCTL_SCHED_CORE, LCORE_CREATE, 0, LCORE_SCOPE_THREAD, 0) != 0)
++		return;
++	expected = owner;
++	if (__atomic_compare_exchange_n(&lcore_worker_tid, &expected, me, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		__atomic_store_n(&lcore_worker_pid, pid, __ATOMIC_RELEASE);
++		return;
++	}
++	if (expected != 0 && expected != me)
++		LINUX_SYSCALL5(__NR_prctl, LCORE_PRCTL_SCHED_CORE, LCORE_SHARE_FROM, expected, LCORE_SCOPE_THREAD, 0);
++}
++
++static void lsem_log(int on)
++{
++	char line[96];
++	long log = LINUX_SYSCALL(__NR_open, "/tmp/rclol-game-decisions.log", 02101 /* O_WRONLY|O_CREAT|O_APPEND */, 0666);
++	if (log < 0)
++		return;
++	int len = __simple_sprintf(line, "pid=%d local_semaphores=%d\n", (int) LINUX_SYSCALL(__NR_getpid), on);
++	LINUX_SYSCALL(__NR_write, log, line, len);
++	LINUX_SYSCALL(__NR_close, log);
++}
++
++static int lsem_decide(void)
++{
++	int state = __atomic_load_n(&lsem_state, __ATOMIC_ACQUIRE);
++	int on = 0;
++	int expected = 0;
++	if (state != 0)
++		return state;
++	if (LINUX_SYSCALL(__NR_access, "/tmp/rclol-local-semaphores-all", 0) == 0)
++		on = 1;
++	else if (LINUX_SYSCALL(__NR_access, "/tmp/rclol-no-local-semaphores", 0) != 0)
++		on = darling_is_league_game();
++	if (__atomic_compare_exchange_n(&lsem_state, &expected, on ? 1 : -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		/* the one line per game process in the host file, next to core_isolation (lcore_log) */
++		if (darling_is_league_game())
++			lsem_log(on);
++		return on ? 1 : -1;
++	}
++	return __atomic_load_n(&lsem_state, __ATOMIC_ACQUIRE); /* another thread decided first */
++}
++
++static inline unsigned int lsem_hash(unsigned int name)
++{
++	return (name * 2654435761u) >> 19; /* 13 bits */
++}
++
++/* The generation the caller's lsem_find resolved. Every operation re-checks it, so work that started before a
++ * destroy can never land on the object that took the slot afterwards. */
++static inline unsigned int lsem_capture(struct lsem* s)
++{
++	return __atomic_load_n(&s->pv.w.gen, __ATOMIC_ACQUIRE);
++}
++
++static struct lsem* lsem_find(unsigned int name)
++{
++	if (__atomic_load_n(&lsem_state, __ATOMIC_ACQUIRE) != 1 || name == 0 || name == LSEM_TOMB)
++		return 0;
++	unsigned int i = lsem_hash(name);
++	for (unsigned int n = 0; n < LSEM_SLOTS; ++n, i = (i + 1) & (LSEM_SLOTS - 1)) {
++		unsigned int have = __atomic_load_n(&lsems[i].name, __ATOMIC_ACQUIRE);
++		if (have == name)
++			return &lsems[i];
++		if (have == 0)
++			return 0;
++	}
++	return 0;
++}
++
++static void lsem_table_lock(void)
++{
++	int expected = 0;
++	while (!__atomic_compare_exchange_n(&lsem_lock, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++		LINUX_SYSCALL(__NR_futex, &lsem_lock, LSEM_FUTEX_WAIT | LSEM_FUTEX_PRIVATE, 1, 0UL, 0UL, 0);
++		expected = 0;
++	}
++}
++
++static void lsem_table_unlock(void)
++{
++	__atomic_store_n(&lsem_lock, 0, __ATOMIC_RELEASE);
++	LINUX_SYSCALL(__NR_futex, &lsem_lock, LSEM_FUTEX_WAKE | LSEM_FUTEX_PRIVATE, 1, 0UL, 0UL, 0);
++}
++
++static void lsem_insert(unsigned int name, int value)
++{
++	if (name == 0 || name == LSEM_TOMB)
++		return;
++	lsem_table_lock();
++	struct lsem* free_slot = 0;
++	struct lsem* found = 0;
++	unsigned int i = lsem_hash(name);
++	for (unsigned int n = 0; n < LSEM_SLOTS; ++n, i = (i + 1) & (LSEM_SLOTS - 1)) {
++		unsigned int have = lsems[i].name;
++		if (have == name) { found = &lsems[i]; break; }
++		if (have == LSEM_TOMB && !free_slot) free_slot = &lsems[i];
++		if (have == 0) { if (!free_slot) free_slot = &lsems[i]; break; }
++	}
++	if (!found) found = free_slot;
++	if (found) { /* a full table leaves the semaphore to the server */
++		/* The new generation and the initial value are one atomic word: a waiter that looked up the old
++		 * generation can never observe a half-updated slot, and no generation is ever handed out twice. */
++		unsigned long long old = __atomic_load_n(&found->pv.pair, __ATOMIC_RELAXED);
++		unsigned long long fresh = (((old >> 32) + 1) << 32) | (unsigned int) (value < 0 ? 0 : value);
++		__atomic_store_n(&found->pv.pair, fresh, __ATOMIC_RELEASE);
++		__atomic_store_n(&found->waiters, 0, __ATOMIC_RELAXED);
++		__atomic_store_n(&found->name, name, __ATOMIC_RELEASE);
++	}
++	lsem_table_unlock();
++}
++
++static void lsem_remove(unsigned int name)
++{
++	struct lsem* s = lsem_find(name);
++	if (!s)
++		return;
++	lsem_table_lock();
++	/* Between the find and the lock another thread may have destroyed (and re-created) the name: the slot then
++	 * holds an object this destroy was not called on, so leave it alone. */
++	if (__atomic_load_n(&s->name, __ATOMIC_ACQUIRE) != name) {
++		lsem_table_unlock();
++		return;
++	}
++	/* gen+1 and the tombstone value in one word: a waiter either took its token before this compare-exchange or it
++	 * sees the new generation (or the negative value) and returns KERN_TERMINATED; a waiter of a later object in
++	 * the slot can never see a generation it did not resolve. */
++	for (;;) {
++		unsigned long long old = __atomic_load_n(&s->pv.pair, __ATOMIC_SEQ_CST);
++		unsigned long long want = (((old >> 32) + 1) << 32) | (unsigned int) LSEM_TOMB_VALUE;
++		if (__atomic_compare_exchange_n(&s->pv.pair, &old, want, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
++			break;
++	}
++	__atomic_store_n(&s->name, LSEM_TOMB, __ATOMIC_RELEASE);
++	__atomic_store_n(&s->waiters, 0, __ATOMIC_RELAXED);
++	LINUX_SYSCALL(__NR_futex, &s->pv.w.value, LSEM_FUTEX_WAKE | LSEM_FUTEX_PRIVATE, 0x7fffffff, 0UL, 0UL, 0);
++	lsem_table_unlock();
++}
++
++/* Returns KERN_TERMINATED when the slot no longer names the object the caller resolved: the check and the token are
++ * one compare-exchange on the generation+value word, so no token is ever added to the object that took the slot. */
++static kern_return_t lsem_signal(struct lsem* s, unsigned int name, unsigned int gen)
++{
++	for (;;) {
++		unsigned long long old = __atomic_load_n(&s->pv.pair, __ATOMIC_SEQ_CST);
++		if ((unsigned int) (old >> 32) != gen || __atomic_load_n(&s->name, __ATOMIC_ACQUIRE) != name)
++			return KERN_TERMINATED;
++		if ((int) (unsigned int) old < 0)
++			return KERN_TERMINATED; /* the tombstone value: the object is being destroyed */
++		if (__atomic_compare_exchange_n(&s->pv.pair, &old, old + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
++			break;
++	}
++	if (__atomic_load_n(&s->waiters, __ATOMIC_SEQ_CST) > 0)
++		LINUX_SYSCALL(__NR_futex, &s->pv.w.value, LSEM_FUTEX_WAKE | LSEM_FUTEX_PRIVATE, 1, 0UL, 0UL, 0);
++	return KERN_SUCCESS;
++}
++
++static kern_return_t lsem_signal_all(struct lsem* s, unsigned int name, unsigned int gen)
++{
++	for (;;) {
++		unsigned long long old = __atomic_load_n(&s->pv.pair, __ATOMIC_SEQ_CST);
++		int n;
++		if ((unsigned int) (old >> 32) != gen || __atomic_load_n(&s->name, __ATOMIC_ACQUIRE) != name)
++			return KERN_TERMINATED;
++		if ((int) (unsigned int) old < 0)
++			return KERN_TERMINATED; /* the tombstone value: the object is being destroyed */
++		/* wake everybody who is waiting now; nothing is left over for later waiters (XNU resets the count, and
++		 * the trap version banks no count when nobody waits) */
++		n = __atomic_load_n(&s->waiters, __ATOMIC_SEQ_CST);
++		if (n <= 0)
++			return KERN_SUCCESS;
++		if (__atomic_compare_exchange_n(&s->pv.pair, &old, old + (unsigned int) n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
++			LINUX_SYSCALL(__NR_futex, &s->pv.w.value, LSEM_FUTEX_WAKE | LSEM_FUTEX_PRIVATE, n, 0UL, 0UL, 0);
++			return KERN_SUCCESS;
++		}
++	}
++}
++
++static kern_return_t lsem_signal_thread(struct lsem* s, unsigned int name, unsigned int gen, unsigned int thread_name)
++{
++	unsigned long long old = __atomic_load_n(&s->pv.pair, __ATOMIC_SEQ_CST);
++	if ((unsigned int) (old >> 32) != gen || __atomic_load_n(&s->name, __ATOMIC_ACQUIRE) != name ||
++	    (int) (unsigned int) old < 0)
++		return KERN_TERMINATED;
++	if (thread_name != 0)
++		return KERN_NOT_WAITING; /* a specific thread is not addressable here; see the header comment */
++	if (__atomic_load_n(&s->waiters, __ATOMIC_SEQ_CST) <= 0)
++		return KERN_NOT_WAITING; /* nobody waiting: XNU banks no count here either */
++	return lsem_signal(s, name, gen);
++}
++
++/* Signal the signal semaphore of a combined trap, once, at the point XNU would (after the wait on the other
++ * semaphore registered itself, or after it already succeeded). */
++static kern_return_t lsem_post_signal(struct lsem_post* post)
++{
++	if (!post || __atomic_exchange_n(&post->done, 1, __ATOMIC_ACQ_REL))
++		return KERN_SUCCESS;
++	if (post->s)
++		return lsem_signal(post->s, post->name, post->gen);
++	return semaphore_signal_trap_impl(post->name); /* not local: signal it through the server */
++}
++
++/* timeout: nanoseconds, or -1 to wait forever. (name, gen) is what the caller's lsem_find resolved. */
++static kern_return_t lsem_wait(struct lsem* s, unsigned int name, unsigned int gen, long long timeout_ns, struct lsem_post* post)
++{
++	struct { long tv_sec; long tv_nsec; } now, rel;
++	long long deadline = 0;
++	if (timeout_ns >= 0) {
++		LINUX_SYSCALL(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, &now);
++		deadline = now.tv_sec * 1000000000ll + now.tv_nsec + timeout_ns;
++	}
++	for (;;) {
++		/* both the generation and the name have to match: a slot reused for a different object, even one that
++		 * got the same port name again, must not be waited on (Darwin terminated the object we resolved) */
++		if ((unsigned int) __atomic_load_n(&s->pv.w.gen, __ATOMIC_ACQUIRE) != gen ||
++		    __atomic_load_n(&s->name, __ATOMIC_ACQUIRE) != name) {
++			(void) lsem_post_signal(post); /* XNU signals the signal semaphore even when the wait fails */
++			return KERN_TERMINATED;
++		}
++		unsigned long long old = __atomic_load_n(&s->pv.pair, __ATOMIC_SEQ_CST);
++		if ((unsigned int) (old >> 32) != gen)
++			continue; /* the slot changed while we looked at it: the top of the loop reports it */
++		int v = (int) (unsigned int) old;
++		if (v < 0) {
++			/* the destroy tombstone: a trap that resolved the slot while the destroy was in flight must
++			 * report the death, never take the tombstone for a token */
++			(void) lsem_post_signal(post);
++			return KERN_TERMINATED;
++		}
++		if (v > 0) {
++			/* take the token only if value and generation still belong to this object: the compare-exchange
++			 * is on the whole pair, so a reused slot cannot hand its token to this waiter */
++			if (__atomic_compare_exchange_n(&s->pv.pair, &old, old - 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
++				kern_return_t kr = lsem_post_signal(post);
++				/* the wait succeeded; XNU swallows a dead signal semaphore in this case */
++				return (kr == KERN_SUCCESS || kr == KERN_TERMINATED) ? KERN_SUCCESS : kr;
++			}
++			continue;
++		}
++		void* ts = 0;
++		if (timeout_ns >= 0) {
++			LINUX_SYSCALL(__NR_clock_gettime, 1, &now);
++			long long left = deadline - (now.tv_sec * 1000000000ll + now.tv_nsec);
++			if (left <= 0) {
++				kern_return_t kr = lsem_post_signal(post);
++				return (kr == KERN_SUCCESS || kr == KERN_TERMINATED) ? KERN_OPERATION_TIMED_OUT : kr;
++			}
++			rel.tv_sec = left / 1000000000ll;
++			rel.tv_nsec = left % 1000000000ll;
++			ts = &rel;
++		}
++		/* register (signal_all and signal_thread see us) and only then release the signal semaphore, as XNU does */
++		__atomic_add_fetch(&s->waiters, 1, __ATOMIC_SEQ_CST);
++		if (post) {
++			kern_return_t kr = lsem_post_signal(post);
++			if (kr != KERN_SUCCESS) {
++				__atomic_sub_fetch(&s->waiters, 1, __ATOMIC_SEQ_CST);
++				return kr;
++			}
++		}
++		LINUX_SYSCALL(__NR_futex, &s->pv.w.value, LSEM_FUTEX_WAIT | LSEM_FUTEX_PRIVATE, 0, ts, 0UL, 0);
++		__atomic_sub_fetch(&s->waiters, 1, __ATOMIC_SEQ_CST);
++	}
++}
++
++VISIBLE
++kern_return_t semaphore_create(mach_port_name_t task, mach_port_name_t* semaphore, int policy, int value)
++{
++	kern_return_t kr = __darling_rpc_semaphore_create(task, semaphore, policy, value);
++	if (kr == KERN_SUCCESS && task == mach_task_self()) {
++		int state = __atomic_load_n(&lsem_state, __ATOMIC_ACQUIRE);
++		if (state == 0)
++			state = lsem_decide();
++		if (state == 1)
++			lsem_insert(*semaphore, value);
++	}
++	return kr;
++}
++
++VISIBLE
++kern_return_t semaphore_destroy(mach_port_name_t task, mach_port_name_t semaphore)
++{
++	if (task == mach_task_self())
++		lsem_remove(semaphore);
++	return __darling_rpc_semaphore_destroy(task, semaphore);
++}
++
++/* darling-lol: the child of fork() has a fresh IPC space (duct-tape ipc_task_init creates an empty one), so a
++ * semaphore name inherited from the parent is not valid in the child. Without this reset the inherited table would
++ * serve the child's traps for those names locally: a wait would succeed without any object behind it (or block where
++ * the server would answer KERN_INVALID_NAME), and a signal would be a no-op the parent (a different address space
++ * after fork) never sees. Runs in the forking thread right after the host fork, before any other thread of the child
++ * exists: the table has no waiters to wake, and the lock (possibly held by a parent thread that does not exist in the
++ * child) can simply be dropped. */
++__attribute__((visibility("hidden")))
++void __darling_local_semaphores_after_fork(void)
++{
++	if (__atomic_load_n(&lsem_state, __ATOMIC_ACQUIRE) != 1)
++		return;
++	for (unsigned int i = 0; i < LSEM_SLOTS; ++i) {
++		unsigned int have = lsems[i].name;
++		if (have != 0 && have != LSEM_TOMB) {
++			unsigned long long old = __atomic_load_n(&lsems[i].pv.pair, __ATOMIC_RELAXED);
++			__atomic_store_n(&lsems[i].pv.pair, (((old >> 32) + 1) << 32) | 0, __ATOMIC_RELEASE);
++			__atomic_store_n(&lsems[i].name, LSEM_TOMB, __ATOMIC_RELEASE);
++			__atomic_store_n(&lsems[i].waiters, 0, __ATOMIC_RELAXED);
++		}
++	}
++	lsem_lock = 0;
++}
++
++/* darling-lol: mach_vm_region_recurse on the caller's own task, answered in the process.
++ *
++ * darlingserver answers this call from the kernel's PROCMAP_QUERY ioctl on /proc/<pid>/maps (duct-tape memory.c
++ * mach_vm_region_recurse + Process::memoryRegionInfo/getNextRegion). In a League match one thread asks ~9,000 times a
++ * second, which kept two server threads at 60% each and made every other RPC of the game queue behind it (server
++ * 120% CPU in a fresh match, 2026-10-10). The same ioctl on /proc/self/maps returns the same record without the round
++ * trip; the reply is built exactly as the server builds it. Other tasks and failures of the ioctl still go to the server.
++ * Game process only; host file /tmp/rclol-no-local-region turns it off, /tmp/rclol-local-region-all enables it for
++ * every process (probe tests). Refreshed every 1024 queries for live A/B. */
++struct lregion_query {
++	unsigned long long size, query_flags, query_addr, vma_start, vma_end, vma_flags, vma_page_size, vma_offset, inode;
++	unsigned int dev_major, dev_minor, vma_name_size, build_id_size;
++	unsigned long long vma_name_addr, build_id_addr;
++};
++#define LREGION_IOCTL 0xC0686611ul /* PROCMAP_QUERY = _IOWR('f', 17, struct procmap_query), 104 bytes */
++#define LREGION_SHORT_INFO_COUNT 12 /* VM_REGION_SUBMAP_SHORT_INFO_COUNT_64 */
++#define LREGION_V0_INFO_COUNT 16    /* VM_REGION_SUBMAP_INFO_V0_COUNT_64: up to user_wired_count */
++#define LREGION_V1_INFO_COUNT 17    /* ..._V1_...: adds pages_reusable */
++#define LREGION_V2_INFO_COUNT 19    /* ..._V2_...: adds object_id_full */
++struct lregion_short_info {
++	int protection, max_protection;
++	unsigned int inheritance;
++	unsigned long long offset;
++	unsigned int user_tag, ref_count;
++	unsigned short shadow_depth;
++	unsigned char external_pager, share_mode;
++	int is_submap, behavior;
++	unsigned int object_id;
++	unsigned short user_wired_count;
++} __attribute__((packed, aligned(4)));
++struct lregion_long_info { /* vm_region_submap_info_64 (osfmk/mach/vm_region.h, pack(4)) */
++	int protection, max_protection;
++	unsigned int inheritance;
++	unsigned long long offset;
++	unsigned int user_tag, pages_resident, pages_shared_now_private, pages_swapped_out, pages_dirtied, ref_count;
++	unsigned short shadow_depth;
++	unsigned char external_pager, share_mode;
++	int is_submap, behavior;
++	unsigned int object_id;
++	unsigned short user_wired_count, pad;
++	unsigned int pages_reusable;
++	unsigned long long object_id_full;
++} __attribute__((packed, aligned(4)));
++static volatile int lregion_state; /* 0 undecided, 1 on, -1 off */
++static unsigned int lregion_calls;
++static volatile int lregion_refresh;
++static volatile int lregion_maps_fd = -1;
++static volatile int lregion_maps_pid;
++static volatile int lregion_unsupported; /* no PROCMAP_QUERY (Linux before 6.11): leave every call to the server */
++_Static_assert(sizeof(struct lregion_query) == 104, "PROCMAP_QUERY ABI");
++_Static_assert(sizeof(struct lregion_short_info) == 48, "short region reply ABI");
++_Static_assert(sizeof(struct lregion_long_info) == 76, "long region reply ABI");
++_Static_assert(__builtin_offsetof(struct lregion_long_info, pages_reusable) == 64, "V0 region reply ABI");
++_Static_assert(__builtin_offsetof(struct lregion_long_info, object_id_full) == 68, "V1 region reply ABI");
++_Static_assert(__builtin_offsetof(struct lregion_short_info, share_mode) == 31, "short share_mode");
++_Static_assert(__builtin_offsetof(struct lregion_long_info, share_mode) == 47, "long share_mode");
++_Static_assert(__builtin_offsetof(struct lregion_long_info, object_id) == 56, "long object_id");
++
++/* The reply darlingserver builds for one mapping (duct-tape memory.c, mach_vm_region_recurse), for the four counts it
++ * accepts. Returns 0 for any other count, which the caller leaves to the server: it refuses the smaller ones, and
++ * the MIG stub clamps a larger one to 19. */
++static int lregion_fill(int* info, unsigned int count, unsigned long long start, unsigned long long end,
++	unsigned long long vma_flags, unsigned long long offset)
++{
++	int prot = (int) (vma_flags & 7); /* PROCMAP_QUERY_VMA_READABLE/WRITABLE/EXECUTABLE = VM_PROT_READ/WRITE/EXECUTE */
++	int shared = (vma_flags & 8) != 0; /* PROCMAP_QUERY_VMA_SHARED */
++	int max_prot;
++	unsigned long long object = start >> 12;
++
++	if ((prot & VM_PROT_EXECUTE) && !(prot & VM_PROT_WRITE))
++		max_prot = VM_PROT_READ | VM_PROT_EXECUTE;
++	else if (prot & VM_PROT_EXECUTE)
++		max_prot = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
++	else if (prot == 0)
++		max_prot = 0;
++	else
++		max_prot = VM_PROT_READ | VM_PROT_WRITE;
++
++	if (count == LREGION_SHORT_INFO_COUNT) {
++		struct lregion_short_info out;
++		for (unsigned long i = 0; i < sizeof(out); ++i) ((char*) &out)[i] = 0;
++		out.protection = prot;
++		out.max_protection = max_prot;
++		out.inheritance = shared ? 0 /* VM_INHERIT_SHARE */ : 1 /* VM_INHERIT_COPY */;
++		out.offset = offset;
++		out.ref_count = 1;
++		out.share_mode = shared ? 4 /* SM_SHARED */ : 2 /* SM_PRIVATE */;
++		out.object_id = (unsigned int) object;
++		for (unsigned long i = 0; i < sizeof(out); ++i) ((char*) info)[i] = ((char*) &out)[i];
++		return 1;
++	}
++	if (count == LREGION_V0_INFO_COUNT || count == LREGION_V1_INFO_COUNT || count == LREGION_V2_INFO_COUNT) {
++		struct lregion_long_info out;
++		for (unsigned long i = 0; i < sizeof(out); ++i) ((char*) &out)[i] = 0;
++		out.protection = prot;
++		out.max_protection = max_prot;
++		out.inheritance = shared ? 0 : 1;
++		out.offset = offset;
++		out.pages_resident = (unsigned int) ((end - start) >> 12);
++		out.ref_count = 1;
++		out.share_mode = shared ? 4 : 2;
++		out.object_id = (unsigned int) object;
++		out.object_id_full = object;
++		/* only the words the caller asked for, as the server copies them */
++		for (unsigned long i = 0; i < count * sizeof(int); ++i) ((char*) info)[i] = ((char*) &out)[i];
++		return 1;
++	}
++	return 0;
++}
++
++extern kern_return_t __darling_rpc_mach_vm_region_recurse(mach_port_name_t target, unsigned long long* address, unsigned long long* size,
++	unsigned int* depth, int* info, unsigned int* infoCnt);
++
++/* Pacing. The one heavy caller is a loop that asks again as soon as it has an answer: through the server it made
++ * ~9,000 calls a second using 17% of a core; answered locally without a pause it made several times more, took 85% of a
++ * core, and fights got slower (61 vs 68 fps, 2026-10-10) although the server load halved. A call that follows the
++ * previous one within the pace interval waits out the rest of it, so the call rate stays what it was through the
++ * server while neither the server nor a core is spent on it. Isolated calls are not delayed. Host file
++ * /tmp/rclol-region-pace-us overrides the interval (0 = no pacing). */
++#define LREGION_DEFAULT_PACE_US 50 /* plus ~50 us of timer slack: ~105 us per call, the rate measured through the server */
++static volatile long lregion_pace_us = LREGION_DEFAULT_PACE_US;
++static volatile unsigned long long lregion_last_ns;
++
++static void lregion_pace(void)
++{
++	long pace = __atomic_load_n(&lregion_pace_us, __ATOMIC_RELAXED);
++	if (pace <= 0)
++		return;
++	struct { long tv_sec; long tv_nsec; } now, rest;
++	LINUX_SYSCALL(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, &now);
++	unsigned long long t = now.tv_sec * 1000000000ull + now.tv_nsec;
++	unsigned long long last = __atomic_exchange_n(&lregion_last_ns, t, __ATOMIC_RELAXED);
++	unsigned long long interval = (unsigned long long) pace * 1000ull;
++	if (t >= last && t - last < interval) {
++		rest.tv_sec = 0;
++		rest.tv_nsec = (long) (interval - (t - last));
++		LINUX_SYSCALL(__NR_nanosleep, &rest, 0UL);
++		LINUX_SYSCALL(__NR_clock_gettime, 1, &now);
++		__atomic_store_n(&lregion_last_ns, now.tv_sec * 1000000000ull + now.tv_nsec, __ATOMIC_RELAXED);
++	}
++}
++
++VISIBLE
++kern_return_t mach_vm_region_recurse(mach_port_name_t target, unsigned long long* address, unsigned long long* size,
++	unsigned int* depth, int* info, unsigned int* infoCnt)
++{
++	int state = __atomic_load_n(&lregion_state, __ATOMIC_ACQUIRE);
++	/* The switches are re-read a few times per second only in a process where the feature can be on (same-match A/B).
++	 * Everywhere else the first decision is final and this function makes no further system calls of its own:
++	 * LeagueClient runs the same scanner, and periodic file opens there were the one new behaviour in that process
++	 * when it died twice with an invalid RPC descriptor (2026-10-10). */
++	if (state == 0 || (lregion_refresh && (__atomic_fetch_add(&lregion_calls, 1, __ATOMIC_RELAXED) & 1023) == 0)) {
++		if (state == 0)
++			lregion_refresh = LINUX_SYSCALL(__NR_access, "/tmp/rclol-local-region-all", 0) == 0 || darling_is_league_game();
++		if (LINUX_SYSCALL(__NR_access, "/tmp/rclol-local-region-all", 0) == 0)
++			state = 1;
++		else if (LINUX_SYSCALL(__NR_access, "/tmp/rclol-no-local-region", 0) != 0 && darling_is_league_game())
++			state = 1;
++		else
++			state = -1;
++		__atomic_store_n(&lregion_state, state, __ATOMIC_RELEASE);
++		/* pacing in microseconds (host file, optional): see below */
++		long pfd = LINUX_SYSCALL(__NR_open, "/tmp/rclol-region-pace-us", 0, 0);
++		if (pfd >= 0) {
++			char digits[16];
++			long n = LINUX_SYSCALL(__NR_read, pfd, digits, sizeof(digits) - 1);
++			LINUX_SYSCALL(__NR_close, pfd);
++			long value = 0;
++			for (long i = 0; i < n && digits[i] >= '0' && digits[i] <= '9'; ++i) value = value * 10 + (digits[i] - '0');
++			if (n > 0 && value <= 100000) __atomic_store_n(&lregion_pace_us, value, __ATOMIC_RELAXED);
++		} else {
++			__atomic_store_n(&lregion_pace_us, LREGION_DEFAULT_PACE_US, __ATOMIC_RELAXED);
++		}
++	}
++	/* The four counts the server answers as asked; any other goes to it. The scanner in League asks with the long
++	 * count (19 words), so a short-only version of this path never ran in a match. A NULL depth is answered here as
++	 * before. */
++	if (state == 1 && target == mach_task_self() && address && size && info && infoCnt &&
++	    (*infoCnt == LREGION_SHORT_INFO_COUNT || *infoCnt == LREGION_V0_INFO_COUNT ||
++	     *infoCnt == LREGION_V1_INFO_COUNT || *infoCnt == LREGION_V2_INFO_COUNT)) {
++		/* One descriptor, opened once and kept at a high number. It was opened and closed for every call before
++		 * (~9,000 times a second), which churned the low descriptor numbers the rest of the process hands out.
++		 * After a fork the inherited descriptor still names the parent's address space, so it is tied to the pid;
++		 * if the application closed or replaced it, the ioctl fails and the call goes to the server. */
++		lregion_pace();
++		int fd = __atomic_load_n(&lregion_maps_fd, __ATOMIC_ACQUIRE);
++		int self = (int) LINUX_SYSCALL(__NR_getpid);
++		int fresh = 0;
++		if (fd < 0 || __atomic_load_n(&lregion_maps_pid, __ATOMIC_ACQUIRE) != self) {
++			int low = __atomic_load_n(&lregion_unsupported, __ATOMIC_ACQUIRE) ? -1 :
++				LINUX_SYSCALL(__NR_open, "/proc/self/maps", 02000000 /* O_RDONLY | O_CLOEXEC */, 0);
++			fd = -1;
++			if (low >= 0) {
++				fresh = 1;
++				fd = LINUX_SYSCALL(__NR_fcntl, low, 1030 /* F_DUPFD_CLOEXEC */, 900);
++				if (fd >= 0)
++					LINUX_SYSCALL(__NR_close, low);
++				else
++					fd = low;
++				__atomic_store_n(&lregion_maps_pid, self, __ATOMIC_RELEASE);
++				__atomic_store_n(&lregion_maps_fd, fd, __ATOMIC_RELEASE);
++			}
++		}
++		if (fd >= 0) {
++			struct lregion_query q;
++			for (unsigned long i = 0; i < sizeof(q); ++i) ((char*) &q)[i] = 0;
++			q.size = sizeof(q);
++			q.query_flags = 0x10; /* PROCMAP_QUERY_COVERING_OR_NEXT_VMA */
++			q.query_addr = *address;
++			long rv = LINUX_SYSCALL(__NR_ioctl, fd, LREGION_IOCTL, &q);
++			if (rv < 0 && rv != -LINUX_ENOENT) {
++				__atomic_store_n(&lregion_maps_fd, -1, __ATOMIC_RELEASE); /* not ours any more: reopen on the next call */
++				if (fresh) {
++					/* Opened by this call, so it is ours to close. Kernels before 6.11 have no PROCMAP_QUERY and
++					 * fail every query with ENOTTY, which used to leave one /proc/self/maps open per call; stop
++					 * trying there, as darlingserver does. */
++					LINUX_SYSCALL(__NR_close, fd);
++					if (rv == -LINUX_ENOTTY || rv == -LINUX_EINVAL)
++						__atomic_store_n(&lregion_unsupported, 1, __ATOMIC_RELEASE);
++				}
++			}
++			if (rv == -LINUX_ENOENT)
++				return KERN_INVALID_ADDRESS; /* past the last mapping, as the server answers; outputs stay untouched */
++			if (rv == 0 && lregion_fill(info, *infoCnt, q.vma_start, q.vma_end, q.vma_flags, q.vma_offset)) {
++				*address = q.vma_start;
++				*size = q.vma_end - q.vma_start;
++				if (depth) *depth = 0;
++				return KERN_SUCCESS;
++			}
++		}
++	}
++
++	/* The RPC stub reads the depth before it sends the request: give it one when the caller has none. */
++	unsigned int no_depth = 0;
++	return __darling_rpc_mach_vm_region_recurse(target, address, size, depth ? depth : &no_depth, info, infoCnt);
++}
++
+ kern_return_t semaphore_signal_trap_impl(
+ 				mach_port_name_t signal_name)
+ {
++	struct lsem* local = lsem_find(signal_name);
++	if (local)
++		return lsem_signal(local, signal_name, lsem_capture(local));
+ 	int code = dserver_rpc_semaphore_signal(signal_name);
+ 
+ 	if (code < 0) {
+@@ -223,6 +1052,9 @@ kern_return_t semaphore_signal_trap_impl(
+ kern_return_t semaphore_signal_all_trap_impl(
+ 				mach_port_name_t signal_name)
+ {
++	struct lsem* local = lsem_find(signal_name);
++	if (local)
++		return lsem_signal_all(local, signal_name, lsem_capture(local));
+ 	int code = dserver_rpc_semaphore_signal_all(signal_name);
+ 
+ 	if (code < 0) {
+@@ -237,6 +1069,9 @@ kern_return_t semaphore_signal_thread_trap_impl(
+ 				mach_port_name_t signal_name,
+ 				mach_port_name_t thread_name)
+ {
++	struct lsem* local = lsem_find(signal_name);
++	if (local)
++		return lsem_signal_thread(local, signal_name, lsem_capture(local), thread_name);
+ 	UNIMPLEMENTED_TRAP();
+ 	return KERN_FAILURE;
+ }
+@@ -300,6 +1135,9 @@ static kern_return_t semaphore_wait_common(const char* name, mach_port_name_t wa
+ kern_return_t semaphore_wait_trap_impl(
+ 				mach_port_name_t wait_name)
+ {
++	struct lsem* local = lsem_find(wait_name);
++	if (local)
++		return lsem_wait(local, wait_name, lsem_capture(local), -1, 0);
+ 	return semaphore_wait_common("semaphore_wait", wait_name, MACH_PORT_NULL, false, 0, 0);
+ }
+ 
+@@ -307,6 +1145,22 @@ kern_return_t semaphore_wait_signal_trap_impl(
+ 				mach_port_name_t wait_name,
+ 				mach_port_name_t signal_name)
+ {
++	struct lsem* localWait = lsem_find(wait_name);
++	struct lsem* localSignal = lsem_find(signal_name);
++	if (localWait || localSignal) {
++		if (localWait) {
++			struct lsem_post post;
++			post.s = localSignal;
++			post.name = signal_name;
++			post.gen = localSignal ? lsem_capture(localSignal) : 0;
++			post.done = 0;
++			return lsem_wait(localWait, wait_name, lsem_capture(localWait), -1, &post);
++		}
++		kern_return_t kr = semaphore_signal_trap_impl(signal_name);
++		if (kr != KERN_SUCCESS)
++			return kr;
++		return semaphore_wait_trap_impl(wait_name);
++	}
+ 	return semaphore_wait_common("semaphore_wait_signal", wait_name, signal_name, false, 0, 0);
+ }
+ 
+@@ -315,6 +1169,12 @@ kern_return_t semaphore_timedwait_trap_impl(
+ 				unsigned int sec,
+ 				clock_res_t nsec)
+ {
++	struct lsem* local = lsem_find(wait_name);
++	if (local) {
++		if (nsec < 0 || nsec >= 1000000000)
++			return KERN_INVALID_VALUE;
++		return lsem_wait(local, wait_name, lsem_capture(local), (long long) sec * 1000000000ll + nsec, 0);
++	}
+ 	return semaphore_wait_common("semaphore_timedwait", wait_name, MACH_PORT_NULL, true, sec, nsec);
+ }
+ 
+@@ -324,6 +1184,24 @@ kern_return_t semaphore_timedwait_signal_trap_impl(
+ 				unsigned int sec,
+ 				clock_res_t nsec)
+ {
++	struct lsem* localWait = lsem_find(wait_name);
++	struct lsem* localSignal = lsem_find(signal_name);
++	if (localWait || localSignal) {
++		if (localWait) {
++			struct lsem_post post;
++			if (nsec < 0 || nsec >= 1000000000)
++				return KERN_INVALID_VALUE;
++			post.s = localSignal;
++			post.name = signal_name;
++			post.gen = localSignal ? lsem_capture(localSignal) : 0;
++			post.done = 0;
++			return lsem_wait(localWait, wait_name, lsem_capture(localWait), (long long) sec * 1000000000ll + nsec, &post);
++		}
++		kern_return_t kr = semaphore_signal_trap_impl(signal_name);
++		if (kr != KERN_SUCCESS)
++			return kr;
++		return semaphore_timedwait_trap_impl(wait_name, sec, nsec);
++	}
+ 	return semaphore_wait_common("semaphore_timedwait_signal", wait_name, signal_name, true, sec, nsec);
+ }
+ 
+diff --git a/libsyscall/CMakeLists.txt b/libsyscall/CMakeLists.txt
+index b727a2c864e50f4146b0e9e36846ea61adedd8e0..096850b122feb932c5aadfe7d817bf1cce297704 100755
+--- a/libsyscall/CMakeLists.txt
++++ b/libsyscall/CMakeLists.txt
+@@ -112,6 +112,19 @@ foreach(MIG_FILENAME IN LISTS LIBSYSCALL_MIGS)
+ 	)
+ endforeach()
+ 
++# darling-lol: emulation/src/xnu_syscall/mach/impl/mach_traps.c wraps
++# semaphore_create/semaphore_destroy (process-local semaphores) and
++# mach_vm_region_recurse (own task). The MIG stubs get private names,
++# which the wrappers call.
++foreach(MIG_ARCH i386 x86_64)
++	set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/mach/task-${MIG_ARCH}-User.c" PROPERTIES
++		COMPILE_DEFINITIONS "semaphore_create=__darling_rpc_semaphore_create;semaphore_destroy=__darling_rpc_semaphore_destroy"
++	)
++	set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/mach/mach_vm-${MIG_ARCH}-User.c" PROPERTIES
++		COMPILE_DEFINITIONS "mach_vm_region_recurse=__darling_rpc_mach_vm_region_recurse"
++	)
++endforeach()
++
+ # mach/exc also needs the server component
+ list(APPEND syscall_mig_sources_32 "${CMAKE_CURRENT_BINARY_DIR}/mach/exc-i386-Server.c")
+ list(APPEND syscall_mig_sources_64 "${CMAKE_CURRENT_BINARY_DIR}/mach/exc-x86_64-Server.c")
