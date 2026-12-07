@@ -58,14 +58,6 @@
       "new_files": []
     },
     {
-      "path": "src/external/OpenDirectory",
-      "revision": "67a8ad2ed0b06775bf53839446e2df7d49ab1c96",
-      "repository": "https://github.com/darlinghq/darling-opendirectory.git",
-      "patch": "patches/OpenDirectory.patch",
-      "modified_files": 1,
-      "new_files": []
-    },
-    {
       "path": "src/external/cocotron",
       "revision": "c8d38d16a9f613d300157bebbab2b9501bc0c274",
       "repository": "https://github.com/darlinghq/darling-cocotron.git",
@@ -98,30 +90,6 @@
         "AppKit/X11.backend/WaylandWindow.m",
         "AppKit/X11.backend/X11DisplayWayland.m"
       ]
-    },
-    {
-      "path": "src/external/compiler-rt",
-      "revision": "5fd9bc0effa307b99b35da59ce579e8e031c22da",
-      "repository": "https://github.com/darlinghq/darling-compiler-rt.git",
-      "patch": "patches/compiler-rt.patch",
-      "modified_files": 2,
-      "new_files": []
-    },
-    {
-      "path": "src/external/configd",
-      "revision": "98e52de19c52f7938e581ed20385f38abd7fa197",
-      "repository": "https://github.com/darlinghq/darling-configd.git",
-      "patch": "patches/configd.patch",
-      "modified_files": 2,
-      "new_files": []
-    },
-    {
-      "path": "src/external/corecrypto",
-      "revision": "875f1cd9e75b0029d872b88ce8a77da276c00c84",
-      "repository": "https://github.com/darlinghq/darling-corecrypto.git",
-      "patch": "patches/corecrypto.patch",
-      "modified_files": 4,
-      "new_files": []
     },
     {
       "path": "src/external/corefoundation",
@@ -161,24 +129,12 @@
       ]
     },
     {
-      "path": "src/external/dyld",
-      "revision": "63f667cf06d7ed59553adebb0c8d70a117135ac9",
-      "repository": "https://github.com/darlinghq/darling-dyld.git",
-      "patch": "patches/dyld.patch",
-      "modified_files": 11,
-      "new_files": [
-        "src/dc_image_snapshot.h"
-      ]
-    },
-    {
       "path": "src/external/foundation",
-      "revision": "55a4341b470c2a56fea667c1d2167fb074226f04",
+      "revision": "8b0fe3afad59a2dd59b34212c947a15fcb6353f4",
       "repository": "https://github.com/darlinghq/darling-foundation.git",
       "patch": "patches/foundation.patch",
-      "modified_files": 11,
-      "new_files": [
-        "src/NSConstantNumber.m"
-      ]
+      "modified_files": 1,
+      "new_files": []
     },
     {
       "path": "src/external/iokitd",
@@ -237,77 +193,11 @@
       "new_files": []
     },
     {
-      "path": "src/external/libkqueue",
-      "revision": "b0795a2e1dab5331116770139bfea8d832478f5f",
-      "repository": "https://github.com/darlinghq/darling-libkqueue.git",
-      "patch": "patches/libkqueue.patch",
-      "modified_files": 17,
-      "new_files": []
-    },
-    {
       "path": "src/external/libmalloc",
       "revision": "85451d4de94a600ea42c259112292b62ffffb20d",
       "repository": "https://github.com/darlinghq/darling-libmalloc.git",
       "patch": "patches/libmalloc.patch",
       "modified_files": 2,
-      "new_files": []
-    },
-    {
-      "path": "src/external/libnetwork",
-      "revision": "56c5fad43f24a40d8ca7f8a1d0badedfeaf7e64e",
-      "repository": "https://github.com/darlinghq/darling-libnetwork.git",
-      "patch": "patches/libnetwork.patch",
-      "modified_files": 4,
-      "new_files": []
-    },
-    {
-      "path": "src/external/libnotify",
-      "revision": "98156d3f847a3ced6c5f52c12a889047bc4f9b20",
-      "repository": "https://github.com/darlinghq/darling-Libnotify.git",
-      "patch": "patches/libnotify.patch",
-      "modified_files": 1,
-      "new_files": []
-    },
-    {
-      "path": "src/external/libplatform",
-      "revision": "5a3e5b529d25c70257dcfa97e94f1826e71e9f40",
-      "repository": "https://github.com/darlinghq/darling-libplatform.git",
-      "patch": "patches/libplatform.patch",
-      "modified_files": 7,
-      "new_files": [
-        "private/platform/string_avx2.h"
-      ]
-    },
-    {
-      "path": "src/external/libpthread",
-      "revision": "f07f265bfbcf071c1adfc808de971e053ea5edc5",
-      "repository": "https://github.com/darlinghq/darling-libpthread.git",
-      "patch": "patches/libpthread.patch",
-      "modified_files": 2,
-      "new_files": []
-    },
-    {
-      "path": "src/external/libresolv",
-      "revision": "cf955392e5449efb269b8b3510c755085fd36a2d",
-      "repository": "https://github.com/darlinghq/darling-libresolv.git",
-      "patch": "patches/libresolv.patch",
-      "modified_files": 1,
-      "new_files": []
-    },
-    {
-      "path": "src/external/libtrace",
-      "revision": "8cf07f02b15f7dca6436882a03678fff0392eaf6",
-      "repository": "https://github.com/darlinghq/darling-libtrace.git",
-      "patch": "patches/libtrace.patch",
-      "modified_files": 1,
-      "new_files": []
-    },
-    {
-      "path": "src/external/libxpc",
-      "revision": "394e033333d3c253a12f08a99090c113b0917d00",
-      "repository": "https://github.com/darlinghq/darling-libxpc.git",
-      "patch": "patches/libxpc.patch",
-      "modified_files": 3,
       "new_files": []
     },
     {
@@ -341,10 +231,10 @@
     },
     {
       "path": "src/external/security",
-      "revision": "3cfffcf2c5b5900169c964facdf42cc05c23005c",
+      "revision": "d2c38867f01df16073f63516ed32c4b65a69082e",
       "repository": "https://github.com/darlinghq/darling-security.git",
       "patch": "patches/security.patch",
-      "modified_files": 19,
+      "modified_files": 10,
       "new_files": [
         "OSX/libsecurity_codesigning/lib/rclol_signing_trace.h",
         "OSX/sec/Security/DarlingKeychain.h",
@@ -410,19 +300,6 @@
         "private-include/indium/vertex-input.private.hpp",
         "private-include/indium/texture-sync.private.hpp"
       ]
-    },
-    {
-      "path": "src/external/cfnetwork",
-      "revision": "e7e3db881008d883f82914765a72ce842bcba735",
-      "repository": "https://github.com/darlinghq/darling-cfnetwork.git",
-      "patch": "patches/cfnetwork.patch",
-      "modified_files": 7,
-      "new_files": []
-    },
-    {
-      "path": "src/external/cctools-port",
-      "revision": "d9456c221e1f462e17c0b3297748bc089d5a861e",
-      "patch": "patches/cctools-port.patch"
     }
   ],
   "omitted": [
