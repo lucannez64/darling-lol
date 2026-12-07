@@ -40,6 +40,37 @@ fi
 # The value names come from a bracket that does not exclude anything CMake puts in
 # an entry name: dashes, dots and pluses appear (e.g. Some-Dashed.var:FILEPATH=...).
 cache=build/darling-src/build/CMakeCache.txt
+# Darling's clang_version_check rejects anything but clang, and its CMakeLists only
+# searches for clang while CMAKE_C_COMPILER is undefined. Without an explicit compiler a
+# configure that once ran before clang was installed (or with CC pointing at GCC) cached
+# the host's default cc, and every later run failed in clang_version_check even with clang
+# present (issue #409). Resolve clang here (CC/CXX win when set) and pass it to CMake.
+compilers=$(python3 tools/llvm_tools.py compilers) || exit 1
+c_compiler=$(printf '%s\n' "$compilers" | sed -n 1p)
+cxx_compiler=$(printf '%s\n' "$compilers" | sed -n 2p)
+c_extra_flags=$(printf '%s\n' "$compilers" | sed -n 3p)
+cxx_extra_flags=$(printf '%s\n' "$compilers" | sed -n 4p)
+if [ -z "$c_compiler" ] || [ -z "$cxx_compiler" ]; then
+  echo 'error: could not resolve the clang C and C++ compilers' >&2
+  exit 1
+fi
+# Changing the compiler of a populated cache is a CMake error rather than a re-detection,
+# so a cache configured with another compiler is dropped together with CMake's per-version
+# compiler detection. Object files stay; make rebuilds what the new flags invalidate.
+same_compiler() {
+  [ -z "$1" ] || [ "$(readlink -f -- "$1" 2>/dev/null || printf '%s' "$1")" = \
+    "$(readlink -f -- "$2" 2>/dev/null || printf '%s' "$2")" ]
+}
+if [ -f "$cache" ]; then
+  cached_c=$(sed -n 's/^CMAKE_C_COMPILER:[A-Z]*=//p' "$cache" | head -n 1)
+  cached_cxx=$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' "$cache" | head -n 1)
+  if ! same_compiler "$cached_c" "$c_compiler" || ! same_compiler "$cached_cxx" "$cxx_compiler"; then
+    printf 'note: %s was configured with %s / %s; reconfiguring with %s / %s.\n' \
+      "$cache" "${cached_c:-?}" "${cached_cxx:-?}" "$c_compiler" "$cxx_compiler" >&2
+    rm -f -- "$cache"
+    rm -rf -- build/darling-src/build/CMakeFiles/[0-9]*
+  fi
+fi
 if [ -f "$cache" ]; then
   missing=$(sed -n 's/^[^:#/][^:]*:FILEPATH=//p' "$cache" |
     while IFS= read -r path; do
@@ -59,12 +90,23 @@ fi
 # would pick up, so the stamp covers the prepared checkout, this script's flags and the
 # cache; anything it cannot read reconfigures instead of skipping.
 reconfigured=0
+darling_components=${RCLOL_DARLING_COMPONENTS:-cli,gui_frameworks,gui_stubs}
+skip_legacy_libressl=${RCLOL_SKIP_LEGACY_LIBRESSL:-ON}
+skip_openjdk=${RCLOL_SKIP_OPENJDK:-ON}
+fast_stubs=${RCLOL_FAST_STUBS:-ON}
 if [ "${RCLOL_FORCE_RECONFIGURE:-0}" = 1 ] ||
   ! python3 build/runtime/tools/build-configure-stamp.py --root "$repo" check; then
+  c_flags="-O3 -march=native -mtune=generic -pipe${c_extra_flags:+ $c_extra_flags}"
+  cxx_flags="-O3 -march=native -mtune=generic -pipe${cxx_extra_flags:+ $cxx_extra_flags}"
   cmake -S build/darling-src -B build/darling-src/build -G 'Unix Makefiles' \
+    -DCMAKE_C_COMPILER="$c_compiler" -DCMAKE_CXX_COMPILER="$cxx_compiler" \
     -DCMAKE_BUILD_TYPE= -DTARGET_i386=OFF -DCMAKE_INSTALL_PREFIX=/usr/local -DENABLE_METAL=ON \
-    -DCMAKE_C_FLAGS="-O3 -march=native -mtune=generic -pipe" \
-    -DCMAKE_CXX_FLAGS="-O3 -march=native -mtune=generic -pipe"
+    -DCOMPONENTS="$darling_components" \
+    -DDARLING_SKIP_LEGACY_LIBRESSL="$skip_legacy_libressl" \
+    -DDARLING_SKIP_OPENJDK="$skip_openjdk" \
+    -DDARLING_FAST_STUBS="$fast_stubs" \
+    -DCMAKE_C_FLAGS="$c_flags" \
+    -DCMAKE_CXX_FLAGS="$cxx_flags"
   reconfigured=1
   python3 build/runtime/tools/build-configure-stamp.py --root "$repo" record || \
     echo 'warning: CMake configure stamp not recorded; the next build reconfigures' >&2
