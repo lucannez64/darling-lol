@@ -183,11 +183,41 @@ class PatchQueueTests(unittest.TestCase):
         self.assertEqual(self.f.pq("import", "demo", "--worktree", str(Path(self.tmp.name) / "wt")), 1)
         self.assertIn("already exists", self.f.output)
 
-    def test_export_refuses_a_single_patch_without_convert(self) -> None:
+    def test_export_without_convert_writes_the_single_patch_back(self) -> None:
+        before = (self.f.project / "patches/demo.patch").read_text()
         self.assertEqual(self.f.pq("split", "demo"), 0, self.f.output)
-        self.assertEqual(self.f.pq("export", "demo"), 1)
-        self.assertIn("--convert", self.f.output)
-        self.assertTrue((self.f.project / "patches/demo.patch").exists())
+        self.assertEqual(self.f.pq("export", "demo"), 0, self.f.output)
+        self.assertEqual((self.f.project / "patches/demo.patch").read_text(), before)
+        self.assertFalse((self.f.project / "patches/demo").exists())
+        self.assertEqual(self.f.manifest()["components"][0]["patch"], "patches/demo.patch")
+
+    def test_single_patch_rebase_moves_the_pin_and_keeps_wide_sections(self) -> None:
+        text = self.f.diff_from_base()
+        env = patchkit.git_environment(self.f.project / ".git/demo-index")
+        tree = subprocess.run(["git", "-C", str(self.f.repo), "write-tree"], env=env, text=True,
+                              capture_output=True, check=True).stdout.strip()
+        whole = git(self.f.repo, "diff", "-U200", self.f.rev, tree, "--", "alpha.c")
+        others = [s for s in text.split("diff --git ")[1:] if not s.startswith("a/alpha.c ")]
+        (self.f.project / "patches/demo.patch").write_text(whole + "".join("diff --git " + s for s in others))
+        upstream = Path(self.tmp.name) / "upstream-wt"
+        git(self.f.repo, "worktree", "add", "-q", "--detach", str(upstream), self.f.rev)
+        (upstream / "beta.c").write_text(BASE["beta.c"].replace("beta 0\n", "beta zero\n"))
+        git(upstream, "commit", "-qam", "upstream: beta zero")
+        new = git(upstream, "rev-parse", "HEAD").strip()
+
+        worktree = Path(self.tmp.name) / "pq-demo"
+        self.assertEqual(self.f.pq("import", "demo", "--worktree", str(worktree)), 0, self.f.output)
+        git(worktree, "rebase", "-q", "--onto", new, self.f.rev)
+        self.assertEqual(self.f.pq("export", "demo", "--base", new), 0, self.f.output)
+        comp = self.f.manifest()["components"][0]
+        self.assertEqual((comp["revision"], comp["patch"]), (new, "patches/demo.patch"))
+        patch = (self.f.project / "patches/demo.patch").read_text()
+        alpha = patch.split("diff --git a/alpha.c b/alpha.c\n", 1)[1].split("\ndiff --git ", 1)[0]
+        self.assertIn("@@ -1,20 +1,20 @@", alpha)
+        self.assertIn("+beta ten", patch)
+        self.assertNotIn("beta zero", patch)
+        self.assertEqual(patchkit._expected_patched_tree(self.f.repo, new, patch),
+                         git(worktree, "rev-parse", "HEAD^{tree}").strip())
 
     def test_rebase_drops_what_upstream_took_and_moves_the_pin(self) -> None:
         self.split_and_convert()
