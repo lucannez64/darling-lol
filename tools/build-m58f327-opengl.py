@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Build isolated CGL candidates using the configured build's compile/link flags."""
+import os
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 project = Path(__file__).resolve().parent.parent
 framework = project / 'build/darling-src/build/src/frameworks/OpenGL'
@@ -21,6 +23,8 @@ link = shlex.split((framework/'CMakeFiles/OpenGL.dir/link.txt').read_text())
 link[link.index('CMakeFiles/OpenGL.dir/OpenGL.c.o')] = str(object_file)
 link[link.index('-o')+1] = str(project/'build/m327-OpenGL')
 run(link, framework)
+if os.environ.get('RCLOL_SKIP_PROBES') == '1':
+    sys.exit(0)
 for name in ['context', 'render', 'planes', 'direct', 'resolver']:
     obj = project/f'build/m327-{name}-check.o'
     source = project/'tools/riot-gl-resolver-check.c' if name == 'resolver' else project/'tools/m58f352-cgl-direct-check.c' if name == 'direct' else project/'tools/m58f340-cgl-planes-check.c' if name == 'planes' else project/f'tools/m58f327-cgl-{name}-check.c'

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Build CoreText's font-list compatibility override and standalone regression."""
 from pathlib import Path
+import os
 import shlex
 import subprocess
+import sys
 
 root = Path(__file__).resolve().parent.parent
 folder = root / 'build/darling-src/build/src/external/cocotron/CoreText'
@@ -24,6 +26,8 @@ fontconfig = str(root / 'build/darling-src/build/src/native/libfontconfig.dylib'
 if not any(value.endswith('/libfontconfig.dylib') and not value.startswith('-') for value in link):
     link.append(fontconfig)
 subprocess.run(link, cwd=folder, check=True)
+if os.environ.get('RCLOL_SKIP_PROBES') == '1':
+    sys.exit(0)
 obj = root / 'build/riot-coretext-font-list-check.o'
 subprocess.run(['clang', *flags['C_DEFINES'], *flags['C_INCLUDES'], *flags['C_FLAGS'],
                 '-O2', '-Wno-macro-redefined', '-c', str(root / 'tools/riot-coretext-font-list-check.m'),
