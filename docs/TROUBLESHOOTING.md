@@ -908,6 +908,12 @@ sudo rm -rf /usr/local/libexec/darling/dev
 sudo ln -s /Volumes/SystemRoot/dev /usr/local/libexec/darling/dev
 ```
 
+## Task bar shows a generic X11 icon for the Riot and League windows
+
+Each window publishes the icon of its own application bundle as `_NET_WM_ICON`, read from the bundle's `CFBundleIconFile` at run time, as macOS does; nothing is extracted or written to disk. Cocotron used to decode only the classic `.icns` bitmaps, while the Riot Client and League bundles carry modern entries: PNG (`RiotClientServices`) or JPEG 2000 (the `Riot Client` window, `LeagueClientUx` and the game). Those decoded to no image, so KDE, GNOME and other task bars fell back to a generic icon.
+
+PNG entries are decoded by Onyx2D itself. JPEG 2000 entries are decoded with the host's OpenJPEG (`libopenjp2.so.7`: `libopenjp2-7` on Debian/Ubuntu, `openjpeg2` on Fedora and Arch), loaded through Darling's ELF bridge the first time such an icon is read. FFmpeg already depends on it on these distributions. Without it the window keeps the generic icon; nothing else changes. Check a window with `xprop _NET_WM_ICON` (click the window): `not found` means no decodable icon. The opt-in `--window-entries` desktop entries described in [SETUP](SETUP.md#named-windows-in-the-gnome-overview-opt-in) still take precedence where a shell matches windows by `StartupWMClass`.
+
 ## Language dropdown closes Riot, or client resize leaves a clipped UI
 
 The [report in issue #1](https://github.com/lucannez64/darling-lol/issues/1#issuecomment-6194498757) contains an Electron renderer abort with `Symbol not found: _CTFontDescriptorCreateMatchingFontDescriptors`. CoreText now exports font-descriptor matching and localized-attribute lookup, and enumerates installed font families through fontconfig instead of returning a null stub. Localized lookup currently falls back to canonical font names. The standalone font-list check exercises Chromium's sequence, including mandatory family matching and retained results.
