@@ -3640,7 +3640,7 @@ index 322e186..1817510 100644
  
  	for (const auto& index: queueFamilyIndices) {
  		VkQueue queue;
-@@ -294,9 +608,441 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
+@@ -294,9 +608,445 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
  			abort();
  		}
  	}
@@ -3934,15 +3934,19 @@ index 322e186..1817510 100644
 +		const uint64_t bodyHash = fnv1a64(buf.data() + bodyOffset, buf.size() - bodyOffset);
 +		memcpy(buf.data() + bodyHashOffset, &bodyHash, sizeof(bodyHash));
 +
-+		std::string tmpPath = path + ".tmp." + std::to_string(getpid());
-+		if (FILE* f = fopen(tmpPath.c_str(), "wb")) {
-+			bool ok = fwrite(buf.data(), 1, buf.size(), f) == buf.size();
-+			fclose(f);
-+			if (ok) {
-+				rename(tmpPath.c_str(), path.c_str());
-+				return;
-+			}
++		// Each writer gets its own temporary file: two threads that miss the same entry would otherwise
++		// share one name, and one could clobber it while the other renames it into place.
++		std::string tmpPath = path + ".tmp.XXXXXX";
++		const int fd = mkstemp(&tmpPath[0]);
++		if (fd < 0) return;
++		FILE* f = fdopen(fd, "wb");
++		if (!f) {
++			close(fd);
++			unlink(tmpPath.c_str());
++			return;
 +		}
++		const bool ok = fwrite(buf.data(), 1, buf.size(), f) == buf.size();
++		if (fclose(f) == 0 && ok && rename(tmpPath.c_str(), path.c_str()) == 0) return;
 +		unlink(tmpPath.c_str());
 +	}
 +
@@ -4082,7 +4086,7 @@ index 322e186..1817510 100644
  	if (_oneshotCommandPool) {
  		DynamicVK::vkDestroyCommandPool(_device, _oneshotCommandPool, nullptr);
  	}
-@@ -308,6 +1054,23 @@ std::string Indium::PrivateDevice::name() const {
+@@ -308,6 +1058,23 @@ std::string Indium::PrivateDevice::name() const {
  	return _properties.deviceName;
  };
  
@@ -4106,7 +4110,7 @@ index 322e186..1817510 100644
  std::shared_ptr<Indium::CommandQueue> Indium::PrivateDevice::newCommandQueue() {
  	return std::make_shared<PrivateCommandQueue>(shared_from_this());
  };
-@@ -317,9 +1080,9 @@ std::shared_ptr<Indium::RenderPipelineState> Indium::PrivateDevice::newRenderPip
+@@ -317,9 +1084,9 @@ std::shared_ptr<Indium::RenderPipelineState> Indium::PrivateDevice::newRenderPip
  };
  
  std::shared_ptr<Indium::ComputePipelineState> Indium::PrivateDevice::newComputePipelineState(const ComputePipelineDescriptor& descriptor, PipelineOption options, std::shared_ptr<ComputePipelineReflection> reflection) {
@@ -4119,7 +4123,7 @@ index 322e186..1817510 100644
  	return std::make_shared<PrivateComputePipelineState>(shared_from_this(), descriptor);
  };
  
-@@ -336,10 +1099,57 @@ std::shared_ptr<Indium::Buffer> Indium::PrivateDevice::newBuffer(const void* poi
+@@ -336,10 +1103,57 @@ std::shared_ptr<Indium::Buffer> Indium::PrivateDevice::newBuffer(const void* poi
  };
  
  std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* data, size_t length) {
@@ -4181,7 +4185,7 @@ index 322e186..1817510 100644
  	PrivateLibrary::FunctionInfoMap funcInfoMap;
  
  	for (const auto& [name, info]: outputInfo.functionInfos) {
-@@ -357,12 +1167,43 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
+@@ -357,12 +1171,43 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
  				break;
  		}
  
@@ -4227,7 +4231,7 @@ index 322e186..1817510 100644
  	return lib;
  };
  
-@@ -382,6 +1223,19 @@ std::shared_ptr<Indium::Device> Indium::createSystemDefaultDevice() {
+@@ -382,6 +1227,19 @@ std::shared_ptr<Indium::Device> Indium::createSystemDefaultDevice() {
  	return globalDeviceList.empty() ? nullptr : globalDeviceList.front();
  };
  
@@ -4247,7 +4251,7 @@ index 322e186..1817510 100644
  void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
  	// this is held for the entire duration of the poll so we can
  	// ensure we're the only one polling, which allows us to avoid
-@@ -393,9 +1247,35 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
+@@ -393,9 +1251,35 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
  	const std::vector<VkSemaphore> semaphores = _eventLoopSemaphores;
  	const std::vector<uint64_t> values = _eventLoopWaitValues;
  	const std::vector<std::function<void()>> callbacks = _eventLoopCallbacks;
@@ -4283,7 +4287,7 @@ index 322e186..1817510 100644
  	VkSemaphoreWaitInfo info {};
  	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
  	info.semaphoreCount = semaphores.size();
-@@ -403,7 +1283,19 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
+@@ -403,7 +1287,19 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
  	info.pValues = values.data();
  	info.flags = VK_SEMAPHORE_WAIT_ANY_BIT;
  
@@ -4304,7 +4308,7 @@ index 322e186..1817510 100644
  
  	if (result == VK_TIMEOUT) {
  		// timed out with no semaphores ready
-@@ -474,15 +1366,171 @@ void Indium::PrivateDevice::waitForSemaphore(VkSemaphore semaphore, uint64_t tar
+@@ -474,15 +1370,171 @@ void Indium::PrivateDevice::waitForSemaphore(VkSemaphore semaphore, uint64_t tar
  		_eventLoopSemaphores.push_back(semaphore);
  		_eventLoopWaitValues.push_back(targetValue);
  		_eventLoopCallbacks.push_back(callback);
