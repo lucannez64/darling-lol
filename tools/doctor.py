@@ -256,16 +256,30 @@ def wayland_socket_path(env):
     return '%s/%s' % (env.get('XDG_RUNTIME_DIR', ''), display or 'wayland-0')
 
 
-def wayland_library(env, here=None):
-    """Where the runtime build puts libdarling-wayland.so: the workspace, or the checkout around this file."""
+def checkout_file(env, relative, here=None):
+    """`relative` under the workspace or the checkout around this file, the first that has it."""
     here = Path(here or __file__).resolve()
     roots = [Path(env['DARLING_WORKSPACE'])] if env.get('DARLING_WORKSPACE') else []
-    # tools/doctor.py -> checkout (parents[1]); build/runtime/tools/doctor.py -> checkout (parents[3]).
-    roots += [parent for index, parent in enumerate(here.parents) if index in (1, 3)]
+    # build/runtime/tools/doctor.py -> checkout (parents[3]); tools/doctor.py -> checkout (parents[1]).
+    if here.parts[-4:-1] == ('build', 'runtime', 'tools') and len(here.parents) > 3:
+        roots.append(here.parents[3])
+    roots += [parent for index, parent in enumerate(here.parents)
+              if index in (1, 3) and parent not in roots]
     for root in roots:
-        if (root / WAYLAND_LIBRARY).is_file():
-            return root / WAYLAND_LIBRARY
-    return (roots[0] if roots else here.parent) / WAYLAND_LIBRARY
+        if (root / relative).is_file():
+            return root / relative
+    return (roots[0] if roots else here.parent) / relative
+
+
+def wayland_library(env, here=None):
+    """Where the runtime build puts libdarling-wayland.so: the workspace, or the checkout around this file."""
+    return checkout_file(env, WAYLAND_LIBRARY, here)
+
+
+# install-runtime.sh records this stamp only after every overlay was rebuilt, installed and
+# signed. Without it the prefix still holds the overlays of an older update, which is how
+# League 16.23 kept crashing at the loading screen after an interrupted update (issue #417).
+OVERLAY_STAMP = Path('build/runtime/overlay-stamp.json')
 
 
 def wayland_facts(env):
@@ -455,6 +469,7 @@ def gather(prefix=None, env=None, proc_root=Path('/proc'), sys_root=Path('/sys')
 
     socket = prefix / '.darlingserver.sock'
     runtime_bin = runtime_dir(env)
+    overlay_stamp = checkout_file(env, OVERLAY_STAMP)
     return {
         'host': {
             'distro': release.get('PRETTY_NAME') or platform.system(),
@@ -497,6 +512,7 @@ def gather(prefix=None, env=None, proc_root=Path('/proc'), sys_root=Path('/sys')
         'trace_env': sorted(key for key, value in env.items() if value and TRACE_ENV.match(key)),
         'switches': active_switches(prefix, host_tmp),
         'wayland': wayland_facts(env),
+        'overlay_stamp': {'path': str(overlay_stamp), 'found': overlay_stamp.is_file()},
         'tools':{name: which(name) for name in ('xprop', 'xdpyinfo', 'vulkaninfo', 'dmesg', 'coredumpctl')},
     }
 
@@ -746,6 +762,19 @@ def check_prefix(facts):
     return 'ok', facts['prefix']
 
 
+def check_overlays(facts):
+    """Warn when the last update did not finish installing the per-user overlays."""
+    if not facts.get('prefix_launchd'):
+        return 'ok', 'Runtime not installed yet'
+    stamp = facts.get('overlay_stamp') or {}
+    if stamp.get('found'):
+        return 'ok', 'Overlays of this checkout are installed'
+    return 'warn', ('No overlay stamp at %s: the last update did not finish installing the runtime '
+                    'overlays, so the game may run older Metal and AppKit overlays than this checkout. '
+                    'Run `sh scripts/update.sh --verbose` from this checkout and let it finish; a full '
+                    'overlay rebuild can take several minutes' % stamp.get('path', OVERLAY_STAMP))
+
+
 def check_runtime_dev(facts):
     """Inside Darling /dev is <runtime>/dev, which must be the host's /dev (issue #404).
 
@@ -808,6 +837,7 @@ CHECKS = (
     ('runtime_signing', 'Runtime signing', check_runtime_signing),
     ('prefix', 'Darling prefix', check_prefix),
     ('runtime_dev', 'Darling /dev', check_runtime_dev),
+    ('overlays', 'Runtime overlays', check_overlays),
     ('runtime', 'Darling runtime', check_runtime),
     ('markers', 'Runtime markers', check_stale_markers),
 )

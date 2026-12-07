@@ -31,6 +31,7 @@ def facts(**overrides):
         'prefix_exists': True,
         'prefix_launchd': True,
         'runtime_dev': {'kind': 'link', 'target': '/Volumes/SystemRoot/dev'},
+        'overlay_stamp': {'path': '/home/user/darling-lol/build/runtime/overlay-stamp.json', 'found': True},
         'prefix_socket': True,
         'prefix_state': {'pid': 0, 'state': 'absent', 'stale_markers': 0},
         'psr': '0',
@@ -471,6 +472,48 @@ class RuntimeDevTests(unittest.TestCase):
     def test_skipped_before_the_runtime_is_installed(self):
         status, _ = doctor.check_runtime_dev(facts(prefix_launchd=False, runtime_dev={'kind': 'dir', 'target': ''}))
         self.assertEqual(status, 'ok')
+
+
+class OverlayStampTests(unittest.TestCase):
+    """Issue #417: an interrupted update left the 16.23-crashing Metal overlay installed."""
+
+    def test_installed_overlays_pass(self):
+        self.assertEqual(doctor.check_overlays(facts())[0], 'ok')
+
+    def test_missing_stamp_warns_and_names_the_update(self):
+        status, message = doctor.check_overlays(facts(overlay_stamp={'path': '/c/build/runtime/overlay-stamp.json',
+                                                                     'found': False}))
+        self.assertEqual(status, 'warn')
+        self.assertIn('/c/build/runtime/overlay-stamp.json', message)
+        self.assertIn('scripts/update.sh', message)
+
+    def test_skipped_before_the_runtime_is_installed(self):
+        status, _ = doctor.check_overlays(facts(prefix_launchd=False, overlay_stamp={'path': '', 'found': False}))
+        self.assertEqual(status, 'ok')
+
+    def test_stamp_is_found_next_to_the_rendered_copy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            checkout = Path(folder)
+            rendered = checkout / 'build/runtime/tools/doctor.py'
+            rendered.parent.mkdir(parents=True)
+            rendered.write_text('')
+            missing = doctor.checkout_file({}, doctor.OVERLAY_STAMP, rendered)
+            self.assertEqual(missing, checkout / doctor.OVERLAY_STAMP)
+            self.assertFalse(missing.is_file())
+            (checkout / doctor.OVERLAY_STAMP).write_text('{}')
+            self.assertEqual(doctor.checkout_file({}, doctor.OVERLAY_STAMP, rendered),
+                             checkout / doctor.OVERLAY_STAMP)
+
+    def test_gather_reports_the_workspace_stamp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder) / 'workspace'
+            (workspace / doctor.OVERLAY_STAMP).parent.mkdir(parents=True)
+            (workspace / doctor.OVERLAY_STAMP).write_text('{}')
+            data = doctor.gather(prefix=Path(folder), env={'DARLING_WORKSPACE': str(workspace)},
+                                 host_tmp=Path(folder), which=lambda name: None,
+                                 perf_probe=lambda: 'ok')
+            self.assertEqual(data['overlay_stamp'], {'path': str(workspace / doctor.OVERLAY_STAMP),
+                                                     'found': True})
 
 
 class GpuAndVulkanTests(unittest.TestCase):
