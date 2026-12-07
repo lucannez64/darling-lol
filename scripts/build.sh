@@ -59,10 +59,18 @@ fi
 # would pick up, so the stamp covers the prepared checkout, this script's flags and the
 # cache; anything it cannot read reconfigures instead of skipping.
 reconfigured=0
+darling_components=${RCLOL_DARLING_COMPONENTS:-cli,gui_frameworks,gui_stubs}
+skip_legacy_libressl=${RCLOL_SKIP_LEGACY_LIBRESSL:-ON}
+skip_openjdk=${RCLOL_SKIP_OPENJDK:-ON}
+fast_stubs=${RCLOL_FAST_STUBS:-ON}
 if [ "${RCLOL_FORCE_RECONFIGURE:-0}" = 1 ] ||
   ! python3 build/runtime/tools/build-configure-stamp.py --root "$repo" check; then
   cmake -S build/darling-src -B build/darling-src/build -G 'Unix Makefiles' \
     -DCMAKE_BUILD_TYPE= -DTARGET_i386=OFF -DCMAKE_INSTALL_PREFIX=/usr/local -DENABLE_METAL=ON \
+    -DCOMPONENTS="$darling_components" \
+    -DDARLING_SKIP_LEGACY_LIBRESSL="$skip_legacy_libressl" \
+    -DDARLING_SKIP_OPENJDK="$skip_openjdk" \
+    -DDARLING_FAST_STUBS="$fast_stubs" \
     -DCMAKE_C_FLAGS="-O3 -march=native -mtune=generic -pipe" \
     -DCMAKE_CXX_FLAGS="-O3 -march=native -mtune=generic -pipe"
   reconfigured=1
