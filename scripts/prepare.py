@@ -5,6 +5,7 @@ from pathlib import Path
 # --check-only must not create import caches in the source package either.
 sys.dont_write_bytecode=True
 from common import ROOT,render
+from patchseries import combined_path,component_patch_text,component_patches,is_series
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--source',type=Path,default=ROOT/'build/darling-src')
 p.add_argument('--jobs',type=int,default=4,help='parallel submodule fetches and patch checks')
@@ -213,7 +214,7 @@ def prepare_patch(repo,patch,previous):
 # The rendered text of each patch as last applied, so a later version can revert exactly it.
 applied=ROOT/'build/applied-patches'
 def record_patch(component,patch):
-    applied.mkdir(parents=True,exist_ok=True);(applied/Path(component['patch']).name).write_text(patch)
+    applied.mkdir(parents=True,exist_ok=True);(applied/Path(combined_path(component)).name).write_text(patch)
 
 def history_texts(patch):
     """Historical versions of one patch, newest first, from one Git process.
@@ -242,10 +243,14 @@ def history_texts(patch):
         process.stdout.close();process.wait()
 
 def previous_patches(component):
-    """Earlier applied versions of a component's patch: the recorded copy, then each version in this repository's history."""
-    recorded=applied/Path(component['patch']).name
+    """Earlier applied versions of a component's patch: the recorded copy, then each version in this repository's history.
+
+    A series component keeps the combined patch's name, so the history of the
+    single file it was split from still describes a checkout prepared before.
+    """
+    recorded=applied/Path(combined_path(component)).name
     if recorded.exists():yield recorded.read_text()
-    for text in history_texts(component['patch']):yield render(text)
+    for text in history_texts(combined_path(component)):yield render(text)
 if not (source/'.git').exists():
     if a.check_only:p.error('check-only requires an existing pinned source checkout')
     if source.exists():p.error('refusing non-checkout destination; choose an empty source path')
@@ -312,14 +317,30 @@ def patch_jobs(value,cpu=None):
     cpu=max(1,int(cpu if cpu is not None else (os.cpu_count() or 1)))
     return max(1,min(8,cpu,value))
 
+def tree_after(repo,env,revision,patches):
+    run(['git','-C',str(repo),'read-tree',revision],env=env)
+    for label,text in patches:
+        result=git_run(['git','-C',str(repo),'apply','--cached','--whitespace=nowarn','-'],
+                       input=text,text=True,env=env,capture_output=True)
+        if result.returncode:raise SystemExit(f"{label} does not apply after the patches before it in its series:\n{result.stderr}")
+    return git_output(['git','-C',str(repo),'write-tree'],env=env,text=True).strip()
+
+def check_series(repo,component,combined,env):
+    """The combined text must build the same tree as the series applied in order."""
+    one_by_one=tree_after(repo,env,component['revision'],[(label,render(text)) for label,text in component_patches(component)])
+    together=tree_after(repo,env,component['revision'],[(component['series'],combined)])
+    if one_by_one!=together:
+        raise SystemExit(f"{component['series']}: the composed patch differs from the series applied in order")
+
 def prepare_component(component):
     repo=source/component['path']
-    patch=render((ROOT/component['patch']).read_text())
+    patch=render(component_patch_text(component))
     if a.check_only:
         with tempfile.TemporaryDirectory(prefix='darling-patch-index-') as tmp:
             env=git_environment(Path(tmp)/'index')
             run(['git','-C',str(repo),'read-tree',component['revision']],env=env)
             run(['git','-C',str(repo),'apply','--cached','--check','--whitespace=nowarn','-'],input=patch,text=True,env=env)
+            if is_series(component):check_series(repo,component,patch,env)
         return 'Checked '+component['path']
     prepare_patch(repo,patch,previous_patches(component))
     record_patch(component,patch)
