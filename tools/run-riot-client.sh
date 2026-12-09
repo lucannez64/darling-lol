@@ -511,6 +511,17 @@ if ! mkdir -p "$MESA_SHADER_CACHE_DIR" 2>/dev/null || [ ! -w "$MESA_SHADER_CACHE
 	mkdir -p "$MESA_SHADER_CACHE_DIR" 2>/dev/null || true
 fi
 export MESA_SHADER_CACHE_DIR
+# NVIDIA's GL and Vulkan drivers keep their shader cache in __GL_SHADER_DISK_CACHE_PATH,
+# else below $XDG_CACHE_HOME or $HOME/.cache/nvidia. Inside the guest $HOME is
+# /Users/<user>, so mkdir("/Users/<user>/.cache/nvidia/") fails and the driver silently
+# runs without a disk cache: every start recompiles every shader and pipeline. Use the
+# same host cache root as Mesa; the driver creates GLCache/ below it. A value set by the
+# user is kept.
+if [ -z "${__GL_SHADER_DISK_CACHE_PATH-}" ]; then
+	__GL_SHADER_DISK_CACHE_PATH=$cache_root/nvidia
+	mkdir -p "$__GL_SHADER_DISK_CACHE_PATH" 2>/dev/null || true
+fi
+export __GL_SHADER_DISK_CACHE_PATH
 # NVIDIA proprietary driver: limit pre-rendered frames.
 export __GL_MaxFramesAllowed="${__GL_MaxFramesAllowed:-1}"
 # Threaded optimizations stay off: with them, NVIDIA 580 (the last branch for

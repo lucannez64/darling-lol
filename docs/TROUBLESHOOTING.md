@@ -391,6 +391,18 @@ previous behaviour. Reusing the cache removes the repeated compilation; the star
 gain has not been measured separately. Cache entries are keyed by driver and GPU, so a
 driver update recompiles once and caches again.
 
+The NVIDIA proprietary driver has the same problem, silently: its GL and Vulkan
+drivers keep their cache in `__GL_SHADER_DISK_CACHE_PATH`, else below `$XDG_CACHE_HOME`
+or `$HOME/.cache/nvidia`. With the guest `$HOME`, `strace` shows
+`mkdir("/Users/<user>/.cache/nvidia/")` failing with `ENOENT` and no cache file is
+written, so every start recompiled every shader and pipeline. The launcher now sets
+
+```sh
+__GL_SHADER_DISK_CACHE_PATH=${XDG_CACHE_HOME:-$HOME/.cache}/darling-lol/nvidia   # launcher default
+```
+
+and the driver creates `GLCache/` below it. A value you export yourself is kept.
+
 ## Installer exits, cannot write temporary files, or Install appears idle
 
 Use `sh scripts/installer.sh euw` (or your supported region). The first-time launcher must omit the installed client's `--app-root` and pass `--skip-to-install`; the normal wrapper now does this. It also selects `league_of_legends` so the product installation UI appears after login.
@@ -1078,6 +1090,24 @@ session supervisor pin every game thread to the performance cores the kernel lis
 in `/sys/devices/cpu_core/cpus` when the game starts; the clients keep every core.
 On a CPU without that file it logs that it has nothing to pin. Its FPS effect has
 not been measured over a whole match yet.
+
+## GameMode is used but changes nothing ("Not authorized")
+
+`scripts/run.sh` starts the launcher under `gamemoderun` whenever it is installed (`RCLOL_GAMEMODE=auto`). gamemoded then switches the CPU governor and disables the split-lock mitigation through `pkexec` helpers. GameMode's own polkit policy denies those helpers even to the active session (`allow_active` is `no`), and its `gamemode.rules` allows them only for a privileged group, `gamemode` by default (as packaged on Ubuntu 26.04). The doctor check looks for that rule in `/etc/polkit-1/rules.d` and `/usr/share/polkit-1/rules.d`. A user outside that group gets, in `journalctl --user -u gamemoded`:
+
+```
+Error executing command as another user: Not authorized
+ERROR: Failed to update cpu governor policy
+ERROR: Failed to update split_lock_mitigate
+```
+
+The game still runs under GameMode, but none of those changes happen. `darling-lol --doctor` (or `python3 tools/doctor.py`) reports it as the GameMode check. Fix it once:
+
+```sh
+sudo usermod -aG gamemode "$USER"   # then log out and back in
+```
+
+or set `RCLOL_GAMEMODE=0` to run without GameMode. The `LD_PRELOAD cannot be preloaded` line for `libgamemodeauto.so.0` in `build/desktop-launch.log` is unrelated: processes inside the Darling namespace cannot see the host library path, and GameMode registers the host launcher processes instead.
 
 ## Clients use CPU the game needs
 
