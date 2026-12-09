@@ -53,7 +53,7 @@ class PrepareTests(unittest.TestCase):
         self.project = self.root / 'project'
         for name in ['scripts', 'patches', 'upstream']:
             (self.project / name).mkdir(parents=True)
-        for name in ['prepare.py', 'common.py']:
+        for name in ['prepare.py', 'common.py', 'patchseries.py']:
             shutil.copy(ROOT / 'scripts' / name, self.project / 'scripts' / name)
         self.source = self.root / 'source'
         init(self.source)
@@ -84,6 +84,61 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         after = {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in self.root.rglob('*') if p.is_file()}
         self.assertEqual(before, after)
+
+    def series_fixture(self):
+        """A base file and three states: the base, after patch one, after patch two."""
+        base = ''.join(f'line {n}\n' for n in range(30))
+        one = base.replace('line 5\n', 'line five\n')
+        two = one.replace('line five\n', 'line FIVE\n').replace('line 25\n', 'line 25b\n')
+        (self.source / 'f.txt').write_text(base)
+        git(self.source, 'add', '.')
+        git(self.source, 'commit', '-m', 'base')
+        rev = git(self.source, 'rev-parse', 'HEAD')
+        diffs = []
+        for before, after in ((base, one), (one, two), (base, two)):
+            (self.source / 'f.txt').write_text(before)
+            git(self.source, 'add', '.')
+            old = git(self.source, 'write-tree')
+            (self.source / 'f.txt').write_text(after)
+            git(self.source, 'add', '.')
+            diffs.append(git(self.source, 'diff', '--cached', old) + '\n')
+        git(self.source, 'reset', '-q', '--hard', rev)
+        return rev, two, diffs
+
+    def test_series_prepares_twice_and_check_only_verifies_each_patch(self):
+        rev, two, (first, second, _) = self.series_fixture()
+        folder = self.project / 'patches/demo'
+        folder.mkdir()
+        (folder / 'one.patch').write_text('From: Fixture\nSubject: one\n\nForwarded: no\n---\n' + first)
+        (folder / 'two.patch').write_text('From: Fixture\nSubject: two\n\nForwarded: no\n---\n' + second)
+        (folder / 'series').write_text('one.patch\ntwo.patch\n')
+        self.manifest(rev, [{'path': '.', 'series': 'patches/demo/series', 'revision': rev}])
+        for check in [False, False, True]:
+            result = self.prepare(check)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.source / 'f.txt').read_text(), two)
+        # Recorded under the combined name, so a later split keeps upgrading in place.
+        self.assertTrue((self.project / 'build/applied-patches/demo.patch').is_file())
+        # A patch that no longer applies after the ones before it fails the check.
+        (folder / 'series').write_text('two.patch\none.patch\n')
+        result = self.prepare(True)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_a_single_patch_checkout_upgrades_to_its_series(self):
+        rev, two, (first, second, combined) = self.series_fixture()
+        (self.project / 'patches/demo.patch').write_text(first)
+        self.manifest(rev, [{'path': '.', 'patch': 'patches/demo.patch', 'revision': rev}])
+        self.assertEqual(self.prepare().returncode, 0)
+        folder = self.project / 'patches/demo'
+        folder.mkdir()
+        (folder / 'one.patch').write_text(first)
+        (folder / 'two.patch').write_text(second)
+        (folder / 'series').write_text('one.patch\ntwo.patch\n')
+        (self.project / 'patches/demo.patch').unlink()
+        self.manifest(rev, [{'path': '.', 'series': 'patches/demo/series', 'revision': rev}])
+        result = self.prepare()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.source / 'f.txt').read_text(), two)
 
     def test_check_only_does_not_rewrite_compatibility_headers(self):
         path = self.source / 'src/external/cctools-port/cctools/ld64/src/3rd/strlcpy.h'

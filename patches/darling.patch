@@ -15598,7 +15598,7 @@ index f82aadb08..a9e61c2f7 100644
 +{
 +}
 diff --git a/src/frameworks/GameController/src/GameController.m b/src/frameworks/GameController/src/GameController.m
-index 7920f73c0..2b7f46824 100644
+index 7920f73c..740f15fc 100644
 --- a/src/frameworks/GameController/src/GameController.m
 +++ b/src/frameworks/GameController/src/GameController.m
 @@ -21,6 +21,7 @@
@@ -15609,7 +15609,7 @@ index 7920f73c0..2b7f46824 100644
  
  static int verbose = 0;
  
-@@ -130,3 +131,56 @@ void* threadRunLoopSourceCallback(void)
+@@ -130,3 +131,61 @@ void* threadRunLoopSourceCallback(void)
      if (verbose) puts("STUB: threadRunLoopSourceCallback called");
      return NULL;
  }
@@ -15666,6 +15666,11 @@ index 7920f73c0..2b7f46824 100644
 +RCLOL_NIL_STUB_CLASS(GCDualSenseGamepad)
 +RCLOL_NIL_STUB_CLASS(GCDualShockGamepad)
 +RCLOL_NIL_STUB_CLASS(GCXboxGamepad)
++
++/* darling-lol: mouse symbols linked by League of Legends 16.24+. */
++NSString * const GCMouseDidConnectNotification = @"GCMouseDidConnectNotification";
++NSString * const GCMouseDidDisconnectNotification = @"GCMouseDidDisconnectNotification";
++RCLOL_NIL_STUB_CLASS(GCMouse)
 diff --git a/src/frameworks/UserNotifications/src/UserNotifications.m b/src/frameworks/UserNotifications/src/UserNotifications.m
 index 70f527e87..d049335e4 100644
 --- a/src/frameworks/UserNotifications/src/UserNotifications.m
