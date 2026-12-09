@@ -79,7 +79,7 @@ if [ "${RCLOL_SKIP_DARLINGSERVER_INSTALL:-0}" != 1 ]; then
   fi
 fi
 # Electron's window-visibility correction lives in the AppKit overlay
-# (NSWindow -occlusionState, cocotron.patch); no Riot binary is modified here.
+# (NSWindow -occlusionState, patches/cocotron/); no Riot binary is modified here.
 for name in IOSurface OpenGL QuartzCore CoreVideo CoreAudio AudioToolbox CoreGraphics CoreText CoreFoundation Metal; do
  framework="$guest_home/RuntimeFrameworks/$name.framework"
  if [ ! -d "$framework" ]; then cp -a "@DARLING_SDK@/System/Library/Frameworks/$name.framework" "$framework"; fi

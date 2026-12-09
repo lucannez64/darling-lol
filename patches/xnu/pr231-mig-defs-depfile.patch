@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 16:18:47 +0100
+Subject: fix(build): patched .defs files now regenerate MIG stubs in existing
+ build trees
+
+Origin: other, darling-lol pull request #231 (merged as 5f16554fb082)
+Forwarded: no
+
+diff --git a/libsyscall/CMakeLists.txt b/libsyscall/CMakeLists.txt
+index 7993b47f6d2aba45f686c92556ec270aad087dbf..3014255444e471860147b6e07b04f2496a264882 100755
+--- a/libsyscall/CMakeLists.txt
++++ b/libsyscall/CMakeLists.txt
+@@ -107,13 +107,7 @@ endforeach()
+ # emulation/src/xnu_syscall/mach/impl/mach_traps.c wraps semaphore_create/semaphore_destroy
+ # (process-local semaphores) and mach_vm_region_recurse (own task). The MIG stubs get private
+ # names, which the wrappers call.
+-# mach_host.defs already names the host_statistics64 stub _kernelrpc_host_statistics64, but MIG
+-# reruns only when migcom changes, so build trees from before that rename keep the public name.
+-# The define renames it there too, and changes nothing in a fresh stub.
+ foreach(MIG_ARCH i386 x86_64)
+-	set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/mach/mach_host-${MIG_ARCH}-User.c" PROPERTIES
+-		COMPILE_DEFINITIONS "host_statistics64=_kernelrpc_host_statistics64"
+-	)
+ 	set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/mach/task-${MIG_ARCH}-User.c" PROPERTIES
+ 		COMPILE_DEFINITIONS "semaphore_create=__darling_rpc_semaphore_create;semaphore_destroy=__darling_rpc_semaphore_destroy"
+ 	)

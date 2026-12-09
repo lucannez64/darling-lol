@@ -149,6 +149,25 @@ class PatchQueueTests(unittest.TestCase):
         self.assertEqual(patchkit._expected_patched_tree(self.f.repo, self.f.rev, composed),
                          patchkit._expected_patched_tree(self.f.repo, self.f.rev, combined))
 
+    def test_convert_keeps_sections_the_combined_patch_wrote_wider(self) -> None:
+        # A combined section written like `resplice --context 200`: the whole file.
+        text = self.f.diff_from_base()
+        env = patchkit.git_environment(self.f.project / ".git/demo-index")
+        tree = subprocess.run(["git", "-C", str(self.f.repo), "write-tree"], env=env, text=True,
+                              capture_output=True, check=True).stdout.strip()
+        whole = git(self.f.repo, "diff", "-U200", self.f.rev, tree, "--", "alpha.c")
+        others = [s for s in text.split("diff --git ")[1:] if not s.startswith("a/alpha.c ")]
+        (self.f.project / "patches/demo.patch").write_text(whole + "".join("diff --git " + s for s in others))
+        git(self.f.project, "commit", "-qam", "resplice alpha.c with whole-file context")
+        self.split_and_convert()
+        context = (self.f.project / "patches/demo/context").read_text()
+        self.assertIn("\nalpha.c\n", context)
+        self.assertNotIn("beta.c", context)
+        combined = patchseries.component_patch_text(self.f.manifest()["components"][0], self.f.project)
+        alpha = combined.split("diff --git a/alpha.c b/alpha.c\n", 1)[1].split("\ndiff --git ", 1)[0]
+        self.assertEqual(alpha.count("\n@@ "), 1)
+        self.assertIn("@@ -1,20 +1,20 @@", alpha)
+
     def test_import_then_export_is_byte_identical(self) -> None:
         self.split_and_convert()
         before = {p.name: p.read_bytes() for p in (self.f.project / "patches/demo").iterdir()}

@@ -1,0 +1,267 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 14:44:06 +0100
+Subject: fix(compat): CPU counts match the spoofed i7-9750H, and the runtime
+ is always signed
+
+Origin: other, darling-lol pull request #260 (merged as e7734daa87db)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/include/common/cpu_identity.h b/darling/src/libsystem_kernel/emulation/include/common/cpu_identity.h
+index 254db21638e2740092f137e5111063bd4538cf26..5933eb23c6dae5b02e6825bb68e9e588222909fb 100644
+--- a/darling/src/libsystem_kernel/emulation/include/common/cpu_identity.h
++++ b/darling/src/libsystem_kernel/emulation/include/common/cpu_identity.h
+@@ -10,8 +10,8 @@
+ // identity leaves) and the machdep.cpu.* / hw.cpufrequency sysctls agree.
+ //
+ // The SKU is a MacBookPro16,1 part: i7-9750H, Coffee Lake-H, 6 cores /
+-// 12 threads. Those counts match this host, so the profile does not have to
+-// invent a topology the scheduler does not have.
++// 12 threads. Under the profile every CPU count (hw.*, machdep.cpu.*_count,
++// host_info, the commpage) reports those 6/12, whatever the host has.
+ 
+ #include <stdint.h>
+ 
+@@ -46,4 +46,9 @@ int darling_compat_profile_enabled(void);
+ // owned by this module.
+ const char* darling_configured_cpu_brand(void);
+ 
++// The profile's memory size from RCLOL_MEMORY_BYTES, or 0 when it is unset,
++// empty or not a number. Like the profile check, safe before the C library is
++// initialized (host_info can run that early, from any process including launchd).
++unsigned long long darling_configured_memory_bytes(void);
++
+ #endif // DARLING_LOL_CPU_IDENTITY_H
+diff --git a/darling/src/libsystem_kernel/emulation/include/common/cpu_topology.h b/darling/src/libsystem_kernel/emulation/include/common/cpu_topology.h
+index 2083e0392bbdec796642265b2c2d689f5e26c4ca..a608e090efb4c73389c61bc645ca621e52b93e7a 100644
+--- a/darling/src/libsystem_kernel/emulation/include/common/cpu_topology.h
++++ b/darling/src/libsystem_kernel/emulation/include/common/cpu_topology.h
+@@ -4,6 +4,7 @@
+ #include <stdbool.h>
+ 
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/cpu_identity.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+@@ -15,7 +16,8 @@
+  * hw.ncpu / hw.activecpu, so on this 6-core/12-thread host the game created 7
+  * workers where the same PC runs 12 threads under Windows. Report what the
+  * host really has instead, while the emulated hw.model identity stays
+- * unchanged.
++ * unchanged. Under profile=compat the counts are the compat CPU's
++ * (common/cpu_identity.c) instead, so they agree with its brand and cpuid.
+  *
+  * Values are cached once per process. avail/active reflect the process's
+  * affinity mask (cgroup or taskset restrictions); max values reflect the
+@@ -262,6 +264,21 @@ static inline const struct darling_cpu_topology* darling_host_cpu_topology(void)
+ 		struct darling_cpu_topology probe;
+ 
+ 		darling_cpu_topology_probe(&probe);
++
++		/*
++		 * The compat profile presents a MacBookPro16,1 with an i7-9750H, so its
++		 * counts are that part's 6 cores / 12 threads whatever the host has: a
++		 * 32-thread host reporting 32 logical CPUs next to an i7-9750H brand is
++		 * not a machine that exists. The opt-out flag still wins for A/B runs.
++		 */
++		if (!probe.fixed && darling_compat_profile_enabled())
++		{
++			const struct darling_cpu_identity* identity = darling_compat_cpu_identity();
++
++			probe.online = probe.available = identity->threads;
++			probe.physical_online = probe.physical_available = identity->cores;
++			probe.detected = true;
++		}
+ 		cached = probe;
+ 		__atomic_store_n(&decided, 1, __ATOMIC_RELEASE);
+ 	}
+diff --git a/darling/src/libsystem_kernel/emulation/src/common/cpu_identity.c b/darling/src/libsystem_kernel/emulation/src/common/cpu_identity.c
+index bfe262651fb101598c16ea14db5749148cd5888e..b81f6743a5628676f5b3720f6e035cc503bcdad1 100644
+--- a/darling/src/libsystem_kernel/emulation/src/common/cpu_identity.c
++++ b/darling/src/libsystem_kernel/emulation/src/common/cpu_identity.c
+@@ -137,3 +137,34 @@ const char* darling_configured_cpu_brand(void)
+ 	}
+ 	return state == 1 ? copy : 0;
+ }
++
++unsigned long long darling_configured_memory_bytes(void)
++{
++	static unsigned long long bytes;
++	static int state = 0; // 0: not resolved, 1: resolved
++
++	if (state == 0)
++	{
++		const char* value = darling_environ_value("RCLOL_MEMORY_BYTES");
++		unsigned long long parsed = 0;
++
++		if (value != 0)
++		{
++			for (; *value >= '0' && *value <= '9'; ++value)
++			{
++				unsigned long long digit = (unsigned long long) (*value - '0');
++				if (parsed > (~0ULL - digit) / 10)
++				{
++					parsed = 0;
++					break;
++				}
++				parsed = parsed * 10 + digit;
++			}
++			if (*value != '\0')
++				parsed = 0;
++		}
++		bytes = parsed;
++		state = 1;
++	}
++	return bytes;
++}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
+index d8e6830eeffb04c4b9a3977df46f840af4038449..5f25283aa09ed75a90453ddf7bdd9432faabe30a 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
+@@ -15,7 +15,9 @@
+ #include <darling/emulation/common/string.h>
+ 
+ extern kern_return_t mach_port_deallocate(ipc_space_t task, mach_port_name_t name);
+-extern kern_return_t host_info(mach_port_name_t host, int itype, void* hinfo, mach_msg_type_number_t* count);
++// The raw darlingserver reply; host_info() itself is wrapped in libsyscall/mach/host.c
++// to present the values below.
++extern kern_return_t _kernelrpc_host_info(mach_port_name_t host, int itype, void* hinfo, mach_msg_type_number_t* count);
+ 
+ /* Darling specific */
+ enum {
+@@ -146,15 +148,18 @@ static unsigned long long host_real_mem;
+ static const struct host_basic_info* gethostinfo(void)
+ {
+ 	static struct host_basic_info hinfo;
++	static int host_answered; // the RPC succeeded; until then it is retried
+ 
+-	if (!hinfo.avail_cpus)
++	if (!hinfo.avail_cpus || !host_answered)
+ 	{
+ 		mach_msg_type_number_t hcount = HOST_BASIC_INFO_COUNT;
+ 		mach_port_t hself;
+ 
+ 		hself = mach_host_self();
+-		host_info(hself, HOST_BASIC_INFO, &hinfo, &hcount);
++		host_answered = _kernelrpc_host_info(hself, HOST_BASIC_INFO, &hinfo, &hcount) == KERN_SUCCESS;
+ 		mach_port_deallocate(mach_task_self(), hself);
++		if (!host_answered)
++			hinfo.max_mem = 0; // unknown, not "no memory"
+ 		host_real_mem = hinfo.max_mem;
+ 
+ 		// Keep the emulated MacBookPro16,1 hw.model, but report the host's real
+@@ -181,15 +186,44 @@ static const struct host_basic_info* gethostinfo(void)
+ 			hinfo.physical_cpu = hinfo.physical_cpu_max = DARLING_CPU_FIXED_COUNT;
+ 			hinfo.logical_cpu = hinfo.logical_cpu_max = DARLING_CPU_FIXED_COUNT;
+ 		}
+-		extern char* getenv(const char*);
+-		const char* memory = getenv("RCLOL_MEMORY_BYTES");
+-		if (memory != NULL && memory[0] != '\0')
+-			hinfo.max_mem = __simple_atoi(memory, NULL);
++		// Not getenv(): host_info() reaches this before libc sets up environ
++		// (a NULL-environ getenv crashed launchd at boot).
++		unsigned long long memory = darling_configured_memory_bytes();
++		if (memory != 0)
++			hinfo.max_mem = memory;
+ 	}
+ 
+ 	return &hinfo;
+ }
+ 
++// darling-lol: host_info(HOST_BASIC_INFO) must agree with hw.*: the reply from
++// darlingserver carries the host's real CPU counts and memory, which under
++// profile=compat contradict the i7-9750H / profile memory the sysctls report.
++// libsyscall's host_info wrapper calls this on every successful reply. The
++// legacy 32-bit memory_size saturates at 2 GiB, as XNU does.
++__attribute__((visibility("hidden")))
++void darling_host_basic_info_present(struct host_basic_info* out, mach_msg_type_number_t count)
++{
++	const struct host_basic_info* hinfo = gethostinfo();
++	unsigned long long memory = hinfo->max_mem;
++
++	out->max_cpus = hinfo->max_cpus;
++	out->avail_cpus = hinfo->avail_cpus;
++	// memory is 0 only when neither the profile nor our own RPC gave a size:
++	// keep the caller's successful reply then.
++	if (memory != 0)
++		out->memory_size = (natural_t) (memory > 0x80000000ULL ? 0x80000000ULL : memory);
++	if (count >= HOST_BASIC_INFO_COUNT)
++	{
++		out->physical_cpu = hinfo->physical_cpu;
++		out->physical_cpu_max = hinfo->physical_cpu_max;
++		out->logical_cpu = hinfo->logical_cpu;
++		out->logical_cpu_max = hinfo->logical_cpu_max;
++		if (memory != 0)
++			out->max_mem = memory;
++	}
++}
++
+ sysctl_handler(handle_availcpu)
+ {
+ 	sysctl_handle_size(sizeof(int));
+diff --git a/libsyscall/mach/host.c b/libsyscall/mach/host.c
+index ec68ce4bd52261f1179bc13bbed3525d1a4fbfa0..3eae2f0384558bb1356d94ec06d985c214abd751 100644
+--- a/libsyscall/mach/host.c
++++ b/libsyscall/mach/host.c
+@@ -109,6 +109,38 @@ host_create_mach_voucher(mach_port_name_t host,
+ 	return rv;
+ }
+ 
++/*
++ * darling-lol: HOST_BASIC_INFO comes from darlingserver with the host's real
++ * CPU counts and memory. Present the same values as the hw.* sysctls instead
++ * (the compat profile's i7-9750H counts and memory size), so the two channels
++ * cannot disagree.
++ */
++extern kern_return_t
++_kernelrpc_host_info(host_t host, host_flavor_t flavor, host_info_t info,
++    mach_msg_type_number_t *count);
++
++extern void darling_host_basic_info_present(struct host_basic_info *out,
++    mach_msg_type_number_t count);
++
++/* max_cpus .. cpu_subtype: the legacy reply (kernel-private in host_info.h) */
++#ifndef HOST_BASIC_INFO_OLD_COUNT
++#define HOST_BASIC_INFO_OLD_COUNT ((mach_msg_type_number_t)5)
++#endif
++
++kern_return_t
++host_info(host_t host, host_flavor_t flavor, host_info_t info,
++    mach_msg_type_number_t *count)
++{
++	kern_return_t rv = _kernelrpc_host_info(host, flavor, info, count);
++
++	if (rv == KERN_SUCCESS && flavor == HOST_BASIC_INFO &&
++	    *count >= HOST_BASIC_INFO_OLD_COUNT) {
++		darling_host_basic_info_present((struct host_basic_info *)info, *count);
++	}
++
++	return rv;
++}
++
+ /*
+  * darling-lol: HOST_VM_INFO64 comes from darlingserver with the host's real
+  * page counts, while hw.memsize may be the smaller memory size of the selected
+diff --git a/osfmk/mach/mach_host.defs b/osfmk/mach/mach_host.defs
+index 03dab69067c8b0198a49b81f6cbcb6467fb42f6a..e6540d8f7098c369c34b68f20998cc2e1e5557a4 100644
+--- a/osfmk/mach/mach_host.defs
++++ b/osfmk/mach/mach_host.defs
+@@ -86,8 +86,16 @@ subsystem
+ 
+ /*
+  *	Return information about this host.
++ *	darling-lol: the user side is wrapped in libsyscall/mach/host.c.
+  */
+-routine host_info(
++routine
++#ifdef KERNEL_SERVER
++host_info(
++#elif !KERNEL && !LIBSYSCALL_INTERFACE
++_kernelrpc_host_info(
++#else
++host_info(
++#endif
+ 		host		: host_t;
+ 		flavor		: host_flavor_t;
+ 	out	host_info_out	: host_info_t, CountInOut);

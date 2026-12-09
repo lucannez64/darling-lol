@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Fri, 16 Oct 2026 10:17:29 +0200
+Subject: Implement flashWindow in the X11 backend so attention requests don't
+ abort the UX
+
+Origin: other, darling-lol commit 0b555fa54d22
+Forwarded: no
+
+diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
+index 67b084a06a04fa72a3391455ed5eca325dab8330..5ad2d1f71c135265e6027e289baf8ab8f32fa030 100644
+--- a/AppKit/X11.backend/X11Window.m
++++ b/AppKit/X11.backend/X11Window.m
+@@ -957,6 +957,25 @@ selectedFrame:
+     _level = value;
+ }
+ 
++/* NSApplication's attention timer calls this for requestUserAttention:. The
++ * CGWindow base class raises an abstract-invocation exception, which aborted
++ * the whole LeagueClientUx process. Ask the window manager to mark the window
++ * as demanding attention instead. */
++- (void) flashWindow {
++    XClientMessageEvent event = {0};
++    event.type = ClientMessage;
++    event.window = _window;
++    event.message_type = XInternAtom(_display, "_NET_WM_STATE", False);
++    event.format = 32;
++    event.data.l[0] = 1; /* _NET_WM_STATE_ADD */
++    event.data.l[1] = (long) XInternAtom(_display, "_NET_WM_STATE_DEMANDS_ATTENTION", False);
++    event.data.l[3] = 1;
++    XSendEvent(_display, DefaultRootWindow(_display), False,
++               SubstructureNotifyMask | SubstructureRedirectMask,
++               (XEvent *) &event);
++    XFlush(_display);
++}
++
+ - (void) setOpaque: (BOOL) value {
+     _isOpaque = value;
+ }

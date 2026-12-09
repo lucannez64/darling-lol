@@ -1,0 +1,920 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 00:26:47 +0200
+Subject: Integrate runtime fixes with fullscreen and visible-cursor repairs
+
+Origin: other, darling-lol pull request #19 (merged as e490e2e3534f)
+Forwarded: no
+
+diff --git a/AppKit/X11.backend/X11Display.h b/AppKit/X11.backend/X11Display.h
+index 5b3a34bc9d44c4ea18d5985362df96924f686769..12cde429c34afa895cfeb52bc73dcbc555dc85a7 100644
+--- a/AppKit/X11.backend/X11Display.h
++++ b/AppKit/X11.backend/X11Display.h
+@@ -17,7 +17,12 @@
+ #import <CoreFoundation/CFSocket.h>
+ #endif
+ 
+-@class X11Cursor, X11Window;
++@class X11Cursor, X11Window, NSWindow;
++
++/* darling-lol: League's in-game window (not the Riot or League client), recognized by process
++ * name or by its "League of Legends (TM) Client" title. window may be None before creation. */
++BOOL X11IsLeagueGameWindow(Display *display, Window window, NSWindow *delegate);
++BOOL X11RootRectCoversMonitor(Display *display, NSRect rect);
+ 
+ @interface X11Display : NSDisplay {
+     Display *_display;
+@@ -48,6 +53,8 @@
+     X11Cursor *_definedCursor;
+     BOOL _cursorHidden;
+     Window _confinedWindow;
++    int _confinedWidth;
++    int _confinedHeight;
+     unsigned int _otherButtonsDown;
+     KeySym _lastKeySym;
+     unsigned char _modifierKeysDown[256];
+diff --git a/AppKit/X11.backend/X11Display.m b/AppKit/X11.backend/X11Display.m
+index 86a647ffb010be500a032a09e7f1718930ed5d72..47fb6552e7c97852c70e4c886ac613fff586acd7 100644
+--- a/AppKit/X11.backend/X11Display.m
++++ b/AppKit/X11.backend/X11Display.m
+@@ -417,6 +417,7 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
+ }
+ 
+ - (void) dealloc {
++    X11RelativeMouseEnd(&_relativeMouse);
+     [_blankCursor release];
+     [_defaultCursor release];
+     [_definedCursor release];
+@@ -936,15 +937,72 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+ 
+ /* darling-lol: the game asks for the pointer position, the pressed buttons and the modifier state about a thousand
+  * times per second. Each answer was a synchronous X round trip (XQueryPointer / XkbGetState) that puts the main thread
+- * to sleep until XWayland replies; while the mouse moves they dominated the slow frames. Reuse a reply for 8 ms, keep it
++ * to sleep until XWayland replies; while the mouse moves they dominated the slow frames. Reuse a reply for 1 ms, keep it
+  * current from the input events themselves (a motion event carries position and button state), and drop it on every
+  * button, key, crossing or focus event so the next question after a state change is always asked for real. */
+ #include <mach/mach_time.h>
++#include <poll.h>
++static BOOL rclolHasGameTitle(NSString *title) {
++    return title && [title rangeOfString:@"(TM) Client" options:NSCaseInsensitiveSearch].location != NSNotFound;
++}
++
++BOOL X11IsLeagueGameWindow(Display *display, Window window, NSWindow *delegate) {
++    /* Tooltips, menus and other panels are not the game window even in the game process: a
++     * tooltip treated as the game was made managed and EWMH fullscreen, a black screen on top. */
++    static Class panelClass, toolTipClass;
++    if (!panelClass) {
++        panelClass = NSClassFromString(@"NSPanel");
++        toolTipClass = NSClassFromString(@"NSToolTipWindow");
++    }
++    if (delegate && ((panelClass && [delegate isKindOfClass: panelClass]) ||
++                     (toolTipClass && [delegate isKindOfClass: toolTipClass])))
++        return NO;
++    static int gameProcess = -1;
++    if (gameProcess < 0) {
++        NSString *name = [[NSProcessInfo processInfo] processName];
++        gameProcess = name && [name rangeOfString:@"League" options:NSCaseInsensitiveSearch].location != NSNotFound
++                && [name rangeOfString:@"Ux" options:NSCaseInsensitiveSearch].location == NSNotFound
++                && [name rangeOfString:@"Riot" options:NSCaseInsensitiveSearch].location == NSNotFound
++                && [name rangeOfString:@"Client" options:NSCaseInsensitiveSearch].location == NSNotFound;
++    }
++    if (gameProcess) return YES;
++    if ([delegate respondsToSelector:@selector(title)] && rclolHasGameTitle([delegate title])) return YES;
++    if (window == None) return NO;
++    XTextProperty prop;
++    BOOL titled = NO;
++    if (XGetWMName(display, window, &prop) && prop.value) {
++        titled = rclolHasGameTitle([NSString stringWithUTF8String:(const char *)prop.value]);
++        XFree(prop.value);
++    }
++    return titled;
++}
++
++/* Automatic fullscreen is valid only after the game has supplied its final monitor geometry.
++ * Process identity alone also matches its temporary 1x1 startup window. */
++BOOL X11RootRectCoversMonitor(Display *display, NSRect rect) {
++    if (rect.size.width < 3 || rect.size.height < 3) return NO;
++    BOOL covers = NO;
++    XRRScreenResources *resources = XRRGetScreenResourcesCurrent(display, DefaultRootWindow(display));
++    if (resources) {
++        for (int i = 0; i < resources->ncrtc; ++i) {
++            XRRCrtcInfo *crtc = XRRGetCrtcInfo(display, resources, resources->crtcs[i]);
++            if (crtc) {
++                if (crtc->mode && fabs(rect.origin.x - crtc->x) <= 2 && fabs(rect.origin.y - crtc->y) <= 2 &&
++                    fabs(rect.size.width - crtc->width) <= 2 && fabs(rect.size.height - crtc->height) <= 2)
++                    covers = YES;
++                XRRFreeCrtcInfo(crtc);
++            }
++        }
++        XRRFreeScreenResources(resources);
++    }
++    return covers;
++}
++
+ static BOOL rclolFresh(uint64_t *stamp) {
+     static mach_timebase_info_data_t tb;
+     if (tb.denom == 0) mach_timebase_info(&tb);
+     uint64_t now = mach_absolute_time();
+-    if (*stamp != 0 && (now - *stamp) * tb.numer / tb.denom < 8000000ULL) return YES;
++    if (*stamp != 0 && (now - *stamp) * tb.numer / tb.denom < 1000000ULL) return YES;
+     *stamp = now;
+     return NO;
+ }
+@@ -1432,8 +1490,11 @@ static BOOL rclolQueryPointer(Display *display) {
+             _definedCursor = nil;
+         }
+         /* The server released any grab on a destroyed window. */
+-        if (_confinedWindow == i)
++        if (_confinedWindow == i) {
+             _confinedWindow = None;
++            _confinedWidth = 0;
++            _confinedHeight = 0;
++        }
+         if (_relativeWindow == i)
+             [self suspendRelativeMouse];
+     }
+@@ -1473,10 +1534,10 @@ static BOOL rclolQueryPointer(Display *display) {
+         result = nil;
+     NSTimeInterval remaining;
+     while (result == nil && (remaining = [untilDate timeIntervalSinceNow]) > 0) {
+-        /* Display-link and input sources have no CF timer deadline. A 20ms
+-         * fallback can sleep past every 60Hz source wakeup; bound its latency
+-         * below a refresh interval while the socket wakeup path is polled. */
+-        NSTimeInterval slice = remaining < 0.004 ? remaining : 0.004;
++        /* Display-link and input sources have no CF timer deadline. Bound the
++         * idle-poll latency below half a 144Hz frame (~3.5ms) so input events
++         * are dispatched promptly at high refresh rates. */
++        NSTimeInterval slice = remaining < 0.002 ? remaining : 0.002;
+         /* A quiet X connection must not prevent main-queue callbacks or
+          * CF timers from running while AppKit waits for its next event. */
+         CFStringRef cfMode = (mode == nil || [mode isEqual:NSDefaultRunLoopMode])
+@@ -1516,12 +1577,16 @@ static BOOL rclolQueryPointer(Display *display) {
+                 slice = next > now ? next - now : 0;
+         }
+         if (result == nil && slice > 0) {
+-            /* Keep this polling deadline independent of Mach wait timers. */
++            /* darling-lol perf: wait on the X11 connection fd instead of a blind
++             * sleep, so an input event arriving on the socket ends the wait early.
++             * ppoll keeps the nanosecond deadline: poll's millisecond timeout
++             * truncates sub-millisecond slices to 0 and turns the wait into a spin. */
++            struct pollfd pfd = { .fd = ConnectionNumber(_display), .events = POLLIN };
+             struct { long seconds, nanoseconds; } delay = {
+                 0, (long)(slice * 1000000000.0)
+             };
+             extern long __lolsys_syscall(long, long, long, long, long, long, int);
+-            __lolsys_syscall((long)&delay, 0, 0, 0, 0, 0, 35 /* Linux nanosleep */);
++            __lolsys_syscall((long)&pfd, 1, (long)&delay, 0, 8, 0, 271 /* Linux ppoll */);
+         }
+     }
+     return result;
+@@ -1659,7 +1724,11 @@ static unsigned int rclolModifierMask(unsigned int key) {
+             break;
+ 
+         if (ev->type == KeyPress) {
+-            strLen = Xutf8LookupString(window->_xic, (XKeyPressedEvent *) ev, buf, sizeof(buf) - 1, &keySym, NULL);
++            if (window && window->_xic) {
++                strLen = Xutf8LookupString(window->_xic, (XKeyPressedEvent *) ev, buf, sizeof(buf) - 1, &keySym, NULL);
++            } else {
++                strLen = XLookupString((XKeyEvent*) ev, buf, sizeof(buf) - 1, &keySym, NULL);
++            }
+             buf[strLen] = 0;
+         } else {
+             // Xutf8LookupString() may not be used with KeyRelease
+@@ -1718,6 +1787,8 @@ static unsigned int rclolModifierMask(unsigned int key) {
+         break;
+ 
+     case ButtonPress:;
++        if (window && !_confinedWindow)
++            [self updateMouseConfinementForWindow: window];
+         if (ev->xbutton.button >= Button4 && ev->xbutton.button <= 7) {
+             pos = [self locationInWindow: window x: ev->xbutton.x y: ev->xbutton.y
+                                    rootX: ev->xbutton.x_root rootY: ev->xbutton.y_root];
+@@ -1823,6 +1894,13 @@ static unsigned int rclolModifierMask(unsigned int key) {
+             // ev->xmotion.x, ev->xmotion.y, ev->xmotion.x_root,
+             // ev->xmotion.y_root);
+ 
++            if (_confinedWindow == [window windowHandle] && _confinedWidth > 0 && _confinedHeight > 0) {
++                if (ev->xmotion.x < 0) ev->xmotion.x = 0;
++                else if (ev->xmotion.x > _confinedWidth) ev->xmotion.x = _confinedWidth;
++                if (ev->xmotion.y < 0) ev->xmotion.y = 0;
++                else if (ev->xmotion.y > _confinedHeight) ev->xmotion.y = _confinedHeight;
++            }
++
+             CGPoint lastMotionPos = [window mouseLocationOutsideOfEventStream];
+             pos = [window
+                     transformPoint: NSMakePoint(ev->xmotion.x, ev->xmotion.y)];
+@@ -1838,15 +1916,17 @@ static unsigned int rclolModifierMask(unsigned int key) {
+                 BOOL warpsHonoured = !_isXwayland || _cursorHidden;
+                 rclolLastPos = NSMakePoint(_relativeMouse.physicalX, _relativeMouse.physicalY);
+                 X11RelativeMouseMotion relative = X11RelativeMouseHandleMotion(
+-                        &_relativeMouse, ev->xmotion.x_root, ev->xmotion.y_root, warpsHonoured);
++                        &_relativeMouse, ev->xmotion.x_root, ev->xmotion.y_root, warpsHonoured, ev->xmotion.serial);
+                 rclolEventPos = NSMakePoint(_relativeMouse.virtualX, _relativeMouse.virtualY);
+                 if (relative.rewarp) {
+                     if (rclolTraceOn())
+                         rclolTraceRated(&rclolWarpRewarpChannel, "target=%d,%d from=%d,%d honoured=%d",
+                                         relative.warpX, relative.warpY, ev->xmotion.x_root, ev->xmotion.y_root,
+                                         warpsHonoured);
++                    unsigned long serial = NextRequest(_display);
+                     unsigned queued = [self warpPointerToRootX: relative.warpX y: relative.warpY];
+-                    X11RelativeMouseExpectEcho(&_relativeMouse, relative.warpX, relative.warpY, queued);
++                    if (!X11RelativeMouseExpectEcho(&_relativeMouse, relative.warpX, relative.warpY, queued, serial))
++                        [self suspendRelativeMouse]; /* Allocation failure must not turn an echo into input. */
+                 }
+                 if (!relative.post) {
+                     if (rclolTraceOn())
+@@ -1940,6 +2020,15 @@ static unsigned int rclolModifierMask(unsigned int key) {
+ 
+     case LeaveNotify:
+         NSLog(@"LeaveNotify");
++        if (_confinedWindow == [window windowHandle] && _confinedWidth > 0 && _confinedHeight > 0) {
++            Window win = [window windowHandle];
++            int cx = ev->xcrossing.x < 0 ? 0 : (ev->xcrossing.x >= _confinedWidth ? _confinedWidth - 1 : ev->xcrossing.x);
++            int cy = ev->xcrossing.y < 0 ? 0 : (ev->xcrossing.y >= _confinedHeight ? _confinedHeight - 1 : ev->xcrossing.y);
++            XWarpPointer(_display, None, win, 0, 0, 0, 0, cx, cy);
++            XFlush(_display);
++            [self updateMouseConfinementForWindow: window];
++            break;
++        }
+         if (!_relativeMouse.active && ev->xcrossing.detail != NotifyInferior) {
+             [window setLastKnownCursorPosition:
+                 [window transformPoint: NSMakePoint(ev->xcrossing.x, ev->xcrossing.y)]];
+@@ -1989,8 +2078,13 @@ static unsigned int rclolModifierMask(unsigned int key) {
+                             (unsigned long) _confinedWindow,
+                             [NSApp isActive]);
+         NSLog(@"FocusOut");
++        /* A key released while focus is elsewhere is never reported; always resync modifiers. */
+         [self reconcileModifierKeys:NULL window:delegate];
+         _lastKeySym = 0;
++        /* Focus moved to a child of this window, or this is a PointerRoot pointer crossing: the
++         * window still owns the keyboard, so keep it active and keep the confinement. */
++        if (ev->xfocus.detail == NotifyInferior || ev->xfocus.detail == NotifyPointer)
++            break;
+         [delegate platformWindowDeactivated: window
+                     checkForAppDeactivation: NO];
+         lastFocusedWindow = nil;
+@@ -1999,6 +2093,8 @@ static unsigned int rclolModifierMask(unsigned int key) {
+         if (_confinedWindow) {
+             XUngrabPointer(_display, CurrentTime);
+             _confinedWindow = None;
++            _confinedWidth = 0;
++            _confinedHeight = 0;
+         }
+         _otherButtonsDown = 0;
+         if (window != nil)
+@@ -2077,6 +2173,16 @@ static unsigned int rclolModifierMask(unsigned int key) {
+         break;
+ 
+     case ConfigureNotify:
++        if (_relativeMouse.active && ev->xconfigure.window == _relativeWindow) {
++            /* Reconfiguration can make Xorg move a confined pointer by itself. Take a new snapshot
++             * and discard the previous geometry's pending motion/echoes before resuming. */
++            [self suspendRelativeMouse];
++            [self beginRelativeMouseWithWindow: NULL pick: NULL];
++        }
++        if (ev->xconfigure.window == _confinedWindow) {
++            _confinedWidth = ev->xconfigure.width;
++            _confinedHeight = ev->xconfigure.height;
++        }
+         [window frameChanged];
+         [delegate platformWindow: window
+                     frameChanged: [window frame]
+@@ -2246,7 +2352,7 @@ void CGNativeBorderFrameWidthsForStyle(NSUInteger styleMask, CGFloat *top,
+ }
+ 
+ /* Moves the X pointer and waits for the server, so the warp's MotionNotify (if any) is already queued on return.
+- * Returns the number of queued events, the window in which that echo must arrive. */
++ * Returns the number of queued events. Callers capture NextRequest before this method to identify the echo. */
+ - (unsigned) warpPointerToRootX: (int) x y: (int) y {
+     XWarpPointer(_display, None, DefaultRootWindow(_display), 0, 0, 0, 0, x, y);
+     XSync(_display, False);
+@@ -2275,11 +2381,18 @@ void CGNativeBorderFrameWidthsForStyle(NSUInteger styleMask, CGFloat *top,
+                         _relativeMouse.virtualY, _relativeMouse.physicalX, _relativeMouse.physicalY,
+                         !_isXwayland || _cursorHidden, (unsigned long) _confinedWindow, rclolRootX, rclolRootY,
+                         [NSApp isActive]);
++    /* Xorg clips warps to confine_to. Report that same target to the game, otherwise mouseLocation,
++     * button events and the next rewarp disagree at the window edge (including on secondary monitors). */
++    if (_relativeMouse.active && (!_isXwayland || _cursorHidden))
++        X11RelativeMouseClamp(&_relativeMouse, &position.x, &position.y);
+     int x = X11RelativeMouseWarpCoordinate(position.x), y = X11RelativeMouseWarpCoordinate(position.y);
+     if (_relativeMouse.active) {
+         /* CGWarpMouseCursorPosition moves the disassociated cursor without producing a delta: the virtual
+          * cursor follows and the warp's echo is dropped. Not honoured on Xwayland with a visible cursor. */
+-        X11RelativeMouseWarp(&_relativeMouse, position.x, position.y, [self warpPointerToRootX: x y: y]);
++        unsigned long serial = NextRequest(_display);
++        unsigned queued = [self warpPointerToRootX: x y: y];
++        if (!X11RelativeMouseWarp(&_relativeMouse, position.x, position.y, queued, serial, !_isXwayland || _cursorHidden))
++            [self suspendRelativeMouse];
+         return;
+     }
+     NSLog(@"Warp to: x=%f, y=%f\n", position.x, position.y);
+@@ -2297,6 +2410,27 @@ void CGNativeBorderFrameWidthsForStyle(NSUInteger styleMask, CGFloat *top,
+         return;
+     }
+     Window win = [window windowHandle];
++    XWindowAttributes attrs;
++    if (!XGetWindowAttributes(_display, win, &attrs)) {
++        if (rclolTraceOn())
++            rclolTraceRated(&rclolConfineChannel, "skip: XGetWindowAttributes failed window=%lu", (unsigned long) win);
++        return;
++    }
++
++    BOOL fullscreen = NO;
++    Atom actual; int format; unsigned long count, remaining; unsigned char *data = NULL;
++    Atom state = XInternAtom(_display, "_NET_WM_STATE", False);
++    Atom fs = XInternAtom(_display, "_NET_WM_STATE_FULLSCREEN", False);
++    if (XGetWindowProperty(_display, win, state, 0, 64, False, XA_ATOM,
++        &actual, &format, &count, &remaining, &data) == Success && format == 32) {
++        for (unsigned long i=0; i<count; ++i) if (((Atom *)data)[i] == fs) fullscreen = YES;
++    }
++    if (data) XFree(data);
++    BOOL rclolEwmhFullscreen = fullscreen;
++
++    /* Only the window that holds keyboard focus may take the pointer. Asking the WM to activate
++     * or focus it from here would fight the user's alt-tab: this runs on every focus, map,
++     * configure and _NET_WM_STATE change. */
+     Window focus; int revert;
+     XGetInputFocus(_display, &focus, &revert);
+     Window ancestor = focus;
+@@ -2314,49 +2448,32 @@ void CGNativeBorderFrameWidthsForStyle(NSUInteger styleMask, CGFloat *top,
+                             (unsigned long) _confinedWindow);
+         return;
+     }
+-    XWindowAttributes attrs;
+-    if (!XGetWindowAttributes(_display, win, &attrs)) {
+-        if (rclolTraceOn())
+-            rclolTraceRated(&rclolConfineChannel, "skip: XGetWindowAttributes failed window=%lu", (unsigned long) win);
+-        return;
+-    }
+-    BOOL fullscreen = NO;
+-    Atom actual; int format; unsigned long count, remaining; unsigned char *data = NULL;
+-    Atom state = XInternAtom(_display, "_NET_WM_STATE", False);
+-    Atom fs = XInternAtom(_display, "_NET_WM_STATE_FULLSCREEN", False);
+-    if (XGetWindowProperty(_display, win, state, 0, 64, False, XA_ATOM,
+-        &actual, &format, &count, &remaining, &data) == Success && format == 32) {
+-        for (unsigned long i=0; i<count; ++i) if (((Atom *)data)[i] == fs) fullscreen = YES;
+-    }
+-    if (data) XFree(data);
+-    BOOL rclolEwmhFullscreen = fullscreen;
+     /* League's borderless fullscreen does not set the EWMH fullscreen bit.
+      * Recognize a borderless window covering one monitor, including monitor 2. */
+-    if (!fullscreen && !([[window delegate] styleMask] & NSTitledWindowMask)) {
++    BOOL borderless = !([[window delegate] styleMask] & NSTitledWindowMask);
++    if (!fullscreen && borderless) {
+         Window child; int x, y;
+         XTranslateCoordinates(_display, win, DefaultRootWindow(_display), 0, 0, &x, &y, &child);
+-        XRRScreenResources *resources = XRRGetScreenResourcesCurrent(_display, DefaultRootWindow(_display));
+-        if (resources) {
+-            for (int i=0; i<resources->ncrtc; ++i) {
+-                XRRCrtcInfo *crtc = XRRGetCrtcInfo(_display, resources, resources->crtcs[i]);
+-                if (crtc) {
+-                    if (crtc->mode && abs(x-crtc->x)<=2 && abs(y-crtc->y)<=2 &&
+-                        abs(attrs.width-(int)crtc->width)<=2 && abs(attrs.height-(int)crtc->height)<=2) fullscreen=YES;
+-                    XRRFreeCrtcInfo(crtc);
+-                }
+-            }
+-            XRRFreeScreenResources(resources);
+-        }
++        fullscreen = X11RootRectCoversMonitor(_display, NSMakeRect(x, y, attrs.width, attrs.height));
+     }
++    /* X11Window owns EWMH requests on frame/style changes. Confinement only observes the
++     * resulting state; issuing another fullscreen request here races WM resize decisions. */
+     if (!fullscreen || attrs.map_state != IsViewable) {
+         if (rclolTraceOn())
+             rclolTraceRated(&rclolConfineChannel, "no confinement window=%lu fullscreen=%d ewmh=%d titled=%d size=%dx%d map_state=%d %s",
+                             (unsigned long) win, fullscreen, rclolEwmhFullscreen,
+                             ([[window delegate] styleMask] & NSTitledWindowMask) != 0, attrs.width, attrs.height,
+                             attrs.map_state, _confinedWindow == win ? "releasing confinement" : "nothing to release");
+-        if (_confinedWindow == win) { XUngrabPointer(_display, CurrentTime); _confinedWindow=None; }
++        if (_confinedWindow == win) {
++            XUngrabPointer(_display, CurrentTime);
++            _confinedWindow = None;
++            _confinedWidth = 0;
++            _confinedHeight = 0;
++        }
+         return;
+     }
++    _confinedWidth = attrs.width;
++    _confinedHeight = attrs.height;
+     if (_confinedWindow == win) {
+         if (rclolTraceOn())
+             rclolTraceRated(&rclolConfineChannel, "already confined window=%lu", (unsigned long) win);
+@@ -2370,7 +2487,29 @@ void CGNativeBorderFrameWidthsForStyle(NSUInteger styleMask, CGFloat *top,
+         rclolTraceRated(&rclolConfineChannel, "confine window=%lu fullscreen=%d ewmh=%d size=%dx%d XGrabPointer=%d(%s)",
+                         (unsigned long) win, fullscreen, rclolEwmhFullscreen, attrs.width, attrs.height, status,
+                         rclolGrabResultName(status));
+-    if (status == GrabSuccess) _confinedWindow=win;
++    /* AlreadyGrabbed means another client holds the pointer: nothing is confined. */
++    if (status == GrabSuccess) {
++        _confinedWindow = win;
++        _confinedWidth = attrs.width;
++        _confinedHeight = attrs.height;
++    }
++}
++
++/* Cache the actual confine_to rectangle, including its root offset. XWarpPointer clips to this
++ * rectangle, not to the primary monitor; refresh on resize/move rather than on every motion. */
++- (BOOL) updateRelativeMouseBounds {
++    XWindowAttributes attrs;
++    Window child;
++    int x, y;
++    if (!XGetWindowAttributes(_display, _relativeWindow, &attrs) ||
++        !XTranslateCoordinates(_display, _relativeWindow, DefaultRootWindow(_display), 0, 0, &x, &y, &child))
++        return NO;
++    _relativeMouse.minX = MAX(0, x);
++    _relativeMouse.minY = MAX(0, y);
++    _relativeMouse.maxX = MIN(DisplayWidth(_display, DefaultScreen(_display)) - 1, x + attrs.width - 1);
++    _relativeMouse.maxY = MIN(DisplayHeight(_display, DefaultScreen(_display)) - 1, y + attrs.height - 1);
++    _relativeMouse.bounded = _relativeMouse.maxX >= _relativeMouse.minX && _relativeMouse.maxY >= _relativeMouse.minY;
++    return _relativeMouse.bounded;
+ }
+ 
+ /* Takes the relative-mode pointer grab on the key (else main) window, starting with the virtual cursor at the
+@@ -2388,27 +2527,53 @@ void CGNativeBorderFrameWidthsForStyle(NSUInteger styleMask, CGFloat *top,
+     Window win = xwin ? [xwin windowHandle] : None;
+     if (win == None) {
+         NSLog(@"Relative mouse mode: no window to grab the pointer for\n");
++        [self suspendRelativeMouse];
+         return -1;
+     }
++    Window focus; int revert;
++    XGetInputFocus(_display, &focus, &revert);
++    Window ancestor = focus;
++    while (ancestor != win && ancestor != None && ancestor != PointerRoot && ancestor != DefaultRootWindow(_display)) {
++        Window root, parent, *children = NULL; unsigned count;
++        if (!XQueryTree(_display, ancestor, &root, &parent, &children, &count)) break;
++        if (children) XFree(children);
++        ancestor = parent;
++    }
++    if (ancestor != win) {
++        [self suspendRelativeMouse];
++        return -1; /* FocusIn retries the preserved relative-mode request. */
++    }
++    if (_relativeMouse.active && _relativeWindow == win) return GrabSuccess;
+     /* FocusChangeMask is not valid in a pointer grab. This grab replaces any confinement grab. */
+     const unsigned int mask = ButtonPressMask | ButtonReleaseMask | PointerMotionMask;
+     int result = XGrabPointer(_display, win, False, mask, GrabModeAsync,
+                               GrabModeAsync, win, None, CurrentTime);
+     if (result != GrabSuccess) {
+         NSLog(@"XGrabPointer() failed with error %d for window %lu\n", result, win);
++        [self suspendRelativeMouse];
+         return result;
+     }
+     NSLog(@"XGrabPointer() succeeded for window %lu\n", win);
+     _confinedWindow = None;
++    _confinedWidth = 0;
++    _confinedHeight = 0;
+     Window root, child;
+-    int rootX = rclolRootX, rootY = rclolRootY, windowX, windowY;
++    int rootX, rootY, windowX, windowY;
+     unsigned int state;
++    unsigned long snapshotSerial = NextRequest(_display);
+     if (!XQueryPointer(_display, win, &root, &child, &rootX, &rootY, &windowX, &windowY, &state)) {
+-        rootX = rclolRootX;
+-        rootY = rclolRootY;
++        XUngrabPointer(_display, CurrentTime);
++        X11RelativeMouseEnd(&_relativeMouse);
++        _relativeWindow = None;
++        return -1; /* Never start relative mode from an uninitialized or stale cache. */
+     }
+     X11RelativeMouseBegin(&_relativeMouse, rootX, rootY);
++    _relativeMouse.firstSerial = snapshotSerial;
+     _relativeWindow = win;
++    if (![self updateRelativeMouseBounds]) {
++        [self suspendRelativeMouse];
++        return -1;
++    }
+     rclolPointerStamp = 0;
+     return result;
+ }
+@@ -2439,6 +2604,8 @@ void CGNativeBorderFrameWidthsForStyle(NSUInteger styleMask, CGFloat *top,
+         _relativeRequested = NO;
+         _relativeWindow = None;
+         _confinedWindow = None;
++        _confinedWidth = 0;
++        _confinedHeight = 0;
+         rclolPointerStamp = 0;
+         NSWindow *nswin = [NSApp keyWindow];
+         if (nswin) [self updateMouseConfinementForWindow:(X11Window *)[nswin platformWindow]];
+diff --git a/AppKit/X11.backend/X11RelativeMouse.h b/AppKit/X11.backend/X11RelativeMouse.h
+index 7fc39cc4ee2a9e0e3e9facee029f03112877d1f2..31fa646eeb855d3e7446c1003568927b1d9c5f98 100644
+--- a/AppKit/X11.backend/X11RelativeMouse.h
++++ b/AppKit/X11.backend/X11RelativeMouse.h
+@@ -5,8 +5,8 @@
+  * without producing a delta. Here the frozen cursor is the "virtual" position (X root coordinates). Core X motion
+  * still moves the real pointer, so deltas are measured against the last physical position, and where the server
+  * honours warps the pointer is warped back to the virtual position after each motion. Every warp (ours or the
+- * application's) is followed by a MotionNotify at its target; those echoes are recognised by position and
+- * dropped. Warps are synchronous (XSync), so an echo can only be among the events already queued at that moment;
++ * application's) is followed by a MotionNotify at its target; those echoes are recognised by request serial
++ * and position and dropped. Warps are synchronous (XSync), so an echo can only be among the events already queued at that moment;
+  * an expected echo expires once that many events have been handled.
+  *
+  * On Xwayland a warp only reaches the compositor while the X cursor is hidden. With a visible cursor the echo
+@@ -18,11 +18,13 @@
+ #define X11_RELATIVE_MOUSE_H
+ 
+ #include <stdbool.h>
++#include <stdlib.h>
+ 
+-#define X11_RELATIVE_MOUSE_MAX_ECHOES 8
++#define X11_RELATIVE_MOUSE_INITIAL_ECHOES 8
+ 
+ typedef struct {
+     int x, y;
++    unsigned long serial; /* X request that generated the echo; coordinates alone also match real motion */
+     unsigned remaining; /* X events (of any type) still to be handled before this echo is given up */
+ } X11RelativeMouseEcho;
+ 
+@@ -30,8 +32,12 @@ typedef struct {
+     bool active;              /* relative motion handling is on (the pointer grab is held) */
+     double virtualX, virtualY; /* the frozen macOS cursor, X root coordinates */
+     int physicalX, physicalY; /* last physical pointer position, X root coordinates */
++    unsigned long firstSerial; /* ignore motion queued before the initial XQueryPointer snapshot */
++    bool bounded;
++    int minX, minY, maxX, maxY; /* inclusive root coordinates of the confine_to window */
+     unsigned echoCount;
+-    X11RelativeMouseEcho echoes[X11_RELATIVE_MOUSE_MAX_ECHOES]; /* oldest first */
++    unsigned echoCapacity;
++    X11RelativeMouseEcho *echoes; /* oldest first; never discard a pending warp echo on overflow */
+ } X11RelativeMouse;
+ 
+ typedef struct {
+@@ -47,7 +53,13 @@ static inline int X11RelativeMouseWarpCoordinate(double value) {
+     return (int) value;
+ }
+ 
++/* Initialize storage to zero before the first Begin; End releases the pending-echo allocation. */
+ static inline void X11RelativeMouseBegin(X11RelativeMouse *mouse, int rootX, int rootY) {
++    free(mouse->echoes);
++    mouse->echoes = NULL;
++    mouse->echoCapacity = 0;
++    mouse->firstSerial = 0;
++    mouse->bounded = false;
+     mouse->active = true;
+     mouse->virtualX = rootX;
+     mouse->virtualY = rootY;
+@@ -57,36 +69,55 @@ static inline void X11RelativeMouseBegin(X11RelativeMouse *mouse, int rootX, int
+ }
+ 
+ static inline void X11RelativeMouseEnd(X11RelativeMouse *mouse) {
++    free(mouse->echoes);
++    mouse->echoes = NULL;
++    mouse->echoCapacity = 0;
+     mouse->active = false;
+     mouse->echoCount = 0;
+ }
+ 
+ /* Record a warp to (x, y) that was just sent and synced. queuedEvents is the number of X events queued after the
+  * sync; zero means the warp produced no event (the pointer was already there). */
+-static inline void X11RelativeMouseExpectEcho(X11RelativeMouse *mouse, int x, int y, unsigned queuedEvents) {
+-    if (!queuedEvents) return;
++static inline bool X11RelativeMouseExpectEcho(X11RelativeMouse *mouse, int x, int y, unsigned queuedEvents,
++                                              unsigned long serial) {
++    if (!queuedEvents) return true;
+     if (mouse->echoCount) {
+         X11RelativeMouseEcho *last = &mouse->echoes[mouse->echoCount - 1];
+-        if (last->x == x && last->y == y) {
++        if (last->x == x && last->y == y && last->serial == serial) {
+             if (last->remaining < queuedEvents) last->remaining = queuedEvents;
+-            return;
++            return true;
+         }
+     }
+-    if (mouse->echoCount == X11_RELATIVE_MOUSE_MAX_ECHOES) {
+-        for (unsigned i = 1; i < mouse->echoCount; ++i)
+-            mouse->echoes[i - 1] = mouse->echoes[i];
+-        mouse->echoCount--;
++    if (mouse->echoCount == mouse->echoCapacity) {
++        unsigned capacity = mouse->echoCapacity ? mouse->echoCapacity * 2 : X11_RELATIVE_MOUSE_INITIAL_ECHOES;
++        if (capacity <= mouse->echoCapacity) return false;
++        X11RelativeMouseEcho *echoes = realloc(mouse->echoes, (size_t)capacity * sizeof(*echoes));
++        if (!echoes) return false;
++        mouse->echoes = echoes;
++        mouse->echoCapacity = capacity;
+     }
+-    mouse->echoes[mouse->echoCount++] = (X11RelativeMouseEcho) {x, y, queuedEvents};
++    mouse->echoes[mouse->echoCount++] = (X11RelativeMouseEcho) {x, y, serial, queuedEvents};
++    return true;
+ }
+ 
+ /* CGWarpMouseCursorPosition while relative: the virtual cursor moves to the target; the physical position is
+  * only updated when the echo arrives (and only if the warp was honoured). */
+-static inline void X11RelativeMouseWarp(X11RelativeMouse *mouse, double x, double y, unsigned queuedEvents) {
+-    mouse->virtualX = x;
+-    mouse->virtualY = y;
+-    X11RelativeMouseExpectEcho(mouse, X11RelativeMouseWarpCoordinate(x), X11RelativeMouseWarpCoordinate(y),
+-                               queuedEvents);
++static inline void X11RelativeMouseClamp(const X11RelativeMouse *mouse, double *x, double *y) {
++    if (!mouse->bounded) return;
++    if (*x < mouse->minX) *x = mouse->minX;
++    if (*x > mouse->maxX) *x = mouse->maxX;
++    if (*y < mouse->minY) *y = mouse->minY;
++    if (*y > mouse->maxY) *y = mouse->maxY;
++}
++
++static inline bool X11RelativeMouseWarp(X11RelativeMouse *mouse, double x, double y, unsigned queuedEvents,
++                                       unsigned long serial, bool warpsHonoured) {
++    if (warpsHonoured) {
++        mouse->virtualX = x;
++        mouse->virtualY = y;
++    }
++    return X11RelativeMouseExpectEcho(mouse, X11RelativeMouseWarpCoordinate(x), X11RelativeMouseWarpCoordinate(y),
++                               queuedEvents, serial);
+ }
+ 
+ /* One X event has been handled: age the expected echoes. */
+@@ -102,11 +133,15 @@ static inline void X11RelativeMouseTick(X11RelativeMouse *mouse) {
+ 
+ /* A MotionNotify at root position (rootX, rootY) while relative. Ages the expected echoes. */
+ static inline X11RelativeMouseMotion X11RelativeMouseHandleMotion(X11RelativeMouse *mouse, int rootX, int rootY,
+-                                                                  bool warpsHonoured)
++                                                                  bool warpsHonoured, unsigned long serial)
+ {
+     X11RelativeMouseMotion result = {false, false, 0.0, 0.0, false, 0, 0};
++    if (serial < mouse->firstSerial) {
++        X11RelativeMouseTick(mouse);
++        return result;
++    }
+     for (unsigned i = 0; i < mouse->echoCount; ++i)
+-        if (mouse->echoes[i].x == rootX && mouse->echoes[i].y == rootY) {
++        if (mouse->echoes[i].serial == serial && mouse->echoes[i].x == rootX && mouse->echoes[i].y == rootY) {
+             /* Warps are echoed in order; earlier expected echoes that did not arrive never will. */
+             for (unsigned j = i + 1; j < mouse->echoCount; ++j)
+                 mouse->echoes[j - i - 1] = mouse->echoes[j];
+@@ -123,11 +158,18 @@ static inline X11RelativeMouseMotion X11RelativeMouseHandleMotion(X11RelativeMou
+     result.deltaY = rootY - mouse->physicalY;
+     mouse->physicalX = rootX;
+     mouse->physicalY = rootY;
++    if (!warpsHonoured) {
++        mouse->virtualX = rootX;
++        mouse->virtualY = rootY;
++    }
+     result.post = result.deltaX != 0.0 || result.deltaY != 0.0;
+     int warpX = X11RelativeMouseWarpCoordinate(mouse->virtualX);
+     int warpY = X11RelativeMouseWarpCoordinate(mouse->virtualY);
+     if (warpsHonoured && (rootX != warpX || rootY != warpY)) {
+-        result.rewarp = true;
++        /* More physical motion may already be queued before our latest warp. That warp will
++         * re-anchor it; issuing another one for each queued event creates an echo backlog. */
++        bool pending = mouse->echoCount && serial < mouse->echoes[mouse->echoCount - 1].serial;
++        result.rewarp = !pending;
+         result.warpX = warpX;
+         result.warpY = warpY;
+     }
+diff --git a/AppKit/X11.backend/X11Window.h b/AppKit/X11.backend/X11Window.h
+index dbc974a0d3578b08da5938802ca0c4b8976c0fc7..e8c8828f23a76ede629e3b13f17eb0795d1e10ca 100644
+--- a/AppKit/X11.backend/X11Window.h
++++ b/AppKit/X11.backend/X11Window.h
+@@ -47,6 +47,8 @@
+     BOOL _mapped;
+     CGPoint _lastMotionPos;
+     BOOL _isModal;
++    BOOL _overrideRedirect;
++    BOOL _fullscreenRequested;
+     BOOL _isOpaque;
+     BOOL _hasShadow;
+     NSTimer *_remoteFrameTimer;
+diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
+index 6f653f6d4064305daa7e580d400686fe60ef9c25..f9dd38cc065cb0b5ec94834205b3b54d18bf1259 100644
+--- a/AppKit/X11.backend/X11Window.m
++++ b/AppKit/X11.backend/X11Window.m
+@@ -23,6 +23,7 @@
+ #import <AppKit/NSPopUpWindow.h>
+ #import <AppKit/NSRaise.h>
+ #import <AppKit/NSWindow.h>
++#import <AppKit/NSScreen.h>
+ #import <Foundation/NSBundle.h>
+ #import <Foundation/NSException.h>
+ #import <Foundation/NSMutableData.h>
+@@ -221,13 +222,16 @@ static NSData *makeWindowIcon() {
+ 
+     XSetWindowAttributes xattr;
+     unsigned long xattr_mask;
++    BOOL isGame = X11IsLeagueGameWindow(_display, None, delegate);
++
+     // A borderless game is still a focusable application window. Leaving it
+     // override-redirect makes XWayland bypass compositor keyboard activation.
+     // Menus and nonactivating popups keep their unmanaged behavior.
+-    xattr.override_redirect = _styleMask == NSBorderlessWindowMask &&
++    xattr.override_redirect = !isGame && _styleMask == NSBorderlessWindowMask &&
+             ([delegate isKindOfClass:[NSMenuWindow class]] ||
+              [delegate isKindOfClass:[NSPopUpWindow class]] ||
+              ![delegate canBecomeKeyWindow]) ? True : False;
++    _overrideRedirect = xattr.override_redirect;
+     xattr_mask = CWOverrideRedirect | CWColormap;
+     xattr.colormap = cmap;
+ 
+@@ -256,6 +260,15 @@ static NSData *makeWindowIcon() {
+                             .res_class = (char *) name};
+     XSetClassHint(_display, _window, &classHint);
+ 
++    if (isGame && !(_styleMask & NSTitledWindowMask)) {
++        /* darling-lol: never let the compositor scan out this parent window
++         * directly (bypass=2): Metal/OpenGL draw into a child window, so direct
++         * scanout shows black. EWMH fullscreen is requested in setStyleMask. */
++        unsigned long bypass = 2;
++        XChangeProperty(_display, _window, XInternAtom(_display, "_NET_WM_BYPASS_COMPOSITOR", False),
++                        XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&bypass, 1);
++    }
++
+     XSetWindowBackgroundPixmap(_display, _window, None);
+ 
+     _isModal = [delegate isSheet] || [NSApp modalWindow] == delegate;
+@@ -305,10 +318,12 @@ static NSData *makeWindowIcon() {
+ 
+     [self setWindowIcon];
+ 
+-    /* Poll the host-visible remote CA frame on the AppKit/main runloop. */
+-    _remoteFrameTimer = [[NSTimer scheduledTimerWithTimeInterval: 1.0 / 60.0
+-        target: self selector: @selector(presentRemoteCAFrame:)
+-        userInfo: nil repeats: YES] retain];
++    /* Chromium windows consume cross-process CA frames. League's native Metal window owns its
++     * drawable; a same-size client surface must never be raised above that drawable. */
++    if (!isGame)
++        _remoteFrameTimer = [[NSTimer scheduledTimerWithTimeInterval: 1.0 / 60.0
++            target: self selector: @selector(presentRemoteCAFrame:)
++            userInfo: nil repeats: YES] retain];
+ 
+     return self;
+ }
+@@ -323,24 +338,30 @@ static NSData *makeWindowIcon() {
+     return _styleMask;
+ }
+ 
+-- (void) setStyleMaskInternal: (NSUInteger) mask force: (BOOL) force {
+-    if (force || (mask & NSWindowStyleMaskResizable) !=
+-                         (_styleMask & NSWindowStyleMaskResizable)) {
+-        XSizeHints *sh = XAllocSizeHints();
+-        if (mask & NSWindowStyleMaskResizable) {
+-            // Make resizable
+-            sh->flags = 0;
+-        } else {
+-            // Make non-resizable
+-            sh->flags = PMinSize | PMaxSize;
+-            sh->min_width = sh->max_width = _frame.size.width;
+-            sh->min_height = sh->max_height = _frame.size.height;
+-        }
+-
+-        XSetWMSizeHints(_display, _window, sh, XA_WM_NORMAL_HINTS);
+-        XFree(sh);
++/* A borderless application covering a monitor needs EWMH fullscreen so the
++ * compositor places it above desktop panels. Compare full monitor bounds,
++ * never the work area, and leave unmanaged menus/popups alone. */
++- (BOOL) wantsFullscreenWithStyleMask: (NSUInteger) mask rootFrame: (O2Rect) frame {
++    if (_overrideRedirect || [_delegate isKindOfClass:[NSPanel class]] ||
++        [_delegate isKindOfClass:[NSMenuWindow class]] || [_delegate isKindOfClass:[NSPopUpWindow class]] ||
++        [_delegate isKindOfClass:NSClassFromString(@"NSToolTipWindow")]) return NO;
++    if (mask & NSWindowStyleMaskFullScreen) return YES;
++    if (mask & NSTitledWindowMask) return NO;
++    X11Display *display = (X11Display *) [NSDisplay currentDisplay];
++    for (NSScreen *screen in [display screens]) {
++        if (!NSIsEmptyRect([screen frame]) &&
++            NSEqualRects([display rootRectForFrame: [screen frame]], frame))
++            return YES;
+     }
++    return NO;
++}
+ 
++- (void) requestFullscreen: (BOOL) fullscreen force: (BOOL) force {
++    if (fullscreen) {
++        unsigned long bypass = 2;
++        XChangeProperty(_display, _window, XInternAtom(_display,"_NET_WM_BYPASS_COMPOSITOR",False),
++                        XA_CARDINAL,32,PropModeReplace,(unsigned char *)&bypass,1);
++    }
+     if (!_mapped) {
+         long states[2];
+         int states_cnt = 0;
+@@ -348,7 +369,7 @@ static NSData *makeWindowIcon() {
+             states[states_cnt++] =
+                     (long) XInternAtom(_display, "_NET_WM_STATE_MODAL", False);
+         }
+-        if (mask & NSWindowStyleMaskFullScreen) {
++        if (fullscreen) {
+             states[states_cnt++] = (long) XInternAtom(
+                     _display, "_NET_WM_STATE_FULLSCREEN", False);
+         }
+@@ -356,14 +377,13 @@ static NSData *makeWindowIcon() {
+                         XInternAtom(_display, "_NET_WM_STATE", False), XA_ATOM,
+                         32, PropModeReplace, (const unsigned char *) states,
+                         states_cnt);
+-    } else if (force || ((mask & NSWindowStyleMaskFullScreen) !=
+-                         (_styleMask & NSWindowStyleMaskFullScreen))) {
++    } else if (force || fullscreen != _fullscreenRequested) {
+         XClientMessageEvent event = {0};
+         event.type = ClientMessage;
+         event.window = _window;
+         event.message_type = XInternAtom(_display, "_NET_WM_STATE", False);
+         event.format = 32;
+-        event.data.l[0] = (mask & NSWindowStyleMaskFullScreen) ? 1 : 2;
++        event.data.l[0] = fullscreen ? 1 : 0; /* EWMH ADD / REMOVE, not TOGGLE */
+         event.data.l[1] =
+                 (long) XInternAtom(_display, "_NET_WM_STATE_FULLSCREEN", False);
+         event.data.l[3] = 1;
+@@ -371,6 +391,35 @@ static NSData *makeWindowIcon() {
+                    SubstructureNotifyMask | SubstructureRedirectMask,
+                    (XEvent *) &event);
+     }
++    _fullscreenRequested = fullscreen;
++    XFlush(_display);
++}
++
++- (void) setStyleMaskInternal: (NSUInteger) mask force: (BOOL) force {
++    if (force || (mask & NSWindowStyleMaskResizable) !=
++                         (_styleMask & NSWindowStyleMaskResizable)) {
++        XSizeHints *sh = XAllocSizeHints();
++        if (mask & NSWindowStyleMaskResizable) {
++            // Make resizable
++            sh->flags = 0;
++        } else {
++            if (X11IsLeagueGameWindow(_display, _window, _delegate)) {
++                // A fixed-size window cannot be made EWMH fullscreen by Mutter,
++                // and a stale minimum would block switching to a smaller mode.
++                sh->flags = 0;
++            } else {
++                // Make non-resizable
++                sh->flags = PMinSize | PMaxSize;
++                sh->min_width = sh->max_width = _frame.size.width;
++                sh->min_height = sh->max_height = _frame.size.height;
++            }
++        }
++
++        XSetWMSizeHints(_display, _window, sh, XA_WM_NORMAL_HINTS);
++        XFree(sh);
++    }
++
++    [self requestFullscreen:[self wantsFullscreenWithStyleMask:mask rootFrame:_frame] force:force];
+ }
+ 
+ - (void) setStyleMask: (NSUInteger) mask {
+@@ -512,6 +561,10 @@ static NSData *makeWindowIcon() {
+ - (BOOL) presentRemoteCAFrame: (NSTimer *) timer {
+     static unsigned char *pixels;
+     static size_t pixelCapacity;
++    /* Slots are selected by dimensions, not by window ownership. A fullscreen client slot can
++     * match the game and create a black presentation child above Metal's X11SubWindow. Keep
++     * the native game renderer authoritative, including calls from openGLFlushBuffer/expose. */
++    if (X11IsLeagueGameWindow(_display, _window, _delegate)) return NO;
+     if (!_mapped) return NO;
+     double now = CFAbsoluteTimeGetCurrent();
+     /* X geometry queries are synchronous round trips. Cache stable targets
+@@ -930,10 +983,15 @@ selectedFrame:
+     const char *text = [title cString];
+     XStringListToTextProperty((char **) &text, 1, &prop);
+     XSetWMName(_display, _window, &prop);
++    if (title && [title rangeOfString:@"(TM) Client" options:NSCaseInsensitiveSearch].location != NSNotFound) {
++        [(X11Display *)[NSDisplay currentDisplay] updateMouseConfinementForWindow:self];
++    }
+ }
+ 
+ - (void) setFrame: (O2Rect) frame {
+     frame = [(X11Display *) [NSDisplay currentDisplay] rootRectForFrame: frame];
++    BOOL fullscreen = [self wantsFullscreenWithStyleMask:_styleMask rootFrame:frame];
++    if (!fullscreen) [self requestFullscreen:NO force:NO];
+     XMoveResizeWindow(_display, _window, frame.origin.x, frame.origin.y,
+                       frame.size.width, frame.size.height);
+     [self invalidateContextWithNewSize: frame.size];
+@@ -941,12 +999,16 @@ selectedFrame:
+     // Nonresizable windows can be created at 1x1 and enlarged before display.
+     // Refresh the constraints so a managing compositor sees the current size.
+     if (!(_styleMask & NSWindowStyleMaskResizable)) {
+-        XSizeHints hints = {0};
+-        hints.flags = PMinSize | PMaxSize;
+-        hints.min_width = hints.max_width = frame.size.width;
+-        hints.min_height = hints.max_height = frame.size.height;
+-        XSetWMSizeHints(_display, _window, &hints, XA_WM_NORMAL_HINTS);
++        if (!X11IsLeagueGameWindow(_display, _window, _delegate)) {
++            XSizeHints hints = {0};
++            hints.flags = PMinSize | PMaxSize;
++            hints.min_width = hints.max_width = frame.size.width;
++            hints.min_height = hints.max_height = frame.size.height;
++            XSetWMSizeHints(_display, _window, &hints, XA_WM_NORMAL_HINTS);
++        }
+     }
++    if (fullscreen) [self requestFullscreen:YES force:NO];
++    [(X11Display *)[NSDisplay currentDisplay] updateMouseConfinementForWindow:self];
+ }
+ 
+ - (void) setHasShadow: (BOOL) value {
+@@ -1031,6 +1093,21 @@ selectedFrame:
+ - (void) makeKey {
+     [self ensureMapped];
+     XRaiseWindow(_display, _window);
++    /* darling-lol: League's game window is managed (not override-redirect), so keyboard focus is
++     * the WM's to give. Ask for activation once when the game makes it key; the WM's focus-stealing
++     * policy still applies, unlike a direct XSetInputFocus. */
++    if (X11IsLeagueGameWindow(_display, _window, _delegate)) {
++        XEvent act = {0};
++        act.xclient.type = ClientMessage;
++        act.xclient.window = _window;
++        act.xclient.message_type = XInternAtom(_display, "_NET_ACTIVE_WINDOW", False);
++        act.xclient.format = 32;
++        act.xclient.data.l[0] = 1; /* source: normal application */
++        act.xclient.data.l[1] = CurrentTime;
++        XSendEvent(_display, DefaultRootWindow(_display), False,
++                   SubstructureRedirectMask | SubstructureNotifyMask, &act);
++        XFlush(_display);
++    }
+ }
+ 
+ - (void) makeMain {

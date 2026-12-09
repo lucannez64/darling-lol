@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:23:55 +0100
+Subject: perf(clients): pace the Riot and League clients without capping the
+ game
+
+Origin: other, darling-lol pull request #401 (merged as d237342570ca)
+Forwarded: no
+
+diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
+index 7eed1e01a8b282eb8a57f0143c74a1982319e2f0..0abc6f8020eb26f26214eac02c73bf6ccae6d90b 100644
+--- a/QuartzCore/CAMetalLayer.mm
++++ b/QuartzCore/CAMetalLayer.mm
+@@ -31,6 +31,8 @@
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
++#include <fcntl.h>
+ #include <unistd.h>
+ #include <map>
+ #include <mutex>
+@@ -38,6 +40,83 @@
+ #include <vector>
+ #import <dispatch/dispatch.h>
+ 
++/* darling-lol: present admission. On real hardware a presented drawable only reaches the
++ * display at the next refresh, and that cadence is what throttles a Metal app's frame loop:
++ * Chromium derives its BeginFrame pacing from present completion. Here a present completes
++ * immediately, so a client without a vsync source free-runs (measured ~400 presents/s and
++ * half a core in the Riot Client's compositor thread). After a present, later present blocks
++ * for this layer wait for the next software display tick before rendering; bursts coalesce
++ * into the pending tick. The tick is RCLOL_CLIENT_REFRESH_HZ when set, else RCLOL_REFRESH_HZ
++ * (the launcher detects the display rate), else a 60 Hz period. The League game process is
++ * exempt entirely: its own loop must not be capped. RCLOL_METAL_PRESENT_PACING=0 turns the
++ * admission off for every process. */
++static uint64_t rclolMetalPresentIntervalNS(void)
++{
++	static int resolved; /* 0 unknown, 1 exempt, 2 paced */
++	static uint64_t interval;
++	if (!resolved) {
++		char buffer[512];
++		long length = 0;
++		int fd = open("/proc/self/cmdline", O_RDONLY);
++		if (fd >= 0) {
++			length = read(fd, buffer, sizeof(buffer) - 1);
++			close(fd);
++		}
++		if (length > 0) {
++			buffer[length < (long) sizeof(buffer) - 1 ? length : (long) sizeof(buffer) - 1] = 0;
++			/* buffer's first string is argv[0]; strstr stops at its NUL. */
++			if (strstr(buffer, "/Game/LeagueOfLegends.app/Contents/MacOS/"))
++				resolved = 1;
++		}
++		const char *pacing = getenv("RCLOL_METAL_PRESENT_PACING");
++		if (pacing && pacing[0] == '0' && !pacing[1])
++			resolved = 1;
++		if (resolved != 1) {
++			/* The clients' own rate first, then the session's display rate. */
++			static const char *const names[2] = { "RCLOL_CLIENT_REFRESH_HZ", "RCLOL_REFRESH_HZ" };
++			long rate = 0;
++			for (int i = 0; i < 2 && !rate; i++) {
++				const char *hz = getenv(names[i]);
++				rate = hz ? strtol(hz, NULL, 10) : 0;
++				if (rate <= 0 || rate > 1000)
++					rate = 0;
++			}
++			interval = rate ? 1000000000ull / (uint64_t) rate : (1000000000ull / 60ull);
++			resolved = 2;
++		}
++	}
++	return resolved == 2 ? interval : 0;
++}
++
++/* Admits one present. Returns the tick it must wait for, or 0 to run now. *deadlineNS is the
++ * layer's pending tick and intervalNS the tick period (0 = no admission). A present with no
++ * tick ahead of it runs now and arms the next tick; one that arrives before the pending tick
++ * waits for it. */
++static uint64_t rclolAdmitPresent(uint64_t *deadlineNS, uint64_t nowNS, uint64_t intervalNS)
++{
++	if (!intervalNS)
++		return 0;
++	if (*deadlineNS > nowNS)
++		return *deadlineNS;
++	*deadlineNS = nowNS + intervalNS;
++	return 0;
++}
++
++/* Called when a present that waited for the tick dueNS is about to render. Returns 0 when it
++ * may render: it is the first of that tick and arms the tick after it, so a steady producer
++ * keeps one present per tick. Returns the tick to wait for when another present already used
++ * this one. The next tick keeps its phase unless this present ran a whole tick late; then it
++ * counts from now, so the next present does not follow at once. */
++static uint64_t rclolClaimPresentTick(uint64_t *deadlineNS, uint64_t dueNS, uint64_t nowNS, uint64_t intervalNS)
++{
++	if (!intervalNS || !dueNS)
++		return 0;
++	if (*deadlineNS != dueNS && *deadlineNS > nowNS)
++		return *deadlineNS;
++	*deadlineNS = (nowNS >= dueNS + intervalNS ? nowNS : dueNS) + intervalNS;
++	return 0;
++}
++
+ // Diagnostics are off unless /tmp/metal-debug-trace exists when the process starts.
+ static bool darlingMetalDebug()
+ {
+@@ -593,6 +672,39 @@ static std::atomic<void*> mainThreadDrawableWaiter{nullptr};
+         _retiredPresentation = _preparedPresentation;
+ }
+ 
++// Runs one queued present on the window thread. dueNS is the display tick it waited for, 0 when
++// it was admitted to run at once.
++- (void)runQueuedPresent: (uint64_t)ticket dueTick: (uint64_t)dueNS sample: (PresentIntervalSample *)intervalSample
++{
++    const uint64_t admissionNS = rclolMetalPresentIntervalNS();
++    [self->_drawableCondition lock];
++    [self retireSwappedPresentation];
++    BOOL served = ticket <= self->_retiredPresentation;
++    // darling-lol: two presents queued for the same tick must not both render at it. The
++    // second one waits for the tick the first one armed and keeps its ticket.
++    const uint64_t nowNS = (served || !dueNS) ? 0 : (uint64_t) presentIntervalNow();
++    const uint64_t retryNS = served ? 0 : rclolClaimPresentTick(&self->_nextPresentDeadlineNS, dueNS, nowNS, admissionNS);
++    [self->_drawableCondition unlock];
++    if (served) return;
++    if (retryNS) {
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) (retryNS - nowNS)), dispatch_get_main_queue(), ^{
++            [self runQueuedPresent: ticket dueTick: retryNS sample: intervalSample];
++        });
++        return;
++    }
++
++    if (intervalSample) intervalSample->renderStart.store(presentIntervalNow());
++    darlingMetalTrace("present-block-runs", 0, 0);
++    CFTimeInterval blockStart = CACurrentMediaTime();
++    [self->_context render];
++    if (intervalSample) intervalSample->renderDone.store(presentIntervalNow());
++    CFTimeInterval renderDone = CACurrentMediaTime();
++    darlingMetalTiming("mainBlockRender", renderDone - blockStart);
++    [self->_context flushForQueuedPresentation];
++    if (intervalSample) intervalSample->flushDone.store(presentIntervalNow(), std::memory_order_release);
++    darlingMetalTiming("mainBlockFlush", CACurrentMediaTime() - renderDone);
++}
++
+ - (void)queuePresent: (NSUInteger)drawableID
+ {
+     [self queuePresent: drawableID fromDrawable: nullptr];
+@@ -623,24 +735,21 @@ static std::atomic<void*> mainThreadDrawableWaiter{nullptr};
+ 	// right now, CALayer is missing all the needs-display logic (which is currently in NSView)
+     // Present only after the Vulkan/GL synchronization has been prepared, on
+     // the window thread. display alone does not drive the layer compositor.
+-    dispatch_async(dispatch_get_main_queue(), ^{
+-        [self->_drawableCondition lock];
+-        [self retireSwappedPresentation];
+-        BOOL served = ticket <= self->_retiredPresentation;
+-        [self->_drawableCondition unlock];
+-        if (served) return;
+-
+-        if (intervalSample) intervalSample->renderStart.store(presentIntervalNow());
+-        darlingMetalTrace("present-block-runs", 0, 0);
+-        CFTimeInterval blockStart = CACurrentMediaTime();
+-        [self->_context render];
+-        if (intervalSample) intervalSample->renderDone.store(presentIntervalNow());
+-        CFTimeInterval renderDone = CACurrentMediaTime();
+-        darlingMetalTiming("mainBlockRender", renderDone - blockStart);
+-        [self->_context flushForQueuedPresentation];
+-        if (intervalSample) intervalSample->flushDone.store(presentIntervalNow(), std::memory_order_release);
+-        darlingMetalTiming("mainBlockFlush", CACurrentMediaTime() - renderDone);
+-    });
++    // darling-lol: admission. The first present after an idle period runs
++    // immediately (no added latency); presents arriving before its display tick
++    // coalesce into that tick, so a producer without a vsync source renders at
++    // most once per tick.
++    const uint64_t admissionNS = rclolMetalPresentIntervalNS();
++    const uint64_t nowNS = admissionNS ? (uint64_t) presentIntervalNow() : 0;
++    const uint64_t dueNS = rclolAdmitPresent(&_nextPresentDeadlineNS, nowNS, admissionNS);
++    const uint64_t waitNS = dueNS ? dueNS - nowNS : 0;
++    void (^presentBlock)(void) = ^{
++        [self runQueuedPresent: ticket dueTick: dueNS sample: intervalSample];
++    };
++    if (waitNS > 0)
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) waitNS), dispatch_get_main_queue(), presentBlock);
++    else
++        dispatch_async(dispatch_get_main_queue(), presentBlock);
+     [_drawableCondition unlock];
+     return YES;
+ }
+@@ -679,6 +788,7 @@ static std::atomic<void*> mainThreadDrawableWaiter{nullptr};
+ 	_queuedDrawableCount = 0;
+     _retiredPresentation = _issuedPresentation;
+     _preparedFrame = 0;
++    _nextPresentDeadlineNS = 0;
+ 
+ 	// clear the drawable array (and disown them so they don't try to queue with us anymore)
+ 	for (auto& drawable: _drawables) {
+diff --git a/QuartzCore/CAMetalLayerInternal.h b/QuartzCore/CAMetalLayerInternal.h
+index 2e3c5a4dcd1c750641686ea00a38a6f4212e27f5..536e06df20081f89d349bdc4650db2f494f50983 100644
+--- a/QuartzCore/CAMetalLayerInternal.h
++++ b/QuartzCore/CAMetalLayerInternal.h
+@@ -51,6 +51,9 @@ class CAMetalDrawableActual;
+     // Protected by _drawableCondition. Tickets increase across pool recreations.
+     uint64_t _issuedPresentation, _retiredPresentation;
+     uint64_t _preparedPresentation, _preparedFrame;
++    // darling-lol: present admission. 0 = no present scheduled for a display
++    // tick; the value is the tick's deadline (steady-clock nanoseconds).
++    uint64_t _nextPresentDeadlineNS;
+ }
+ 
+ - (void)queuePresent: (NSUInteger)drawableID;

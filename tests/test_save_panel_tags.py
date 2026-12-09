@@ -8,6 +8,10 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +23,7 @@ BUILD_HELPER = 'tools/build-riot-save-panel-tag-check.py'
 
 def added_source(path):
     marker = f'diff --git a/{path} b/{path}\n'
-    section = (ROOT / 'patches/cocotron.patch').read_text().split(marker, 1)[1]
+    section = patch_file('cocotron').read_text().split(marker, 1)[1]
     section = section.split('\ndiff --git ', 1)[0]
     return '\n'.join(line[1:] for line in section.splitlines()
                      if line.startswith('+') and not line.startswith('+++'))
@@ -27,7 +31,7 @@ def added_source(path):
 
 def extract_patch(path):
     marker = f'diff --git a/{path} b/{path}\n'
-    patch_text = (ROOT / 'patches/cocotron.patch').read_text()
+    patch_text = patch_file('cocotron').read_text()
     if marker not in patch_text:
         raise AssertionError(f'Missing patch section for {path}')
     section = patch_text.split(marker, 1)[1].split('\ndiff --git ', 1)[0]
@@ -68,7 +72,7 @@ class SavePanelTagTests(unittest.TestCase):
         if not shutil.which('patch'):
             self.skipTest('patch executable required')
         manifest = json.loads((ROOT / 'upstream/manifest.json').read_text())
-        component = next(c for c in manifest['components'] if c['patch'] == 'patches/cocotron.patch')
+        component = next(c for c in manifest['components'] if combined_path(c) == 'patches/cocotron.patch')
         repo = ROOT / 'build/darling-src' / component['path']
         if not (repo / '.git').exists():
             self.skipTest('prepared Darling sources required')

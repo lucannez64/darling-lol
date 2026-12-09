@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 11:37:25 +0200
+Subject: Implement IOKit system sleep and wake notifications through logind
+
+Origin: other, darling-lol commit e2f13923692e
+Forwarded: no
+
+diff --git a/duct-tape/xnu/osfmk/ipc/ipc_kmsg.c b/duct-tape/xnu/osfmk/ipc/ipc_kmsg.c
+index 712ff8fb2a8c121f9a357786e3ea7a9b8dd72c93..202d5dcd1bb900784dcbc08b634129889ba99af8 100644
+--- a/duct-tape/xnu/osfmk/ipc/ipc_kmsg.c
++++ b/duct-tape/xnu/osfmk/ipc/ipc_kmsg.c
+@@ -3824,7 +3824,9 @@ ipc_kmsg_copyin_body(
+ 				goto clean_message;
+ 			}
+ 
+-			if ((size >= MSG_OOL_SIZE_SMALL) &&
++			/* Darling has a zero small-copy threshold. Empty OOL regions
++			 * require no allocation and must not trip the overflow check. */
++			if (size != 0 && (size >= MSG_OOL_SIZE_SMALL) &&
+ 			    (daddr->out_of_line.copy == MACH_MSG_PHYSICAL_COPY) &&
+ 			    !(daddr->out_of_line.deallocate)) {
+ 				/*

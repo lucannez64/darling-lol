@@ -4,12 +4,16 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def source():
-    patch = (ROOT / 'patches/cocotron.patch').read_text()
+    patch = patch_file('cocotron').read_text()
     section = patch.split('diff --git a/AppKit/NSAppearance.m b/AppKit/NSAppearance.m', 1)[1]
     section = section.split('\ndiff --git ', 1)[0]
     return '\n'.join(line[1:] for line in section.splitlines()

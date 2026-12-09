@@ -22,9 +22,16 @@ Darling, and to `not-needed` for changes that stay here by design.
 
 `scripts/patchseries.py` composes a series into the one combined diff from the
 pinned revision, without the upstream source. `prepare.py`, `validate.py`,
-`patchkit.py status/verify` and the tests (`patchseries.patch_text('xnu')`)
-all read that combined text, so nothing downstream cares which form a
-component uses. `prepare.py --check-only` also applies the series one patch at
+`patchkit.py status/verify` and the tests all read that combined text, so
+nothing downstream cares which form a component uses. Tests get it through
+`tests/patch_sources.py`: `patch_file('xnu')` is a path to the combined diff
+(the patch itself, or the composed series in a temporary file) and
+`patch_text('xnu')` its text.
+
+A file that one patch touches keeps that patch's section byte for byte. A file
+that several patches touch is composed; its hunks can split differently from
+what `git diff` would print for the same change, so a test should find code by
+content or by the function name after `@@`, not by hunk position. `prepare.py --check-only` also applies the series one patch at
 a time and checks that it builds the same tree as the composed diff.
 
 `prepare.py` records the last applied text under the combined name
@@ -53,6 +60,14 @@ trailer names its file; `export` drops the trailer from the file.
 
 After an export, run `scripts/prepare.py` (or `update.sh`) as usual: the
 checkout moves from the old combined state to the new one.
+
+### Wider context: `patches/<name>/context`
+
+`export` writes git's default three context lines. A test that rebuilds code
+from a patch alone (CI has no Darling checkout) can need more, so
+`patches/<name>/context` lists `<path> [lines]`, one per line; without a
+number the section holds the whole file. `export --convert` fills it from the
+sections the combined patch already wrote wider (`resplice --context N`).
 
 ## Moving a pin
 

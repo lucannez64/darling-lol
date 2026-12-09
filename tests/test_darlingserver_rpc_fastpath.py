@@ -18,9 +18,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / 'patches/darlingserver.patch'
+PATCH = patch_file('darlingserver')
 
 
 def patch_section(path):
@@ -142,12 +146,17 @@ def extract_message_methods_from_patch():
     ctor_part1 = ctor_part1[ctor_part1.index('DarlingServer::Message::Message('):]
     ctor_part1 = ctor_part1[:ctor_part1.rindex('\t\t}\n\t}') + len('\t\t}\n\t}')]
 
-    ctor_hunks = patched_hunks('src/message.cpp', 'DarlingServer::Message::Message(size_t bufferSpace')
-    hunk_83 = ctor_hunks[0]
-    hunk_97 = ctor_hunks[1]
+    # The hunk that adds Message(ReceiveTag, ...) whole, then forReceive() and the
+    # head of _initWithOther(). Found by content: where a hunk starts depends on
+    # how the patch series composes (#397), not on what the code is.
+    recv_hunk = next(hunk for hunk in patched_hunks('src/message.cpp', '@@')
+                     if 'DarlingServer::Message::Message(ReceiveTag' in hunk)
+    recv_text = recv_hunk[recv_hunk.index('DarlingServer::Message::Message(ReceiveTag'):]
 
-    ctor_part2_head = hunk_83[:hunk_83.index('DarlingServer::Message::Message(ReceiveTag')]
-    ctor_part2_head = ctor_part2_head[ctor_part2_head.index('_header.msg_name = &_socketAddress.raw();'):]
+    # Both constructors end with the same upstream tail; reuse the patch's copy.
+    tail_start = recv_text.index('_header.msg_name = &_socketAddress.raw();')
+    tail_end = recv_text.index('\n};\n', tail_start) + len('\n};\n')
+    ctor_part2_head = recv_text[tail_start:tail_end] + '\n'
     ctor_full = (
         ctor_part1
         + '\n\tif (descriptorSpace > 0) {\n'
@@ -163,16 +172,8 @@ def extract_message_methods_from_patch():
     )
 
     # 3. Message::Message(ReceiveTag, ...) + Message::forReceive(...) + Message::_initWithOther
-    recv_head = hunk_83[hunk_83.index('DarlingServer::Message::Message(ReceiveTag'):]
     init_full = (
-        recv_head
-        + '\n\t_header.msg_iov = &_dataDescriptor;\n'
-        + '\t_header.msg_iovlen = 1;\n'
-        + '\t_header.msg_control = _controlHeader;\n'
-        + '\t_header.msg_controllen = controlLen;\n'
-        + '\t_header.msg_flags = 0;\n'
-        + '\t_dataDescriptor.iov_base = _buffer.data();\n'
-        + hunk_97
+        recv_text
         + '\n\t_dataDescriptor.iov_base = _buffer.data();\n'
         + '\t_dataDescriptor.iov_len = _buffer.size();\n'
         + '};\n'

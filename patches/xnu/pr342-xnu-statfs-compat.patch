@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 15:27:42 +0100
+Subject: xnu: normalize statfs/fstatfs/getfsstat mount metadata under
+ profile=compat
+
+Origin: other, darling-lol pull request #342 (merged as 8d09025333c2)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
+index 1741d5aeaf1d3b1949f3cd8aefa587c5f62f90ee..5d75d112b2406e8eb4367480185117809c9f4a25 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
+@@ -5,6 +5,7 @@
+ 
+ #include <darling/emulation/conversion/stat/common.h>
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/cpu_identity.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+@@ -21,6 +22,7 @@ extern int sprintf(char *str, const char *format, ...);
+ 
+ /* darling-lol M58F140: shared cached /proc/self/mounts lookup (see statfs.c) */
+ VISIBLE void lolsys_fill_mount_names(const char* path, char* mnton, __SIZE_TYPE__ mnton_sz, char* fstype, __SIZE_TYPE__ fstype_sz, char* mntfrom, __SIZE_TYPE__ mntfrom_sz);
++VISIBLE int lolsys_apply_compat_statfs64(const char* guest_path, struct bsd_statfs64* buf);
+ 
+ long sys_fstatfs(int fd, struct bsd_statfs* buf)
+ {
+@@ -47,14 +49,17 @@ long sys_fstatfs64(int fd, struct bsd_statfs64* buf)
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+-	statfs_linux_to_bsd64(&lbuf, buf);
+-
+ 	ret = fdpath(fd, path, sizeof(path));
+ 
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	buf->f_iosize = 512;
++	__builtin_memset(buf, 0, sizeof(*buf));
++	statfs_linux_to_bsd64(&lbuf, buf);
++	buf->f_iosize = (buf->f_bsize >= 4096u) ? (int) buf->f_bsize : 4096;
++
++	if (darling_compat_profile_enabled() && lolsys_apply_compat_statfs64(path, buf))
++		return 0;
+ 
+ 	lolsys_fill_mount_names(path,
+ 	    buf->f_mntonname, sizeof(buf->f_mntonname),
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c
+index d1cdd3de3681625c8eeff3c1a5095a9baac39950..06568748bdfabb7af75c422fd783df1ce6411fc1 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c
+@@ -1,19 +1,40 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/stat/getfsstat.h>
+ 
+ #include <stddef.h>
++#include <sys/errno.h>
+ #include <sys/fcntl.h>
+ 
+ #include <darling/emulation/conversion/stat/common.h>
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/cpu_identity.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ extern char *strtok_r(char *str, const char *delim, char **saveptr);
+ extern unsigned long strlcpy(char* dst, const char* src, unsigned long size);
+ 
++static long lolsys_getfsstat64_compat(struct bsd_statfs64* buf, int bufsize)
++{
++	static const char* const mounts[2] = { "/", "/dev" };
++	int i, max, count = 0;
++
++	if (buf == NULL)
++		return 2;
++	if (bufsize < 0)
++		return -EINVAL;
++
++	max = bufsize / (int) sizeof(struct bsd_statfs64);
++	for (i = 0; i < 2 && count < max; i++) {
++		if (sys_statfs64(mounts[i], &buf[count]) == 0)
++			count++;
++	}
++	return count;
++}
++
+ long sys_getfsstat(struct bsd_statfs* buf, int bufsize, int flags)
+ {
+ #ifdef __x86_64__
+@@ -31,6 +52,9 @@ long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
+ 	char line[512];
+ 	int count = 0;
+ 
++	if (darling_compat_profile_enabled())
++		return lolsys_getfsstat64_compat(buf, bufsize);
++
+ 	fd = sys_open("/proc/self/mounts", O_RDONLY, 0);
+ 	if (fd < 0)
+ 		return errno_linux_to_bsd(fd);
+@@ -48,6 +72,8 @@ long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
+ 			if (bufsize < sizeof(struct bsd_statfs64) * (count+1))
+ 				break;
+ 
++			__builtin_memset(&buf[count], 0, sizeof(buf[count]));
++
+ 			p = strtok_r(line, " ", &saveptr);
+ 			if (p == NULL)
+ 				continue;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
+index 2155dc4c8e73abfa752b98ab8c7e4753a183105e..802292475faf5a21e3cdcc51d24dee42faa5dfd5 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
+@@ -1,10 +1,12 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
+ 
+ #include <stddef.h>
++#include <stdbool.h>
+ #include <sys/fcntl.h>
+ 
+ #include <darling/emulation/conversion/stat/common.h>
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/cpu_identity.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+@@ -99,6 +101,8 @@ void lolsys_fill_mount_names(const char* path, char* mnton, __SIZE_TYPE__ mnton_
+ 			continue;
+ 		if (strncmp(e->mnton, path, len) != 0 || len < max_len)
+ 			continue;
++		if (len > 1 && path[len] != '\0' && path[len] != '/')
++			continue;
+ 		max_len = len;
+ 		strlcpy(mnton, e->mnton, mnton_sz);
+ 		strlcpy(fstype, e->fstype, fstype_sz);
+@@ -106,6 +110,55 @@ void lolsys_fill_mount_names(const char* path, char* mnton, __SIZE_TYPE__ mnton_
+ 	}
+ }
+ 
++static bool lolsys_is_system_root_path(const char* path)
++{
++	static const char exit_path[] = "/Volumes/SystemRoot";
++	const __SIZE_TYPE__ len = sizeof(exit_path) - 1;
++	return path != NULL
++		&& strncmp(path, exit_path, len) == 0
++		&& (path[len] == '\0' || path[len] == '/');
++}
++
++static bool lolsys_is_devfs_path(const char* path)
++{
++	return path != NULL
++		&& strncmp(path, "/dev", 4) == 0
++		&& (path[4] == '\0' || path[4] == '/');
++}
++
++/* Under profile=compat, guest-prefix paths report macOS APFS/devfs mount
++ * metadata instead of the host Linux filesystem type, block device and mount
++ * point from /proc/self/mounts. Block and inode counts from the underlying
++ * statfs are preserved so disk-space queries remain accurate. */
++VISIBLE
++int lolsys_apply_compat_statfs64(const char* guest_path, struct bsd_statfs64* buf)
++{
++	if (guest_path == NULL || guest_path[0] != '/' || lolsys_is_system_root_path(guest_path))
++		return 0;
++
++	buf->f_owner = 0;
++	buf->f_fssubtype = 0;
++	if (buf->f_iosize <= 0)
++		buf->f_iosize = (buf->f_bsize >= 4096u) ? (int) buf->f_bsize : 4096;
++
++	if (lolsys_is_devfs_path(guest_path)) {
++		buf->f_type = 19u; /* devfs */
++		/* MNT_LOCAL | MNT_DOVOLFS | MNT_DONTBROWSE | MNT_MULTILABEL */
++		buf->f_flags = 0x04109000u;
++		strlcpy(buf->f_fstypename, "devfs", sizeof(buf->f_fstypename));
++		strlcpy(buf->f_mntonname, "/dev", sizeof(buf->f_mntonname));
++		strlcpy(buf->f_mntfromname, "devfs", sizeof(buf->f_mntfromname));
++	} else {
++		buf->f_type = 26u; /* apfs */
++		/* MNT_LOCAL | MNT_ROOTFS | MNT_DOVOLFS | MNT_JOURNALED | MNT_MULTILABEL */
++		buf->f_flags = 0x0480d000u;
++		strlcpy(buf->f_fstypename, "apfs", sizeof(buf->f_fstypename));
++		strlcpy(buf->f_mntonname, "/", sizeof(buf->f_mntonname));
++		strlcpy(buf->f_mntfromname, "/dev/disk1s1", sizeof(buf->f_mntfromname));
++	}
++	return 1;
++}
++
+ long sys_statfs(const char* path, struct bsd_statfs* buf)
+ {
+ #ifdef __x86_64__
+@@ -122,7 +175,7 @@ long sys_statfs64(const char* path, struct bsd_statfs64* buf)
+ 	struct linux_statfs64 lbuf;
+ 
+ 	struct vchroot_expand_args vc;
+-	vc.flags = 0;
++	vc.flags = VCHROOT_FOLLOW;
+ 	vc.dfd = get_perthread_wd();
+ 
+ 	strcpy(vc.path, path);
+@@ -139,7 +192,16 @@ long sys_statfs64(const char* path, struct bsd_statfs64* buf)
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
++	__builtin_memset(buf, 0, sizeof(*buf));
+ 	statfs_linux_to_bsd64(&lbuf, buf);
++	buf->f_iosize = (buf->f_bsize >= 4096u) ? (int) buf->f_bsize : 4096;
++
++	if (darling_compat_profile_enabled() && !lolsys_is_system_root_path(path)) {
++		struct vchroot_unexpand_args uargs;
++		strlcpy(uargs.path, vc.path, sizeof(uargs.path));
++		if (vchroot_unexpand(&uargs) == 0 && lolsys_apply_compat_statfs64(uargs.path, buf))
++			return 0;
++	}
+ 
+ 	lolsys_fill_mount_names(vc.path,
+ 	    buf->f_mntonname, sizeof(buf->f_mntonname),

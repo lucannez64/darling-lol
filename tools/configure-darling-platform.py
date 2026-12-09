@@ -20,7 +20,7 @@ from console import ok  # noqa: E402
 MAX_SIZE = 65536
 BASE34 = '0123456789ABCDEFGHJKLMNPQRSTUVWXYZ'
 # Emulated macOS identity. These MUST match the kernel's compile-time
-# EMULATED_OSPRODUCTVERSION / EMULATED_OSVERSION (patches/xnu.patch): the plist
+# EMULATED_OSPRODUCTVERSION / EMULATED_OSVERSION (patches/xnu/): the plist
 # read by NSProcessInfo and the kern.osproductversion / kern.osversion sysctls
 # have to name one macOS, or a single reader sees two versions at once.
 EMULATED_PRODUCT_VERSION = '14.7'

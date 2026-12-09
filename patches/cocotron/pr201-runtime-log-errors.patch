@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 20:09:02 +0100
+Subject: fix(runtime): loading no longer stalls 2 s on drawable timeouts, and
+ three system API gaps are filled
+
+Origin: other, darling-lol pull request #201 (merged as 4dbce1d9351e)
+Forwarded: no
+
+diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
+index 63533444f861cf8256ec1ee57809335624ff4f69..8d7ca1401c3c6f20c831be45368a1e571a4314a5 100644
+--- a/QuartzCore/CAMetalLayer.mm
++++ b/QuartzCore/CAMetalLayer.mm
+@@ -336,6 +336,10 @@ static PresentIntervalSample* beginPresentIntervalSample() {
+ }
+ }
+ 
++// The layer the main thread is waiting on in nextDrawable, if any. Written and compared under that layer's
++// _drawableCondition, so queuePresent: can wake the waiter; there is one main thread, so one slot is enough.
++static std::atomic<void*> mainThreadDrawableWaiter{nullptr};
++
+ @implementation CAMetalLayerInternal
+ 
+ #if DARLING_METAL_ENABLED
+@@ -500,21 +504,57 @@ static PresentIntervalSample* beginPresentIntervalSample() {
+ 
+ 	NSDate* endTime = [NSDate dateWithTimeIntervalSinceNow: 1];
+ 
++	// Only evaluated once the pool is empty, so the usual call does not pay for it.
++	int onMainThread = -1;
++	unsigned inlinePresents = 0;
++
+ 	while (_usableDrawablesBitmap == 0) {
++		if (onMainThread < 0) {
++			onMainThread = [NSThread isMainThread] ? 1 : 0;
++		}
++		// A presented drawable only returns to the pool in prepareRender, which runs from the block queuePresent:
++		// sends to the main queue. On macOS the window server recycles drawables whatever the application's main
++		// thread does; here a main thread that asks for a drawable while every one is queued or on screen would
++		// wait for blocks only it can run, and always time out (League does this twice when its loading screen
++		// ends: two "Metal Device timed out giving us a Drawable" lines, 1 s each). So present the queued
++		// drawables right here, exactly as the pending blocks would; those blocks later find the queue empty,
++		// which is the path any other re-render of the window takes. Bounded: two presents always free a drawable,
++		// and a context that cannot render yet falls back to the timed wait.
++		if (onMainThread == 1 && _queuedDrawableCount > 0 && inlinePresents < 4) {
++			++inlinePresents;
++			[_drawableCondition unlock];
++			CFTimeInterval inlineStart = CACurrentMediaTime();
++			@autoreleasepool {
++				[_context render];
++				[_context flush];
++			}
++			darlingMetalTiming("nextDrawableInlinePresent", CACurrentMediaTime() - inlineStart);
++			[_drawableCondition lock];
++			continue;
++		}
+ 		// No drawable is free: this thread really blocks here (the wait is what the pool starvation costs the game).
+ 		Indium::Waits::Block block("nextDrawable");
++		BOOL signaled = YES;
++		if (onMainThread == 1) {
++			// The submit worker may still be about to queue a presentation: have queuePresent: wake this wait.
++			mainThreadDrawableWaiter.store((void*) self, std::memory_order_relaxed);
++		}
+ 		if (_allowsNextDrawableTimeout) {
+-			if (![_drawableCondition waitUntilDate: endTime]) {
+-				break;
+-			}
++			signaled = [_drawableCondition waitUntilDate: endTime];
+ 		} else {
+ 			[_drawableCondition wait];
+ 		}
++		if (onMainThread == 1) {
++			mainThreadDrawableWaiter.store(nullptr, std::memory_order_relaxed);
++		}
++		if (!signaled) {
++			break;
++		}
+ 	}
+ 
+ 	if (_usableDrawablesBitmap == 0) {
+ 		// timeout reached
+-		darlingMetalTiming("nextDrawableTimeout", CACurrentMediaTime() - waitStart);
++		darlingMetalTiming(onMainThread == 1 ? "nextDrawableTimeoutMainThread" : "nextDrawableTimeout", CACurrentMediaTime() - waitStart);
+ 		darlingMetalTrace("nextDrawable-timeout", (long) _queuedDrawableCount, 0);
+ 		[_drawableCondition unlock];
+ 		return nil;
+@@ -553,6 +593,10 @@ static PresentIntervalSample* beginPresentIntervalSample() {
+ 	_queuedDrawables[_queuedDrawableCount] = drawableID;
+ 	++_queuedDrawableCount;
+ 	darlingMetalTrace("queuePresent", (long) drawableID, (long) _queuedDrawableCount);
++	if (mainThreadDrawableWaiter.load(std::memory_order_relaxed) == (void*) self) {
++		// The main thread is waiting in nextDrawable and cannot run the block below: let it present this itself.
++		[_drawableCondition broadcast];
++	}
+ 	[_drawableCondition unlock];
+ 
+ 	// we now need to schedule a render

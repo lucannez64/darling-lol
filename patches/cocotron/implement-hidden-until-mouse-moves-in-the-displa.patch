@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 13:42:23 +0200
+Subject: Implement hidden-until-mouse-moves in the display backend
+
+Origin: other, darling-lol commit 63b7d2a13912
+Forwarded: no
+
+diff --git a/AppKit/NSCursor.m b/AppKit/NSCursor.m
+index 9be5239a3555d6497b1de678b72209488decba96..4098fd28de8aa9edf51bd62be5034bd65e6166cc 100644
+--- a/AppKit/NSCursor.m
++++ b/AppKit/NSCursor.m
+@@ -174,7 +174,6 @@ void NSPlatformSetCursorImp(id object) {
+ @implementation NSCursor
+ 
+ static NSMutableArray *_cursorStack = nil;
+-static BOOL hiddenUntilMouseMoves = NO;
+ 
+ + (void) initialize {
+     if (self == [NSCursor class]) {
+@@ -366,20 +365,7 @@ static BOOL hiddenUntilMouseMoves = NO;
+ }
+ 
+ + (void) setHiddenUntilMouseMoves: (BOOL) flag {
+-    hiddenUntilMouseMoves = flag;
+-    if (flag)
+-        [self hide];
+-    else
+-        [self unhide];
+-}
+-
+-/* Backend hook: typing may hide the cursor, but the next real motion
+- * restores it without requiring the application to issue another cursor set. */
+-+ (void) _unhideOnMouseMove {
+-    if (hiddenUntilMouseMoves) {
+-        hiddenUntilMouseMoves = NO;
+-        [self unhide];
+-    }
++    [[NSDisplay currentDisplay] setCursorHiddenUntilMouseMoves: flag];
+ }
+ 
+ - initWithImage: (NSImage *) image
+diff --git a/AppKit/NSDisplay.m b/AppKit/NSDisplay.m
+index 13faf0f78bee4766579ed00a0dd5b174a86553d2..9422d869f94f3996afb00650f66245ac0bbc5598 100644
+--- a/AppKit/NSDisplay.m
++++ b/AppKit/NSDisplay.m
+@@ -140,6 +140,26 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+     NSInvalidAbstractInvocation();
+ }
+ 
++- (void) setCursorHiddenUntilMouseMoves: (BOOL) flag {
++    if (_cursorHiddenUntilMouseMoves == flag)
++        return;
++
++    _cursorHiddenUntilMouseMoves = flag;
++    if (flag)
++        [self hideCursor];
++    else
++        [self unhideCursor];
++}
++
++// A backend calls this when the pointer genuinely moves; it cancels a
++// pending -setCursorHiddenUntilMouseMoves:YES, matching AppKit.
++- (void) pointerMoved {
++    if (_cursorHiddenUntilMouseMoves) {
++        _cursorHiddenUntilMouseMoves = NO;
++        [self unhideCursor];
++    }
++}
++
+ // Arrow, IBeam, HorizontalResize, VerticalResize
+ - (id) cursorWithName: (NSString *) name {
+     NSInvalidAbstractInvocation();
+diff --git a/AppKit/X11.backend/X11Display.m b/AppKit/X11.backend/X11Display.m
+index 358e606bf6a692418e0de68df1beeed2cff59738..6bcf4874506ab424d6de7e1d5deb8217ac4da4c3 100644
+--- a/AppKit/X11.backend/X11Display.m
++++ b/AppKit/X11.backend/X11Display.m
+@@ -59,10 +59,6 @@
+ 
+ void NSColorSetCatalogColor(NSColorListName catalogName, NSColorName colorName, NSColor *color);
+ 
+-@interface NSCursor (X11CursorVisibility)
+-+ (void) _unhideOnMouseMove;
+-@end
+-
+ @implementation X11Display
+ 
+ static int errorHandler(Display *display, XErrorEvent *errorEvent) {
+@@ -1437,7 +1433,6 @@ static unsigned int rclolModifierMask(unsigned int key) {
+         break;
+ 
+     case MotionNotify:; {
+-            [NSCursor _unhideOnMouseMove];
+             // NSLog(@"MotionNotify, x=%d, y=%d, xroot=%d, yroot=%d\n",
+             // ev->xmotion.x, ev->xmotion.y, ev->xmotion.x_root,
+             // ev->xmotion.y_root);
+@@ -1475,6 +1470,7 @@ static unsigned int rclolModifierMask(unsigned int key) {
+ 
+             type = NSMouseMoved;
+ 
++            [self pointerMoved];
+             if (ev->xmotion.state & Button1Mask) {
+                 type = NSLeftMouseDragged;
+             } else if (ev->xmotion.state & Button3Mask) {
+diff --git a/AppKit/include/AppKit/NSDisplay.h b/AppKit/include/AppKit/NSDisplay.h
+index aec7116d625d021b9fd4d728b6e12b8e451411fd..a897e2cee2d2aceaf4ba701ab22e56dc4c9e7338 100644
+--- a/AppKit/include/AppKit/NSDisplay.h
++++ b/AppKit/include/AppKit/NSDisplay.h
+@@ -29,6 +29,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ @interface NSDisplay : NSObject {
+     NSMutableArray *_eventQueue;
++    BOOL _cursorHiddenUntilMouseMoves;
+ }
+ 
+ + (NSDisplay *) currentDisplay;
+@@ -49,6 +50,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ - (void) hideCursor;
+ - (void) unhideCursor;
++- (void) setCursorHiddenUntilMouseMoves: (BOOL) flag;
++- (void) pointerMoved;
+ 
+ - (id) cursorWithImage: (NSImage *) image hotSpot: (NSPoint) hotSpot;
+ - (id) cursorWithName: (NSString *) name;

@@ -10,9 +10,13 @@ Backport of upstream darlingserver 6aad2ad.
 """
 from pathlib import Path
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / 'patches/darlingserver.patch'
+PATCH = patch_file('darlingserver')
 
 
 def new_side(path):

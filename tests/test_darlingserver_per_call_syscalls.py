@@ -14,13 +14,15 @@ import select
 import sys
 from pathlib import Path
 import unittest
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def patched(path):
     """The hunks of `path` as the patch leaves them (context and added lines)."""
-    sections = (ROOT / 'patches/darlingserver.patch').read_text().split('diff --git ')
+    sections = patch_file('darlingserver').read_text().split('diff --git ')
     section = next(s for s in sections if s.startswith('a/' + path + ' b/'))
     return '\n'.join(line[1:] for line in section.splitlines()
                      if line[:1] in (' ', '+') and not line.startswith('+++'))

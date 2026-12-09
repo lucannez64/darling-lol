@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 14:34:21 +0100
+Subject: fix(compat): dispatch inline Darwin syscalls and fill
+ XNU/IOKit/AppKit parity gaps
+
+Origin: other, darling-lol pull request #382 (merged as 550a97169d58)
+Forwarded: no
+
+diff --git a/duct-tape/src/task.c b/duct-tape/src/task.c
+index 82bf0b859b6ebe417cd19391eff033170ea45a84..622e25db25ca1d6357cb5f955b74f47a6d372466 100644
+--- a/duct-tape/src/task.c
++++ b/duct-tape/src/task.c
+@@ -520,6 +520,20 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
+ 			return KERN_SUCCESS;
+ 		};
+ 
++		case TASK_EXTMOD_INFO: {
++			task_extmod_info_t info = (task_extmod_info_t)task_info_out;
++
++			if (*task_info_count < TASK_EXTMOD_INFO_COUNT) {
++				return KERN_INVALID_ARGUMENT;
++			}
++
++			memset(info->task_uuid, 0, sizeof(info->task_uuid));
++			info->extmod_statistics = xtask->extmod_statistics;
++			*task_info_count = TASK_EXTMOD_INFO_COUNT;
++
++			return KERN_SUCCESS;
++		};
++
+ 		default:
+ 			/* Unsupported task-info flavors are guest API errors, not fatal
+ 			 * host errors. Chromium probes optional power/accounting data. */
+@@ -639,6 +653,10 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
+ 			kr = KERN_PROTECTION_FAILURE;
+ 			goto out;
+ 		}
++		if (!task_name && caller_task && caller_task != looked_up_task) {
++			caller_task->xnu_task.extmod_statistics.task_for_pid_caller_count++;
++			looked_up_task->xnu_task.extmod_statistics.task_for_pid_count++;
++		}
+ 	}
+ 
+ 	if (task_name) {

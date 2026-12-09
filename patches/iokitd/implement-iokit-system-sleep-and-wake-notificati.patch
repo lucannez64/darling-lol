@@ -1,0 +1,1797 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 11:37:25 +0200
+Subject: Implement IOKit system sleep and wake notifications through logind
+
+Origin: other, darling-lol commit e2f13923692e
+Forwarded: no
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1eafdc0ed6018713772a14536a4ac529cdb76b80..3f7fd2b9f22849970570865e8f81a5087bf6002a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -17,6 +17,8 @@ include_directories(
+ 	${X11_Xrandr_INCLUDE_PATH}
+ )
+ include_directories(BEFORE ${CMAKE_CURRENT_BINARY_DIR})
++# IOPMrootDomain.mm loads the host's libsystemd through the ELF loader.
++include_directories(${CMAKE_SOURCE_DIR}/src/startup/mldr/elfcalls)
+ 
+ mig(iokitmig.defs)
+ mig(powermanagement.defs)
+@@ -39,6 +41,9 @@ set(iokitd_sources
+ 	src/PowerSources.mm
+ 	src/PowerAssertionsX11.mm
+ 	src/IOPlatformExpertDevice.mm
++	src/IOPMrootDomain.mm
++	src/IOInterestNotification.mm
++	src/LogindSleep.c
+ 	src/IOSurfaceRoot.mm
+ 	src/IOSurface.mm
+ 	src/IOUserClient.mm
+diff --git a/src/IOInterestNotification.h b/src/IOInterestNotification.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..62be7122b9ae7d638b78b80e5265d9bdd9c7f0f0
+--- /dev/null
++++ b/src/IOInterestNotification.h
+@@ -0,0 +1,66 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#ifndef IOKITD_IOINTERESTNOTIFICATION_H
++#define IOKITD_IOINTERESTNOTIFICATION_H
++#include "IOObject.h"
++#include <IOKit/OSMessageNotification.h>
++#include <string>
++#include <deque>
++
++class IOService;
++
++// The object returned by IOServiceAddInterestNotification() (the kernel's
++// IOServiceMessageUserNotification). It lives until the client releases it,
++// and sends service messages to the client's notification port in the same
++// layout as the kernel, which IODispatchCalloutFromMessage() decodes.
++class IOInterestNotification : public IOObject
++{
++public:
++	// Takes over the send right to wakePort. reference holds referenceSize bytes
++	// of the client's async reference (io_async_ref64_t or io_async_ref_t).
++	IOInterestNotification(IOService* service, const char* interestType, mach_port_t wakePort,
++		const void* reference, size_t referenceSize, bool client64);
++	~IOInterestNotification();
++
++	const char* className() const override;
++
++	const std::string& interestType() const { return m_interestType; }
++	IOService* service() const { return m_service; }
++
++	// Queues messageType without blocking; retries in order when the port is full.
++	kern_return_t deliver(uint32_t messageType, uint64_t argument);
++private:
++	kern_return_t sendMessage(uint32_t messageType, uint64_t argument);
++	kern_return_t flushMessages();
++	void scheduleRetry();
++	bool wakePortIsAlive() const;
++	struct Message { uint32_t type; uint64_t argument; };
++	std::deque<Message> m_messages;
++	bool m_retryScheduled = false;
++	bool m_failed = false;
++	IOService* m_service;
++	std::string m_interestType;
++	mach_port_t m_wakePort;
++	OSAsyncReference64 m_reference;
++	size_t m_referenceSize;
++	bool m_client64;
++};
++
++#endif
+diff --git a/src/IOInterestNotification.mm b/src/IOInterestNotification.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..1aa41a97cabd8f724f04e33b0ce7b319d88f3088
+--- /dev/null
++++ b/src/IOInterestNotification.mm
+@@ -0,0 +1,286 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#include "IOInterestNotification.h"
++#include "IOService.h"
++#include "iokitd.h"
++#include <IOKit/IOReturn.h>
++#include <os/log.h>
++#include <algorithm>
++#include <cstddef>
++#include <cstring>
++#include <new>
++
++extern "C" {
++#include "iokitmigServer.h"
++}
++
++// Mirrors xnu's IOServiceMessageUserNotification::PingMsg: the provider is
++// passed as a port descriptor, followed by the notification header, the
++// client's async reference and the message content.
++struct InterestMessageHead
++{
++	mach_msg_header_t header;
++	mach_msg_body_t body;
++	mach_msg_port_descriptor_t provider;
++	mach_msg_size_t size;
++	natural_t type;
++};
++
++// The kernel's kIOUserNotifyMaxMessageSize, reported in the header's size field.
++static const mach_msg_size_t kMaxMessageArgumentSize = 64;
++
++// IODispatchCalloutFromMessage() finds the notification header right after the descriptors.
++static_assert(offsetof(InterestMessageHead, size) == sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t)
++	+ sizeof(mach_msg_port_descriptor_t), "notification header must follow the port descriptor");
++static_assert(offsetof(OSNotificationHeader64, reference) == 2 * sizeof(natural_t), "unexpected header layout");
++static_assert(sizeof(IOServiceInterestContent64) == sizeof(natural_t) + sizeof(io_user_reference_t),
++	"unexpected interest content layout");
++
++IOInterestNotification::IOInterestNotification(IOService* service, const char* interestType,
++	mach_port_t wakePort, const void* reference, size_t referenceSize, bool client64)
++: m_service(service), m_interestType(interestType), m_wakePort(wakePort),
++	m_referenceSize(std::min(referenceSize, sizeof(m_reference))), m_client64(client64)
++{
++	std::memset(m_reference, 0, sizeof(m_reference));
++	std::memcpy(m_reference, reference, m_referenceSize);
++	m_service->addInterest(this);
++}
++
++IOInterestNotification::~IOInterestNotification()
++{
++	m_service->removeInterest(this);
++	if (MACH_PORT_VALID(m_wakePort))
++		mach_port_deallocate(mach_task_self(), m_wakePort);
++}
++
++const char* IOInterestNotification::className() const
++{
++	return "IOServiceMessageUserNotification";
++}
++
++kern_return_t IOInterestNotification::sendMessage(uint32_t messageType, uint64_t argument)
++{
++	// Header, reference (at most OSAsyncReference64) and IOServiceInterestContent64
++	alignas(8) uint8_t buffer[sizeof(InterestMessageHead) + sizeof(OSAsyncReference64)
++		+ sizeof(IOServiceInterestContent64)];
++	std::memset(buffer, 0, sizeof(buffer));
++
++	InterestMessageHead* head = reinterpret_cast<InterestMessageHead*>(buffer);
++	head->header.msgh_bits = MACH_MSGH_BITS_COMPLEX
++		| MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND);
++	head->header.msgh_remote_port = m_wakePort;
++	// Received as msgh_remote_port: the client checks that it still holds this notification.
++	head->header.msgh_local_port = port();
++	head->header.msgh_id = kOSNotificationMessageID;
++
++	head->body.msgh_descriptor_count = 1;
++	head->provider.name = m_service->port();
++	head->provider.disposition = MACH_MSG_TYPE_MAKE_SEND;
++	head->provider.type = MACH_MSG_PORT_DESCRIPTOR;
++
++	// A pointer-sized argument: 8 bytes for 64-bit clients, 4 otherwise.
++	// The low bits of the type would carry (size & 3), which is 0 for both.
++	size_t argumentSize = m_client64 ? sizeof(io_user_reference_t) : sizeof(uint32_t);
++	head->size = kMaxMessageArgumentSize + sizeof(IOServiceInterestContent64);
++	head->type = kIOServiceMessageNotificationType;
++
++	uint8_t* p = buffer + sizeof(InterestMessageHead);
++	std::memcpy(p, m_reference, m_referenceSize);
++	p += m_referenceSize;
++
++	natural_t type = messageType;
++	std::memcpy(p, &type, sizeof(type));
++	p += sizeof(type);
++	if (m_client64)
++		std::memcpy(p, &argument, sizeof(argument));
++	else
++	{
++		uint32_t argument32 = (uint32_t) argument;
++		std::memcpy(p, &argument32, sizeof(argument32));
++	}
++	p += argumentSize;
++
++	head->header.msgh_size = (mach_msg_size_t) (p - buffer);
++
++	// Never block iokitd on a client that does not drain its port.
++	kern_return_t kr = mach_msg(&head->header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, head->header.msgh_size,
++		0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
++
++	if (kr != KERN_SUCCESS)
++	{
++		// A pseudo-receive on failed delivery returns newly copied rights.
++		// mach_msg_destroy handles the remote right/descriptors, but not local.
++		mach_msg_type_name_t local = MACH_MSGH_BITS_LOCAL(head->header.msgh_bits);
++		if (local == MACH_MSG_TYPE_MOVE_SEND || local == MACH_MSG_TYPE_MOVE_SEND_ONCE)
++			mach_port_deallocate(mach_task_self(), head->header.msgh_local_port);
++		mach_msg_destroy(&head->header);
++	}
++	return kr;
++}
++
++bool IOInterestNotification::wakePortIsAlive() const
++{
++	mach_port_type_t type = 0;
++	return mach_port_type(mach_task_self(), m_wakePort, &type) == KERN_SUCCESS
++		&& (type & MACH_PORT_TYPE_SEND);
++}
++
++void IOInterestNotification::scheduleRetry()
++{
++	if (m_retryScheduled)
++		return;
++	m_retryScheduled = true;
++	mach_port_t notificationPort = port();
++	// Do not retain a send right while waiting: deregistration must still
++	// destroy this object. Look it up again on the same serial queue.
++	IOInterestNotification* expected = this;
++	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
++		auto current = dynamic_cast<IOInterestNotification*>(IOObject::lookup(notificationPort));
++		if (current != expected)
++			return;
++		current->m_retryScheduled = false;
++		current->flushMessages();
++	});
++}
++
++kern_return_t IOInterestNotification::flushMessages()
++{
++	while (!m_messages.empty())
++	{
++		kern_return_t kr = MACH_SEND_INVALID_DEST;
++		if (wakePortIsAlive())
++		{
++			const auto& message = m_messages.front();
++			kr = sendMessage(message.type, message.argument);
++			// Mach can report success if the destination died during the send.
++			if (!wakePortIsAlive())
++				kr = MACH_SEND_INVALID_DEST;
++		}
++		if (kr == MACH_SEND_TIMED_OUT || kr == MACH_SEND_INTERRUPTED || kr == MACH_SEND_NO_BUFFER)
++		{
++			scheduleRetry();
++			return KERN_SUCCESS; // accepted; preserve message order until the port drains
++		}
++		if (kr != KERN_SUCCESS)
++		{
++			m_failed = true;
++			m_messages.clear();
++			os_log_error(OS_LOG_DEFAULT, "iokitd: notification destination unavailable: 0x%x", kr);
++			mach_port_t notificationPort = port();
++			IOInterestNotification* expected = this;
++			// Defer removal until tellApps has finished building its pending set.
++			dispatch_async(dispatch_get_main_queue(), ^{
++				auto current = dynamic_cast<IOInterestNotification*>(IOObject::lookup(notificationPort));
++				if (current == expected)
++					current->m_service->removeInterest(current);
++			});
++			return kr;
++		}
++		m_messages.pop_front();
++	}
++	return KERN_SUCCESS;
++}
++
++kern_return_t IOInterestNotification::deliver(uint32_t messageType, uint64_t argument)
++{
++	if (m_failed)
++		return MACH_SEND_INVALID_DEST;
++	m_messages.push_back({messageType, argument});
++	return flushMessages();
++}
++
++static kern_return_t addInterestNotification(mach_port_t service, const char* interestType,
++	mach_port_t wakePort, const void* reference, size_t referenceSize, bool client64,
++	mach_port_t* notification)
++{
++	*notification = MACH_PORT_NULL;
++
++	// On failure dispatch_mig_server destroys the request, including wakePort.
++	// Only a successful registration takes ownership of that send right.
++	IOService* s = dynamic_cast<IOService*>(IOObject::lookup(service));
++	if (!s)
++		return kIOReturnBadArgument;
++	if (!MACH_PORT_VALID(wakePort))
++		return kIOReturnBadArgument;
++	if (!s->acceptsInterest(interestType))
++		return kIOReturnUnsupported;
++
++	IOInterestNotification* n;
++	try
++	{
++		n = new IOInterestNotification(s, interestType, wakePort, reference, referenceSize, client64);
++	}
++	catch (const std::exception& e)
++	{
++		os_log_error(OS_LOG_DEFAULT, "iokitd: cannot create interest notification: %s", e.what());
++		return kIOReturnNoResources;
++	}
++
++	*notification = n->port();
++	// The reply carries a copy of the send right; drop ours afterwards.
++	n->releaseLater();
++	return kIOReturnSuccess;
++}
++
++kern_return_t is_io_service_add_interest_notification_64
++(
++	mach_port_t service,
++	io_name_t type_of_interest,
++	mach_port_t wake_port,
++	io_async_ref64_t reference,
++	mach_msg_type_number_t referenceCnt,
++	mach_port_t *notification
++)
++{
++	if (referenceCnt > kOSAsyncRef64Count)
++	{
++		*notification = MACH_PORT_NULL;
++		return kIOReturnBadArgument;
++	}
++
++	OSAsyncReference64 zreference = {};
++	std::memcpy(zreference, reference, referenceCnt * sizeof(zreference[0]));
++
++	return addInterestNotification(service, type_of_interest, wake_port, zreference,
++		sizeof(zreference), true, notification);
++}
++
++kern_return_t is_io_service_add_interest_notification
++(
++	mach_port_t service,
++	io_name_t type_of_interest,
++	mach_port_t wake_port,
++	io_async_ref_t reference,
++	mach_msg_type_number_t referenceCnt,
++	mach_port_t *notification
++)
++{
++	if (referenceCnt > kOSAsyncRefCount)
++	{
++		*notification = MACH_PORT_NULL;
++		return kIOReturnBadArgument;
++	}
++
++	io_async_ref_t zreference = {};
++	std::memcpy(zreference, reference, referenceCnt * sizeof(zreference[0]));
++
++	return addInterestNotification(service, type_of_interest, wake_port, zreference,
++		sizeof(zreference), false, notification);
++}
+diff --git a/src/IOObject.cpp b/src/IOObject.cpp
+index 1a40da6e3071f02389a9db58e3390088d12d0f73..232f1502a6abfcd6ca5b066f34f4ae1885bdc2cb 100644
+--- a/src/IOObject.cpp
++++ b/src/IOObject.cpp
+@@ -50,12 +50,17 @@ IOObject::IOObject()
+ 		throw std::runtime_error("Failed to create dispatch source");
+ 
+ 	dispatch_source_set_event_handler(m_dispatchSource, ^{
+-		dispatch_mig_server(m_dispatchSource, is_iokit_subsystem.maxsize, iokit_server);
++		dispatch_mig_server(m_dispatchSource, is_iokit_subsystem.maxsize,
++			[](mach_msg_header_t* request, mach_msg_header_t* reply) -> boolean_t {
++				if (request->msgh_id == MACH_NOTIFY_NO_SENDERS)
++					return IOObject::deathNotify(request, reply);
++				return iokit_server(request, reply);
++			});
+ 	});
+ 	dispatch_resume(m_dispatchSource);
+ 
+ 	mach_port_t	oldTargetOfNotification	= MACH_PORT_NULL;
+-	kr = mach_port_request_notification(task, m_port, MACH_NOTIFY_NO_SENDERS, 1, g_deathPort, MACH_MSG_TYPE_MAKE_SEND_ONCE, &oldTargetOfNotification);
++	kr = mach_port_request_notification(task, m_port, MACH_NOTIFY_NO_SENDERS, 1, m_port, MACH_MSG_TYPE_MAKE_SEND_ONCE, &oldTargetOfNotification);
+ 	if (kr != KERN_SUCCESS)
+ 		throw std::runtime_error("Failed to setup MACH_NOTIFY_NO_SENDERS");
+ 
+@@ -64,12 +69,15 @@ IOObject::IOObject()
+ 
+ IOObject::~IOObject()
+ {
+-	if (m_dispatchSource)
+-		dispatch_release(m_dispatchSource);
+-
+ 	m_objects.erase(m_port);
+-
+-	mach_port_deallocate(mach_task_self(), m_port);
++	// A receive source must be cancelled before its receive right is destroyed.
++	// The cancellation handler captures the port value, never the dying object.
++	mach_port_t port = m_port;
++	dispatch_source_set_cancel_handler(m_dispatchSource, ^{
++		mach_port_destroy(mach_task_self(), port);
++	});
++	dispatch_source_cancel(m_dispatchSource);
++	dispatch_release(m_dispatchSource);
+ }
+ 
+ void IOObject::retain()
+@@ -113,12 +121,30 @@ boolean_t IOObject::deathNotify(mach_msg_header_t *request, mach_msg_header_t *r
+ 
+ 	if (Request->not_header.msgh_id == MACH_NOTIFY_NO_SENDERS)
+ 	{
+-		IOObject* object = lookup(request->msgh_remote_port);
+-
+-		if (object != nullptr)
++		// No-senders messages carry no object name in their body. They are
++		// delivered to the object's own receive right, identified by local_port.
++		mach_port_t port = request->msgh_local_port;
++		dispatch_async(dispatch_get_main_queue(), ^{
++			IOObject* object = lookup(port);
++			if (!object)
++				return;
++			mach_port_status_t status;
++			mach_msg_type_number_t count = MACH_PORT_RECEIVE_STATUS_COUNT;
++			if (mach_port_get_attributes(mach_task_self(), port, MACH_PORT_RECEIVE_STATUS,
++				(mach_port_info_t) &status, &count) != KERN_SUCCESS)
++				return;
++			if (status.mps_srights)
++			{
++				// A new send right was made after this notification was queued.
++				mach_port_t old = MACH_PORT_NULL;
++				mach_port_request_notification(mach_task_self(), port, MACH_NOTIFY_NO_SENDERS,
++					status.mps_mscount, port, MACH_MSG_TYPE_MAKE_SEND_ONCE, &old);
++				if (MACH_PORT_VALID(old))
++					mach_port_deallocate(mach_task_self(), old);
++				return;
++			}
+ 			delete object;
+-		else
+-			os_log_error(OS_LOG_DEFAULT, "Received MACH_NOTIFY_NO_SENDERS for port %d, which matches no objects", request->msgh_remote_port);
++		});
+ 
+ 		Reply->Head.msgh_bits = 0;
+ 		Reply->Head.msgh_remote_port = MACH_PORT_NULL;
+diff --git a/src/IOPMrootDomain.h b/src/IOPMrootDomain.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f9fc9560ac39db8fb90526433bb61362c74edcb
+--- /dev/null
++++ b/src/IOPMrootDomain.h
+@@ -0,0 +1,89 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#ifndef IOKITD_IOPMROOTDOMAIN_H
++#define IOKITD_IOPMROOTDOMAIN_H
++
++#include "IOUserClient.h"
++#include "ServiceRegistry.h"
++#include <map>
++
++struct iokitd_logind;
++
++// The power management root (IOPower:/IOPowerConnection/IOPMrootDomain).
++// IORegisterForSystemPower() opens it and registers for
++// kIOAppPowerStateInterest; host suspend and resume, as announced by
++// systemd-logind, are passed on as kIOMessageSystemWillSleep (which clients
++// acknowledge with IOAllowPowerChange()), kIOMessageSystemWillPowerOn and
++// kIOMessageSystemHasPoweredOn.
++class IOPMrootDomain : public IOService
++{
++public:
++	static IOPMrootDomain* instance();
++	static void registerSelf(ServiceRegistry* targetServiceRegistry);
++
++	const char* className() const override;
++	NSDictionary* matchingDictionary() override;
++	NSDictionary* getProperties() override;
++	bool conformsTo(const char* className) override;
++	IOReturn newUserClient(uint32_t type, IOUserClient** client) override;
++	bool acceptsInterest(const char* type) override;
++
++	// IOAllowPowerChange() / IOCancelPowerChange()
++	IOReturn allowPowerChange(uint64_t notificationID);
++	IOReturn cancelPowerChange(uint64_t notificationID);
++
++	// Follows host sleep through logind, without blocking the caller.
++	void startHostSleepMonitor();
++
++	// Main queue
++	void systemWillSleep(uint64_t cycle);
++	void systemDidWake(uint64_t cycle);
++protected:
++	void interestRemoved(IOInterestNotification* notification) override;
++private:
++	IOPMrootDomain() = default;
++	uint32_t nextNotificationID(uint16_t index);
++	void tellApps(uint32_t messageType);
++	void checkSleepReady();
++
++	struct iokitd_logind* m_logind = nullptr;
++	bool m_sleeping = false;
++	bool m_sleepReadySent = false;
++	uint64_t m_cycle = 0;
++	uint16_t m_serial = 0;
++	// Outstanding kIOMessageSystemWillSleep acknowledgements by notification ID
++	std::map<uint32_t, IOInterestNotification*> m_pendingAcks;
++};
++
++// The connection returned by IOServiceOpen() on the root domain
++class RootDomainUserClient : public IOUserClient
++{
++public:
++	RootDomainUserClient(IOPMrootDomain* owner);
++
++	const char* className() const override;
++	NSDictionary* matchingDictionary() override;
++	IOExternalMethod* getExternalMethodForIndex(UInt32 index) override;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments* arguments) override;
++private:
++	IOPMrootDomain* m_owner;
++};
++
++#endif
+diff --git a/src/IOPMrootDomain.mm b/src/IOPMrootDomain.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..268e2f583d62353260d2259607083613da23845c
+--- /dev/null
++++ b/src/IOPMrootDomain.mm
+@@ -0,0 +1,333 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#include "IOPMrootDomain.h"
++#include "IOInterestNotification.h"
++#include "LogindSleep.h"
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOMessage.h>
++#include <IOKit/pwr_mgt/IOPMLibDefs.h>
++#include <dispatch/dispatch.h>
++#include <elfcalls.h>
++#include <os/log.h>
++#include <cstdlib>
++#include <cstring>
++#import <Foundation/NSString.h>
++
++extern "C" struct elf_calls* _elfcalls;
++
++// The IOPower plane parent of the root domain, as on macOS
++class IOPowerConnection : public IORegistryEntry
++{
++public:
++	const char* className() const override { return "IOPowerConnection"; }
++};
++
++IOPMrootDomain* IOPMrootDomain::instance()
++{
++	static IOPMrootDomain* domain = new IOPMrootDomain;
++	return domain;
++}
++
++void IOPMrootDomain::registerSelf(ServiceRegistry* targetServiceRegistry)
++{
++	IOPMrootDomain* domain = instance();
++	static IOPowerConnection* connection = new IOPowerConnection;
++
++	targetServiceRegistry->registerService(domain);
++	domain->registerInPlane(kIOServicePlane, "IOPMrootDomain", IORegistryEntry::root());
++	connection->registerInPlane(kIOPowerPlane, "IOPowerConnection", IORegistryEntry::root());
++	domain->registerInPlane(kIOPowerPlane, "IOPMrootDomain", connection);
++}
++
++const char* IOPMrootDomain::className() const
++{
++	return "IOPMrootDomain";
++}
++
++NSDictionary* IOPMrootDomain::matchingDictionary()
++{
++	return @{
++		@"IOProviderClass": @"IOPMrootDomain",
++		@"IOClass": @"IOPMrootDomain",
++	};
++}
++
++NSDictionary* IOPMrootDomain::getProperties()
++{
++	return @{
++		@"IOClass": @"IOPMrootDomain",
++		@"IOUserClientClass": @"RootDomainUserClient",
++	};
++}
++
++bool IOPMrootDomain::conformsTo(const char* className)
++{
++	if (std::strcmp(className, "IOPMrootDomain") == 0)
++		return true;
++	return IOService::conformsTo(className);
++}
++
++IOReturn IOPMrootDomain::newUserClient(uint32_t type, IOUserClient** client)
++{
++	try
++	{
++		*client = new RootDomainUserClient(this);
++		return kIOReturnSuccess;
++	}
++	catch (const std::exception& e)
++	{
++		os_log_error(OS_LOG_DEFAULT, "iokitd: cannot open IOPMrootDomain: %s", e.what());
++		*client = nullptr;
++		return kIOReturnNoResources;
++	}
++}
++
++bool IOPMrootDomain::acceptsInterest(const char* type)
++{
++	// General interest messages (clamshell, thermal...) are never sent here,
++	// but registering for them is valid.
++	return std::strcmp(type, kIOAppPowerStateInterest) == 0
++		|| std::strcmp(type, kIOGeneralInterest) == 0;
++}
++
++// Like xnu: the change serial number in the upper half, the client in the lower one.
++uint32_t IOPMrootDomain::nextNotificationID(uint16_t index)
++{
++	return (uint32_t(m_serial) << 16) | index;
++}
++
++void IOPMrootDomain::tellApps(uint32_t messageType)
++{
++	uint16_t index = 0;
++
++	m_serial++;
++	for (IOInterestNotification* n : interests(kIOAppPowerStateInterest))
++	{
++		uint32_t id = messageType == kIOMessageSystemWillSleep ? nextNotificationID(++index) : 0;
++
++		if (n->deliver(messageType, id) == KERN_SUCCESS && messageType == kIOMessageSystemWillSleep)
++			m_pendingAcks[id] = n;
++	}
++}
++
++void IOPMrootDomain::systemWillSleep(uint64_t cycle)
++{
++	os_log(OS_LOG_DEFAULT, "iokitd: host is going to sleep, notifying applications");
++
++	m_cycle = cycle;
++	m_sleeping = true;
++	m_sleepReadySent = false;
++	m_pendingAcks.clear();
++
++	// kIOMessageCanSystemSleep is not sent: logind only announces a suspend
++	// that has already been decided, so there is nothing applications could veto.
++	tellApps(kIOMessageSystemWillSleep);
++	checkSleepReady();
++}
++
++void IOPMrootDomain::systemDidWake(uint64_t cycle)
++{
++	os_log(OS_LOG_DEFAULT, "iokitd: host has woken up, notifying applications");
++
++	m_sleeping = false;
++	m_pendingAcks.clear();
++
++	tellApps(kIOMessageSystemWillPowerOn);
++	tellApps(kIOMessageSystemHasPoweredOn);
++}
++
++void IOPMrootDomain::checkSleepReady()
++{
++	if (!m_sleeping || m_sleepReadySent || !m_pendingAcks.empty() || !m_logind)
++		return;
++
++	m_sleepReadySent = true;
++	iokitd_logind_sleep_ready(m_logind, m_cycle);
++}
++
++IOReturn IOPMrootDomain::allowPowerChange(uint64_t notificationID)
++{
++	// Unknown or late IDs are ignored, as on macOS.
++	m_pendingAcks.erase(uint32_t(notificationID));
++	checkSleepReady();
++	return kIOReturnSuccess;
++}
++
++IOReturn IOPMrootDomain::cancelPowerChange(uint64_t notificationID)
++{
++	// Only an idle sleep query (kIOMessageCanSystemSleep) can be cancelled,
++	// and those are never sent. Treat it as an acknowledgement, like macOS
++	// does for kIOMessageSystemWillSleep.
++	return allowPowerChange(notificationID);
++}
++
++void IOPMrootDomain::interestRemoved(IOInterestNotification* notification)
++{
++	for (auto it = m_pendingAcks.begin(); it != m_pendingAcks.end(); )
++	{
++		if (it->second == notification)
++			it = m_pendingAcks.erase(it);
++		else
++			++it;
++	}
++	checkSleepReady();
++}
++
++// Host libsystemd, loaded through the ELF loader. iokitd shares the host's
++// user and network, so the system bus socket is reachable directly.
++
++static void logindLog(const char* message)
++{
++	os_log(OS_LOG_DEFAULT, "iokitd: %{public}s", message);
++}
++
++static bool loadLogindApi(struct iokitd_logind_api* api)
++{
++	void *systemd, *libc;
++
++	if (_elfcalls == nullptr)
++		return false;
++	systemd = _elfcalls->dlopen("libsystemd.so.0");
++	if (systemd == nullptr)
++		return false;
++	libc = _elfcalls->dlopen("libc.so.6");
++	if (libc == nullptr)
++	{
++		_elfcalls->dlclose(systemd);
++		return false;
++	}
++
++	std::memset(api, 0, sizeof(*api));
++#define BIND(lib, field) \
++	if ((*(void**) &api->field = _elfcalls->dlsym(lib, #field)) == nullptr) \
++		goto fail;
++	BIND(systemd, sd_bus_new);
++	BIND(systemd, sd_bus_set_address);
++	BIND(systemd, sd_bus_set_bus_client);
++	BIND(systemd, sd_bus_start);
++	BIND(systemd, sd_bus_set_method_call_timeout);
++	BIND(systemd, sd_bus_flush_close_unref);
++	BIND(systemd, sd_bus_match_signal);
++	BIND(systemd, sd_bus_call_method);
++	BIND(systemd, sd_bus_get_property_trivial);
++	BIND(systemd, sd_bus_message_read);
++	BIND(systemd, sd_bus_message_unref);
++	BIND(systemd, sd_bus_slot_unref);
++	BIND(systemd, sd_bus_error_free);
++	BIND(systemd, sd_bus_process);
++	BIND(systemd, sd_bus_wait);
++	// The inhibitor is a host descriptor; use the host's calls on it.
++	BIND(libc, fcntl);
++	BIND(libc, close);
++#undef BIND
++	api->getenv = getenv;
++	api->log = logindLog;
++	// The monitor and both libraries live until process exit, which closes
++	// the host bus and inhibitor descriptors. stop() is used by native tests.
++	return true;
++
++fail:
++	_elfcalls->dlclose(libc);
++	_elfcalls->dlclose(systemd);
++	return false;
++}
++
++static void logindWillSleep(void* context, uint64_t cycle)
++{
++	dispatch_async(dispatch_get_main_queue(), ^{
++		IOPMrootDomain::instance()->systemWillSleep(cycle);
++	});
++}
++
++static void logindDidWake(void* context, uint64_t cycle)
++{
++	dispatch_async(dispatch_get_main_queue(), ^{
++		IOPMrootDomain::instance()->systemDidWake(cycle);
++	});
++}
++
++void IOPMrootDomain::startHostSleepMonitor()
++{
++	// Connecting and taking the inhibitor are blocking D-Bus calls.
++	dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
++		static struct iokitd_logind_api api;
++		static const struct iokitd_logind_callbacks callbacks = { logindWillSleep, logindDidWake };
++		struct iokitd_logind* logind = nullptr;
++
++		if (!loadLogindApi(&api))
++		{
++			os_log(OS_LOG_DEFAULT, "iokitd: host libsystemd not available, no sleep/wake notifications");
++			return;
++		}
++
++		int r = iokitd_logind_start(&api, &callbacks, nullptr, &logind);
++		if (r < 0)
++		{
++			os_log(OS_LOG_DEFAULT, "iokitd: logind sleep monitor not started (%d), no sleep/wake notifications", r);
++			return;
++		}
++
++		dispatch_async(dispatch_get_main_queue(), ^{
++			IOPMrootDomain* domain = IOPMrootDomain::instance();
++			domain->m_logind = logind;
++			// A suspend may have been announced before we got here.
++			domain->checkSleepReady();
++		});
++	});
++}
++
++RootDomainUserClient::RootDomainUserClient(IOPMrootDomain* owner)
++: m_owner(owner)
++{
++}
++
++const char* RootDomainUserClient::className() const
++{
++	return "RootDomainUserClient";
++}
++
++NSDictionary* RootDomainUserClient::matchingDictionary()
++{
++	return @{};
++}
++
++IOExternalMethod* RootDomainUserClient::getExternalMethodForIndex(UInt32 index)
++{
++	return nullptr;
++}
++
++IOReturn RootDomainUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments* arguments)
++{
++	arguments->scalarOutputCount = 0;
++	arguments->structureOutputSize = 0;
++
++	switch (selector)
++	{
++		case kPMAllowPowerChange:
++		case kPMCancelPowerChange:
++			if (arguments->scalarInputCount != 1)
++				return kIOReturnBadArgument;
++			if (selector == kPMAllowPowerChange)
++				return m_owner->allowPowerChange(arguments->scalarInput[0]);
++			return m_owner->cancelPowerChange(arguments->scalarInput[0]);
++		default:
++			return kIOReturnUnsupported;
++	}
++}
+diff --git a/src/IOService.h b/src/IOService.h
+index ab8f5c35240470d44b96a07df4b0cf6c62c6a580..08d34e7f454cf46a05e10ce13601ef175ea17e48 100644
+--- a/src/IOService.h
++++ b/src/IOService.h
+@@ -23,6 +23,11 @@
+ #include "IORegistryEntry.h"
+ #include <IOKit/IOKitLib.h>
+ #include <IOKit/IOKitLibPrivate.h>
++#include <list>
++#include <vector>
++
++class IOInterestNotification;
++class IOUserClient;
+ 
+ class IOService : public IORegistryEntry
+ {
+@@ -32,10 +37,23 @@ public:
+ 	bool matches(NSDictionary* dict);
+ 	bool conformsTo(const char* className) override;
+ 
++	// IOServiceOpen(). On success *client holds the reference handed to the caller.
++	virtual IOReturn newUserClient(uint32_t type, IOUserClient** client);
++
++	// IOServiceAddInterestNotification(). Services opt in per interest type.
++	virtual bool acceptsInterest(const char* type);
++	void addInterest(IOInterestNotification* notification);
++	void removeInterest(IOInterestNotification* notification);
++	std::vector<IOInterestNotification*> interests(const char* type) const;
++
+ 	uint32_t busyState() const { return m_busyState; }
+ 	uint64_t accumulatedBusyTime() const { return m_accumulatedBusyTime; }
+ 	uint64_t state() const { return m_state; }
+ protected:
++	// Called after a client released its interest notification
++	virtual void interestRemoved(IOInterestNotification* notification) {}
++
++	std::list<IOInterestNotification*> m_interests;
+ 	uint32_t m_busyState = 0;
+ 	uint64_t m_accumulatedBusyTime = 0;
+ 	uint64_t m_state = kIOServiceRegisteredState | kIOServiceMatchedState;
+diff --git a/src/IOService.mm b/src/IOService.mm
+index 0316b30ef98649e1d08445e770068a4ffc4ddda0..25904fa4d9d3b8ec46cbeea08ff26c5633c7d19c 100644
+--- a/src/IOService.mm
++++ b/src/IOService.mm
+@@ -18,6 +18,11 @@
+ */
+ 
+ #include "IOService.h"
++#include "IOInterestNotification.h"
++#include "IOUserClient.h"
++#include <algorithm>
++#include <cstring>
++#include <os/log.h>
+ #import <Foundation/NSArray.h>
+ 
+ extern "C" {
+@@ -71,6 +76,92 @@ bool IOService::conformsTo(const char* className)
+ 	return IOObject::conformsTo(className);
+ }
+ 
++IOReturn IOService::newUserClient(uint32_t type, IOUserClient** client)
++{
++	*client = nullptr;
++	return kIOReturnUnsupported;
++}
++
++bool IOService::acceptsInterest(const char* type)
++{
++	return false;
++}
++
++void IOService::addInterest(IOInterestNotification* notification)
++{
++	m_interests.push_back(notification);
++}
++
++void IOService::removeInterest(IOInterestNotification* notification)
++{
++	m_interests.remove(notification);
++	interestRemoved(notification);
++}
++
++std::vector<IOInterestNotification*> IOService::interests(const char* type) const
++{
++	std::vector<IOInterestNotification*> result;
++	for (IOInterestNotification* notification : m_interests)
++	{
++		if (notification->interestType() == type)
++			result.push_back(notification);
++	}
++	return result;
++}
++
++kern_return_t is_io_service_open_extended
++(
++	mach_port_t service,
++	task_t owningTask,
++	uint32_t connect_type,
++	NDR_record_t ndr,
++	io_buf_ptr_t properties,
++	mach_msg_type_number_t propertiesCnt,
++	kern_return_t *result,
++	mach_port_t *connection
++)
++{
++	*connection = MACH_PORT_NULL;
++
++	// The rights and memory in the request are ours once we return success.
++	if (properties)
++		vm_deallocate(mach_task_self(), (vm_address_t) properties, propertiesCnt);
++	if (MACH_PORT_VALID(owningTask))
++		mach_port_deallocate(mach_task_self(), owningTask);
++
++	IOService* s = dynamic_cast<IOService*>(IOObject::lookup(service));
++	if (!s)
++	{
++		*result = kIOReturnBadArgument;
++		return KERN_SUCCESS;
++	}
++
++	IOUserClient* client = nullptr;
++	*result = s->newUserClient(connect_type, &client);
++
++	if (*result == kIOReturnSuccess && client)
++	{
++		*connection = client->port();
++		// The reply carries a copy of the send right; drop ours afterwards.
++		client->releaseLater();
++	}
++	else if (*result == kIOReturnSuccess)
++		*result = kIOReturnUnsupported;
++
++	return KERN_SUCCESS;
++}
++
++kern_return_t is_io_service_close
++(
++	mach_port_t connection
++)
++{
++	// The connection goes away once the caller releases its last reference.
++	if (!dynamic_cast<IOUserClient*>(IOObject::lookup(connection)))
++		return kIOReturnBadArgument;
++	return kIOReturnSuccess;
++}
++
+ kern_return_t is_io_service_get_state
+ (
+ 	mach_port_t service,
+diff --git a/src/IOUserClient.h b/src/IOUserClient.h
+index 82c10dba6f1c008a3e128bf144781838890ff7d2..adeb96612824aaf9a8afe9add432589807da1161 100644
+--- a/src/IOUserClient.h
++++ b/src/IOUserClient.h
+@@ -28,7 +28,8 @@
+ class IOUserClient : public IOService
+ {
+ public:
+-	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments);
++	// The default dispatches through getExternalMethodForIndex()
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments);
+ 	IOExternalMethod *getTargetAndMethodForIndex(IOService **targetP, UInt32 index);
+ 	virtual IOExternalMethod *getExternalMethodForIndex(UInt32 index) = 0;
+ };
+diff --git a/src/LogindSleep.c b/src/LogindSleep.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d6aa79a6376d210e994b7264ce1225114dee100
+--- /dev/null
++++ b/src/LogindSleep.c
+@@ -0,0 +1,455 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#include "LogindSleep.h"
++#include <pthread.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#define LOGIND_NAME "org.freedesktop.login1"
++#define LOGIND_PATH "/org/freedesktop/login1"
++#define LOGIND_MANAGER "org.freedesktop.login1.Manager"
++
++#define USEC_PER_SEC 1000000ULL
++/* logind's default InhibitDelayMaxSec */
++#define DEFAULT_LOGIND_DELAY_USEC (5 * USEC_PER_SEC)
++/* What macOS gives applications to answer kIOMessageSystemWillSleep */
++#define MAX_ACK_TIMEOUT_USEC (30 * USEC_PER_SEC)
++#define MIN_ACK_TIMEOUT_USEC (USEC_PER_SEC / 10)
++/* Upper bound on how long the bus thread sleeps before checking deadlines and stop */
++#define POLL_INTERVAL_USEC (200 * 1000ULL)
++#define CALL_TIMEOUT_USEC (5 * USEC_PER_SEC)
++
++struct iokitd_logind
++{
++	struct iokitd_logind_api api;
++	struct iokitd_logind_callbacks callbacks;
++	void* context;
++
++	void* bus;
++	void* slot;
++	void* owner_slot;
++	char* address;
++	pthread_t thread;
++	int thread_started;
++	uint64_t ack_timeout_usec;
++
++	/* Shared with iokitd_logind_sleep_ready() */
++	pthread_mutex_t lock;
++	int inhibitor_fd;
++	int sleeping;
++	uint64_t cycle;
++	uint64_t deadline_usec;
++	int stop;
++
++	/* Bus thread only */
++	int want_inhibitor;
++};
++
++static uint64_t now_usec(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (uint64_t) ts.tv_sec * USEC_PER_SEC + (uint64_t) ts.tv_nsec / 1000;
++}
++
++static void log_message(struct iokitd_logind* l, const char* format, ...)
++	__attribute__((format(printf, 2, 3)));
++
++static void log_message(struct iokitd_logind* l, const char* format, ...)
++{
++	char buffer[256];
++	va_list ap;
++
++	if (l->api.log == NULL)
++		return;
++	va_start(ap, format);
++	vsnprintf(buffer, sizeof(buffer), format, ap);
++	va_end(ap);
++	l->api.log(buffer);
++}
++
++static int api_complete(const struct iokitd_logind_api* api)
++{
++	return api != NULL && api->sd_bus_new && api->sd_bus_set_address && api->sd_bus_set_bus_client
++		&& api->sd_bus_start && api->sd_bus_set_method_call_timeout && api->sd_bus_flush_close_unref && api->sd_bus_match_signal
++		&& api->sd_bus_call_method && api->sd_bus_get_property_trivial && api->sd_bus_message_read
++		&& api->sd_bus_message_unref && api->sd_bus_slot_unref && api->sd_bus_error_free
++		&& api->sd_bus_process && api->sd_bus_wait && api->fcntl && api->close && api->getenv;
++}
++
++/* Must hold l->lock. */
++static void close_inhibitor_locked(struct iokitd_logind* l)
++{
++	if (l->inhibitor_fd >= 0)
++	{
++		l->api.close(l->inhibitor_fd);
++		l->inhibitor_fd = -1;
++	}
++}
++
++/* Bus thread (or start, before the thread exists). */
++static void take_inhibitor(struct iokitd_logind* l)
++{
++	struct iokitd_bus_error error = { NULL, NULL, 0 };
++	void* reply = NULL;
++	int fd = -1, own = -1, r;
++
++	r = l->api.sd_bus_call_method(l->bus, LOGIND_NAME, LOGIND_PATH, LOGIND_MANAGER, "Inhibit",
++		&error, &reply, "ssss", "sleep", "Darling",
++		"Notify macOS applications before the system sleeps", "delay");
++	if (r >= 0)
++		r = l->api.sd_bus_message_read(reply, "h", &fd);
++	/* The descriptor belongs to the reply message; keep our own copy. */
++	if (r >= 0)
++	{
++		own = l->api.fcntl(fd, IOKITD_LINUX_F_DUPFD_CLOEXEC, 3);
++		if (own < 0)
++			r = -IOKITD_LINUX_ENOMEM;
++	}
++	if (r < 0)
++		log_message(l, "logind: cannot take a sleep delay lock: %s (%d)",
++			error.message ? error.message : "no reply", r);
++
++	if (reply != NULL)
++		l->api.sd_bus_message_unref(reply);
++	l->api.sd_bus_error_free(&error);
++
++	if (own >= 0)
++	{
++		pthread_mutex_lock(&l->lock);
++		close_inhibitor_locked(l);
++		l->inhibitor_fd = own;
++		pthread_mutex_unlock(&l->lock);
++	}
++}
++
++static int on_prepare_for_sleep(void* m, void* userdata, struct iokitd_bus_error* ret_error)
++{
++	struct iokitd_logind* l = userdata;
++	int start = 0;
++	uint64_t cycle;
++
++	(void) ret_error;
++	if (l->api.sd_bus_message_read(m, "b", &start) < 0)
++		return 0;
++
++	pthread_mutex_lock(&l->lock);
++	if (start)
++	{
++		l->cycle++;
++		l->sleeping = 1;
++		l->deadline_usec = now_usec() + l->ack_timeout_usec;
++	}
++	else
++	{
++		l->sleeping = 0;
++		/* If logind suspended without waiting for us, the old lock is still valid. */
++		l->want_inhibitor = l->inhibitor_fd < 0;
++	}
++	cycle = l->cycle;
++	pthread_mutex_unlock(&l->lock);
++
++	if (start)
++	{
++		if (l->callbacks.will_sleep)
++			l->callbacks.will_sleep(l->context, cycle);
++	}
++	else if (l->callbacks.did_wake)
++		l->callbacks.did_wake(l->context, cycle);
++	return 0;
++}
++
++/* logind may appear after iokitd starts, or restart while we are awake. */
++static int on_logind_owner_changed(void* m, void* userdata, struct iokitd_bus_error* error)
++{
++	struct iokitd_logind* l = userdata;
++	const char *name, *old_owner, *new_owner;
++	(void) error;
++	if (l->api.sd_bus_message_read(m, "sss", &name, &old_owner, &new_owner) < 0
++		|| strcmp(name, LOGIND_NAME) != 0)
++		return 0;
++	pthread_mutex_lock(&l->lock);
++	close_inhibitor_locked(l);
++	l->sleeping = 0;
++	l->want_inhibitor = new_owner[0] != '\0';
++	pthread_mutex_unlock(&l->lock);
++	return 0;
++}
++
++static void close_bus(struct iokitd_logind* l)
++{
++	if (l->slot) l->api.sd_bus_slot_unref(l->slot);
++	if (l->owner_slot) l->api.sd_bus_slot_unref(l->owner_slot);
++	if (l->bus) l->api.sd_bus_flush_close_unref(l->bus);
++	l->slot = l->owner_slot = l->bus = NULL;
++}
++
++static int connect_bus(struct iokitd_logind* l)
++{
++	int r;
++	r = l->api.sd_bus_new(&l->bus);
++	if (r >= 0)
++		r = l->api.sd_bus_set_address(l->bus, l->address);
++	if (r >= 0)
++		r = l->api.sd_bus_set_bus_client(l->bus, 1);
++	if (r >= 0)
++		r = l->api.sd_bus_set_method_call_timeout(l->bus, CALL_TIMEOUT_USEC);
++	if (r >= 0)
++		r = l->api.sd_bus_start(l->bus);
++	/* Subscribe before taking the lock so no announcement is missed. */
++	if (r >= 0)
++		r = l->api.sd_bus_match_signal(l->bus, &l->slot, LOGIND_NAME, LOGIND_PATH, LOGIND_MANAGER,
++			"PrepareForSleep", on_prepare_for_sleep, l);
++	if (r >= 0)
++		r = l->api.sd_bus_match_signal(l->bus, &l->owner_slot, "org.freedesktop.DBus",
++			"/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged",
++			on_logind_owner_changed, l);
++	if (r < 0)
++		close_bus(l);
++	return r;
++}
++
++static void connection_lost(struct iokitd_logind* l)
++{
++	pthread_mutex_lock(&l->lock);
++	close_inhibitor_locked(l);
++	l->sleeping = 0;
++	l->want_inhibitor = 0;
++	pthread_mutex_unlock(&l->lock);
++	close_bus(l);
++}
++
++static void* bus_thread(void* arg)
++{
++	struct iokitd_logind* l = arg;
++	uint64_t next_reconnect = 0, backoff = USEC_PER_SEC;
++
++	for (;;)
++	{
++		uint64_t wait = POLL_INTERVAL_USEC, now;
++		int r;
++
++		pthread_mutex_lock(&l->lock);
++		if (l->stop)
++		{
++			pthread_mutex_unlock(&l->lock);
++			break;
++		}
++		pthread_mutex_unlock(&l->lock);
++
++		if (!l->bus)
++		{
++			now = now_usec();
++			if (now < next_reconnect)
++			{
++				struct timespec pause = {0, POLL_INTERVAL_USEC * 1000};
++				nanosleep(&pause, NULL);
++				continue;
++			}
++			r = connect_bus(l);
++			if (r < 0)
++			{
++				log_message(l, "logind: reconnect failed (%d), retrying", r);
++				next_reconnect = now_usec() + backoff;
++				backoff = backoff < 15 * USEC_PER_SEC ? backoff * 2 : 30 * USEC_PER_SEC;
++				continue;
++			}
++			backoff = USEC_PER_SEC;
++			take_inhibitor(l);
++			log_message(l, "logind: system bus reconnected");
++		}
++
++		r = l->api.sd_bus_process(l->bus, NULL);
++		if (r < 0)
++		{
++			log_message(l, "logind: system bus connection lost (%d), reconnecting", r);
++			connection_lost(l);
++			next_reconnect = 0;
++			continue;
++		}
++		if (r > 0)
++			continue;
++
++		if (l->want_inhibitor)
++		{
++			l->want_inhibitor = 0;
++			take_inhibitor(l);
++		}
++
++		now = now_usec();
++		pthread_mutex_lock(&l->lock);
++		if (l->sleeping && l->inhibitor_fd >= 0)
++		{
++			if (now >= l->deadline_usec)
++			{
++				log_message(l, "logind: applications did not acknowledge sleep in time");
++				close_inhibitor_locked(l);
++			}
++			else if (l->deadline_usec - now < wait)
++				wait = l->deadline_usec - now;
++		}
++		pthread_mutex_unlock(&l->lock);
++
++		r = l->api.sd_bus_wait(l->bus, wait);
++		if (r < 0 && r != -IOKITD_LINUX_EINTR)
++		{
++			log_message(l, "logind: waiting on the system bus failed (%d), reconnecting", r);
++			connection_lost(l);
++			next_reconnect = 0;
++		}
++	}
++
++	/* Never hold up a suspend once nobody is listening. */
++	pthread_mutex_lock(&l->lock);
++	close_inhibitor_locked(l);
++	pthread_mutex_unlock(&l->lock);
++	return NULL;
++}
++
++static uint64_t derive_ack_timeout(struct iokitd_logind* l)
++{
++	struct iokitd_bus_error error = { NULL, NULL, 0 };
++	uint64_t max_delay = 0, timeout;
++	int r;
++
++	if (l->api.ack_timeout_usec)
++		return l->api.ack_timeout_usec;
++
++	r = l->api.sd_bus_get_property_trivial(l->bus, LOGIND_NAME, LOGIND_PATH, LOGIND_MANAGER,
++		"InhibitDelayMaxUSec", &error, 't', &max_delay);
++	l->api.sd_bus_error_free(&error);
++	if (r < 0 || max_delay == 0)
++		max_delay = DEFAULT_LOGIND_DELAY_USEC;
++
++	timeout = max_delay > 2 * USEC_PER_SEC ? max_delay - USEC_PER_SEC : max_delay / 2;
++	if (timeout > MAX_ACK_TIMEOUT_USEC)
++		timeout = MAX_ACK_TIMEOUT_USEC;
++	if (timeout < MIN_ACK_TIMEOUT_USEC)
++		timeout = MIN_ACK_TIMEOUT_USEC;
++	return timeout;
++}
++
++static void destroy(struct iokitd_logind* l)
++{
++	close_bus(l);
++	free(l->address);
++	// No bus thread exists here (startup failure or stop has joined it).
++	close_inhibitor_locked(l);
++	pthread_mutex_destroy(&l->lock);
++	free(l);
++}
++
++int iokitd_logind_start(const struct iokitd_logind_api* api,
++	const struct iokitd_logind_callbacks* callbacks, void* context,
++	struct iokitd_logind** ret)
++{
++	struct iokitd_logind* l;
++	const char* address;
++	int r;
++
++	*ret = NULL;
++	if (!api_complete(api) || callbacks == NULL)
++		return -IOKITD_LINUX_ENOSYS;
++
++	l = calloc(1, sizeof(*l));
++	if (l == NULL)
++		return -IOKITD_LINUX_ENOMEM;
++	l->api = *api;
++	l->callbacks = *callbacks;
++	l->context = context;
++	l->inhibitor_fd = -1;
++	// Signal callbacks can run while synchronous startup calls pump the bus.
++	l->ack_timeout_usec = api->ack_timeout_usec ? api->ack_timeout_usec
++		: DEFAULT_LOGIND_DELAY_USEC - USEC_PER_SEC;
++	pthread_mutex_init(&l->lock, NULL);
++
++	address = api->getenv("DBUS_SYSTEM_BUS_ADDRESS");
++	if (address == NULL || address[0] == '\0')
++		address = IOKITD_LOGIND_DEFAULT_SYSTEM_BUS;
++
++	l->address = strdup(address);
++	if (!l->address)
++	{
++		destroy(l);
++		return -IOKITD_LINUX_ENOMEM;
++	}
++	r = connect_bus(l);
++	if (r < 0)
++	{
++		log_message(l, "logind: cannot use the system bus at %s (%d)", address, r);
++		destroy(l);
++		return r;
++	}
++
++	l->ack_timeout_usec = derive_ack_timeout(l);
++	take_inhibitor(l);
++
++	r = pthread_create(&l->thread, NULL, bus_thread, l);
++	if (r != 0)
++	{
++		destroy(l);
++		return -IOKITD_LINUX_ENOMEM;
++	}
++	l->thread_started = 1;
++	*ret = l;
++	return 0;
++}
++
++void iokitd_logind_sleep_ready(struct iokitd_logind* l, uint64_t cycle)
++{
++	if (l == NULL)
++		return;
++	pthread_mutex_lock(&l->lock);
++	if (l->sleeping && l->cycle == cycle)
++		close_inhibitor_locked(l);
++	pthread_mutex_unlock(&l->lock);
++}
++
++uint64_t iokitd_logind_ack_timeout_usec(const struct iokitd_logind* l)
++{
++	return l ? l->ack_timeout_usec : 0;
++}
++
++int iokitd_logind_holds_inhibitor(struct iokitd_logind* l)
++{
++	int held;
++
++	if (l == NULL)
++		return 0;
++	pthread_mutex_lock(&l->lock);
++	held = l->inhibitor_fd >= 0;
++	pthread_mutex_unlock(&l->lock);
++	return held;
++}
++
++void iokitd_logind_stop(struct iokitd_logind* l)
++{
++	if (l == NULL)
++		return;
++	pthread_mutex_lock(&l->lock);
++	l->stop = 1;
++	pthread_mutex_unlock(&l->lock);
++	if (l->thread_started)
++		pthread_join(l->thread, NULL);
++	destroy(l);
++}
+diff --git a/src/LogindSleep.h b/src/LogindSleep.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..49dac3cbc6fdb90076703aad13e66f90124f1579
+--- /dev/null
++++ b/src/LogindSleep.h
+@@ -0,0 +1,145 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++/*
++ * Follows host suspend/resume through systemd-logind on the system bus.
++ *
++ * At start a "delay" sleep inhibitor is taken. When logind announces a
++ * suspend (PrepareForSleep(true)), will_sleep() is called and the inhibitor
++ * is kept until iokitd_logind_sleep_ready() is called for that cycle or the
++ * acknowledgement timeout expires, whichever comes first; then it is closed
++ * so the suspend can proceed. After resume (PrepareForSleep(false)),
++ * did_wake() is called and a new inhibitor is taken.
++ *
++ * The bus is owned by one background thread; the callbacks run on it.
++ * iokitd_logind_sleep_ready() may be called from any thread.
++ *
++ * This part has no Darling dependencies: every host function comes from the
++ * table below, so it can also be built natively on Linux against libsystemd
++ * for testing. Errors are negative Linux errno values as returned by sd-bus.
++ */
++
++#ifndef IOKITD_LOGIND_SLEEP_H_
++#define IOKITD_LOGIND_SLEEP_H_
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Linux values; the guest's numbering differs. */
++#define IOKITD_LINUX_EINVAL 22
++#define IOKITD_LINUX_ENOMEM 12
++#define IOKITD_LINUX_ENOSYS 38
++#define IOKITD_LINUX_EINTR 4
++#define IOKITD_LINUX_F_DUPFD_CLOEXEC 1030
++
++#define IOKITD_LOGIND_DEFAULT_SYSTEM_BUS "unix:path=/run/dbus/system_bus_socket"
++
++/* Layout of sd_bus_error. */
++struct iokitd_bus_error
++{
++	const char* name;
++	const char* message;
++	int _need_free;
++};
++
++typedef int (*iokitd_bus_handler)(void* m, void* userdata, struct iokitd_bus_error* ret_error);
++
++struct iokitd_logind_api
++{
++	/* libsystemd (sd-bus); bus, message and slot objects are opaque */
++	int (*sd_bus_new)(void** ret);
++	int (*sd_bus_set_address)(void* bus, const char* address);
++	int (*sd_bus_set_bus_client)(void* bus, int b);
++	int (*sd_bus_start)(void* bus);
++	int (*sd_bus_set_method_call_timeout)(void* bus, uint64_t timeout);
++	void* (*sd_bus_flush_close_unref)(void* bus);
++	int (*sd_bus_match_signal)(void* bus, void** ret_slot, const char* sender, const char* path,
++		const char* interface, const char* member, iokitd_bus_handler callback, void* userdata);
++	int (*sd_bus_call_method)(void* bus, const char* destination, const char* path,
++		const char* interface, const char* member, struct iokitd_bus_error* ret_error,
++		void** reply, const char* types, ...);
++	int (*sd_bus_get_property_trivial)(void* bus, const char* destination, const char* path,
++		const char* interface, const char* member, struct iokitd_bus_error* ret_error,
++		char type, void* ret_ptr);
++	int (*sd_bus_message_read)(void* m, const char* types, ...);
++	void* (*sd_bus_message_unref)(void* m);
++	void* (*sd_bus_slot_unref)(void* slot);
++	void (*sd_bus_error_free)(struct iokitd_bus_error* e);
++	int (*sd_bus_process)(void* bus, void** ret);
++	int (*sd_bus_wait)(void* bus, uint64_t timeout_usec);
++
++	/* Host file descriptors (the inhibitor lock) */
++	int (*fcntl)(int fd, int cmd, ...);
++	int (*close)(int fd);
++
++	/* Process environment (DBUS_SYSTEM_BUS_ADDRESS) */
++	char* (*getenv)(const char* name);
++
++	/* Optional diagnostics */
++	void (*log)(const char* message);
++
++	/*
++	 * How long to wait for applications to acknowledge a suspend before
++	 * releasing the inhibitor anyway; 0 derives it from logind's
++	 * InhibitDelayMaxUSec (one second less, so the release always comes
++	 * before logind gives up on us).
++	 */
++	uint64_t ack_timeout_usec;
++};
++
++struct iokitd_logind_callbacks
++{
++	/* Suspend is imminent. Call iokitd_logind_sleep_ready(cycle) once clients agreed. */
++	void (*will_sleep)(void* context, uint64_t cycle);
++	/* The system has resumed (or the suspend failed). */
++	void (*did_wake)(void* context, uint64_t cycle);
++};
++
++struct iokitd_logind;
++
++/*
++ * Connects to the system bus (DBUS_SYSTEM_BUS_ADDRESS or the standard
++ * socket), subscribes to PrepareForSleep, takes the delay inhibitor and
++ * starts the bus thread. A missing logind is not an error: no events arrive
++ * then. Returns 0 or a negative errno (no bus, incomplete api).
++ */
++int iokitd_logind_start(const struct iokitd_logind_api* api,
++	const struct iokitd_logind_callbacks* callbacks, void* context,
++	struct iokitd_logind** ret);
++
++/* Releases the inhibitor if it is still held for this suspend cycle. */
++void iokitd_logind_sleep_ready(struct iokitd_logind* logind, uint64_t cycle);
++
++/* Acknowledgement timeout in use, in microseconds. */
++uint64_t iokitd_logind_ack_timeout_usec(const struct iokitd_logind* logind);
++
++/* 1 if a delay inhibitor is currently held. */
++int iokitd_logind_holds_inhibitor(struct iokitd_logind* logind);
++
++/* Stops the bus thread, closes the inhibitor and the bus. */
++void iokitd_logind_stop(struct iokitd_logind* logind);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/main.mm b/src/main.mm
+index d29f01d96b3a6d881a6d33ca187480641479bdcf..e23aea06cf4d7b9dec5e4c57988ef05d85c30445 100644
+--- a/src/main.mm
++++ b/src/main.mm
+@@ -33,6 +33,7 @@
+ #include "PowerAssertions.h"
+ #include "IOSurfaceRoot.h"
+ #include "IOPlatformExpertDevice.h"
++#include "IOPMrootDomain.h"
+ 
+ extern "C" {
+ #include "iokitmigServer.h"
+@@ -128,6 +129,8 @@ int main(int argc, const char** argv)
+ 	dispatch_resume(deathSource);
+ 	dispatch_resume(pwrMgmtPortSource);
+ 
++	IOPMrootDomain::instance()->startHostSleepMonitor();
++
+ 	os_log(OS_LOG_DEFAULT, "iokitd up and running.");
+ 
+ 	dispatch_main();
+@@ -149,4 +152,5 @@ static void discoverAllDevices()
+ 	IODisplayConnectX11::discoverDevices(registry);
+ 	IOPlatformExpertDevice::registerSelf(registry);
+ 	IOSurfaceRoot::registerSelf(registry);
++	IOPMrootDomain::registerSelf(registry);
+ }
+diff --git a/src/stubs.c b/src/stubs.c
+index a19d0d67b7df8c9e0a7f9ee00c8600e3a2d4eacf..37551e17779f06ab009b56d23c60947e46a62db1 100644
+--- a/src/stubs.c
++++ b/src/stubs.c
+@@ -45,15 +45,6 @@ kern_return_t is_io_registry_entry_get_property_bytes
+     return KERN_NOT_SUPPORTED;
+ }
+ 
+-kern_return_t is_io_service_close
+-(
+-	mach_port_t connection
+-)
+-{
+-    STUB();
+-    return KERN_NOT_SUPPORTED;
+-}
+-
+ kern_return_t is_io_connect_get_service
+ (
+ 	mach_port_t connection,
+@@ -325,20 +316,6 @@ kern_return_t is_io_service_add_notification
+     return KERN_NOT_SUPPORTED;
+ }
+ 
+-kern_return_t is_io_service_add_interest_notification
+-(
+-	mach_port_t service,
+-	io_name_t type_of_interest,
+-	mach_port_t wake_port,
+-	io_async_ref_t reference,
+-	mach_msg_type_number_t referenceCnt,
+-	mach_port_t *notification
+-)
+-{
+-    STUB();
+-    return KERN_NOT_SUPPORTED;
+-}
+-
+ kern_return_t is_io_service_acknowledge_notification
+ (
+ 	mach_port_t service,
+@@ -439,22 +416,6 @@ kern_return_t is_io_object_get_bundle_identifier
+     return KERN_NOT_SUPPORTED;
+ }
+ 
+-kern_return_t is_io_service_open_extended
+-(
+-	mach_port_t service,
+-	task_t owningTask,
+-	uint32_t connect_type,
+-	NDR_record_t ndr,
+-	io_buf_ptr_t properties,
+-	mach_msg_type_number_t propertiesCnt,
+-	kern_return_t *result,
+-	mach_port_t *connection
+-)
+-{
+-    STUB();
+-    return KERN_NOT_SUPPORTED;
+-}
+-
+ kern_return_t is_io_connect_map_memory_into_task
+ (
+ 	mach_port_t connection,
+@@ -533,20 +494,6 @@ kern_return_t is_io_service_add_notification_64
+     return KERN_NOT_SUPPORTED;
+ }
+ 
+-kern_return_t is_io_service_add_interest_notification_64
+-(
+-	mach_port_t service,
+-	io_name_t type_of_interest,
+-	mach_port_t wake_port,
+-	io_async_ref64_t reference,
+-	mach_msg_type_number_t referenceCnt,
+-	mach_port_t *notification
+-)
+-{
+-    STUB();
+-    return KERN_NOT_SUPPORTED;
+-}
+-
+ kern_return_t is_io_service_add_notification_ool_64
+ (
+ 	mach_port_t master_port,
