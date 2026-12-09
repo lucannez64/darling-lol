@@ -271,6 +271,12 @@ int main(void) {
         corefoundation = added_lines((ROOT / 'patches/corefoundation.patch').read_text())
         self.assertEqual(corefoundation.count('NSString *const NSURLContentTypeKey'), 1)
 
+    def test_gamecontroller_stubs_gcmouse_for_1624(self):
+        source = added_lines(patch_section('patches/darling.patch', 'src/frameworks/GameController/src/GameController.m'))
+        self.assertIn('NSString * const GCMouseDidConnectNotification =', source)
+        self.assertIn('NSString * const GCMouseDidDisconnectNotification =', source)
+        self.assertIn('RCLOL_NIL_STUB_CLASS(GCMouse)', source)
+
 
 if __name__ == '__main__':
     unittest.main()
