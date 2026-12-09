@@ -50,7 +50,9 @@ trap 'stop_jobs 129' HUP
 
 while IFS= read -r line; do
 	case $line in '' | '#'*) continue ;; esac
-	$group sh -c "$line" </dev/null &
+	# Report each finished job immediately from its worker so a slow earlier
+	# builder cannot hide faster completions in the update log (issue #417).
+	$group sh -c 'rc=0; sh -c "$1" || rc=$?; printf "run-parallel.sh: finished: %s\n" "$1"; exit "$rc"' _ "$line" </dev/null &
 	pids="$pids $!"
 	eval "cmd_$!=\$line"
 	count=$((count + 1))

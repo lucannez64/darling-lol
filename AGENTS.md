@@ -83,6 +83,10 @@ guest probes; do not run the guest probes on your own.
   `tools/run-riot-client.sh`, not in `run.sh`.
 - `upstream/manifest.json` pins every upstream revision; `scripts/prepare.py`
   applies the patches and never resets a checkout.
+- A component names either one `"patch"` or an ordered `"series"`
+  (`patches/<name>/series`). Edit a series through `patchkit.py pq`, never by
+  hand-editing hunks; tests read either form through
+  `patchseries.patch_text()`. See `docs/PATCH_QUEUE.md`.
 
 ## Read on demand
 
@@ -94,7 +98,7 @@ guest probes; do not run the guest probes on your own.
 | `docs/TESTING.md`, `tests`, `.github/workflows/source-check.yml` | **Tests and probes**: before writing or running tests. |
 | `docs/STATUS.md`, `docs/COMPATIBILITY.md` | **Current status**: when you need what works or what was measured. |
 | `docs/NIX.md`, `docs/PACKAGING.md`, `flake.nix`, `scripts/nix-state.py` | **Nix and rootless runtime**: before touching the flake or the namespace lifecycle. |
-| `patches`, `upstream/manifest.json`, `scripts/prepare.py` | **Patches and upstream**: before changing a patch or a pinned revision. |
+| `patches`, `upstream/manifest.json`, `scripts/prepare.py`, `docs/PATCH_QUEUE.md` | **Patches and upstream**: before changing a patch or a pinned revision. |
 | `scripts/create-shortcuts.sh`, `scripts/create-desktop-entry.sh`, `tools/desktop-entry.py` | **Desktop integration**: before changing shortcuts, icons or GNOME window entries. |
 | `docs/notes`, `docs/reviews`, `research/README.md` | **History and reviews**: only for background; these notes may be stale. |
 
@@ -105,7 +109,7 @@ guest probes; do not run the guest probes on your own.
 | `scripts/install-native.sh` | Install dependencies, build and install the runtime; native or `--toolbox` |
 | `scripts/build.sh` | Preflight, configure, apply pinned patches and build incrementally |
 | `scripts/prepare.py` | Fetch pinned Darling sources and apply patches; `--check-only` validates them |
-| `scripts/patchkit.py` | Patch-stack status, hunk/manifest verification, single-file resplice and overlay ledger |
+| `scripts/patchkit.py` | Patch-stack status, hunk/manifest verification, single-file resplice, patch queue and overlay ledger |
 | `scripts/configure.py` | Render local paths, region and locale into `build/config.json` and `build/runtime/tools/*` |
 | `scripts/install-runtime.sh` | Install the paired per-user runtime overlays; never copies game files |
 | `scripts/update.sh` | After `git pull`: re-apply changed patches, rebuild and reinstall the runtime; report the FFmpeg ABI the AV wrappers are rebuilt against; stops a Toolbox container it started |

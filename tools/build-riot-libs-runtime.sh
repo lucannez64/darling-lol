@@ -18,7 +18,7 @@ cd "$project_dir"
 # arguments swallows individual exit statuses, which set -e must see.
 python3 tools/build-riot-libc-runtime.py &
 libc_pid=$!
-python3 tools/build-riot-cxx-runtime.py &
+RCLOL_REUSE_CMAKE_CXX="${RCLOL_REUSE_CMAKE_CXX:-1}" python3 tools/build-riot-cxx-runtime.py &
 cxx_pid=$!
 python3 tools/build-riot-platform-strings.py &
 platform_pid=$!

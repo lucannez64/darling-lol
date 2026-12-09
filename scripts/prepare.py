@@ -5,6 +5,7 @@ from pathlib import Path
 # --check-only must not create import caches in the source package either.
 sys.dont_write_bytecode=True
 from common import ROOT,render
+from patchseries import combined_path,component_patch_text,component_patches,is_series
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--source',type=Path,default=ROOT/'build/darling-src')
 p.add_argument('--jobs',type=int,default=4,help='parallel submodule fetches and patch checks')
@@ -40,19 +41,21 @@ LFS_URL='lfs.url=https://github.com/darlinghq/darling-swift.git/info/lfs'
 LFS_FILTERS=['-c','filter.lfs.required=true','-c','filter.lfs.smudge=git-lfs smudge -- %f',
              '-c','filter.lfs.process=git-lfs filter-process','-c','filter.lfs.clean=git-lfs clean -- %f']
 LFS_POINTER=b'version https://git-lfs.github.com/spec/v1\n'
-# Submodules no CMake target ever references under COMPONENTS=stock (WebCore,
-# xcbuild, OpenAL, TextEdit and glut are commented out upstream; JavaScriptCore,
-# bmalloc and gnutar are gated behind optional components we never enable):
-# fetching them costs download time and a multi-GB checkout for nothing.
-# mDNSResponder stays in the fetch because the generated SDK symlinks
-# usr/include/dns_sd.h into it for libresolv. WTF stays too: the tracked
-# src/softlinking/include/SoftLinking/WeakLinking.h links into it, and vim,
-# configd and mDNSResponder include that header (issue #404). Set
-# RCLOL_FETCH_ALL_SUBMODULES=1 to restore a full fetch.
+# Submodules no CMake target ever references (WebCore, xcbuild, OpenAL, TextEdit
+# and glut are commented out upstream): fetching them costs download time and a
+# multi-GB checkout for nothing. Component-gated submodules (gnutar,
+# JavaScriptCore, bmalloc, language runtimes, legacy libressl, openjdk)
+# are skipped in fetch_pathspecs unless enabled by RCLOL_DARLING_COMPONENTS or
+# the RCLOL_SKIP_* overrides. mDNSResponder stays in the fetch because the
+# generated SDK symlinks usr/include/dns_sd.h into it for libresolv. WTF stays
+# too: the tracked src/softlinking/include/SoftLinking/WeakLinking.h links into
+# it, and vim, configd and mDNSResponder include that header (issue #404).
+# ruby also stays whenever COMPONENT_dev_gui_common is enabled (including the
+# default cli,gui_frameworks,gui_stubs set) because vim builds if_ruby.c
+# unconditionally against src/external/vim/darling/submodules/ruby, which links
+# into src/external/ruby. Set RCLOL_FETCH_ALL_SUBMODULES=1 to restore a full fetch.
 SUBMODULE_SKIP_FETCH=('src/external/WebCore','src/external/xcbuild',
-                      'src/external/OpenAL','src/external/TextEdit','src/external/glut',
-                      'src/external/JavaScriptCore',
-                      'src/external/bmalloc','src/external/gnutar')
+                      'src/external/OpenAL','src/external/TextEdit','src/external/glut')
 def fetch_pathspecs(checkout):
     """Positive pathspecs limiting `submodule update --init` to used submodules."""
     result=git_run(['git','-C',str(checkout),'config','--file','.gitmodules','--get-regexp',
@@ -64,7 +67,35 @@ def fetch_pathspecs(checkout):
         fields=line.split(None,1)
         if len(fields)==2:paths.append(fields[1].strip())
     if os.environ.get('RCLOL_FETCH_ALL_SUBMODULES')=='1' or not paths:return paths
-    return [path for path in paths if path not in SUBMODULE_SKIP_FETCH]
+    skip=set(SUBMODULE_SKIP_FETCH)
+    raw_components=os.environ.get('RCLOL_DARLING_COMPONENTS') or 'cli,gui_frameworks,gui_stubs'
+    tokens={item.strip().lower() for item in raw_components.replace(';',',').split(',') if item.strip()}
+    if not ({'all','cli_extra'}&tokens):
+        skip.add('src/external/gnutar')
+    if not ({'all','jsc'}&tokens):
+        skip.add('src/external/JavaScriptCore')
+    if not ({'all','jsc','webkit'}&tokens):
+        skip.add('src/external/bmalloc')
+    if not ({'stock','all','python','cli_dev'}&tokens):
+        skip.update(('src/external/python','src/external/python_modules','src/external/pyobjc'))
+    ruby_components={'stock','all','ruby','cli_dev','cli_dev_gui_stubs',
+                     'gui','gui_frameworks','gui_stubs',
+                     'dev_gui_common','dev_gui_frameworks_common','dev_gui_stubs_common',
+                     'webkit'}
+    if not (ruby_components&tokens):
+        skip.add('src/external/ruby')
+    if not ({'stock','all','perl','cli_dev'}&tokens):
+        skip.add('src/external/perl')
+    if not ({'stock','all','python','ruby','cli_dev'}&tokens):
+        skip.add('src/external/libffi')
+    def cmake_off(name):
+        value=(os.environ.get(name) or 'ON').strip().lower()
+        return value in ('0','off','false','no','n','ignore','notfound') or value.endswith('-notfound')
+    if not cmake_off('RCLOL_SKIP_LEGACY_LIBRESSL'):
+        skip.update(('src/external/libressl-2.2.9','src/external/libressl-2.5.5','src/external/libressl-2.6.5'))
+    if not cmake_off('RCLOL_SKIP_OPENJDK'):
+        skip.add('src/external/openjdk')
+    return [path for path in paths if path not in skip]
 def submodules(checkout):
     out=git_run(['git','-C',str(checkout),'submodule','status','--recursive'],text=True,capture_output=True,check=True).stdout
     found=[]
@@ -183,7 +214,7 @@ def prepare_patch(repo,patch,previous):
 # The rendered text of each patch as last applied, so a later version can revert exactly it.
 applied=ROOT/'build/applied-patches'
 def record_patch(component,patch):
-    applied.mkdir(parents=True,exist_ok=True);(applied/Path(component['patch']).name).write_text(patch)
+    applied.mkdir(parents=True,exist_ok=True);(applied/Path(combined_path(component)).name).write_text(patch)
 
 def history_texts(patch):
     """Historical versions of one patch, newest first, from one Git process.
@@ -212,10 +243,14 @@ def history_texts(patch):
         process.stdout.close();process.wait()
 
 def previous_patches(component):
-    """Earlier applied versions of a component's patch: the recorded copy, then each version in this repository's history."""
-    recorded=applied/Path(component['patch']).name
+    """Earlier applied versions of a component's patch: the recorded copy, then each version in this repository's history.
+
+    A series component keeps the combined patch's name, so the history of the
+    single file it was split from still describes a checkout prepared before.
+    """
+    recorded=applied/Path(combined_path(component)).name
     if recorded.exists():yield recorded.read_text()
-    for text in history_texts(component['patch']):yield render(text)
+    for text in history_texts(combined_path(component)):yield render(text)
 if not (source/'.git').exists():
     if a.check_only:p.error('check-only requires an existing pinned source checkout')
     if source.exists():p.error('refusing non-checkout destination; choose an empty source path')
@@ -282,14 +317,30 @@ def patch_jobs(value,cpu=None):
     cpu=max(1,int(cpu if cpu is not None else (os.cpu_count() or 1)))
     return max(1,min(8,cpu,value))
 
+def tree_after(repo,env,revision,patches):
+    run(['git','-C',str(repo),'read-tree',revision],env=env)
+    for label,text in patches:
+        result=git_run(['git','-C',str(repo),'apply','--cached','--whitespace=nowarn','-'],
+                       input=text,text=True,env=env,capture_output=True)
+        if result.returncode:raise SystemExit(f"{label} does not apply after the patches before it in its series:\n{result.stderr}")
+    return git_output(['git','-C',str(repo),'write-tree'],env=env,text=True).strip()
+
+def check_series(repo,component,combined,env):
+    """The combined text must build the same tree as the series applied in order."""
+    one_by_one=tree_after(repo,env,component['revision'],[(label,render(text)) for label,text in component_patches(component)])
+    together=tree_after(repo,env,component['revision'],[(component['series'],combined)])
+    if one_by_one!=together:
+        raise SystemExit(f"{component['series']}: the composed patch differs from the series applied in order")
+
 def prepare_component(component):
     repo=source/component['path']
-    patch=render((ROOT/component['patch']).read_text())
+    patch=render(component_patch_text(component))
     if a.check_only:
         with tempfile.TemporaryDirectory(prefix='darling-patch-index-') as tmp:
             env=git_environment(Path(tmp)/'index')
             run(['git','-C',str(repo),'read-tree',component['revision']],env=env)
             run(['git','-C',str(repo),'apply','--cached','--check','--whitespace=nowarn','-'],input=patch,text=True,env=env)
+            if is_series(component):check_series(repo,component,patch,env)
         return 'Checked '+component['path']
     prepare_patch(repo,patch,previous_patches(component))
     record_patch(component,patch)

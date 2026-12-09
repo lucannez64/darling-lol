@@ -29,7 +29,12 @@ class DesktopRunTests(unittest.TestCase):
             self.assertEqual(result.stdout, '')
             self.assertEqual(result.stderr, '')
             self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
-            self.assertEqual(log.read_text(), 'previous\nstdout:two words\nstderr\n')
+            lines = log.read_text().splitlines()
+            self.assertEqual(lines[0], 'previous')
+            # Each launch starts with a timestamped marker before any client output.
+            self.assertRegex(lines[1],
+                             r'^==== desktop launch \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4} ====$')
+            self.assertEqual(lines[2:], ['stdout:two words', 'stderr'])
 
 
 if __name__ == '__main__':

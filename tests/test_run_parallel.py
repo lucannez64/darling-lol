@@ -44,6 +44,36 @@ class RunParallelTests(unittest.TestCase):
         self.assertTrue((self.root / 'after').is_file())
         self.assertIn('exit 3: exit 3', result.stderr)
 
+    def test_each_finished_job_is_reported(self):
+        """Issue #417: the update log must show the silent builders moving."""
+        result = self.run_pool(['true', 'touch b', 'exit 4'], jobs=2)
+        self.assertNotEqual(result.returncode, 0)
+        lines = sorted(line for line in result.stdout.splitlines() if 'finished' in line)
+        self.assertEqual(lines, ['run-parallel.sh: finished: exit 4',
+                                 'run-parallel.sh: finished: touch b',
+                                 'run-parallel.sh: finished: true'])
+        self.assertIn('exit 4: exit 4', result.stderr)
+
+    def test_faster_job_reports_completion_while_earlier_job_still_runs(self):
+        """A slow first builder must not hold back completion lines from faster ones."""
+        first = 'i=0; while [ ! -e release ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; [ -e release ]'
+        second = 'true'
+        env = dict(os.environ, RCLOL_PARALLEL_JOBS='2')
+        with subprocess.Popen(['sh', str(SCRIPT)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              cwd=self.root, env=env, text=True) as pool:
+            pool.stdin.write(first + '\n' + second + '\n')
+            pool.stdin.close()
+            try:
+                line = pool.stdout.readline()
+                self.assertEqual(line.strip(), 'run-parallel.sh: finished: true')
+            finally:
+                (self.root / 'release').write_text('')
+            out = pool.stdout.read()
+            err = pool.stderr.read()
+            self.assertEqual(pool.wait(timeout=10), 0, err)
+            self.assertIn('run-parallel.sh: finished: ' + first, out)
+
     def test_a_cancelled_pool_stops_the_job_trees(self):
         # The job's own child records its pid and would write `survived` later.
         job = 'sh -c "echo \\$\\$ > child.pid; sleep 3; touch survived"; true'

@@ -837,10 +837,15 @@ index 8546daa..5d2e98d 100644
  		void updateBindings();
  
 diff --git a/private-include/indium/device.private.hpp b/private-include/indium/device.private.hpp
-index 58f1794..c1d4b25 100644
+index 58f1794..8872a40 100644
 --- a/private-include/indium/device.private.hpp
 +++ b/private-include/indium/device.private.hpp
-@@ -13,6 +13,9 @@
+@@ -10,9 +10,14 @@
+ 
+ #include <vector>
+ #include <mutex>
++#include <condition_variable>
++#include <thread>
  #include <functional>
  #include <atomic>
  #include <optional>
@@ -850,7 +855,7 @@ index 58f1794..c1d4b25 100644
  
  namespace Indium {
  	class PrivateDevice;
-@@ -25,8 +28,11 @@ namespace Indium {
+@@ -25,8 +30,11 @@ namespace Indium {
  	class PrivateDevice: public Device, public std::enable_shared_from_this<PrivateDevice> {
  	private:
  
@@ -862,7 +867,7 @@ index 58f1794..c1d4b25 100644
  
  		// these are stored separately (rather than in a single structure)
  		// so that we can easily copy them individually in the event loop polling function.
-@@ -59,6 +65,8 @@ namespace Indium {
+@@ -59,6 +67,8 @@ namespace Indium {
  		}
  
  		virtual std::string name() const override;
@@ -871,7 +876,7 @@ index 58f1794..c1d4b25 100644
  		virtual std::shared_ptr<CommandQueue> newCommandQueue() override;
  		virtual std::shared_ptr<RenderPipelineState> newRenderPipelineState(const RenderPipelineDescriptor& descriptor) override;
  		virtual std::shared_ptr<ComputePipelineState> newComputePipelineState(const ComputePipelineDescriptor& descriptor, PipelineOption options, std::shared_ptr<ComputePipelineReflection> reflection) override;
-@@ -73,6 +81,13 @@ namespace Indium {
+@@ -73,6 +83,13 @@ namespace Indium {
  		virtual void pollEvents(uint64_t timeoutNanoseconds) override;
  		virtual void wakeupEventLoop() override;
  
@@ -885,7 +890,7 @@ index 58f1794..c1d4b25 100644
  		void waitForSemaphore(VkSemaphore semaphore, uint64_t targetValue, std::function<void()> callback);
  
  		/**
-@@ -86,6 +101,11 @@ namespace Indium {
+@@ -86,6 +103,11 @@ namespace Indium {
  		 * Similar to getTimelineSemaphore(), but wraps it in a shared pointer
  		 * that automatically releases the semaphore when all references to it die out.
  		 */
@@ -897,7 +902,7 @@ index 58f1794..c1d4b25 100644
  		std::shared_ptr<TimelineSemaphore> getWrappedTimelineSemaphore();
  
  		BinarySemaphore getBinarySemaphore(bool exportable = false);
-@@ -111,5 +131,67 @@ namespace Indium {
+@@ -111,5 +133,78 @@ namespace Indium {
  
  		INDIUM_PROPERTY(VkPhysicalDeviceMemoryProperties, m, M,emoryProperties);
  		INDIUM_PROPERTY_READONLY(Feature, f, F,eatures);
@@ -940,6 +945,12 @@ index 58f1794..c1d4b25 100644
 +		VkPipelineCache pipelineCache() const { return _pipelineCache; }
 +		void notePipelineCreated();
 +		void savePipelineCache();
++		// darling-lol: a per-device worker persists the pipeline cache on a timer, so the
++		// bound depends on neither pipeline creation nor submission batching, and the write
++		// never runs on the submission-flush timer. Stopped and joined before the Vulkan
++		// instance is destroyed; stopping performs a final save.
++		void startPipelineCacheSaver();
++		void stopPipelineCacheSaver();
 +	private:
 +		void initPipelineCache();
 +		VkPipelineCache _pipelineCache = VK_NULL_HANDLE;
@@ -948,6 +959,11 @@ index 58f1794..c1d4b25 100644
 +		std::string _pipelineCachePath;
 +		std::atomic<uint32_t> _pipelineCacheUnsaved {0};
 +		std::atomic<uint64_t> _pipelineCacheLastSaveNs {0};
++		std::thread _pipelineCacheSaver;
++		std::mutex _pipelineCacheSaverMutex;
++		std::condition_variable _pipelineCacheSaverCv;
++		bool _pipelineCacheSaverStop = false;
++		bool _pipelineCacheSaveRequested = false;
 +	};
 +
 +	// darling-lol: binary semaphores (swapchain acquire and presentation) are not destroyed when their last reference
@@ -3230,7 +3246,7 @@ index 5f62ad0..a2906f3 100644
  	DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_COMPUTE, _pso->layout(), 0, descriptorSets.size(), descriptorSets.data(), 0, nullptr);
  };
 diff --git a/src/indium/device.cpp b/src/indium/device.cpp
-index 322e186..1817510 100644
+index 322e186..2fb9b10 100644
 --- a/src/indium/device.cpp
 +++ b/src/indium/device.cpp
 @@ -1,4 +1,11 @@
@@ -3469,7 +3485,7 @@ index 322e186..1817510 100644
  			continue;
  		}
  
-@@ -67,12 +249,105 @@ void Indium::initGlobalDeviceList() {
+@@ -67,15 +249,115 @@ void Indium::initGlobalDeviceList() {
  		DynamicVK::vkGetPhysicalDeviceFeatures2(device, &features);
  
  		if (!features12.timelineSemaphore) {
@@ -3486,7 +3502,7 @@ index 322e186..1817510 100644
 +		memcpy(candidate.deviceUUID, idProperties.deviceUUID, 16);
 +		memcpy(candidate.driverUUID, idProperties.driverUUID, 16);
 +		candidates.push_back(candidate);
-+	}
+ 	}
 +
 +	// Resolve the explicit selection against the supported list. An explicit choice
 +	// is honoured even when it names a software (CPU) device, because the user asked
@@ -3569,7 +3585,9 @@ index 322e186..1817510 100644
 +
 +	for (size_t index: creationOrder) {
 +		globalDeviceList.push_back(std::make_shared<PrivateDevice>(candidates[index].device));
- 	}
++		// After construction, so the object is fully built; every device gets its own saver.
++		globalDeviceList.back()->startPipelineCacheSaver();
++	}
 +
 +	appendDeviceLog("created VkDevice for " + std::to_string(globalDeviceList.size()) + " of "
 +		+ std::to_string(candidates.size()) + " supported device(s)"
@@ -3577,7 +3595,15 @@ index 322e186..1817510 100644
  };
  
  void Indium::finitGlobalDeviceList() {
-@@ -83,8 +358,16 @@ Indium::Device::~Device() {};
++	// Stop and join every cache saver, with a final save, while the devices and the
++	// instance are still valid: finit() destroys the instance right after this returns.
++	for (auto& device: globalDeviceList) {
++		device->stopPipelineCacheSaver();
++	}
+ 	globalDeviceList.clear();
+ };
+ 
+@@ -83,8 +365,16 @@ Indium::Device::~Device() {};
  
  Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
  	_physicalDevice(physicalDevice)
@@ -3595,7 +3621,7 @@ index 322e186..1817510 100644
  
  	std::vector<VkQueueFamilyProperties> queueFamilies;
  	uint32_t count = 0;
-@@ -233,6 +516,36 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
+@@ -233,6 +523,36 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
  		}
  	}
  
@@ -3632,7 +3658,7 @@ index 322e186..1817510 100644
  	VkDeviceCreateInfo deviceCreateInfo {};
  	deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
  	deviceCreateInfo.pQueueCreateInfos = queueCreateInfos.data();
-@@ -246,6 +559,7 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
+@@ -246,6 +566,7 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
  	}
  
  	_features = indiumFeatures;
@@ -3640,7 +3666,7 @@ index 322e186..1817510 100644
  
  	for (const auto& index: queueFamilyIndices) {
  		VkQueue queue;
-@@ -294,9 +608,441 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
+@@ -294,9 +615,519 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
  			abort();
  		}
  	}
@@ -3934,15 +3960,19 @@ index 322e186..1817510 100644
 +		const uint64_t bodyHash = fnv1a64(buf.data() + bodyOffset, buf.size() - bodyOffset);
 +		memcpy(buf.data() + bodyHashOffset, &bodyHash, sizeof(bodyHash));
 +
-+		std::string tmpPath = path + ".tmp." + std::to_string(getpid());
-+		if (FILE* f = fopen(tmpPath.c_str(), "wb")) {
-+			bool ok = fwrite(buf.data(), 1, buf.size(), f) == buf.size();
-+			fclose(f);
-+			if (ok) {
-+				rename(tmpPath.c_str(), path.c_str());
-+				return;
-+			}
++		// Each writer gets its own temporary file: two threads that miss the same entry would otherwise
++		// share one name, and one could clobber it while the other renames it into place.
++		std::string tmpPath = path + ".tmp.XXXXXX";
++		const int fd = mkstemp(&tmpPath[0]);
++		if (fd < 0) return;
++		FILE* f = fdopen(fd, "wb");
++		if (!f) {
++			close(fd);
++			unlink(tmpPath.c_str());
++			return;
 +		}
++		const bool ok = fwrite(buf.data(), 1, buf.size(), f) == buf.size();
++		if (fclose(f) == 0 && ok && rename(tmpPath.c_str(), path.c_str()) == 0) return;
 +		unlink(tmpPath.c_str());
 +	}
 +
@@ -4029,9 +4059,70 @@ index 322e186..1817510 100644
 +	uint32_t pending = _pipelineCacheUnsaved.fetch_add(1, std::memory_order_relaxed) + 1;
 +	uint64_t now = monotonicNs();
 +	uint64_t last = _pipelineCacheLastSaveNs.load(std::memory_order_relaxed);
-+	if (pending >= 8 || last == 0 || (now > last && (now - last) >= 250000000ULL)) {
-+		savePipelineCache();
++	// darling-lol: savePipelineCache() rewrites the entire cache file (24 MB once the game
++	// has been played a while) from whichever thread created the pipeline, so a 250 ms
++	// interval turns ordinary pipeline churn into a synchronous multi-megabyte write four
++	// times a second. Inside the prefix overlay on a copy-on-write filesystem each rewrite
++	// allocates fresh extents and orphans the previous file, which measured as ~19 MB/s of
++	// bursty writes and multi-second stalls in match.
++	//
++	// This only asks the per-device worker to save; it never writes here. The creating
++	// thread is a game thread, and a synchronous multi-megabyte write on it is exactly the
++	// stall this is meant to remove. The worker also saves on its own 30 s interval, so the
++	// age of the cache is bounded even when creation stops, and it performs a final save
++	// when finitGlobalDeviceList() stops it.
++	if (pending >= 512 || last == 0 || (now > last && (now - last) >= 30000000000ULL)) {
++		{
++			std::lock_guard<std::mutex> lock(_pipelineCacheSaverMutex);
++			_pipelineCacheSaveRequested = true;
++		}
++		_pipelineCacheSaverCv.notify_all();
 +	}
++}
++
++/* darling-lol: persist the pipeline cache from a worker of its own.
++ *
++ * notePipelineCreated() only runs when a pipeline is created, so it cannot bound the age
++ * of the cache once creation stops. The submit batch timer is not a substitute either: it
++ * starts only for a deferred batched submission, it is a single process-wide thread bound
++ * to whichever device deferred first, and a synchronous multi-megabyte write inside it
++ * blocks the flushing of pending submissions. This worker is per device, independent of
++ * batching, and never runs on a submission path.
++ *
++ * It is joinable and stopped by finitGlobalDeviceList() before vkDestroyInstance(), so it
++ * cannot call into Vulkan after the instance is gone, and stopping performs a final save
++ * so a clean exit loses nothing. */
++void Indium::PrivateDevice::startPipelineCacheSaver() {
++	if (!_pipelineCache) return;
++	_pipelineCacheSaver = std::thread([this]() {
++		std::unique_lock<std::mutex> lock(_pipelineCacheSaverMutex);
++		for (;;) {
++			// Wake on the interval, on a request from notePipelineCreated(), or to stop.
++			_pipelineCacheSaverCv.wait_for(lock, std::chrono::seconds(30),
++			    [this]() { return _pipelineCacheSaverStop || _pipelineCacheSaveRequested; });
++			if (_pipelineCacheSaverStop) {
++				return;
++			}
++			_pipelineCacheSaveRequested = false;
++			lock.unlock();
++			savePipelineCache();
++			lock.lock();
++		}
++	});
++}
++
++void Indium::PrivateDevice::stopPipelineCacheSaver() {
++	{
++		std::lock_guard<std::mutex> lock(_pipelineCacheSaverMutex);
++		_pipelineCacheSaverStop = true;
++	}
++	_pipelineCacheSaverCv.notify_all();
++	if (_pipelineCacheSaver.joinable()) {
++		_pipelineCacheSaver.join();
++	}
++	// The device and the instance are still valid here, so this is the last safe moment
++	// to persist whatever the last interval did not cover.
++	savePipelineCache();
 +}
 +
 +void Indium::PrivateDevice::savePipelineCache() {
@@ -4039,26 +4130,35 @@ index 322e186..1817510 100644
 +	std::lock_guard<std::mutex> lock(_pipelineCacheMutex);
 +	if (_pipelineCachePath.empty() || _pipelineCacheUnsaved.load(std::memory_order_relaxed) == 0) return;
 +
++	/* darling-lol: claim the pending count before snapshotting the cache. Clearing it after
++	 * the write instead discards an increment another thread made between the snapshot and
++	 * the clear, and that pipeline is then never persisted unless a later creation
++	 * re-dirties the counter. Every early return restores the claim. */
++	const uint32_t claimed = _pipelineCacheUnsaved.exchange(0, std::memory_order_relaxed);
++
 +	size_t dataSize = 0;
 +	if (DynamicVK::vkGetPipelineCacheData(_device, _pipelineCache, &dataSize, nullptr) != VK_SUCCESS ||
 +	    dataSize < sizeof(VkPipelineCacheHeaderVersionOne)) {
++		_pipelineCacheUnsaved.fetch_add(claimed, std::memory_order_relaxed);
 +		return;
 +	}
 +	std::vector<uint8_t> data(dataSize);
 +	if (DynamicVK::vkGetPipelineCacheData(_device, _pipelineCache, &dataSize, data.data()) != VK_SUCCESS) {
++		_pipelineCacheUnsaved.fetch_add(claimed, std::memory_order_relaxed);
 +		return;
 +	}
 +	std::string tmpPath = _pipelineCachePath + ".tmp." + std::to_string(getpid());
 +	if (FILE* f = fopen(tmpPath.c_str(), "wb")) {
 +		bool ok = fwrite(data.data(), 1, dataSize, f) == dataSize;
-+		fclose(f);
-+		if (ok && rename(tmpPath.c_str(), _pipelineCachePath.c_str()) == 0) {
-+			_pipelineCacheUnsaved.store(0, std::memory_order_relaxed);
++		// fclose() flushes the buffer, so it can fail after fwrite() succeeded; renaming
++		// then would install a truncated cache. Same check as the translation cache writer.
++		if (fclose(f) == 0 && ok && rename(tmpPath.c_str(), _pipelineCachePath.c_str()) == 0) {
 +			_pipelineCacheLastSaveNs.store(monotonicNs(), std::memory_order_relaxed);
 +			return;
 +		}
 +	}
 +	unlink(tmpPath.c_str());
++	_pipelineCacheUnsaved.fetch_add(claimed, std::memory_order_relaxed);
 +}
 +
 +namespace {
@@ -4067,6 +4167,10 @@ index 322e186..1817510 100644
 +}
 +
  Indium::PrivateDevice::~PrivateDevice() {
++	// globalDeviceList is a global vector, so its static destructor can destroy a device
++	// without finit() having run. A joinable std::thread member would call std::terminate
++	// here, so stop and join the saver first; it is idempotent.
++	stopPipelineCacheSaver();
 +	destroyRetiringBinarySemaphores(_device, _graphicsQueue);
 +	if (_pipelineCache) {
 +		savePipelineCache();
@@ -4082,7 +4186,7 @@ index 322e186..1817510 100644
  	if (_oneshotCommandPool) {
  		DynamicVK::vkDestroyCommandPool(_device, _oneshotCommandPool, nullptr);
  	}
-@@ -308,6 +1054,23 @@ std::string Indium::PrivateDevice::name() const {
+@@ -308,6 +1139,23 @@ std::string Indium::PrivateDevice::name() const {
  	return _properties.deviceName;
  };
  
@@ -4106,7 +4210,7 @@ index 322e186..1817510 100644
  std::shared_ptr<Indium::CommandQueue> Indium::PrivateDevice::newCommandQueue() {
  	return std::make_shared<PrivateCommandQueue>(shared_from_this());
  };
-@@ -317,9 +1080,9 @@ std::shared_ptr<Indium::RenderPipelineState> Indium::PrivateDevice::newRenderPip
+@@ -317,9 +1165,9 @@ std::shared_ptr<Indium::RenderPipelineState> Indium::PrivateDevice::newRenderPip
  };
  
  std::shared_ptr<Indium::ComputePipelineState> Indium::PrivateDevice::newComputePipelineState(const ComputePipelineDescriptor& descriptor, PipelineOption options, std::shared_ptr<ComputePipelineReflection> reflection) {
@@ -4119,7 +4223,7 @@ index 322e186..1817510 100644
  	return std::make_shared<PrivateComputePipelineState>(shared_from_this(), descriptor);
  };
  
-@@ -336,10 +1099,57 @@ std::shared_ptr<Indium::Buffer> Indium::PrivateDevice::newBuffer(const void* poi
+@@ -336,10 +1184,57 @@ std::shared_ptr<Indium::Buffer> Indium::PrivateDevice::newBuffer(const void* poi
  };
  
  std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* data, size_t length) {
@@ -4181,7 +4285,7 @@ index 322e186..1817510 100644
  	PrivateLibrary::FunctionInfoMap funcInfoMap;
  
  	for (const auto& [name, info]: outputInfo.functionInfos) {
-@@ -357,12 +1167,43 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
+@@ -357,12 +1252,43 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
  				break;
  		}
  
@@ -4227,7 +4331,7 @@ index 322e186..1817510 100644
  	return lib;
  };
  
-@@ -382,6 +1223,19 @@ std::shared_ptr<Indium::Device> Indium::createSystemDefaultDevice() {
+@@ -382,6 +1308,19 @@ std::shared_ptr<Indium::Device> Indium::createSystemDefaultDevice() {
  	return globalDeviceList.empty() ? nullptr : globalDeviceList.front();
  };
  
@@ -4247,7 +4351,7 @@ index 322e186..1817510 100644
  void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
  	// this is held for the entire duration of the poll so we can
  	// ensure we're the only one polling, which allows us to avoid
-@@ -393,9 +1247,35 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
+@@ -393,9 +1332,35 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
  	const std::vector<VkSemaphore> semaphores = _eventLoopSemaphores;
  	const std::vector<uint64_t> values = _eventLoopWaitValues;
  	const std::vector<std::function<void()>> callbacks = _eventLoopCallbacks;
@@ -4283,7 +4387,7 @@ index 322e186..1817510 100644
  	VkSemaphoreWaitInfo info {};
  	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
  	info.semaphoreCount = semaphores.size();
-@@ -403,7 +1283,19 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
+@@ -403,7 +1368,19 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
  	info.pValues = values.data();
  	info.flags = VK_SEMAPHORE_WAIT_ANY_BIT;
  
@@ -4304,7 +4408,7 @@ index 322e186..1817510 100644
  
  	if (result == VK_TIMEOUT) {
  		// timed out with no semaphores ready
-@@ -474,15 +1366,171 @@ void Indium::PrivateDevice::waitForSemaphore(VkSemaphore semaphore, uint64_t tar
+@@ -474,15 +1451,171 @@ void Indium::PrivateDevice::waitForSemaphore(VkSemaphore semaphore, uint64_t tar
  		_eventLoopSemaphores.push_back(semaphore);
  		_eventLoopWaitValues.push_back(targetValue);
  		_eventLoopCallbacks.push_back(callback);
@@ -4320,9 +4424,8 @@ index 322e186..1817510 100644
 +    } else {
 +        noteWakeup("wakeupSkipped");
 +    }
- };
- 
--// TODO: create a semaphore pool to avoid constantly creating and destroying semaphores
++};
++
 +// Non-exported timeline handles are exclusively leased until the last owner
 +// (including GPU-completion callbacks) releases them. Preserve monotonic values.
 +
@@ -4348,8 +4451,9 @@ index 322e186..1817510 100644
 +	std::vector<RetiringTimelineSemaphore> waiting;
 +	std::atomic<size_t> count {0};
 +	uint64_t deferred = 0; // debug-mode statistics, under the mutex
-+};
-+
+ };
+ 
+-// TODO: create a semaphore pool to avoid constantly creating and destroying semaphores
 +TimelineRetirement& timelineRetirement() {
 +	static auto* retirement = new TimelineRetirement; // never destroyed, like the other process-wide pools
 +	return *retirement;
@@ -4479,7 +4583,7 @@ index 322e186..1817510 100644
  	VkSemaphoreTypeCreateInfo typeInfo {};
  	typeInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
  	typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-@@ -505,7 +1553,16 @@ Indium::TimelineSemaphore Indium::PrivateDevice::getTimelineSemaphore() {
+@@ -505,7 +1638,16 @@ Indium::TimelineSemaphore Indium::PrivateDevice::getTimelineSemaphore() {
  };
  
  void Indium::PrivateDevice::putTimelineSemaphore(const TimelineSemaphore& semaphore) {
@@ -4497,7 +4601,7 @@ index 322e186..1817510 100644
  };
  
  std::shared_ptr<Indium::TimelineSemaphore> Indium::PrivateDevice::getWrappedTimelineSemaphore() {
-@@ -541,8 +1598,249 @@ Indium::BinarySemaphore Indium::PrivateDevice::getBinarySemaphore(bool exportabl
+@@ -541,8 +1683,249 @@ Indium::BinarySemaphore Indium::PrivateDevice::getBinarySemaphore(bool exportabl
  	return BinarySemaphore { shared_from_this(), semaphore };
  };
  
@@ -4748,7 +4852,7 @@ index 322e186..1817510 100644
  };
  
  std::shared_ptr<Indium::BinarySemaphore> Indium::PrivateDevice::getWrappedBinarySemaphore(bool exportable) {
-@@ -551,3 +1849,171 @@ std::shared_ptr<Indium::BinarySemaphore> Indium::PrivateDevice::getWrappedBinary
+@@ -551,3 +1934,171 @@ std::shared_ptr<Indium::BinarySemaphore> Indium::PrivateDevice::getWrappedBinary
  		delete ptr;
  	});
  };
