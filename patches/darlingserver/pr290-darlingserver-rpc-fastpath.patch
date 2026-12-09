@@ -1,0 +1,768 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alexandrekawan7 <alexandre.kawan.cedro@gmail.com>
+Date: Fri, 20 Nov 2026 23:21:46 -0300
+Subject: perf(darlingserver): eliminate per-RPC Message allocations and lock
+ contention
+
+Origin: other, darling-lol pull request #290 (merged as 7b1b31312127)
+Forwarded: no
+
+diff --git a/internal-include/darlingserver/message.hpp b/internal-include/darlingserver/message.hpp
+index eba72a107a535aad3b42835f9aa45ecb7f8ea7c6..0052d2e4199711e43fcc0ab4126817f4b9ea435d 100644
+--- a/internal-include/darlingserver/message.hpp
++++ b/internal-include/darlingserver/message.hpp
+@@ -22,8 +22,10 @@
+ 
+ #include <sys/socket.h>
+ #include <sys/un.h>
++#include <algorithm>
+ #include <vector>
+ #include <cstdint>
++#include <cstring>
+ #include <deque>
+ #include <mutex>
+ #include <optional>
+@@ -47,18 +49,164 @@ namespace DarlingServer {
+ 		void setRawSize(size_t newRawSize);
+ 	};
+ 
++	class MessageDataBuffer {
++	public:
++		static constexpr size_t inlineCapacity = 256;
++
++	private:
++		alignas(16) uint8_t _inline[inlineCapacity];
++		uint8_t* _heap = nullptr;
++		size_t _size = 0;
++		size_t _capacity = inlineCapacity;
++
++	public:
++		MessageDataBuffer() noexcept = default;
++		~MessageDataBuffer() {
++			delete[] _heap;
++		}
++
++		MessageDataBuffer(const MessageDataBuffer&) = delete;
++		MessageDataBuffer& operator=(const MessageDataBuffer&) = delete;
++
++		MessageDataBuffer(MessageDataBuffer&& other) noexcept {
++			if (other._heap) {
++				_heap = other._heap;
++				_size = other._size;
++				_capacity = other._capacity;
++				other._heap = nullptr;
++				other._size = 0;
++				other._capacity = inlineCapacity;
++			} else {
++				_size = std::min(other._size, inlineCapacity);
++				if (_size > 0) {
++					std::memcpy(_inline, other._inline, _size);
++				}
++				other._size = 0;
++			}
++		}
++
++		MessageDataBuffer& operator=(MessageDataBuffer&& other) noexcept {
++			if (this == &other) {
++				return *this;
++			}
++			delete[] _heap;
++			_heap = nullptr;
++			_capacity = inlineCapacity;
++			if (other._heap) {
++				_heap = other._heap;
++				_size = other._size;
++				_capacity = other._capacity;
++				other._heap = nullptr;
++				other._size = 0;
++				other._capacity = inlineCapacity;
++			} else {
++				_size = std::min(other._size, inlineCapacity);
++				if (_size > 0) {
++					std::memcpy(_inline, other._inline, _size);
++				}
++				other._size = 0;
++			}
++			return *this;
++		}
++
++		uint8_t* data() noexcept {
++			return _heap ? _heap : _inline;
++		}
++
++		const uint8_t* data() const noexcept {
++			return _heap ? _heap : _inline;
++		}
++
++		size_t size() const noexcept {
++			return _size;
++		}
++
++		bool empty() const noexcept {
++			return _size == 0;
++		}
++
++		size_t capacity() const noexcept {
++			return _capacity;
++		}
++
++		uint8_t& operator[](size_t index) noexcept {
++			return data()[index];
++		}
++
++		const uint8_t& operator[](size_t index) const noexcept {
++			return data()[index];
++		}
++
++		uint8_t* begin() noexcept {
++			return data();
++		}
++
++		const uint8_t* begin() const noexcept {
++			return data();
++		}
++
++		uint8_t* end() noexcept {
++			return data() + _size;
++		}
++
++		const uint8_t* end() const noexcept {
++			return data() + _size;
++		}
++
++		void resize(size_t newSize) {
++			if (newSize > _capacity) {
++				uint8_t* newHeap = new uint8_t[newSize];
++				if (_size > 0) {
++					std::memcpy(newHeap, data(), _size);
++				}
++				std::memset(newHeap + _size, 0, newSize - _size);
++				delete[] _heap;
++				_heap = newHeap;
++				_capacity = newSize;
++			} else if (newSize > _size) {
++				std::memset(data() + _size, 0, newSize - _size);
++			}
++			_size = newSize;
++		}
++
++		void prepareReceive(size_t newSize) {
++			if (newSize > _capacity) {
++				uint8_t* newHeap = new uint8_t[newSize];
++				if (_size > 0) {
++					std::memcpy(newHeap, data(), _size);
++				}
++				delete[] _heap;
++				_heap = newHeap;
++				_capacity = newSize;
++			}
++			_size = newSize;
++		}
++	};
++
+ 	/**
+ 	 * A C++ wrapper for local (Unix) SOCK_DGRAM/SOCK_SEQPACKET socket messages, with support for file descriptors (SCM_RIGHTS) and credentials (SCM_CREDENTIALS).
+ 	 */
+ 	class Message {
+ 	private:
++		static constexpr size_t inlineControlDescriptors = 4;
++		static constexpr size_t inlineControlCapacity = CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(sizeof(int) * inlineControlDescriptors);
++
++		struct ReceiveTag {};
++
+ 		struct msghdr _header;
+ 		struct iovec _dataDescriptor;
+-		std::vector<uint8_t> _buffer;
++		MessageDataBuffer _buffer;
++		alignas(struct cmsghdr) uint8_t _inlineControl[inlineControlCapacity];
+ 		struct cmsghdr* _controlHeader = nullptr;
+ 		Address _socketAddress;
+ 		std::function<void()> _sendNotificationCallback = nullptr;
+ 
++		Message(ReceiveTag, size_t bufferSpace, size_t descriptorSpace);
++
++		bool _usingInlineControl() const noexcept {
++			return static_cast<const void*>(_controlHeader) == static_cast<const void*>(_inlineControl);
++		}
++
+ 		void _initWithOther(Message&&);
+ 		void _cleanupSelf();
+ 
+@@ -77,6 +225,11 @@ namespace DarlingServer {
+ 		 * users retain live credentials unless they explicitly initialize this cache.
+ 		 */
+ 		static void initializeServerCredentials();
++		/**
++		 * Creates a Message pre-sized for recvmsg/IORING_OP_RECVMSG without outgoing
++		 * credential lookup or -1 descriptor prefilling.
++		 */
++		static Message forReceive(size_t bufferSpace = 256, size_t descriptorSpace = 4);
+ 		/**
+ 		 * Default-initializes a Message.
+ 		 *
+@@ -100,11 +253,11 @@ namespace DarlingServer {
+ 		struct msghdr& rawHeader();
+ 		const struct msghdr& rawHeader() const;
+ 
+-		std::vector<uint8_t>& data();
+-		const std::vector<uint8_t>& data() const;
++		MessageDataBuffer& data();
++		const MessageDataBuffer& data() const;
+ 
+-		Address address() const;
+-		void setAddress(Address address);
++		const Address& address() const;
++		void setAddress(const Address& address);
+ 
+ 		bool copyCredentialsOut(struct ucred& outputCredentials) const;
+ 		void copyCredentialsIn(const struct ucred& inputCredentials);
+diff --git a/internal-include/darlingserver/registry.hpp b/internal-include/darlingserver/registry.hpp
+index 26bbb8fd1408550ad95302a809651780190688da..6da624945bf579889a31820b157f94d1733a79e6 100644
+--- a/internal-include/darlingserver/registry.hpp
++++ b/internal-include/darlingserver/registry.hpp
+@@ -35,48 +35,65 @@
+ 
+ namespace DarlingServer {
+ 	// for our purposes, a simple uint64_t is good enough
+ 	using EternalID = uint64_t;
+ 	static constexpr EternalID EternalIDInvalid = std::numeric_limits<EternalID>::max();
+ 
+ 	template<class Entry>
+ 	class Registry {
+ 	private:
+ 		std::unordered_map<typename Entry::ID, std::shared_ptr<Entry>> _map;
+ 		std::unordered_map<typename Entry::NSID, std::shared_ptr<Entry>> _nsmap;
+ 		std::unordered_map<EternalID, std::shared_ptr<Entry>> _emap;
+ 		// this is only accessed with the lock held, so no need for atomics
+-		uint64_t _eternalCounter;
++		uint64_t _eternalCounter = 0;
+ 		mutable std::shared_mutex _rwlock;
+ 
+ 		// sometimes, the factory used with registerIfAbsent needs to be able to look up other entries
+ 		// (and the factory is called with the lock held, so trying to acquire the lock again would be a deadlock)
+ 		static thread_local bool _registeringWithLockHeld;
+ 
+ 	public:
+ 		using ID = typename Entry::ID;
+ 		using NSID = typename Entry::NSID;
+ 
+-		std::shared_ptr<Entry> registerIfAbsent(NSID nsid, std::function<std::shared_ptr<Entry>()> entryFactory) {
++		template<class Factory>
++		std::shared_ptr<Entry> registerIfAbsent(NSID nsid, Factory&& entryFactory) {
++			{
++				std::shared_lock lock(_rwlock);
++				auto it2 = _nsmap.find(nsid);
++				if (it2 != _nsmap.end()) {
++					return (*it2).second;
++				}
++			}
++
+ 			std::unique_lock lock(_rwlock);
+ 
+ 			auto it2 = _nsmap.find(nsid);
+ 			if (it2 != _nsmap.end()) {
+ 				return (*it2).second;
+ 			}
+ 
+-			_registeringWithLockHeld = true;
+-			auto entry = entryFactory();
+-			_registeringWithLockHeld = false;
++			struct RegisteringGuard {
++				bool& flag;
++				explicit RegisteringGuard(bool& f) : flag(f) {
++					flag = true;
++				}
++				~RegisteringGuard() {
++					flag = false;
++				}
++			} registeringGuard(_registeringWithLockHeld);
++
++			auto entry = std::forward<Factory>(entryFactory)();
+ 
+ 			if (!entry) {
+ 				return nullptr;
+ 			}
+ 
+ 			entry->_setEternalID(_eternalCounter++);
+ 
+ 			_map[entry->id()] = entry;
+ 			_nsmap[entry->nsid()] = entry;
+ 			_emap[entry->eternalID()] = entry;
+ 
+ 			return entry;
+ 		};
+diff --git a/internal-include/darlingserver/thread.hpp b/internal-include/darlingserver/thread.hpp
+index fd55feead5045932a4c1667fede8de509eaf1799..837a4ad62cddc7f56baf05de17fdf6352fc6b062 100644
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -191,7 +191,7 @@ namespace DarlingServer {
+ 		EternalID eternalID() const;
+ 
+ 		Address address() const;
+-		void setAddress(Address address);
++		void setAddress(const Address& address);
+ 
+ 		void doWork();
+ 
+diff --git a/src/message.cpp b/src/message.cpp
+index 224d49efcf6e86f5242d0e527d8b86632f266b45..57997214eac05a820164f7da14fcba712dc97052 100644
+--- a/src/message.cpp
++++ b/src/message.cpp
+@@ -74,14 +74,18 @@ void DarlingServer::Address::setRawSize(size_t newRawSize) {
+ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std::function<void()> sendNotificationCallback):
+ 	_sendNotificationCallback(sendNotificationCallback)
+ {
+-	// Allocate the vector first: if it throws, there is no raw control buffer to leak.
++	// Resize the data buffer first: if it throws, there is no heap control buffer to leak.
+ 	_buffer.resize(bufferSpace);
+ 	size_t controlLen = CMSG_SPACE(sizeof(struct ucred)) + (descriptorSpace > 0 ? CMSG_SPACE(sizeof(int) * descriptorSpace) : 0);
+-	_controlHeader = static_cast<decltype(_controlHeader)>(malloc(controlLen));
+-
+-	if (!_controlHeader) {
+-		throw std::bad_alloc();
++	if (controlLen <= inlineControlCapacity) {
++		_controlHeader = reinterpret_cast<decltype(_controlHeader)>(_inlineControl);
++	} else {
++		_controlHeader = static_cast<decltype(_controlHeader)>(malloc(controlLen));
++		if (!_controlHeader) {
++			throw std::bad_alloc();
++		}
+ 	}
++	memset(_controlHeader, 0, controlLen);
+ 
+ 	_controlHeader->cmsg_len = CMSG_LEN(sizeof(struct ucred));
+ 	_controlHeader->cmsg_level = SOL_SOCKET;
+@@ -113,17 +117,74 @@ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std:
+ 	_dataDescriptor.iov_len = _buffer.size();
+ };
+ 
++DarlingServer::Message::Message(ReceiveTag, size_t bufferSpace, size_t descriptorSpace) {
++	_buffer.prepareReceive(bufferSpace);
++	size_t controlLen = CMSG_SPACE(sizeof(struct ucred)) + (descriptorSpace > 0 ? CMSG_SPACE(sizeof(int) * descriptorSpace) : 0);
++	if (controlLen <= inlineControlCapacity) {
++		_controlHeader = reinterpret_cast<decltype(_controlHeader)>(_inlineControl);
++	} else {
++		_controlHeader = static_cast<decltype(_controlHeader)>(malloc(controlLen));
++		if (!_controlHeader) {
++			throw std::bad_alloc();
++		}
++	}
++	// Zero the leading cmsghdr so destroying an unused receive slot sees cmsg_len == 0 and closes 0 FDs.
++	memset(_controlHeader, 0, sizeof(struct cmsghdr));
++
++	_header.msg_name = &_socketAddress.raw();
++	_header.msg_namelen = _socketAddress.rawSize();
++	_header.msg_iov = &_dataDescriptor;
++	_header.msg_iovlen = 1;
++	_header.msg_control = _controlHeader;
++	_header.msg_controllen = controlLen;
++	_header.msg_flags = 0;
++
++	_dataDescriptor.iov_base = _buffer.data();
++	_dataDescriptor.iov_len = _buffer.size();
++};
++
++DarlingServer::Message DarlingServer::Message::forReceive(size_t bufferSpace, size_t descriptorSpace) {
++	return Message(ReceiveTag{}, bufferSpace, descriptorSpace);
++};
++
+ void DarlingServer::Message::_initWithOther(Message&& other) {
+ 	_sendNotificationCallback = std::move(other._sendNotificationCallback);
+ 	other._sendNotificationCallback = nullptr;
+ 
+ 	_buffer = std::move(other._buffer);
+ 	_socketAddress = std::move(other._socketAddress);
+-	_controlHeader = std::move(other._controlHeader);
++	_header = other._header;
++
++	if (!other._controlHeader) {
++		_controlHeader = nullptr;
++		_header.msg_control = nullptr;
++		_header.msg_controllen = 0;
++	} else if (other._usingInlineControl()) {
++		size_t copyLen = std::min<size_t>(other._header.msg_controllen, inlineControlCapacity);
++		if (copyLen > 0) {
++			memcpy(_inlineControl, other._inlineControl, copyLen);
++		}
++		_controlHeader = reinterpret_cast<decltype(_controlHeader)>(_inlineControl);
++		_header.msg_control = _controlHeader;
++		other._controlHeader = nullptr;
++		other._header.msg_control = nullptr;
++		other._header.msg_controllen = 0;
++	} else {
++		_controlHeader = other._controlHeader;
++		_header.msg_control = _controlHeader;
++		other._controlHeader = nullptr;
++		other._header.msg_control = nullptr;
++		other._header.msg_controllen = 0;
++	}
+ 
+-	other._controlHeader = nullptr;
++	other._header.msg_name = &other._socketAddress.raw();
++	other._header.msg_namelen = 0;
++	other._header.msg_iov = &other._dataDescriptor;
++	other._header.msg_iovlen = 1;
++	other._header.msg_flags = 0;
++	other._dataDescriptor.iov_base = other._buffer.data();
++	other._dataDescriptor.iov_len = 0;
+ 
+-	_header = std::move(other._header);
+ 	_header.msg_name = &_socketAddress.raw();
+ 	_header.msg_iov = &_dataDescriptor;
+ 
+@@ -143,9 +204,13 @@ void DarlingServer::Message::_cleanupSelf() {
+ 				}
+ 			}
+ 		}
+-		free(_controlHeader);
++		if (!_usingInlineControl()) {
++			free(_controlHeader);
++		}
+ 		_controlHeader = nullptr;
+ 	}
++	_header.msg_control = nullptr;
++	_header.msg_controllen = 0;
+ };
+ 
+ struct cmsghdr* DarlingServer::Message::_credentialsHeader() {
+@@ -156,6 +221,10 @@ const struct cmsghdr* DarlingServer::Message::_credentialsHeader() const {
+ 	const struct cmsghdr* hdr = CMSG_FIRSTHDR(&_header);
+ 
+ 	while (hdr) {
++		if (hdr->cmsg_len < sizeof(struct cmsghdr)) {
++			break;
++		}
++
+ 		if (hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_CREDENTIALS) {
+ 			return hdr;
+ 		}
+@@ -174,6 +243,10 @@ const struct cmsghdr* DarlingServer::Message::_descriptorHeader() const {
+ 	const struct cmsghdr* hdr = CMSG_FIRSTHDR(&_header);
+ 
+ 	while (hdr) {
++		if (hdr->cmsg_len < sizeof(struct cmsghdr)) {
++			break;
++		}
++
+ 		if (hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_RIGHTS) {
+ 			return hdr;
+ 		}
+@@ -191,7 +264,12 @@ size_t DarlingServer::Message::_descriptorSpace() const {
+ 		return 0;
+ 	}
+ 
+-	return (hdr->cmsg_len - (reinterpret_cast<uintptr_t>(CMSG_DATA(hdr)) - reinterpret_cast<uintptr_t>(hdr))) / sizeof(int);
++	size_t headerLen = reinterpret_cast<uintptr_t>(CMSG_DATA(hdr)) - reinterpret_cast<uintptr_t>(hdr);
++	if (hdr->cmsg_len < headerLen) {
++		return 0;
++	}
++
++	return (hdr->cmsg_len - headerLen) / sizeof(int);
+ };
+ 
+ DarlingServer::Message::~Message() {
+@@ -203,12 +281,17 @@ DarlingServer::Message::Message(Message&& other) {
+ };
+ 
+ DarlingServer::Message& DarlingServer::Message::operator=(Message&& other) {
++	if (this == &other) {
++		return *this;
++	}
+ 	_cleanupSelf();
+ 	_initWithOther(std::move(other));
+ 	return *this;
+ };
+ 
+ struct msghdr& DarlingServer::Message::rawHeader() {
++	_dataDescriptor.iov_base = _buffer.data();
++	_dataDescriptor.iov_len = _buffer.size();
+ 	return _header;
+ };
+ 
+@@ -216,19 +299,19 @@ const struct msghdr& DarlingServer::Message::rawHeader() const {
+ 	return _header;
+ };
+ 
+-std::vector<uint8_t>& DarlingServer::Message::data() {
++DarlingServer::MessageDataBuffer& DarlingServer::Message::data() {
+ 	return _buffer;
+ };
+ 
+-const std::vector<uint8_t>& DarlingServer::Message::data() const {
++const DarlingServer::MessageDataBuffer& DarlingServer::Message::data() const {
+ 	return _buffer;
+ };
+ 
+-DarlingServer::Address DarlingServer::Message::address() const {
++const DarlingServer::Address& DarlingServer::Message::address() const {
+ 	return _socketAddress;
+ };
+ 
+-void DarlingServer::Message::setAddress(Address address) {
++void DarlingServer::Message::setAddress(const Address& address) {
+ 	_socketAddress = address;
+ 	_header.msg_namelen = _socketAddress.rawSize();
+ };
+@@ -311,13 +394,15 @@ int DarlingServer::Message::extractDescriptorAtIndex(size_t index) {
+ 
+ void DarlingServer::Message::replaceDescriptors(const std::vector<int>& newDescriptors) {
+ 	_ensureDescriptorHeader(newDescriptors.size());
+-	memcpy(CMSG_DATA(_descriptorHeader()), newDescriptors.data(), sizeof(int) * newDescriptors.size());
++	if (!newDescriptors.empty()) {
++		memcpy(CMSG_DATA(_descriptorHeader()), newDescriptors.data(), sizeof(int) * newDescriptors.size());
++	}
+ };
+ 
+ bool DarlingServer::Message::copyCredentialsOut(struct ucred& outputCredentials) const {
+ 	auto credHeader = _credentialsHeader();
+ 
+-	if (credHeader) {
++	if (credHeader && credHeader->cmsg_len >= CMSG_LEN(sizeof(outputCredentials))) {
+ 		memcpy(&outputCredentials, CMSG_DATA(credHeader), sizeof(outputCredentials));
+ 		return true;
+ 	} else {
+@@ -338,34 +423,45 @@ void DarlingServer::Message::_ensureCredentialsHeader() {
+ 	auto fdHeader = _descriptorHeader();
+ 	auto descSpace = _descriptorSpace();
+ 	size_t controlLen = CMSG_SPACE(sizeof(struct ucred)) + (descSpace > 0 ? CMSG_SPACE(sizeof(int) * descSpace) : 0);
+-	auto tmp = static_cast<decltype(_controlHeader)>(malloc(controlLen));
++	bool oldInline = _usingInlineControl();
+ 	auto old = _controlHeader;
+-	struct cmsghdr* credHeader = nullptr;
++	struct cmsghdr* target = nullptr;
+ 
+-	if (!tmp) {
+-		throw std::bad_alloc();
++	if (controlLen <= inlineControlCapacity) {
++		target = reinterpret_cast<struct cmsghdr*>(_inlineControl);
++	} else {
++		target = static_cast<struct cmsghdr*>(malloc(controlLen));
++		if (!target) {
++			throw std::bad_alloc();
++		}
+ 	}
+ 
+-	_controlHeader = tmp;
+-	_header.msg_control = _controlHeader;
+-
+-	credHeader = _controlHeader;
+-
+ 	if (descSpace > 0) {
+-		auto newFdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(_controlHeader) + CMSG_SPACE(sizeof(struct ucred)));
+-		memcpy(newFdHeader, fdHeader, CMSG_SPACE(sizeof(int) * descSpace));
++		auto newFdHeader = reinterpret_cast<struct cmsghdr*>(reinterpret_cast<char*>(target) + CMSG_SPACE(sizeof(struct ucred)));
++		size_t fdBytes = std::min<size_t>(fdHeader->cmsg_len, CMSG_SPACE(sizeof(int) * descSpace));
++		size_t fdTotal = CMSG_SPACE(sizeof(int) * descSpace);
++		memmove(newFdHeader, fdHeader, fdBytes);
++		if (fdTotal > fdBytes) {
++			memset(reinterpret_cast<char*>(newFdHeader) + fdBytes, 0, fdTotal - fdBytes);
++		}
+ 	}
+ 
+-	free(old);
++	memset(target, 0, CMSG_SPACE(sizeof(struct ucred)));
++
++	if (!oldInline) {
++		free(old);
++	}
+ 
++	_controlHeader = target;
++	_header.msg_control = _controlHeader;
+ 	_header.msg_controllen = controlLen;
+ 
+-	credHeader->cmsg_len = CMSG_LEN(sizeof(struct ucred));
+-	credHeader->cmsg_level = SOL_SOCKET;
+-	credHeader->cmsg_type = SCM_CREDENTIALS;
++	_controlHeader->cmsg_len = CMSG_LEN(sizeof(struct ucred));
++	_controlHeader->cmsg_level = SOL_SOCKET;
++	_controlHeader->cmsg_type = SCM_CREDENTIALS;
+ 
+ 	struct ucred creds = outgoingCredentials();
+-	memcpy(CMSG_DATA(credHeader), &creds, sizeof(struct ucred));
++	memcpy(CMSG_DATA(_controlHeader), &creds, sizeof(struct ucred));
+ };
+ 
+ void DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace) {
+@@ -374,49 +470,107 @@ void DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace) {
+ 	}
+ 
+ 	auto credHeader = _credentialsHeader();
++	auto oldFdHeader = _descriptorHeader();
+ 	size_t oldSpace = _descriptorSpace();
+ 	size_t controlLen = (credHeader ? CMSG_SPACE(sizeof(struct ucred)) : 0) + (newSpace == 0 ? 0 : CMSG_SPACE(sizeof(int) * newSpace));
+ 
+ 	if (controlLen == 0) {
+-		free(_controlHeader);
++		if (!_usingInlineControl()) {
++			free(_controlHeader);
++		}
+ 		_controlHeader = nullptr;
+ 		_header.msg_control = nullptr;
+ 		_header.msg_controllen = 0;
+ 		return;
+ 	}
+ 
+-	auto tmp = static_cast<decltype(_controlHeader)>(malloc(controlLen));
++	bool oldInline = _usingInlineControl();
+ 	auto old = _controlHeader;
+-	struct cmsghdr* fdHeader = nullptr;
++	size_t copyCount = (newSpace > 0 && oldFdHeader) ? std::min(oldSpace, newSpace) : 0;
++	static constexpr size_t maxInlineDescriptors = inlineControlCapacity / sizeof(int);
++
++	if (controlLen <= inlineControlCapacity && copyCount <= maxInlineDescriptors) {
++		uint8_t savedCred[CMSG_SPACE(sizeof(struct ucred))]{};
++		size_t savedCredBytes = 0;
++		int savedFDs[maxInlineDescriptors];
++
++		if (credHeader) {
++			savedCredBytes = std::min<size_t>(credHeader->cmsg_len, sizeof(savedCred));
++			memcpy(savedCred, credHeader, savedCredBytes);
++		}
++		if (copyCount > 0) {
++			memcpy(savedFDs, CMSG_DATA(oldFdHeader), sizeof(int) * copyCount);
++		}
++		if (!oldInline) {
++			free(old);
++		}
++
++		auto target = reinterpret_cast<struct cmsghdr*>(_inlineControl);
++		memset(target, 0, controlLen);
++		struct cmsghdr* fdHeader = nullptr;
++
++		if (credHeader) {
++			memcpy(target, savedCred, savedCredBytes);
++			fdHeader = reinterpret_cast<struct cmsghdr*>(reinterpret_cast<char*>(target) + CMSG_SPACE(sizeof(struct ucred)));
++		} else {
++			fdHeader = target;
++		}
+ 
++		if (newSpace > 0) {
++			fdHeader->cmsg_len = CMSG_LEN(sizeof(int) * newSpace);
++			fdHeader->cmsg_level = SOL_SOCKET;
++			fdHeader->cmsg_type = SCM_RIGHTS;
++			if (copyCount > 0) {
++				memcpy(CMSG_DATA(fdHeader), savedFDs, sizeof(int) * copyCount);
++			}
++			for (size_t i = copyCount; i < newSpace; ++i) {
++				int fd = -1;
++				memcpy(CMSG_DATA(fdHeader) + (sizeof(int) * i), &fd, sizeof(int));
++			}
++		}
++
++		_controlHeader = target;
++		_header.msg_control = _controlHeader;
++		_header.msg_controllen = controlLen;
++		return;
++	}
++
++	auto tmp = static_cast<decltype(_controlHeader)>(malloc(controlLen));
+ 	if (!tmp) {
+ 		throw std::bad_alloc();
+ 	}
++	memset(tmp, 0, controlLen);
+ 
+-	_controlHeader = tmp;
+-	_header.msg_control = _controlHeader;
+-
++	struct cmsghdr* fdHeader = nullptr;
+ 	if (credHeader) {
+-		memcpy(_controlHeader, credHeader, CMSG_SPACE(sizeof(struct ucred)));
+-		fdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(_controlHeader) + CMSG_SPACE(sizeof(struct ucred)));
++		size_t credBytes = std::min<size_t>(credHeader->cmsg_len, CMSG_SPACE(sizeof(struct ucred)));
++		memcpy(tmp, credHeader, credBytes);
++		fdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(tmp) + CMSG_SPACE(sizeof(struct ucred)));
+ 	} else {
+-		fdHeader = _controlHeader;
++		fdHeader = tmp;
+ 	}
+ 
+-	free(old);
+-
+-	_header.msg_controllen = controlLen;
+-
+ 	if (newSpace > 0) {
+ 		fdHeader->cmsg_len = CMSG_LEN(sizeof(int) * newSpace);
+ 		fdHeader->cmsg_level = SOL_SOCKET;
+ 		fdHeader->cmsg_type = SCM_RIGHTS;
+ 
+-		for (size_t i = oldSpace; i < newSpace; ++i) {
++		if (copyCount > 0) {
++			memcpy(CMSG_DATA(fdHeader), CMSG_DATA(oldFdHeader), sizeof(int) * copyCount);
++		}
++		for (size_t i = copyCount; i < newSpace; ++i) {
+ 			int fd = -1;
+ 			memcpy(CMSG_DATA(fdHeader) + (sizeof(int) * i), &fd, sizeof(int));
+ 		}
+ 	}
++
++	if (!oldInline) {
++		free(old);
++	}
++
++	_controlHeader = tmp;
++	_header.msg_control = _controlHeader;
++	_header.msg_controllen = controlLen;
+ };
+ 
+ pid_t DarlingServer::Message::pid() const {
+@@ -630,7 +784,7 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
+ 	while (ret >= 0) {
+ 		for (size_t i = 0; i < _receiveMessages.size(); ++i) {
+ 			if (!_receiveMessages[i]) {
+-				_receiveMessages[i].emplace();
++				_receiveMessages[i].emplace(Message::forReceive());
+ 			}
+ 			mmsgs[i].msg_hdr = _receiveMessages[i]->rawHeader();
+ 			mmsgs[i].msg_len = 0;
+diff --git a/src/server.cpp b/src/server.cpp
+index 315397974e37da6176e2f4ebfb508be992e7289c..68368e13f02812c3ccecf707285f12163914b431 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -956,7 +956,7 @@ static struct io_uring_sqe* ringSubmission(DarlingServer::Ring& ring) {
+ 
+ void DarlingServer::Server::_ringArmReceive(size_t index) {
+ 	auto& slot = _ringReceives[index];
+-	slot.emplace();
++	slot.emplace(Message::forReceive());
+ 	struct io_uring_sqe* sqe = ringSubmission(*_ring);
+ 	sqe->opcode = IORING_OP_RECVMSG;
+ 	sqe->fd = _listenerSocket;
+@@ -1094,9 +1094,9 @@ void DarlingServer::Server::_ringComplete(const Ring::Completion& completion) {
+ 			throw std::system_error(error, std::generic_category(), "Failed to receive messages through socket");
+ 		}
+ 
++		slot->data().resize(completion.result);
+ 		Message message = std::move(*slot);
+ 		slot.reset();
+-		message.data().resize(completion.result);
+ 		message.setAddress(Address(*(const struct sockaddr_un*)message.rawHeader().msg_name, message.rawHeader().msg_namelen));
+ 
+ 		// keep the socket draining while this call is handled
+diff --git a/src/thread.cpp b/src/thread.cpp
+index db35cc79a9ca3966ce33325af6a74488097979c1..0078b9af5158a0dfaed5262e10497e8799f20278 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -43,6 +43,7 @@
+ #include <assert.h>
+ 
+ #include <limits>
++#include <cstring>
+ #include <sys/ptrace.h>
+ #include <sys/user.h>
+ #include <sys/wait.h>
+@@ -422,7 +423,14 @@ DarlingServer::Address DarlingServer::Thread::address() const {
+ 	return _address;
+ };
+ 
+-void DarlingServer::Thread::setAddress(Address address) {
++void DarlingServer::Thread::setAddress(const Address& address) {
++	{
++		std::shared_lock lock(_rwlock);
++		if (_address.rawSize() == address.rawSize() && address.rawSize() <= sizeof(struct sockaddr_un) && std::memcmp(&_address.raw(), &address.raw(), _address.rawSize()) == 0) {
++			return;
++		}
++	}
++
+ 	std::unique_lock lock(_rwlock);
+ 	_address = address;
+ };

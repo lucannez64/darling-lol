@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 16:11:05 +0100
+Subject: iokitd: allow optional env override for AppleSecureBootPolicy
+ (truthful default)
+
+Origin: other, darling-lol pull request #348 (merged as d1304d8876dc)
+Forwarded: no
+
+diff --git a/src/HostSecureBoot.h b/src/HostSecureBoot.h
+index 847d5eba0f094de7909aaaf2ac63cd7be4e1362d..0c8f8737d86ae0219878c8a1bb6d3a21762cbd85 100644
+--- a/src/HostSecureBoot.h
++++ b/src/HostSecureBoot.h
+@@ -35,8 +35,43 @@ static constexpr const char* kEfivarRelPath =
+ 	"/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+ 
+ static constexpr uint8_t kPolicyDisabled = 0x00;
++static constexpr uint8_t kPolicyMedium = 0x01;
+ static constexpr uint8_t kPolicyFull = 0x02;
+ 
++static inline char asciiLower(char c)
++{
++	return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
++}
++
++static inline bool equalsIgnoreCase(const char* value, const char* expected)
++{
++	if (!value || !expected)
++		return false;
++	while (*value && *expected) {
++		if (asciiLower(*value) != asciiLower(*expected))
++			return false;
++		++value;
++		++expected;
++	}
++	return *value == '\0' && *expected == '\0';
++}
++
++// Parse an optional override (DARLING_SECURE_BOOT_POLICY / RCLOL_SECURE_BOOT_POLICY):
++// "0"/"off"/"none" -> 0x00, "1"/"medium" -> 0x01, "2"/"full" -> 0x02.
++// Unset, empty, "auto", "host", or unrecognized values return -1 (use host efivar).
++static inline int parsePolicyOverride(const char* value)
++{
++	if (!value || !*value || equalsIgnoreCase(value, "auto") || equalsIgnoreCase(value, "host"))
++		return -1;
++	if (equalsIgnoreCase(value, "0") || equalsIgnoreCase(value, "off") || equalsIgnoreCase(value, "none"))
++		return kPolicyDisabled;
++	if (equalsIgnoreCase(value, "1") || equalsIgnoreCase(value, "medium"))
++		return kPolicyMedium;
++	if (equalsIgnoreCase(value, "2") || equalsIgnoreCase(value, "full"))
++		return kPolicyFull;
++	return -1;
++}
++
+ // Read one Linux efivar file: 4-byte UEFI attribute header followed by a 1-byte
+ // SecureBoot boolean (1 = enabled, 0 = disabled). Returns 1 if enabled, 0 if
+ // disabled, or -1 if the file cannot be read or is truncated.
+@@ -66,9 +101,22 @@ static inline uint8_t policyByteForSystemRoot(const char* rootEnv, bool allowDir
+ 	return state == 1 ? kPolicyFull : kPolicyDisabled;
+ }
+ 
++// Truthful by default (reads the host UEFI SecureBoot efivar); honors an
++// explicit override when supplied.
++static inline uint8_t policyByte(const char* overrideEnv, const char* rootEnv, bool allowDirectSys = true)
++{
++	int overridden = parsePolicyOverride(overrideEnv);
++	if (overridden >= 0)
++		return static_cast<uint8_t>(overridden);
++	return policyByteForSystemRoot(rootEnv, allowDirectSys);
++}
++
+ static inline uint8_t hostPolicyByte()
+ {
+-	return policyByteForSystemRoot(std::getenv("RCLOL_SYSTEM_ROOT"), true);
++	const char* overrideEnv = std::getenv("DARLING_SECURE_BOOT_POLICY");
++	if (!overrideEnv || !*overrideEnv)
++		overrideEnv = std::getenv("RCLOL_SECURE_BOOT_POLICY");
++	return policyByte(overrideEnv, std::getenv("RCLOL_SYSTEM_ROOT"), true);
+ }
+ 
+ } // namespace HostSecureBoot

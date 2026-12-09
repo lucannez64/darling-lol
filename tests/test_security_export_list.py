@@ -62,7 +62,7 @@ class ManifestTests(unittest.TestCase):
     def test_security_modified_files_matches_the_patch(self):
         import json
         manifest = json.loads((ROOT / 'upstream/manifest.json').read_text())
-        entry = next(c for c in manifest['components'] if c['patch'] == 'patches/security.patch')
+        entry = next(c for c in manifest['components'] if c.get('patch') == 'patches/security.patch')
         text = (ROOT / 'patches/security.patch').read_text()
         files = set(re.findall(r'^diff --git \w/(\S+) ', text, re.M))
         new = set(entry.get('new_files', []))

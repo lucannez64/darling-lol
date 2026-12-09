@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 16:33:06 +0100
+Subject: perf(presentation): stop preparing and presenting the same frame
+ twice
+
+Origin: other, darling-lol pull request #335 (merged as a1d062eb52f1)
+Forwarded: no
+
+diff --git a/src/indium/command-buffer.cpp b/src/indium/command-buffer.cpp
+index 46b7c9ac2fdf3e0e07c355147c6bca320ed9996d..c05c672e58ecbf2d44d158be21172f9e8b42b4a3 100644
+--- a/src/indium/command-buffer.cpp
++++ b/src/indium/command-buffer.cpp
+@@ -613,6 +613,11 @@ bool presentDispatchWaitEnabled() {
+ }
+ bool Indium::bindingReuseEnabled() {return bindingReuse.load(std::memory_order_relaxed);}
+ 
++static std::shared_ptr<Indium::Texture> rootTexture(std::shared_ptr<Indium::Texture> texture) {
++	while (auto parent = texture->parentTexture()) texture = parent;
++	return texture;
++}
++
+ void Indium::PrivateCommandBuffer::commit() {
+     refreshBindingReuse();
+ 	// With deferred render encoding the encoders are applied on the ordered worker, so the whole commit (it reads what the
+@@ -661,25 +666,33 @@ void Indium::PrivateCommandBuffer::commit() {
+ 	_committed = true;
+ 	_committedAtomic.store(true, std::memory_order_release);
+ 
++	std::vector<const Texture*> preparedDrawables;
++	const auto precommitTexture = [&](const std::shared_ptr<Texture>& texture) {
++		auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture);
++		if (!privateTexture) return;
++		// QuartzCore drawables export their presentation semaphore. A view forwards
++		// precommit to its parent, so aliases would blit the same full image again.
++		if (privateTexture->needsExportablePresentationSemaphore()) {
++			const auto* owner = rootTexture(texture).get();
++			if (std::find(preparedDrawables.begin(), preparedDrawables.end(), owner) != preparedDrawables.end()) return;
++			preparedDrawables.push_back(owner);
++		}
++		privateTexture->precommit(shared_from_this());
++	};
++
+ 	for (const auto& encoder: _commandEncoders) {
+ 		if (auto renderEncoder = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(encoder)) {
+ 			for (const auto& texture: renderEncoder->readOnlyTextures()) {
+-				if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
+-					privateTexture->precommit(shared_from_this());
+-				}
++				precommitTexture(texture);
+ 			}
+ 			for (const auto& texture: renderEncoder->readWriteTextures()) {
+-				if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
+-					privateTexture->precommit(shared_from_this());
+-				}
++				precommitTexture(texture);
+ 			}
+ 		}
+ 
+ 		if (auto blitEncoder = std::dynamic_pointer_cast<PrivateBlitCommandEncoder>(encoder)) {
+ 			for (const auto& texture: blitEncoder->readWriteTextures()) {
+-				if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
+-					privateTexture->precommit(shared_from_this());
+-				}
++				precommitTexture(texture);
+ 			}
+ 		}
+ 
+@@ -726,10 +739,6 @@ void Indium::PrivateCommandBuffer::commit() {
+ 
+     // Views share synchronization with their root texture. Deduplicate that owner,
+     // including read/write overlap, before locking or reserving timeline values.
+-    auto rootTexture = [](std::shared_ptr<Texture> texture) {
+-        while (auto parent = texture->parentTexture()) texture = parent;
+-        return texture;
+-    };
+     auto canonicalize = [&](std::vector<std::shared_ptr<Texture>>& textures) {
+         std::vector<std::shared_ptr<Texture>> unique;
+         for (const auto& texture : textures) {

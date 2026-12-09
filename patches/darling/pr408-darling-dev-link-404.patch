@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 18:40:24 +0100
+Subject: fix(doctor): catch a Darling /dev that is not the host's
+
+Origin: other, darling-lol pull request #408 (merged as 7b033e25260d)
+Forwarded: no
+
+diff --git a/src/frameworks/IOSurface/src/IOSurfaceObjC.m b/src/frameworks/IOSurface/src/IOSurfaceObjC.m
+index 951810c92eb3c66d9c4e115d4b87eb0fa23160a2..72f1fcdd0bc6e7893eec4937fcf9e7d63dde7546 100644
+--- a/src/frameworks/IOSurface/src/IOSurfaceObjC.m
++++ b/src/frameworks/IOSurface/src/IOSurfaceObjC.m
+@@ -22,6 +22,7 @@
+ #import <IOSurface/IOSurfacePriv.h>
+ #import <Foundation/Foundation.h>
+ #import <IOKit/IOCFSerialize.h>
++#include <errno.h>
+ #include <stdatomic.h>
+ #include <stdlib.h>
+ 
+@@ -206,6 +207,7 @@ static IOSurfaceID allocateSurfaceID(void)
+ 	static _Atomic unsigned shmCounter = 0;
+ 
+ 	shmName[0] = '\0';
++	int shmError = 0;
+ 	{
+ 		_Atomic unsigned counter = ++shmCounter;
+ 		unsigned attempt;
+@@ -217,6 +219,7 @@ static IOSurfaceID allocateSurfaceID(void)
+ 			shm_fd = shm_open(shmName, O_RDWR | O_CREAT | O_EXCL, 0600);
+ 			if (shm_fd >= 0)
+ 				break;
++			shmError = errno;
+ 			/* EEXIST -> next name; any other error releases the loop
+ 			 * via the post-check below. */
+ 			shm_fd = -1;
+@@ -248,6 +251,16 @@ static IOSurfaceID allocateSurfaceID(void)
+ 
+ 	if (shm_fd < 0)
+ 	{
++		/* darling-lol (#404): say so once. A surface another process draws
++		 * into or shows (Chromium's GPU and browser processes) never reaches
++		 * the other side, so its window stays black or white with no other
++		 * error. The usual cause is a /dev without /dev/shm: Darling's
++		 * libexec/darling/dev must link to /Volumes/SystemRoot/dev. */
++		static _Atomic int warnedPrivate = 0;
++		if (!atomic_exchange(&warnedPrivate, 1))
++			NSLog(@"IOSurface: no shared memory under /dev/shm (%s); surfaces stay private to this process "
++			      "and other processes cannot show them. Check that libexec/darling/dev links to "
++			      "/Volumes/SystemRoot/dev (darling-lol --doctor).", strerror(shmError ? shmError : errno));
+ 		/* No shared memory available: plain private allocation (in-process
+ 		 * only; IOSurfaceCreateMachPort has nothing to hand off). */
+ 		shmSize = allocSize;

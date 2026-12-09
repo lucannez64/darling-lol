@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 23:26:14 +0200
+Subject: Bound installer shutdown retries and reject failed shutdowns
+
+Origin: other, darling-lol commit 83e1db8758ff
+Forwarded: no
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8077b7e94c7bffddc0301cff7f0b1abc7d922a42..0556080654c18a6ecc173b9316c5d60b7e1d7a8d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -236,7 +236,12 @@ InstallSymlink(/Volumes/SystemRoot/usr/share/zoneinfo ${CMAKE_INSTALL_PREFIX}/li
+ install(DIRECTORY DESTINATION libexec/darling/Library/Preferences)
+ 
+ if(NOT DEBIAN_PACKAGING)
+-	install(CODE "execute_process(COMMAND bash ${DARLING_TOP_DIRECTORY}/tools/shutdown-user.sh)")
++	install(CODE "
++		execute_process(COMMAND bash \"${DARLING_TOP_DIRECTORY}/tools/shutdown-user.sh\" RESULT_VARIABLE DARLING_SHUTDOWN_RESULT)
++		if(NOT DARLING_SHUTDOWN_RESULT STREQUAL \"0\")
++			message(FATAL_ERROR \"Unable to stop old Darling containers; installation stopped\")
++		endif()
++	")
+ endif(NOT DEBIAN_PACKAGING)
+ 
+ add_custom_target(uninstall
+diff --git a/tools/shutdown-user.sh b/tools/shutdown-user.sh
+index 072a6e244bef754f430d072640f9e689fec0ced9..c80410087a3d465c5488ece50f4868bd402aa260 100755
+--- a/tools/shutdown-user.sh
++++ b/tools/shutdown-user.sh
+@@ -1,26 +1,34 @@
+ #!/bin/sh
+ 
+-if [ "$(whoami)" != "root" ]
+-then
+-	echo "$0 must be run as root, invoking sudo"
+-	exec sudo su -c "$0" "$@"
++if [ "$(whoami)" != "root" ]; then
++    echo "$0 must be run as root, invoking sudo"
++    exec sudo sh "$0" "$@"
+ fi
+ 
+ echo "Seeing if Darling is currently running"
+ 
+-# Sometimes `pgrep launchd` doesn't work when `pgrep -f launchd` does. Not sure
+-# if we want to include arguments (and capture rare, but possible false
+-# positives).
+-PID=$(pgrep -f launchd)
++running_pids() {
++    # Match the guest init itself, not commands mentioning launchd. Zombies
++    # cannot respond to shutdown and must be reaped by their parent.
++    ps -eo pid=,stat=,args= | awk '$2 !~ /^Z/ && $3 == "/sbin/launchd" { print $1 }'
++}
+ 
+-while [ -n "$PID" ]
+-do
+-	THISPID=$(echo $PID | head -n1)
+-	RUNNING_USER=$(ps -o uname= -p $THISPID | head -n1)
+-	echo "Darling currently running for $RUNNING_USER, shutting it down..."
+-	su --login "$RUNNING_USER" -c "darling shutdown"
+-	sleep 2
+-	PID=$(pgrep -f launchd)
++attempts=0
++while :; do
++    PID=$(running_pids | head -n1)
++    [ -n "$PID" ] || break
++    if [ "$attempts" -ge 5 ]; then
++        echo "Darling launchd PID $PID remains alive after shutdown; refusing to continue installation. Check for an orphaned container or a custom DPREFIX." >&2
++        exit 1
++    fi
++    RUNNING_USER=$(ps -o uname= -p "$PID" | head -n1 | tr -d '[:space:]')
++    # The process may have exited between enumeration and the owner query.
++    if [ -n "$RUNNING_USER" ]; then
++        echo "Darling currently running for $RUNNING_USER, shutting it down..."
++        timeout 15s su --login "$RUNNING_USER" -c "darling shutdown" || true
++    fi
++    attempts=$((attempts + 1))
++    sleep 2
+ done
+ 
+ echo "No instances running now"

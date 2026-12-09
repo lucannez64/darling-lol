@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
@@ -164,7 +166,7 @@ class ConfigureStampTests(unittest.TestCase):
             self.assertEqual(0, self.check())
 
     def test_darling_patch_exposes_component_and_fast_stub_gates(self):
-        patch_text = (ROOT / 'patches/darling.patch').read_text()
+        patch_text = patch_file('darling').read_text()
         self.assertIn('option(DARLING_SKIP_LEGACY_LIBRESSL', patch_text)
         self.assertIn('option(DARLING_SKIP_OPENJDK', patch_text)
         self.assertIn('option(DARLING_FAST_STUBS', patch_text)

@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:46:48 +0100
+Subject: build: slim default Darling components, build stubs at -O0 and trim
+ overlay rebuilds
+
+Origin: other, darling-lol pull request #402 (merged as d8a6238f7200)
+Forwarded: no
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 8bf5b3d448be4308f312162c024e70e5b9fb0fd1..e93a9eec9095660962c326f4f103bbac17df6559 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -251,6 +251,10 @@ if (COMPONENT_cli OR COMPONENT_dev_gui_common)
+ 	add_subdirectory(external/openssl/src)
+ endif()
+ 
++option(DARLING_SKIP_LEGACY_LIBRESSL "Skip unused legacy LibreSSL versions (2.2.9, 2.5.5, 2.6.5)" OFF)
++option(DARLING_SKIP_OPENJDK "Skip OpenJDK JavaNativeFoundation framework" OFF)
++option(DARLING_FAST_STUBS "Compile stub frameworks at -O0 for faster builds" OFF)
++
+ if (COMPONENT_cli)
+ 	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "cli")
+ 
+@@ -309,9 +313,11 @@ if (COMPONENT_cli)
+ 
+ 	# these aren't used by anything we build (they're just included because they're also present in macOS)
+ 	# TODO: maybe we should introduce another component (e.g. `lib_stock`) for libraries we don't need but are expected in a stock macOS installation.
+-	add_subdirectory(external/libressl-2.2.9)
+-	add_subdirectory(external/libressl-2.5.5)
+-	add_subdirectory(external/libressl-2.6.5)
++	if (NOT DARLING_SKIP_LEGACY_LIBRESSL)
++		add_subdirectory(external/libressl-2.2.9)
++		add_subdirectory(external/libressl-2.5.5)
++		add_subdirectory(external/libressl-2.6.5)
++	endif()
+ endif()
+ 
+ if (COMPONENT_python OR COMPONENT_ruby)
+@@ -361,7 +367,9 @@ if (COMPONENT_dev_gui_common)
+ 	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "cli_dev_gui_common")
+ 
+ 	add_subdirectory(libaccessibility)
+-	add_subdirectory(external/openjdk) # *should* be in `cli` component, but requires AppKit
++	if (NOT DARLING_SKIP_OPENJDK)
++		add_subdirectory(external/openjdk) # *should* be in `cli` component, but requires AppKit
++	endif()
+ endif()
+ 
+ if (COMPONENT_cli_extra)
+diff --git a/src/frameworks/CMakeLists.txt b/src/frameworks/CMakeLists.txt
+index ea2f9c07e83e2520de3fbce792ef7c429d11dc5a..bfd723887ff6031bb36a8dd3ef5a86f55bca81b0 100644
+--- a/src/frameworks/CMakeLists.txt
++++ b/src/frameworks/CMakeLists.txt
+@@ -54,6 +54,12 @@ if (COMPONENT_dev_gui_stubs_common)
+ 	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "cli_dev_gui_stubs_common")
+ 
+ 	add_subdirectory(Accelerate)
++	set(_DARLING_SAVED_C_FLAGS "${CMAKE_C_FLAGS}")
++	set(_DARLING_SAVED_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
++	if (DARLING_FAST_STUBS)
++		set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O0")
++		set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O0")
++	endif()
+ 	add_subdirectory(AVFoundation)
+ 	add_subdirectory(Contacts)
+ 	add_subdirectory(CoreMedia)
+@@ -70,6 +76,8 @@ if (COMPONENT_dev_gui_stubs_common)
+ 	add_subdirectory(UniformTypeIdentifiers)
+ 	add_subdirectory(UserNotifications)
+ 	add_subdirectory(VideoToolbox)
++	set(CMAKE_C_FLAGS "${_DARLING_SAVED_C_FLAGS}")
++	set(CMAKE_CXX_FLAGS "${_DARLING_SAVED_CXX_FLAGS}")
+ endif()
+ 
+ # this is for core GUI frameworks with actual implementations
+@@ -84,6 +92,12 @@ endif()
+ if (COMPONENT_gui_stubs)
+ 	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "gui_stubs")
+ 
++	set(_DARLING_SAVED_C_FLAGS "${CMAKE_C_FLAGS}")
++	set(_DARLING_SAVED_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
++	if (DARLING_FAST_STUBS)
++		set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O0")
++		set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O0")
++	endif()
+ 	add_subdirectory(AddressBook)
+ 	add_subdirectory(AGL)
+ 	add_subdirectory(AuthenticationServices)
+@@ -133,6 +147,8 @@ if (COMPONENT_gui_stubs)
+ 	add_subdirectory(SyncServices)
+ 	add_subdirectory(VideoDecodeAcceleration)
+ 	add_subdirectory(Vision)
++	set(CMAKE_C_FLAGS "${_DARLING_SAVED_C_FLAGS}")
++	set(CMAKE_CXX_FLAGS "${_DARLING_SAVED_CXX_FLAGS}")
+ endif()
+ 
+ # Xcode also needs WebKit, even on the CLI! it may be a weak dependency (i didn't check that),
+@@ -145,8 +161,16 @@ endif()
+ if (COMPONENT_dev_gui_common OR COMPONENT_webkit)
+ 	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "cli_dev_gui_common")
+ 
++	set(_DARLING_SAVED_C_FLAGS "${CMAKE_C_FLAGS}")
++	set(_DARLING_SAVED_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
++	if (DARLING_FAST_STUBS)
++		set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O0")
++		set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O0")
++	endif()
+ 	# stub
+ 	add_subdirectory(WebKit)
++	set(CMAKE_C_FLAGS "${_DARLING_SAVED_C_FLAGS}")
++	set(CMAKE_CXX_FLAGS "${_DARLING_SAVED_CXX_FLAGS}")
+ endif()
+ 
+ # we build these stubs if we're building `cli_dev` and *not* building Cocotron OR if we explicitly want them (`cli_dev_gui_stubs`).
+diff --git a/src/private-frameworks/CMakeLists.txt b/src/private-frameworks/CMakeLists.txt
+index 43c30020f75c8032fa314739e6f1d302af9ec13d..37bc1a976d469cfc34d1d462f5a4143d203c592a 100644
+--- a/src/private-frameworks/CMakeLists.txt
++++ b/src/private-frameworks/CMakeLists.txt
+@@ -1,5 +1,10 @@
+ project(private-frameworks)
+ 
++if (DARLING_FAST_STUBS)
++	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O0")
++	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O0")
++endif()
++
+ # this is mainly for frameworks that are required for Security,
+ # since Security is built for both CLI and GUI
+ if (COMPONENT_cli OR COMPONENT_dev_gui_common)

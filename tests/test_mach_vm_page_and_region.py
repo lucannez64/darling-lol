@@ -11,9 +11,13 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / 'patches/darlingserver.patch'
+PATCH = patch_file('darlingserver')
 
 
 def patch_section(target: str) -> str:
@@ -40,7 +44,7 @@ def reconstructed_new_text(target: str) -> str:
 def full_patched_file(target: str):
     """Apply the target file's patch section to the pinned upstream revision if available."""
     manifest = json.loads((ROOT / 'upstream/manifest.json').read_text())
-    comp = next(c for c in manifest['components'] if c['patch'] == 'patches/darlingserver.patch')
+    comp = next(c for c in manifest['components'] if combined_path(c) == 'patches/darlingserver.patch')
     repo = ROOT / 'build/darling-src' / comp['path']
     if not (repo / '.git').exists() or not shutil.which('patch'):
         return None

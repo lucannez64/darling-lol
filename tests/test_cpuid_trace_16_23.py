@@ -4,12 +4,16 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def cpuid_trace_source():
-    patch = (ROOT / 'patches/xnu.patch').read_text()
+    patch = patch_file('xnu').read_text()
     marker = ('diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c '
               'b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c\n')
     section = patch.split(marker, 1)[1].split('\ndiff --git ', 1)[0]
@@ -221,7 +225,7 @@ int main(void) {{
         self.assertIn('if (ffd >= 0) {\n\t\tg_log_enabled = 1;', src)
 
         # The leaf 7 mask is shared with hw.optional.* through the identity header.
-        patch = (ROOT / 'patches/xnu.patch').read_text()
+        patch = patch_file('xnu').read_text()
         leaf7_mask = '\n'.join(line[1:] for line in patch.splitlines()
                                if line.startswith('+#define DARLING_COMPAT_'))
 
@@ -543,7 +547,7 @@ int main(void) {{
 
     @unittest.skipUnless(shutil.which('cc'), 'C compiler required')
     def test_machdep_features_report_the_same_leaf1_words(self):
-        patch = (ROOT / 'patches/xnu.patch').read_text()
+        patch = patch_file('xnu').read_text()
 
         def added(path):
             marker = f'diff --git a/{path} b/{path}\n'

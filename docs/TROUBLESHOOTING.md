@@ -1754,7 +1754,7 @@ secondary syscall return register (`%rdx` on x86-64) after a successful
 `ERR_NETWORK_CHANGED`. XNU clears `%rdx` for every BSD syscall except
 `pipe()`. Darling's `__darling_bsd_syscall` left it holding the `size`
 argument, so every non-empty send looked bogus. The `%rdx` hunk in
-`patches/xnu.patch` clears it before the shared return and keeps it only for
+`patches/xnu/` clears it before the shared return and keeps it only for
 `SYS_pipe`.
 
 `tools/riot-sendto-rdx-check.c` reports the value and secondary return register

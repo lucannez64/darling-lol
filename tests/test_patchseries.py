@@ -1,5 +1,6 @@
 """Composing a patch series without the upstream source (issue #397)."""
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -136,6 +137,30 @@ class ComposeTests(unittest.TestCase):
         with self.assertRaises(patchseries.CompositionError):
             patchseries.compose([first, second])
 
+    def test_composed_hunks_keep_function_headings_and_wide_context(self):
+        base = ''.join(f'line {n}\n' for n in range(60))
+        one = base.replace('line 20\n', 'line twenty\n')
+        two = one.replace('line 25\n', 'line twenty-five\n')
+        with tempfile.TemporaryDirectory() as folder:
+            first = re.sub(r'(?m)^(@@ [^@]+ @@).*$', r'\1 int alpha(void)', git_diff(folder, 'f.c', base, one))
+            second = git_diff(folder, 'f.c', one, two)
+            # Written the way `resplice --context 8` writes a section.
+            repo = Path(folder) / 'repo'
+            old, new = git_tree(repo, 'f.c', one), git_tree(repo, 'f.c', two)
+            wide = subprocess.run([GIT, 'diff', '-U8', old, new], cwd=repo, capture_output=True,
+                                  text=True, check=True).stdout
+        combined = patchseries.compose([first, second])
+        self.assertIn('@@ int alpha(void)\n', combined)
+        self.assertEqual(combined.count('\n@@ '), 1)  # 20 and 25 are close enough to share a hunk
+        composed_wide = patchseries.compose([first, wide])
+        self.assertIn('\n line 33\n', composed_wide)  # eight lines after the last change
+
+    def test_mnemonic_prefixes_parse_like_a_and_b(self):
+        patch = ('diff --git i/f.c w/f.c\nindex 1111111..2222222 100644\n--- i/f.c\n+++ w/f.c\n'
+                 '@@ -1 +1 @@\n-a\n+b\n')
+        _, files = patchseries.parse_patch(patch)
+        self.assertEqual(files[0].path, 'f.c')
+
     def test_series_file_lists_patches_in_order(self):
         with tempfile.TemporaryDirectory() as folder:
             series = Path(folder) / 'series'
@@ -149,11 +174,11 @@ class ComposeTests(unittest.TestCase):
 
 class ManifestTests(unittest.TestCase):
     def test_single_patch_components_read_their_file(self):
-        component = {'path': 'src/external/xnu', 'patch': 'patches/xnu.patch'}
-        self.assertEqual(patchseries.component_name(component), 'xnu')
-        self.assertEqual(patchseries.combined_path(component), 'patches/xnu.patch')
+        component = {'path': 'src/external/dyld', 'patch': 'patches/dyld.patch'}
+        self.assertEqual(patchseries.component_name(component), 'dyld')
+        self.assertEqual(patchseries.combined_path(component), 'patches/dyld.patch')
         self.assertEqual(patchseries.component_patch_text(component),
-                         (ROOT / 'patches/xnu.patch').read_text())
+                         (ROOT / 'patches/dyld.patch').read_text())
 
     def test_series_components_keep_the_combined_name(self):
         component = {'path': '.', 'series': 'patches/darling/series'}
@@ -161,8 +186,8 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(patchseries.combined_path(component), 'patches/darling.patch')
 
     def test_patch_text_finds_every_manifest_component(self):
-        self.assertEqual(patchseries.patch_text('xnu.patch'), (ROOT / 'patches/xnu.patch').read_text())
-        self.assertEqual(patchseries.patch_text('patches/xnu.patch'), patchseries.patch_text('xnu'))
+        self.assertEqual(patchseries.patch_text('dyld.patch'), (ROOT / 'patches/dyld.patch').read_text())
+        self.assertEqual(patchseries.patch_text('patches/dyld.patch'), patchseries.patch_text('dyld'))
 
 
 if __name__ == '__main__':

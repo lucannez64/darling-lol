@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Fri, 16 Oct 2026 02:04:43 +0200
+Subject: Prefer VRAM for GPU-only Metal memory and mark the GL import
+ dedicated
+
+Origin: other, darling-lol commit 60ebfda63f4d
+Forwarded: no
+
+diff --git a/private-include/indium/device.private.hpp b/private-include/indium/device.private.hpp
+index 75cdeb3d62ff479a1465902c82b8207d6d1016be..be7dbdc8f114bf9f8bfdf8aaacf5e10fc11ae2c3 100644
+--- a/private-include/indium/device.private.hpp
++++ b/private-include/indium/device.private.hpp
+@@ -147,6 +147,9 @@ namespace Indium {
+ 		void releaseDescriptorPool(VkDescriptorPool pool);
+ 		// Cached handles belong to the device and remain alive through all GPU uses.
+ 		std::pair<VkRenderPass, bool> acquireRenderPass(const VkRenderPassCreateInfo& info);
++		// Memory type index for a buffer or image of the given storage mode, or SIZE_MAX. Non-virtual and without
++		// state in the class, so the layout above is unchanged.
++		size_t findMemoryType(uint32_t memoryTypeBits, StorageMode storageMode, bool image);
+ 	private:
+ 		std::mutex _descriptorPoolMutex;
+ 		std::vector<VkDescriptorPool> _availableDescriptorPools;
+diff --git a/src/indium/buffer.cpp b/src/indium/buffer.cpp
+index e73df2a11bfc2136ec6557052602917dd6e59757..1a48b81476f28e691edc8b42a3a53fbb25f4fac1 100644
+--- a/src/indium/buffer.cpp
++++ b/src/indium/buffer.cpp
+@@ -45,27 +45,7 @@ Indium::PrivateBuffer::PrivateBuffer(std::shared_ptr<PrivateDevice> device, size
+ 
+ 	DynamicVK::vkGetBufferMemoryRequirements(_privateDevice->device(), _buffer, &requirements);
+ 
+-	size_t targetIndex = SIZE_MAX;
+-
+-	for (size_t i = 0; i < _privateDevice->memoryProperties().memoryTypeCount; ++i) {
+-		const auto& type = _privateDevice->memoryProperties().memoryTypes[i];
+-
+-		if ((requirements.memoryTypeBits & (1 << i)) == 0) {
+-			continue;
+-		}
+-
+-		if ((_storageMode == StorageMode::Managed || _storageMode == StorageMode::Shared) && (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
+-			continue;
+-		}
+-
+-		if (_storageMode == StorageMode::Shared && (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+-			continue;
+-		}
+-
+-		// okay, this is good enough
+-		targetIndex = i;
+-		break;
+-	}
++	size_t targetIndex = _privateDevice->findMemoryType(requirements.memoryTypeBits, _storageMode, false);
+ 
+ 	if (targetIndex == SIZE_MAX) {
+ 		throw std::runtime_error("No suitable memory region found for buffer with requested storage mode");
+diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+index 20036842365b32c8446447f076b34df6490adf16..78b77aee43a4bba2c5c66abaa71e4c43944213f7 100644
+--- a/src/indium/device.cpp
++++ b/src/indium/device.cpp
+@@ -72,6 +72,46 @@ namespace {
+ 		}
+ 	}
+ 
++	std::string memoryFlagsString(VkMemoryPropertyFlags flags) {
++		static const std::pair<VkMemoryPropertyFlags, const char*> names[] = {
++			{ VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "DEVICE_LOCAL" },
++			{ VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, "HOST_VISIBLE" },
++			{ VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, "HOST_COHERENT" },
++			{ VK_MEMORY_PROPERTY_HOST_CACHED_BIT, "HOST_CACHED" },
++			{ VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, "LAZILY_ALLOCATED" },
++			{ VK_MEMORY_PROPERTY_PROTECTED_BIT, "PROTECTED" },
++			{ VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD, "DEVICE_COHERENT_AMD" },
++			{ VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD, "DEVICE_UNCACHED_AMD" },
++		};
++		std::string out = "0x" + hexValue(flags, 1) + "(";
++		bool first = true;
++		VkMemoryPropertyFlags rest = flags;
++		for (const auto& name: names) {
++			if ((flags & name.first) == 0) continue;
++			out += (first ? "" : "|") + std::string(name.second);
++			first = false;
++			rest &= ~name.first;
++		}
++		if (rest) out += (first ? "0x" : "|0x") + hexValue(rest, 1);
++		else if (first) out += "none";
++		return out + ")";
++	}
++
++	// The memory types and heaps of the device Metal renders on, logged once when it
++	// is selected, so the per-allocation lines below can be read without vulkaninfo.
++	void appendMemoryTable(const VkPhysicalDeviceMemoryProperties& memory) {
++		for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
++			const auto& heap = memory.memoryHeaps[i];
++			appendDeviceLog("memory heap=" + std::to_string(i) + " size=" + std::to_string(heap.size >> 20) + "MiB"
++				+ " deviceLocal=" + ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? "yes" : "no"));
++		}
++		for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
++			const auto& type = memory.memoryTypes[i];
++			appendDeviceLog("memory type=" + std::to_string(i) + " flags=" + memoryFlagsString(type.propertyFlags)
++				+ " heap=" + std::to_string(type.heapIndex));
++		}
++	}
++
+ 	struct GpuSelector {
+ 		std::string value;
+ 		std::string source; // empty when the loader's default order should decide
+@@ -265,6 +305,10 @@ void Indium::initGlobalDeviceList() {
+ 		+ " deviceUUID=" + uuidToString(selected.deviceUUID)
+ 		+ " reason=" + (selectedReason.empty() ? std::string("loader-first") : selectedReason));
+ 
++	VkPhysicalDeviceMemoryProperties selectedMemory {};
++	DynamicVK::vkGetPhysicalDeviceMemoryProperties(selected.device, &selectedMemory);
++	appendMemoryTable(selectedMemory);
++
+ 	// A VkDevice is created for the selected device only: its driver is initialized
+ 	// and, on a hybrid laptop, the discrete GPU is not woken for a device the
+ 	// rendering GPU cannot share memory with anyway. The old behaviour -- a VkDevice
+@@ -927,3 +971,72 @@ void Indium::PrivateDevice::releaseDescriptorPool(VkDescriptorPool pool) {
+     }
+     DynamicVK::vkDestroyDescriptorPool(_device, pool, nullptr);
+ }
++
++// The Vulkan spec orders memory types so that a type whose flags are a subset of
++// another's comes first. A flag-less type (system RAM the GPU reads over PCIe,
++// which NVIDIA exposes) therefore precedes every DEVICE_LOCAL type, and the first
++// type allowed by memoryTypeBits put resources only the GPU touches in system RAM
++// there. Private and Memoryless resources now take the first allowed DEVICE_LOCAL
++// type and fall back to that first fit. Shared and Managed keep the first fit
++// that is host visible (and coherent for Shared): moving them to DEVICE_LOCAL and
++// HOST_VISIBLE BAR memory would make their CPU reads uncached. On RADV type 0 is
++// DEVICE_LOCAL, so nothing changes there.
++size_t Indium::PrivateDevice::findMemoryType(uint32_t memoryTypeBits, StorageMode storageMode, bool image) {
++	const auto& memory = _memoryProperties;
++	const bool gpuOnly = storageMode == StorageMode::Private || storageMode == StorageMode::Memoryless;
++	size_t firstFit = SIZE_MAX;
++	size_t deviceLocal = SIZE_MAX;
++
++	for (size_t i = 0; i < memory.memoryTypeCount; ++i) {
++		const auto& type = memory.memoryTypes[i];
++
++		if ((memoryTypeBits & (1u << i)) == 0) {
++			continue;
++		}
++
++		if ((storageMode == StorageMode::Managed || storageMode == StorageMode::Shared) && (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
++			continue;
++		}
++
++		if (storageMode == StorageMode::Shared && (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
++			continue;
++		}
++
++		if (firstFit == SIZE_MAX) {
++			firstFit = i;
++		}
++
++		if (!gpuOnly || (type.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
++			deviceLocal = i;
++			break;
++		}
++	}
++
++	const size_t chosen = deviceLocal != SIZE_MAX ? deviceLocal : firstFit;
++	if (chosen == SIZE_MAX) {
++		return chosen;
++	}
++
++	// Logged the first time each (kind, storage mode, type) occurs in the process;
++	// afterwards this is one relaxed load. 2 kinds x 4 modes x 32 types = 256 bits.
++	static std::atomic<uint64_t> logged[4] {};
++	const size_t bit = ((image ? 4u : 0u) + (static_cast<size_t>(storageMode) & 3)) * 32 + chosen;
++	const uint64_t mask = uint64_t(1) << (bit & 63);
++	if ((logged[bit >> 6].load(std::memory_order_relaxed) & mask) == 0 && (logged[bit >> 6].fetch_or(mask) & mask) == 0) {
++		static const char* modeNames[] = { "shared", "managed", "private", "memoryless" };
++		auto describe = [&](size_t index) {
++			const auto& type = memory.memoryTypes[index];
++			return std::to_string(index) + " flags=" + memoryFlagsString(type.propertyFlags)
++				+ " heap=" + std::to_string(type.heapIndex)
++				+ " heapDeviceLocal=" + ((memory.memoryHeaps[type.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? "yes" : "no");
++		};
++		appendDeviceLog(std::string("memory alloc kind=") + (image ? "texture" : "buffer")
++			+ " storage=" + modeNames[static_cast<size_t>(storageMode) & 3]
++			+ " typeBits=0x" + hexValue(memoryTypeBits, 8)
++			+ " type=" + describe(chosen)
++			+ " firstFit=" + describe(firstFit)
++			+ (chosen != firstFit ? " changed=yes" : " changed=no"));
++	}
++
++	return chosen;
++};
+diff --git a/src/indium/texture.cpp b/src/indium/texture.cpp
+index 4db87d418027eb0fa2528122d64feec7e4632508..cbdd7ffc7e93761bae14663fb9f4d888d0756b75 100644
+--- a/src/indium/texture.cpp
++++ b/src/indium/texture.cpp
+@@ -469,27 +469,7 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device,
+ 
+ 	DynamicVK::vkGetImageMemoryRequirements(_device->device(), _image, &reqs);
+ 
+-	size_t targetIndex = SIZE_MAX;
+-
+-	for (size_t i = 0; i < _device->memoryProperties().memoryTypeCount; ++i) {
+-		const auto& type = _device->memoryProperties().memoryTypes[i];
+-
+-		if ((reqs.memoryTypeBits & (1 << i)) == 0) {
+-			continue;
+-		}
+-
+-		if ((_storageMode == StorageMode::Managed || _storageMode == StorageMode::Shared) && (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
+-			continue;
+-		}
+-
+-		if (_storageMode == StorageMode::Shared && (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+-			continue;
+-		}
+-
+-		// okay, this is good enough
+-		targetIndex = i;
+-		break;
+-	}
++	size_t targetIndex = _device->findMemoryType(reqs.memoryTypeBits, _storageMode, true);
+ 
+ 	if (targetIndex == SIZE_MAX) {
+ 		throw std::runtime_error("No suitable memory region found for image with requested storage mode");

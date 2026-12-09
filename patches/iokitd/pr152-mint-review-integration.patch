@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 18:07:40 +0100
+Subject: Integrate MintMachineHQ PRs and fix diagnostic/session review
+ findings
+
+Origin: other, darling-lol pull request #152 (merged as ff4fb930ccaf)
+Forwarded: no
+
+diff --git a/src/IOSurfaceRoot.mm b/src/IOSurfaceRoot.mm
+index d86058253a653afc92adfe36b0a9d1692244ca77..758731616d0357d878ba9849614be95128ede801 100644
+--- a/src/IOSurfaceRoot.mm
++++ b/src/IOSurfaceRoot.mm
+@@ -25,13 +25,30 @@
+ #include <IOKit/IOCFUnserialize.h>
+ #include <stdexcept>
+ #include <iostream>
++#include <cstdlib>
+ 
+ IOSurfaceRoot::IOSurfaceRoot()
+ {
+ 	// The native display is an Xlib Display. eglGetDisplay() would let Mesa
+ 	// guess the platform from EGL_PLATFORM, which Wayland sessions often set
+ 	// to "wayland"; Mesa then treats the Display as a wl_display and crashes.
+-	m_display = eglGetPlatformDisplay(EGL_PLATFORM_X11_KHR, IODisplayConnectX11::getDisplay(), NULL);
++	Display* display = IODisplayConnectX11::getDisplay();
++	// Mesa's X11 platform dereferences the native display, so a NULL display
++	// faults. XOpenDisplay() returns NULL when the X server rejects the
++	// connection, which is what an unset or stale XAUTHORITY does. iokitd then
++	// crashed and launchd restarted it in a loop. Run without EGL instead;
++	// createSurface() already reports KERN_FAILURE when hasDisplay() is false.
++	if (!display)
++	{
++		m_display = EGL_NO_DISPLAY;
++		std::cerr << "iokitd: cannot open X display "
++			<< (std::getenv("DISPLAY") ? std::getenv("DISPLAY") : "(DISPLAY unset)")
++			<< " or its :0 fallback; X11 surface acceleration disabled, set XAUTHORITY to a "
++			<< "readable cookie"
++			<< std::endl;
++		return;
++	}
++	m_display = eglGetPlatformDisplay(EGL_PLATFORM_X11_KHR, display, NULL);
+ 
+     if (m_display == EGL_NO_DISPLAY)
+         return;
+@@ -54,7 +71,8 @@ IOSurfaceRoot::IOSurfaceRoot()
+ 
+ IOSurfaceRoot::~IOSurfaceRoot()
+ {
+-	eglTerminate(m_display);
++	if (m_display != EGL_NO_DISPLAY)
++		eglTerminate(m_display);
+ }
+ 
+ IOSurfaceRoot* IOSurfaceRoot::instance()

@@ -14,6 +14,10 @@ import tempfile
 import unittest
 
 from test_mach_vm_page_and_region import full_patched_file, patch_section, reconstructed_new_text
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,7 +30,7 @@ def added(target):
 def upstream_file(target):
     """The pinned upstream text of a file the patch does not touch (prepared sources present)."""
     manifest = json.loads((ROOT / 'upstream/manifest.json').read_text())
-    comp = next(c for c in manifest['components'] if c['patch'] == 'patches/darlingserver.patch')
+    comp = next(c for c in manifest['components'] if combined_path(c) == 'patches/darlingserver.patch')
     repo = ROOT / 'build/darling-src' / comp['path']
     return subprocess.check_output(['git', '-C', str(repo), 'show', comp['revision'] + ':' + target], text=True)
 

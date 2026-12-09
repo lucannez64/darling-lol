@@ -4,6 +4,10 @@ import shutil
 import unittest
 
 import test_runtime_compatibility as sources
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 
 @unittest.skipUnless(shutil.which('cc'), 'C compiler required')
@@ -11,7 +15,7 @@ class InterfaceMediaTests(unittest.TestCase):
     run_c = sources.CompatibilityChecks.run_c
 
     def test_media_queries_preserve_buffers_and_exclude_loopback(self):
-        patch = (Path(__file__).resolve().parents[1] / 'patches/xnu.patch').read_text()
+        patch = patch_file('xnu').read_text()
         section = patch.split('diff --git a/darling/src/libsystem_kernel/emulation/src/'
                               'xnu_syscall/bsd/helper/ioctl/socket.c ', 1)[1].split('\ndiff --git ', 1)[0]
         added = '\n'.join(line[1:] for line in section.splitlines()

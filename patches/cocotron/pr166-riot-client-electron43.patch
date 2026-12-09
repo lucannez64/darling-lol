@@ -1,0 +1,2758 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 29 Oct 2026 14:32:27 +0100
+Subject: Complete Riot Client 142 compatibility from #163 and fix review
+ findings
+
+Origin: other, darling-lol pull request #166 (merged as 81f01f695997)
+Forwarded: no
+
+diff --git a/AppKit/CMakeLists.txt b/AppKit/CMakeLists.txt
+index 6a47ac89ca3ceecffdbc08309ad80f0116200683..26cf5be3201ece3d49393fb80a9f7ce1f7bd63b2 100644
+--- a/AppKit/CMakeLists.txt
++++ b/AppKit/CMakeLists.txt
+@@ -2,6 +2,7 @@ project(AppKit)
+ 
+ # NSSpellChecker's asynchronous request API accepts a native completion block.
+ set_source_files_properties(NSSpellChecker.m PROPERTIES COMPILE_FLAGS "-fblocks")
++set_source_files_properties(NSColorSampler.m NSAccessibilityCustomAction.m PROPERTIES COMPILE_FLAGS "-fblocks")
+ 
+ include(darling_framework)
+ 
+@@ -337,6 +338,12 @@ set(AppKit_sources
+ 	NSLevelIndicator.m
+ 	NSDraggingManager.m
+ 	NSImage.m
++	NSImageSymbolConfiguration.m
++	NSColorSampler.m
++	NSMenuItemBadge.m
++	NSAccessibilityCustomAction.m
++	NSPreviewRepresentingActivityItem.m
++	NSNextStepFrame.m
+ 
+ 	NSKeyValueBinding/NSObject+BindingSupport.m
+ 	NSKeyValueBinding/NSBinder.m
+diff --git a/AppKit/NSAccessibility.m b/AppKit/NSAccessibility.m
+index 3662bc4b52e956d61558f4909ae55bf01efb392e..c5bfc068a108a31e712f9cccf247d1e0c5fe4208 100644
+--- a/AppKit/NSAccessibility.m
++++ b/AppKit/NSAccessibility.m
+@@ -620,3 +620,44 @@ void NSAccessibilityPostNotificationWithUserInfo(id element,
+ {
+     printf("STUB %s\n", __PRETTY_FUNCTION__);
+ }
++
++NSString *NSAccessibilityActionDescription(NSString *action) {
++    if (action == nil) {
++        return nil;
++    }
++    if ([action isEqualToString: NSAccessibilityCancelAction]) {
++        return @"Cancel";
++    }
++    if ([action isEqualToString: NSAccessibilityConfirmAction]) {
++        return @"Confirm";
++    }
++    if ([action isEqualToString: NSAccessibilityDecrementAction]) {
++        return @"Decrement";
++    }
++    if ([action isEqualToString: NSAccessibilityDeleteAction]) {
++        return @"Delete";
++    }
++    if ([action isEqualToString: NSAccessibilityIncrementAction]) {
++        return @"Increment";
++    }
++    if ([action isEqualToString: NSAccessibilityPickAction]) {
++        return @"Pick";
++    }
++    if ([action isEqualToString: NSAccessibilityPressAction]) {
++        return @"Press";
++    }
++    if ([action isEqualToString: NSAccessibilityRaiseAction]) {
++        return @"Raise";
++    }
++    if ([action isEqualToString: NSAccessibilityShowAlternateUIAction]) {
++        return @"Show Alternate UI";
++    }
++    if ([action isEqualToString: NSAccessibilityShowDefaultUIAction]) {
++        return @"Show Default UI";
++    }
++    if ([action isEqualToString: NSAccessibilityShowMenuAction]) {
++        return @"Show Menu";
++    }
++    /* Application-defined actions carry their own name. */
++    return action;
++}
+diff --git a/AppKit/NSAccessibilityCustomAction.m b/AppKit/NSAccessibilityCustomAction.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..481690f0ce0df3ee907403e0e01cfb69dac95372
+--- /dev/null
++++ b/AppKit/NSAccessibilityCustomAction.m
+@@ -0,0 +1,126 @@
++/* Copyright (c) 2026 Darling Developers
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
++
++#import <AppKit/NSAccessibilityCustomAction.h>
++#import <Foundation/NSString.h>
++
++@implementation NSAccessibilityCustomAction
++
++- (instancetype) initWithName: (NSString *) name
++                      handler: (NSAccessibilityCustomActionHandler) handler
++{
++    self = [super init];
++    if (self == nil) {
++        return nil;
++    }
++    _name = [name copy];
++    _handler = [handler copy];
++    return self;
++}
++
++- (instancetype) initWithName: (NSString *) name
++                       target: (id) target
++                     selector: (SEL) selector
++{
++    self = [super init];
++    if (self == nil) {
++        return nil;
++    }
++    _name = [name copy];
++    _target = [target retain];
++    _selector = selector;
++    return self;
++}
++
++- (void) dealloc
++{
++    [_name release];
++    [_target release];
++    [_handler release];
++    [super dealloc];
++}
++
++- (NSString *) name
++{
++    return _name;
++}
++
++- (void) setName: (NSString *) name
++{
++    if (_name != name) {
++        [_name release];
++        _name = [name copy];
++    }
++}
++
++- (id) target
++{
++    return _target;
++}
++
++- (void) setTarget: (id) target
++{
++    if (_target != target) {
++        [_target release];
++        _target = [target retain];
++    }
++}
++
++- (SEL) selector
++{
++    return _selector;
++}
++
++- (void) setSelector: (SEL) selector
++{
++    _selector = selector;
++}
++
++- (NSAccessibilityCustomActionHandler) handler
++{
++    return _handler;
++}
++
++- (void) setHandler: (NSAccessibilityCustomActionHandler) handler
++{
++    if (_handler != handler) {
++        [_handler release];
++        _handler = [handler copy];
++    }
++}
++
++- (BOOL) performAction
++{
++    if (_handler != nil) {
++        return _handler(self);
++    }
++    if (_target != nil && _selector != NULL && [_target respondsToSelector: _selector]) {
++        [_target performSelector: _selector withObject: self];
++        return YES;
++    }
++    return NO;
++}
++
++- (NSString *) description
++{
++    return [NSString stringWithFormat: @"<%@[%p] name: %@>",
++            [self class], self, _name];
++}
++
++@end
+diff --git a/AppKit/NSAppearance.m b/AppKit/NSAppearance.m
+index acb1985858d02a9a9e680a7831c284c0a52711ec..8a012925e699876ebec7d83059ba4b1c8099d18f 100644
+--- a/AppKit/NSAppearance.m
++++ b/AppKit/NSAppearance.m
+@@ -18,6 +18,7 @@
+ */
+ 
+ #import <AppKit/NSAppearance.h>
++#import <objc/runtime.h>
+ 
+ NSString *const NSAppearanceNameAqua = @"NSAppearanceNameAqua";
+ NSString *const NSAppearanceNameDarkAqua = @"NSAppearanceNameDarkAqua";
+@@ -40,11 +41,44 @@ NSString *const NSAppearanceNameAccessibilityHighContrastVibrantDark =
+ NSString *const NSAppearanceNameControlStrip =
+         @"NSAppearanceNameControlStrip"; // Undocumented
+ 
++static char NSAppearanceNameKey;
++static __thread NSAppearance *sCurrentDrawingAppearance;
++
+ @implementation NSAppearance
+ 
+ + (NSAppearance *) appearanceNamed: (NSAppearanceName) name {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+-    return [NSAppearance alloc];
++    if (name == nil)
++        return nil;
++    NSAppearance *appearance = [[[self alloc] init] autorelease];
++    objc_setAssociatedObject(appearance, &NSAppearanceNameKey,
++                             [[name copy] autorelease],
++                             OBJC_ASSOCIATION_RETAIN);
++    return appearance;
++}
++
++- (NSAppearanceName) name {
++    return objc_getAssociatedObject(self, &NSAppearanceNameKey);
++}
++
++- (NSAppearanceName) bestMatchFromAppearancesWithNames: (NSArray *) names {
++    NSAppearanceName mine = [self name];
++    if (mine != nil && [names containsObject: mine])
++        return mine;
++    return [names count] > 0 ? [names objectAtIndex: 0] : nil;
++}
++
+++ (NSAppearance *) currentDrawingAppearance {
++    return sCurrentDrawingAppearance;
++}
++
++- (void) performAsCurrentDrawingAppearance: (void (^)(void)) block {
++    NSAppearance *previous = sCurrentDrawingAppearance;
++    sCurrentDrawingAppearance = self;
++    @try {
++        block();
++    } @finally {
++        sCurrentDrawingAppearance = previous;
++    }
+ }
+ 
+ - (void) encodeWithCoder: (NSCoder *) aCoder {
+diff --git a/AppKit/NSApplication.m b/AppKit/NSApplication.m
+index 0313da8f7b3f23510ad5b18c7b67df809076a260..99b50924ab7bd9f3960809e3d2cde7f3766e2e27 100644
+--- a/AppKit/NSApplication.m
++++ b/AppKit/NSApplication.m
+@@ -40,12 +40,16 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSSheetContext.h>
+ #import <AppKit/NSSpellChecker.h>
+ #import <AppKit/NSSystemInfoPanel.h>
++#import <AppKit/NSAppearance.h>
+ #import <AppKit/NSWindow-Private.h>
+ #import <AppKit/NSWorkspace.h>
+ #import <CoreGraphics/CGWindow.h>
+ #import <objc/message.h>
++#import <objc/runtime.h>
+ #import <pthread.h>
+ 
++static char NSApplicationAppearanceKey;
++
+ const NSRunLoopMode NSModalPanelRunLoopMode = @"NSModalPanelRunLoopMode";
+ const NSRunLoopMode NSEventTrackingRunLoopMode = @"NSEventTrackingRunLoopMode";
+ 
+@@ -1778,3 +1782,26 @@ BOOL NSPerformService(NSString *itemName, NSPasteboard *pasteboard) {
+     NSUnimplementedFunction();
+     return NO;
+ }
++
++@implementation NSApplication (DarlingAppearance)
++
++/* Appearance (macOS 10.14+). The X11 backend has no desktop theme, so the
++ * system appearance is Aqua; an explicit -setAppearance: overrides it, which
++ * is how Chromium asks for its dark theme. */
++- (NSAppearance *) appearance {
++    return objc_getAssociatedObject(self, &NSApplicationAppearanceKey);
++}
++
++- (void) setAppearance: (NSAppearance *) appearance {
++    objc_setAssociatedObject(self, &NSApplicationAppearanceKey, appearance,
++                             OBJC_ASSOCIATION_RETAIN);
++}
++
++- (NSAppearance *) effectiveAppearance {
++    NSAppearance *appearance = [self appearance];
++    if (appearance == nil)
++        appearance = [NSAppearance appearanceNamed: NSAppearanceNameAqua];
++    return appearance;
++}
++
++@end
+diff --git a/AppKit/NSColor.subproj/NSColor.m b/AppKit/NSColor.subproj/NSColor.m
+index 6a80b13fa087afcac6541080ad17c2648ab1b5bf..a30139618d5383280433081a1d0ab2f3f41a5d92 100644
+--- a/AppKit/NSColor.subproj/NSColor.m
++++ b/AppKit/NSColor.subproj/NSColor.m
+@@ -517,6 +517,12 @@ NSNotificationName const NSSystemColorsDidChangeNotification = @"NSSystemColorsD
+                                      alpha: 1.0];
+ }
+ 
++/* The user's accent colour (macOS 10.14+). Darling does not read the X11
++ * toolkit's accent setting yet, so report the system default (blue). */
+++ (NSColor *) controlAccentColor {
++    return [NSColor colorWithSRGBRed: 0.0 green: 0.478 blue: 1.0 alpha: 1.0];
++}
++
+ + (NSColor *) brownColor {
+     return [NSColor colorWithCalibratedRed: 0.6
+                                      green: 0.4
+diff --git a/AppKit/NSColorSampler.m b/AppKit/NSColorSampler.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..11e9c7b4b52af192b4dc4efa57892743200c085a
+--- /dev/null
++++ b/AppKit/NSColorSampler.m
+@@ -0,0 +1,38 @@
++/* Copyright (c) 2026 Darling Developers
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
++
++#import <AppKit/NSColorSampler.h>
++#import <AppKit/NSColor.h>
++
++@implementation NSColorSampler
++
++- (void) showSamplerWithSelectionHandler:
++        (void (^)(NSColor *selectedColor)) selectionHandler
++{
++    if (selectionHandler == nil) {
++        return;
++    }
++
++    /* There is no screen capture service behind this sampler to pick a pixel
++     * from, so report a cancelled selection. The caller's completion path runs
++     * instead of waiting for a click that can never arrive. */
++    selectionHandler(nil);
++}
++
++@end
+diff --git a/AppKit/NSImage.m b/AppKit/NSImage.m
+index a4164f0afb5356d1a77f2a20ff300728f90393eb..5e1c14ba48ad8ccfaaf71c8695731b9536accfc7 100644
+--- a/AppKit/NSImage.m
++++ b/AppKit/NSImage.m
+@@ -25,6 +25,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSGraphicsContextFunctions.h>
+ #import <AppKit/NSImage.h>
+ #import <AppKit/NSImageRep.h>
++#import <AppKit/NSImageSymbolConfiguration.h>
+ #import <AppKit/NSPDFImageRep.h>
+ #import <AppKit/NSPasteboard.h>
+ #import <AppKit/NSRaise.h>
+@@ -545,6 +546,7 @@ NSImageName const NSImageNameTouchBarVolumeUpTemplate =
+     [_name release];
+     [_backgroundColor release];
+     [_representations release];
++    [_symbolConfiguration release];
+     [super dealloc];
+ }
+ 
+@@ -554,6 +556,7 @@ NSImageName const NSImageNameTouchBarVolumeUpTemplate =
+     result->_name = [_name copy];
+     result->_backgroundColor = [_backgroundColor copy];
+     result->_representations = [_representations mutableCopy];
++    result->_symbolConfiguration = [_symbolConfiguration copy];
+ 
+     return result;
+ }
+@@ -1275,6 +1278,58 @@ NSImageName const NSImageNameTouchBarVolumeUpTemplate =
+             fraction: fraction];
+ }
+ 
+++ (NSImage *) imageWithSystemSymbolName: (NSString *) name
++               accessibilityDescription: (NSString *) description
++{
++    /* There is no SF Symbols catalogue inside Darling, so the symbol cannot be
++     * drawn. A template of the standard control size keeps the layout and the
++     * image's name intact; an application that wants a visible glyph supplies
++     * its own image. */
++    NSImage *image = [[[self alloc] initWithSize: NSMakeSize(16.0, 16.0)] autorelease];
++    [image setName: name];
++    [image setTemplate: YES];
++    return image;
++}
++
++- (NSImage *) imageWithSymbolConfiguration:
++        (NSImageSymbolConfiguration *) configuration
++{
++    NSImage *image = [[self copy] autorelease];
++    if (configuration == nil) {
++        return image;
++    }
++
++    [image->_symbolConfiguration release];
++    image->_symbolConfiguration = [configuration copy];
++
++    CGFloat pointSize = [configuration pointSize];
++    if (pointSize > 0.0) {
++        NSSize size = [image size];
++        size.width = pointSize;
++        size.height = pointSize;
++        [image setSize: size];
++    } else {
++        CGFloat factor = 1.0;
++        switch ([configuration scale]) {
++            case NSImageSymbolScaleSmall:
++                factor = 0.75;
++                break;
++            case NSImageSymbolScaleLarge:
++                factor = 1.5;
++                break;
++            default:
++                break;
++        }
++        if (factor != 1.0) {
++            NSSize size = [image size];
++            size.width *= factor;
++            size.height *= factor;
++            [image setSize: size];
++        }
++    }
++    return image;
++}
++
+ - (NSString *) description {
+     NSSize size = [self size];
+ 
+diff --git a/AppKit/NSImageSymbolConfiguration.m b/AppKit/NSImageSymbolConfiguration.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..662bcd2a7a2079ee97f4aeae592e4dd8c24eceb0
+--- /dev/null
++++ b/AppKit/NSImageSymbolConfiguration.m
+@@ -0,0 +1,146 @@
++/* Copyright (c) 2026 Darling Developers
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
++
++#import <AppKit/NSImageSymbolConfiguration.h>
++#import <AppKit/NSColor.h>
++#import <Foundation/NSArray.h>
++
++@implementation NSImageSymbolConfiguration
++
+++ (instancetype) configurationWithPointSize: (CGFloat) pointSize
++                                     weight: (NSFontWeight) weight
++{
++    return [self configurationWithPointSize: pointSize
++                                     weight: weight
++                                      scale: NSImageSymbolScaleMedium];
++}
++
+++ (instancetype) configurationWithPointSize: (CGFloat) pointSize
++                                     weight: (NSFontWeight) weight
++                                      scale: (NSImageSymbolScale) scale
++{
++    NSImageSymbolConfiguration *configuration = [[[self alloc] init] autorelease];
++    configuration->_pointSize = pointSize;
++    configuration->_weight = weight;
++    configuration->_scale = scale;
++    return configuration;
++}
++
+++ (instancetype) configurationWithScale: (NSImageSymbolScale) scale
++{
++    return [self configurationWithPointSize: 0.0
++                                     weight: 0.0
++                                      scale: scale];
++}
++
+++ (instancetype) configurationWithHierarchicalColor: (NSColor *) color
++{
++    NSImageSymbolConfiguration *configuration = [[[self alloc] init] autorelease];
++    configuration->_colorConfiguration = [color retain];
++    return configuration;
++}
++
+++ (instancetype) configurationWithPaletteColors: (NSArray *) colors
++{
++    NSImageSymbolConfiguration *configuration = [[[self alloc] init] autorelease];
++    configuration->_paletteColors = [colors copy];
++    return configuration;
++}
++
+++ (instancetype) configurationPreferringMulticolor
++{
++    NSImageSymbolConfiguration *configuration = [[[self alloc] init] autorelease];
++    configuration->_preferringMulticolor = YES;
++    return configuration;
++}
++
++- (void) dealloc
++{
++    [_colorConfiguration release];
++    [_paletteColors release];
++    [super dealloc];
++}
++
++- (id) copyWithZone: (NSZone *) zone
++{
++    /* Instances are immutable, so a copy is the same object. */
++    return [self retain];
++}
++
++- (CGFloat) pointSize
++{
++    return _pointSize;
++}
++
++- (NSFontWeight) weight
++{
++    return _weight;
++}
++
++- (NSImageSymbolScale) scale
++{
++    return _scale;
++}
++
++- (NSColor *) colorConfiguration
++{
++    return _colorConfiguration;
++}
++
++- (NSArray *) paletteColors
++{
++    return _paletteColors;
++}
++
++- (BOOL) preferringMulticolor
++{
++    return _preferringMulticolor;
++}
++
++- (NSImageSymbolConfiguration *) configurationByApplyingConfiguration:
++        (NSImageSymbolConfiguration *) other
++{
++    if (other == nil) {
++        return self;
++    }
++
++    NSImageSymbolConfiguration *configuration = [[[self class] alloc] init];
++    configuration->_pointSize = other->_pointSize != 0.0
++            ? other->_pointSize : _pointSize;
++    configuration->_weight = other->_weight != 0.0 ? other->_weight : _weight;
++    configuration->_scale = other->_scale != NSImageSymbolScaleSmall
++            ? other->_scale : _scale;
++    configuration->_colorConfiguration = other->_colorConfiguration != nil
++            ? [other->_colorConfiguration retain]
++            : [_colorConfiguration retain];
++    configuration->_paletteColors = other->_paletteColors != nil
++            ? [other->_paletteColors copy] : [_paletteColors copy];
++    configuration->_preferringMulticolor =
++            other->_preferringMulticolor || _preferringMulticolor;
++    return [configuration autorelease];
++}
++
++- (NSString *) description
++{
++    return [NSString stringWithFormat:
++            @"<%@[%p] pointSize: %f weight: %f scale: %ld>",
++            [self class], self, _pointSize, _weight, (long) _scale];
++}
++
++@end
+diff --git a/AppKit/NSMenu.subproj/NSMenuItem.m b/AppKit/NSMenu.subproj/NSMenuItem.m
+index cdb66811af9f3263a69ec29b9ae07f126860e785..5244afd9b47908907dc94f21e87a4041aa4de715 100644
+--- a/AppKit/NSMenu.subproj/NSMenuItem.m
++++ b/AppKit/NSMenu.subproj/NSMenuItem.m
+@@ -33,6 +33,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ @synthesize alternate = _alternate;
+ @synthesize allowsKeyEquivalentWhenHidden = _allowsKeyEquivalentWhenHidden;
+ @synthesize identifier = _identifier;
++@synthesize badge = _badge;
+ 
+ + (NSMenuItem *) separatorItem {
+     return [[[self alloc] initWithTitle: nil action: NULL
+diff --git a/AppKit/NSMenuItemBadge.m b/AppKit/NSMenuItemBadge.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..c67919b99a8c2e2841f5d092139c0a51ce00de13
+--- /dev/null
++++ b/AppKit/NSMenuItemBadge.m
+@@ -0,0 +1,103 @@
++/* Copyright (c) 2026 Darling Developers
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
++
++#import <AppKit/NSMenuItemBadge.h>
++#import <Foundation/NSString.h>
++
++@implementation NSMenuItemBadge
++
+++ (instancetype) badgeWithCount: (NSInteger) count
++{
++    return [[[self alloc] initWithCount: count] autorelease];
++}
++
+++ (instancetype) badgeWithString: (NSString *) string
++{
++    return [[[self alloc] initWithString: string] autorelease];
++}
++
++- (instancetype) initWithCount: (NSInteger) count
++{
++    self = [super init];
++    if (self == nil) {
++        return nil;
++    }
++    _count = count;
++    _type = NSMenuItemBadgeTypeUpdates;
++    return self;
++}
++
++- (instancetype) initWithString: (NSString *) string
++{
++    self = [super init];
++    if (self == nil) {
++        return nil;
++    }
++    _stringValue = [string copy];
++    _type = NSMenuItemBadgeTypeNewItems;
++    return self;
++}
++
++- (void) dealloc
++{
++    [_stringValue release];
++    [super dealloc];
++}
++
++- (id) copyWithZone: (NSZone *) zone
++{
++    return [self retain];
++}
++
++- (NSInteger) count
++{
++    return _count;
++}
++
++- (NSString *) stringValue
++{
++    if (_stringValue != nil) {
++        return _stringValue;
++    }
++    if (_count > 99) {
++        return @"99+";
++    }
++    if (_count <= 0) {
++        return nil;
++    }
++    return [NSString stringWithFormat: @"%ld", (long) _count];
++}
++
++- (NSMenuItemBadgeType) type
++{
++    return _type;
++}
++
++- (BOOL) isEmpty
++{
++    return _stringValue == nil && _count <= 0;
++}
++
++- (NSString *) description
++{
++    return [NSString stringWithFormat: @"<%@[%p] type: %ld value: %@>",
++            [self class], self, (long) _type, [self stringValue]];
++}
++
++@end
+diff --git a/AppKit/NSNextStepFrame.m b/AppKit/NSNextStepFrame.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d072fca73efab6f8109a3070851ae980ca0a577
+--- /dev/null
++++ b/AppKit/NSNextStepFrame.m
+@@ -0,0 +1,31 @@
++/* Copyright (c) 2026 Darling Developers
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
++
++#import <AppKit/NSView.h>
++
++/* The legacy window frame view. Chromium reads the class of a window's content
++ * view superview to decide which frame geometry a window uses; it never
++ * instantiates the class itself, so an empty NSView subclass is enough for the
++ * checks and behaves like the plain view it replaces. */
++
++@interface NSNextStepFrame : NSView
++@end
++
++@implementation NSNextStepFrame
++@end
+diff --git a/AppKit/NSPreviewRepresentingActivityItem.m b/AppKit/NSPreviewRepresentingActivityItem.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5941184fb74bb404798f9eda988541d2836daea
+--- /dev/null
++++ b/AppKit/NSPreviewRepresentingActivityItem.m
+@@ -0,0 +1,77 @@
++/* Copyright (c) 2026 Darling Developers
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
++
++#import <AppKit/NSPreviewRepresentingActivityItem.h>
++#import <AppKit/NSImage.h>
++#import <Foundation/NSString.h>
++
++@implementation NSPreviewRepresentingActivityItem
++
++- (instancetype) initWithItem: (id) item
++                        title: (NSString *) title
++                        image: (NSImage *) image
++                         icon: (NSImage *) icon
++{
++    self = [super init];
++    if (self == nil) {
++        return nil;
++    }
++    _item = [item retain];
++    _title = [title copy];
++    _image = [image retain];
++    _icon = [icon retain];
++    return self;
++}
++
++- (void) dealloc
++{
++    [_item release];
++    [_title release];
++    [_image release];
++    [_icon release];
++    [super dealloc];
++}
++
++- (id) item
++{
++    return _item;
++}
++
++- (NSString *) title
++{
++    return _title;
++}
++
++- (NSImage *) image
++{
++    return _image;
++}
++
++- (NSImage *) icon
++{
++    return _icon;
++}
++
++- (NSString *) description
++{
++    return [NSString stringWithFormat: @"<%@[%p] title: %@ item: %@>",
++            [self class], self, _title, _item];
++}
++
++@end
+diff --git a/AppKit/NSResponder.m b/AppKit/NSResponder.m
+index 8ea0778fa9e3acb8dc1bbc0e99716fa605882f58..3f6e4146bb7036441c4ce2127f8beb39aa54ddff 100644
+--- a/AppKit/NSResponder.m
++++ b/AppKit/NSResponder.m
+@@ -280,6 +280,30 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+     [_nextResponder performSelector: _cmd withObject: event];
+ }
+ 
++- (void) swipeWithEvent: (NSEvent *) event {
++    [_nextResponder performSelector: _cmd withObject: event];
++}
++
++- (void) rotateWithEvent: (NSEvent *) event {
++    [_nextResponder performSelector: _cmd withObject: event];
++}
++
++- (void) magnifyWithEvent: (NSEvent *) event {
++    [_nextResponder performSelector: _cmd withObject: event];
++}
++
++- (void) beginGestureWithEvent: (NSEvent *) event {
++    [_nextResponder performSelector: _cmd withObject: event];
++}
++
++- (void) endGestureWithEvent: (NSEvent *) event {
++    [_nextResponder performSelector: _cmd withObject: event];
++}
++
++- (void) pressureChangeWithEvent: (NSEvent *) event {
++    [_nextResponder performSelector: _cmd withObject: event];
++}
++
+ - (void) mouseUp: (NSEvent *) event {
+     [_nextResponder performSelector: _cmd withObject: event];
+ }
+diff --git a/AppKit/NSScreen.m b/AppKit/NSScreen.m
+index 54b60ef5d797bf098e2244b773128f30e668b416..8471f6e7ac06ec04c5c99eabe1fc3314e156562b 100644
+--- a/AppKit/NSScreen.m
++++ b/AppKit/NSScreen.m
+@@ -89,6 +89,43 @@ NSNotificationName const NSScreenColorSpaceDidChangeNotification = @"NSScreenCol
+                                        NSStringFromRect(_visibleFrame)];
+ }
+ 
++- (NSString *) localizedName {
++    /* Chromium's screen enumeration labels each display; X11 has no such
++     * name, so use a stable identifier derived from the display id. */
++    return [NSString stringWithFormat: @"Display %u", (unsigned) _directDisplayID];
++}
++
++- (CGFloat) maximumPotentialExtendedDynamicRangeColorComponentValue {
++    /* Darling presents SDR (8-bit) surfaces on both the X11 and Metal paths,
++     * so no headroom above 1.0 exists. Chromium queries this while choosing a
++     * display color space; returning the SDR value is the documented answer
++     * for a display without EDR capability. */
++    return 1.0;
++}
++
++- (CGFloat) maximumExtendedDynamicRangeColorComponentValue {
++    return 1.0;
++}
++
++/* Refresh-rate range (macOS 12+). Darling's display link is driven at the
++ * X11 refresh rate, currently reported as 60 Hz; Chromium reads these while
++ * setting up CVDisplayLink pacing. */
++- (NSTimeInterval) maximumRefreshInterval {
++    return 1.0 / 60.0;
++}
++
++- (NSTimeInterval) minimumRefreshInterval {
++    return 1.0 / 60.0;
++}
++
++- (NSTimeInterval) nominalRefreshInterval {
++    return 1.0 / 60.0;
++}
++
++- (CGFloat) maximumReferenceExtendedDynamicRangeColorComponentValue {
++    return 1.0;
++}
++
+ - (NSDictionary<NSDeviceDescriptionKey, id> *) deviceDescription {
+     /* darling-lol M57: Chromium reads [screen deviceDescription]
+      * [@"NSScreenNumber"] to get the CGDirectDisplayID and rejects a zero id
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 0f44069ec05af8c698aeef3ab760e33bcab5dfdc..50c46e0923b845b41e579ddac82f4988a3f8f5d9 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -47,6 +47,9 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <ApplicationServices/ApplicationServices.h>
+ #import <CoreGraphics/CGWindow.h>
+ #import <objc/runtime.h>
++#import <AppKit/NSAppearance.h>
++
++static char NSWindowAppearanceKey;
+ #include "NSGeometryTrace.h"
+ #include <unistd.h>
+ #include <string.h>
+@@ -1679,6 +1682,8 @@ static void traceGeometryTree(NSView *view, unsigned depth, unsigned *remaining)
+ }
+ 
+ - (BOOL) isOnActiveSpace {
++    /* Every workspace is a single space under Darling, so an ordered window is
++     * always on it. Chromium uses this to decide whether it may draw. */
+     return YES;
+ }
+ 
+@@ -4073,3 +4078,23 @@ static void traceGeometryTree(NSView *view, unsigned depth, unsigned *remaining)
+ }
+ 
+ @end
++
++@implementation NSWindow (DarlingAppearance)
++
++- (NSAppearance *) appearance {
++    return objc_getAssociatedObject(self, &NSWindowAppearanceKey);
++}
++
++- (void) setAppearance: (NSAppearance *) appearance {
++    objc_setAssociatedObject(self, &NSWindowAppearanceKey, appearance,
++                             OBJC_ASSOCIATION_RETAIN);
++}
++
++- (NSAppearance *) effectiveAppearance {
++    NSAppearance *appearance = [self appearance];
++    if (appearance == nil)
++        appearance = [NSApp effectiveAppearance];
++    return appearance;
++}
++
++@end
+diff --git a/AppKit/NSWorkspace.m b/AppKit/NSWorkspace.m
+index 6e9cb1c951af4dec628b0d1be84f01efa8f29d95..e0af4f3106c259ae8caf13a5e65363a6a74a1251 100644
+--- a/AppKit/NSWorkspace.m
++++ b/AppKit/NSWorkspace.m
+@@ -400,4 +400,27 @@ NSNotificationName NSWorkspaceWillUnmountNotification = @"NSWorkspaceWillUnmount
+     return NO;
+ }
+ 
++/* Accessibility display options. Darling has no assistive-technology client,
++ * so none of these are active; the values answer the documented "off" state
++ * (and make `voiceOverEnabled` KVC-compliant for Chromium's KVO observer). */
++- (BOOL) voiceOverEnabled {
++    return NO;
++}
++
++- (BOOL) accessibilityDisplayShouldIncreaseContrast {
++    return NO;
++}
++
++- (BOOL) accessibilityDisplayShouldReduceMotion {
++    return NO;
++}
++
++- (BOOL) accessibilityDisplayShouldReduceTransparency {
++    return NO;
++}
++
++- (BOOL) accessibilityDisplayShouldDifferentiateWithoutColor {
++    return NO;
++}
++
+ @end
+diff --git a/AppKit/include/AppKit/AppKit.h b/AppKit/include/AppKit/AppKit.h
+index ad1907462e3f6bccc35c78e06b1a2ed4c06a3942..b2ac0521112153a84108d1b5111ab7048e4c30a2 100644
+--- a/AppKit/include/AppKit/AppKit.h
++++ b/AppKit/include/AppKit/AppKit.h
+@@ -22,6 +22,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSATSTypesetter.h>
+ #import <AppKit/NSAccessibility.h>
+ #import <AppKit/NSAccessibilityElement.h>
++#import <AppKit/NSAccessibilityCustomAction.h>
+ #import <AppKit/NSActionCell.h>
+ #import <AppKit/NSAffineTransform.h>
+ #import <AppKit/NSAlert.h>
+@@ -47,6 +48,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSCollectionViewFlowLayout.h>
+ #import <AppKit/NSCollectionViewLayout.h>
+ #import <AppKit/NSColor.h>
++#import <AppKit/NSColorSampler.h>
+ #import <AppKit/NSColorList.h>
+ #import <AppKit/NSColorPanel.h>
+ #import <AppKit/NSColorPicker.h>
+@@ -87,6 +89,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSGroupTouchBarItem.h>
+ #import <AppKit/NSHelpManager.h>
+ #import <AppKit/NSImage.h>
++#import <AppKit/NSImageSymbolConfiguration.h>
+ #import <AppKit/NSImageCell.h>
+ #import <AppKit/NSImageRep.h>
+ #import <AppKit/NSImageView.h>
+@@ -101,6 +104,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSMatrix.h>
+ #import <AppKit/NSMenu.h>
+ #import <AppKit/NSMenuItem.h>
++#import <AppKit/NSMenuItemBadge.h>
+ #import <AppKit/NSMovie.h>
+ #import <AppKit/NSMovieView.h>
+ #import <AppKit/NSMutableParagraphStyle.h>
+@@ -152,6 +156,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSSegmentedControl.h>
+ #import <AppKit/NSShadow.h>
+ #import <AppKit/NSSharingService.h>
++#import <AppKit/NSPreviewRepresentingActivityItem.h>
+ #import <AppKit/NSSlider.h>
+ #import <AppKit/NSSliderCell.h>
+ #import <AppKit/NSSound.h>
+diff --git a/AppKit/include/AppKit/NSAccessibility.h b/AppKit/include/AppKit/NSAccessibility.h
+index e441489de611cfa28e7b5aefd9ab9ec59bc48113..35360a9ea59bd92d60453c38ee8b9e948a7583ab 100644
+--- a/AppKit/include/AppKit/NSAccessibility.h
++++ b/AppKit/include/AppKit/NSAccessibility.h
+@@ -10,6 +10,8 @@ APPKIT_EXPORT void NSAccessibilityPostNotification(id element,
+ APPKIT_EXPORT NSString *const NSAccessibilityRoleDescription(NSString *role,
+                                                              NSString *subrole);
+ 
++APPKIT_EXPORT NSString *NSAccessibilityActionDescription(NSString *action);
++
+ APPKIT_EXPORT id NSAccessibilityUnignoredAncestor(id element);
+ APPKIT_EXPORT id NSAccessibilityUnignoredDescendant(id element);
+ APPKIT_EXPORT NSArray *NSAccessibilityUnignoredChildren(NSArray *originalChildren);
+diff --git a/AppKit/include/AppKit/NSAccessibilityCustomAction.h b/AppKit/include/AppKit/NSAccessibilityCustomAction.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6080c4dbc18f18d8e1c7274c31b90b6e4b5a0949
+--- /dev/null
++++ b/AppKit/include/AppKit/NSAccessibilityCustomAction.h
+@@ -0,0 +1,62 @@
++/* Copyright (c) 2026 Darling Developers
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
++
++#import <AppKit/AppKitExport.h>
++#import <Foundation/NSObject.h>
++
++@class NSString;
++@class NSAccessibilityCustomAction;
++
++typedef BOOL (^NSAccessibilityCustomActionHandler)(
++        NSAccessibilityCustomAction *action);
++
++/* An application-defined action offered by an accessibility element. AppKit
++ * carries the name, target and handler; the assistive client that asks for the
++ * action is outside this framework. */
++
++APPKIT_EXPORT
++@interface NSAccessibilityCustomAction : NSObject {
++    NSString *_name;
++    id _target;
++    SEL _selector;
++    NSAccessibilityCustomActionHandler _handler;
++}
++
++- (instancetype) initWithName: (NSString *) name
++                      handler: (NSAccessibilityCustomActionHandler) handler;
++- (instancetype) initWithName: (NSString *) name
++                       target: (id) target
++                     selector: (SEL) selector;
++
++- (NSString *) name;
++- (void) setName: (NSString *) name;
++
++- (id) target;
++- (void) setTarget: (id) target;
++
++- (SEL) selector;
++- (void) setSelector: (SEL) selector;
++
++- (NSAccessibilityCustomActionHandler) handler;
++- (void) setHandler: (NSAccessibilityCustomActionHandler) handler;
++
++/* Runs whichever of the handler and the target/selector pair was supplied. */
++- (BOOL) performAction;
++
++@end
+diff --git a/AppKit/include/AppKit/NSAppearance.h b/AppKit/include/AppKit/NSAppearance.h
+index f88e56ca84c977ac421ceb256319c85df275503d..204b9bf7fb6eeb09fdf6e3f16e0b7bf60dc041d8 100644
+--- a/AppKit/include/AppKit/NSAppearance.h
++++ b/AppKit/include/AppKit/NSAppearance.h
+@@ -41,6 +41,17 @@ APPKIT_EXPORT NSString *const NSAppearanceNameControlStrip; // Undocumented
+ 
+ + (NSAppearance *) appearanceNamed: (NSAppearanceName) name;
+ 
++- (NSAppearanceName) name;
++
++/* Returns the entry of `names` that best matches this appearance. Darling
++ * exposes one appearance, so this is the name itself when present. */
++- (NSAppearanceName) bestMatchFromAppearancesWithNames: (NSArray *) names;
++
++/* Drawing appearance. AppKit sets it around drawing; the accessor is also
++ * used by Chromium to restore the caller's appearance after custom drawing. */
+++ (NSAppearance *) currentDrawingAppearance;
++- (void) performAsCurrentDrawingAppearance: (void (^)(void)) block;
++
+ @end
+ 
+ @protocol NSAppearanceCustomization <NSObject>
+diff --git a/AppKit/include/AppKit/NSColor.h b/AppKit/include/AppKit/NSColor.h
+index 6d555f60f6d9ad20b70214f86117ac0fdd594eca..f91ff0c67d2151cd43c311ddf9b0c9e08462cdbc 100644
+--- a/AppKit/include/AppKit/NSColor.h
++++ b/AppKit/include/AppKit/NSColor.h
+@@ -64,6 +64,7 @@ enum {
+ @property(class, strong, readonly) NSColor *headerTextColor;
+ @property(class, strong, readonly) NSArray<NSColor *> *alternatingContentBackgroundColors;
+ 
++@property(class, strong, readonly) NSColor *controlAccentColor;
+ @property(class, strong, readonly) NSColor *controlColor;
+ @property(class, strong, readonly) NSColor *controlBackgroundColor;
+ @property(class, strong, readonly) NSColor *controlTextColor;
+diff --git a/AppKit/include/AppKit/NSColorSampler.h b/AppKit/include/AppKit/NSColorSampler.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ec2213ef22bd7d0897f03131150b482cde311ba
+--- /dev/null
++++ b/AppKit/include/AppKit/NSColorSampler.h
+@@ -0,0 +1,31 @@
++/* Copyright (c) 2026 Darling Developers
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
++
++#import <AppKit/AppKitExport.h>
++#import <Foundation/NSObject.h>
++
++@class NSColor;
++
++APPKIT_EXPORT
++@interface NSColorSampler : NSObject
++
++- (void) showSamplerWithSelectionHandler:
++        (void (^)(NSColor *selectedColor)) selectionHandler;
++
++@end
+diff --git a/AppKit/include/AppKit/NSImage.h b/AppKit/include/AppKit/NSImage.h
+index 325619c2f1df4ef7964355fd7b0b69aa20f60b91..ba34cde1f17a437b047c42a3c996d2746c63e34c 100644
+--- a/AppKit/include/AppKit/NSImage.h
++++ b/AppKit/include/AppKit/NSImage.h
+@@ -21,6 +21,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSGraphics.h>
+ 
+ @class NSImageRep;
++@class NSImageSymbolConfiguration;
+ 
+ typedef enum {
+     NSImageCacheDefault,
+@@ -46,6 +47,7 @@ typedef enum {
+     BOOL _isDataRetained;
+     BOOL _cacheIsValid;
+     NSImageCacheMode _cacheMode;
++    NSImageSymbolConfiguration *_symbolConfiguration;
+ }
+ 
+ + (NSArray *) imageFileTypes;
+@@ -57,6 +59,11 @@ typedef enum {
+ 
+ + imageNamed: (NSString *) name;
+ 
+++ (NSImage *) imageWithSystemSymbolName: (NSString *) name
++               accessibilityDescription: (NSString *) description;
++- (NSImage *) imageWithSymbolConfiguration:
++        (NSImageSymbolConfiguration *) configuration;
++
+ - initWithSize: (NSSize) size;
+ - initWithData: (NSData *) data;
+ - initWithContentsOfFile: (NSString *) path;
+diff --git a/AppKit/include/AppKit/NSImageSymbolConfiguration.h b/AppKit/include/AppKit/NSImageSymbolConfiguration.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..247ba1978bfe5e4d6bf878f2f50f7f63d2f08966
+--- /dev/null
++++ b/AppKit/include/AppKit/NSImageSymbolConfiguration.h
+@@ -0,0 +1,69 @@
++/* Copyright (c) 2026 Darling Developers
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
++
++#import <AppKit/AppKitExport.h>
++#import <AppKit/NSFontDescriptor.h>
++#import <Foundation/NSObject.h>
++#import <CoreGraphics/CGBase.h>
++
++@class NSArray, NSColor;
++
++typedef enum {
++    NSImageSymbolScaleSmall = 1,
++    NSImageSymbolScaleMedium = 2,
++    NSImageSymbolScaleLarge = 3,
++} NSImageSymbolScale;
++
++/* The description of how a symbol image is drawn: point size, weight, scale
++ * and optionally a colour hierarchy. AppKit has no SF Symbols catalogue of its
++ * own, so this describes an image that an application supplies; NSImage returns
++ * a template image with the requested size and keeps the configuration for the
++ * caller to read back. */
++
++APPKIT_EXPORT
++@interface NSImageSymbolConfiguration : NSObject <NSCopying> {
++    CGFloat _pointSize;
++    NSFontWeight _weight;
++    NSImageSymbolScale _scale;
++    NSColor *_colorConfiguration;
++    NSArray *_paletteColors;
++    BOOL _preferringMulticolor;
++}
++
+++ (instancetype) configurationWithPointSize: (CGFloat) pointSize
++                                     weight: (NSFontWeight) weight;
+++ (instancetype) configurationWithPointSize: (CGFloat) pointSize
++                                     weight: (NSFontWeight) weight
++                                      scale: (NSImageSymbolScale) scale;
+++ (instancetype) configurationWithScale: (NSImageSymbolScale) scale;
+++ (instancetype) configurationWithHierarchicalColor: (NSColor *) color;
+++ (instancetype) configurationWithPaletteColors: (NSArray *) colors;
+++ (instancetype) configurationPreferringMulticolor;
++
++- (CGFloat) pointSize;
++- (NSFontWeight) weight;
++- (NSImageSymbolScale) scale;
++- (NSColor *) colorConfiguration;
++- (NSArray *) paletteColors;
++- (BOOL) preferringMulticolor;
++
++- (NSImageSymbolConfiguration *) configurationByApplyingConfiguration:
++        (NSImageSymbolConfiguration *) other;
++
++@end
+diff --git a/AppKit/include/AppKit/NSMenuItem.h b/AppKit/include/AppKit/NSMenuItem.h
+index 6c5eac59ce6c0ec994cb11c6e376f5165fe2a708..400e0494935e9fcd09a6806b715654d4cae82cf7 100644
+--- a/AppKit/include/AppKit/NSMenuItem.h
++++ b/AppKit/include/AppKit/NSMenuItem.h
+@@ -22,7 +22,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <Foundation/NSObject.h>
+ #import <AppKit/NSUserInterfaceItemIdentification.h>
+ 
+-@class NSMenu, NSImage, NSAttributedString;
++@class NSMenu, NSImage, NSAttributedString, NSMenuItemBadge;
+ 
+ @interface NSMenuItem : NSObject <NSCopying, NSValidatedUserInterfaceItem, NSUserInterfaceItemIdentification> {
+     NSMenu *_menu;
+@@ -50,10 +50,12 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+     BOOL _alternate;
+     BOOL _allowsKeyEquivalentWhenHidden;
+     NSUserInterfaceItemIdentifier _identifier;
++    NSMenuItemBadge *_badge;
+ }
+ 
+ @property(getter=isAlternate) BOOL alternate;
+ @property BOOL allowsKeyEquivalentWhenHidden;
++@property(retain) NSMenuItemBadge *badge;
+ 
+ + (NSMenuItem *) separatorItem;
+ 
+diff --git a/AppKit/include/AppKit/NSMenuItemBadge.h b/AppKit/include/AppKit/NSMenuItemBadge.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..49072d4654a8a5a2f3e8716862d2ddeac3dea9e3
+--- /dev/null
++++ b/AppKit/include/AppKit/NSMenuItemBadge.h
+@@ -0,0 +1,52 @@
++/* Copyright (c) 2026 Darling Developers
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
++
++#import <AppKit/AppKitExport.h>
++#import <Foundation/NSObject.h>
++
++@class NSString;
++
++typedef enum {
++    NSMenuItemBadgeTypeNone = 0,
++    NSMenuItemBadgeTypeUpdates = 1,
++    NSMenuItemBadgeTypeNewItems = 2,
++    NSMenuItemBadgeTypeAlerts = 3,
++} NSMenuItemBadgeType;
++
++/* A short count or string shown at the trailing edge of a menu item. */
++
++APPKIT_EXPORT
++@interface NSMenuItemBadge : NSObject <NSCopying> {
++    NSInteger _count;
++    NSString *_stringValue;
++    NSMenuItemBadgeType _type;
++}
++
+++ (instancetype) badgeWithCount: (NSInteger) count;
+++ (instancetype) badgeWithString: (NSString *) string;
++
++- (instancetype) initWithCount: (NSInteger) count;
++- (instancetype) initWithString: (NSString *) string;
++
++- (NSInteger) count;
++- (NSString *) stringValue;
++- (NSMenuItemBadgeType) type;
++- (BOOL) isEmpty;
++
++@end
+diff --git a/AppKit/include/AppKit/NSPreviewRepresentingActivityItem.h b/AppKit/include/AppKit/NSPreviewRepresentingActivityItem.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..71dc82190f5ba1afdaa02489b840eecd749f77e2
+--- /dev/null
++++ b/AppKit/include/AppKit/NSPreviewRepresentingActivityItem.h
+@@ -0,0 +1,47 @@
++/* Copyright (c) 2026 Darling Developers
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
++
++#import <AppKit/AppKitExport.h>
++#import <Foundation/NSObject.h>
++
++@class NSImage, NSString;
++
++/* An item that NSSharingServicePicker shows with a preview: the item itself,
++ * a title and optional representative images. The picker keeps the object and
++ * hands the item to the chosen service, so the class only stores them. */
++
++APPKIT_EXPORT
++@interface NSPreviewRepresentingActivityItem : NSObject {
++    id _item;
++    NSString *_title;
++    NSImage *_image;
++    NSImage *_icon;
++}
++
++- (instancetype) initWithItem: (id) item
++                        title: (NSString *) title
++                        image: (NSImage *) image
++                         icon: (NSImage *) icon;
++
++- (id) item;
++- (NSString *) title;
++- (NSImage *) image;
++- (NSImage *) icon;
++
++@end
+diff --git a/AppKit/include/AppKit/NSResponder.h b/AppKit/include/AppKit/NSResponder.h
+index b595625e3c187d798f3c9f4a8f446ae0e3afae73..54e0d9a44538285fd25312448a80c61a843c455d 100644
+--- a/AppKit/include/AppKit/NSResponder.h
++++ b/AppKit/include/AppKit/NSResponder.h
+@@ -72,6 +72,18 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ - (void) mouseExited: (NSEvent *) event;
+ - (void) mouseDragged: (NSEvent *) event;
+ 
++/* Gesture events (macOS 10.5+). The default implementation forwards each
++ * event to the next responder, exactly like the mouse and keyboard methods
++ * above. Chromium looks these up with class_getInstanceMethod() before
++ * swizzling them and aborts if the lookup fails, so a missing default is a
++ * crash rather than a no-op. */
++- (void) swipeWithEvent: (NSEvent *) event;
++- (void) rotateWithEvent: (NSEvent *) event;
++- (void) magnifyWithEvent: (NSEvent *) event;
++- (void) beginGestureWithEvent: (NSEvent *) event;
++- (void) endGestureWithEvent: (NSEvent *) event;
++- (void) pressureChangeWithEvent: (NSEvent *) event;
++
+ - (void) otherMouseDown: (NSEvent *) event;
+ - (void) otherMouseUp: (NSEvent *) event;
+ - (void) otherMouseDragged: (NSEvent *) event;
+diff --git a/AppKit/include/AppKit/NSScreen.h b/AppKit/include/AppKit/NSScreen.h
+index 82bd905fc7796c3c13652fe32e1edc813b41374c..94cf9d2a53cc14a4b832cef15de34760e6c11cb7 100644
+--- a/AppKit/include/AppKit/NSScreen.h
++++ b/AppKit/include/AppKit/NSScreen.h
+@@ -47,6 +47,19 @@ typedef NSString *NSDeviceDescriptionKey;
+ 
+ - (CGFloat) userSpaceScaleFactor;
+ 
++- (NSString *) localizedName;
++
++/* Extended dynamic range headroom. Darling presents SDR surfaces, so these
++ * are 1.0; clients use them to choose an output color space. */
++- (CGFloat) maximumPotentialExtendedDynamicRangeColorComponentValue;
++- (CGFloat) maximumExtendedDynamicRangeColorComponentValue;
++- (CGFloat) maximumReferenceExtendedDynamicRangeColorComponentValue;
++
++/* Refresh-rate range; Darling's display link runs at the X11 refresh rate. */
++- (NSTimeInterval) maximumRefreshInterval;
++- (NSTimeInterval) minimumRefreshInterval;
++- (NSTimeInterval) nominalRefreshInterval;
++
+ @end
+ 
+ @interface NSScreen (Darling)
+diff --git a/AppKit/include/AppKit/NSWindow.h b/AppKit/include/AppKit/NSWindow.h
+index 0eb69cb8e68d9aa07420c6e677f2465a5a07744c..65126abebd8908c736525e386b3f9aad60b4c427 100644
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -260,6 +260,9 @@ APPKIT_EXPORT const NSNotificationName NSWindowDidExposeNotification;
+     NSUserInterfaceItemIdentifier _identifier;
+ 
+     BOOL _isAccessible;
++
++    /* darling-lol M57: kept at the end so existing ivar offsets do not move. */
++    NSWindowCollectionBehavior _collectionBehavior;
+ }
+ 
+ @property(class) BOOL allowsAutomaticWindowTabbing;
+diff --git a/AppKit/include/AppKit/NSWorkspace.h b/AppKit/include/AppKit/NSWorkspace.h
+index bf84986d29fca1f572ce7479f654d160767b0550..372b5c3ab29b67750631f7919d1a1f8343be7f72 100644
+--- a/AppKit/include/AppKit/NSWorkspace.h
++++ b/AppKit/include/AppKit/NSWorkspace.h
+@@ -147,6 +147,13 @@ typedef NSUInteger NSWorkspaceIconCreationOptions;
+ // users in GUI browsers that this just makes life better for everyone...
+ - (BOOL) isFileHiddenAtPath: (NSString *) path;
+ 
++/* Accessibility display options; all are the inactive value under Darling. */
++- (BOOL) voiceOverEnabled;
++- (BOOL) accessibilityDisplayShouldIncreaseContrast;
++- (BOOL) accessibilityDisplayShouldReduceMotion;
++- (BOOL) accessibilityDisplayShouldReduceTransparency;
++- (BOOL) accessibilityDisplayShouldDifferentiateWithoutColor;
++
+ @end
+ 
+ @interface NSWorkspaceOpenConfiguration : NSObject <NSCopying>
+diff --git a/CoreGraphics/CGColor.m b/CoreGraphics/CGColor.m
+index 742f244f79a3b11e2de1000253f6dc13a620b359..bccc834b2f3a1e819faeddc602353eeff4b4d252 100644
+--- a/CoreGraphics/CGColor.m
++++ b/CoreGraphics/CGColor.m
+@@ -55,6 +55,48 @@ CGColorRef CGColorCreateWithPattern(CGColorSpaceRef colorSpace,
+     return (CGColorRef)O2ColorCreateWithPattern((O2ColorSpaceRef)colorSpace, (O2PatternRef)pattern, components);
+ }
+ 
++CFTypeID CGColorGetTypeID(void) {
++    return (CFTypeID)[O2Color self];
++}
++
++CGColorRef CGColorCreateCopyByMatchingToColorSpace(
++    CGColorSpaceRef colorSpace, CGColorRenderingIntent intent, CGColorRef color,
++    CFDictionaryRef options)
++{
++    (void)intent;
++    (void)options;
++
++    if (colorSpace == NULL || color == NULL)
++        return NULL;
++
++    O2ColorSpaceRef source = O2ColorGetColorSpace((O2ColorRef)color);
++    if (source == NULL)
++        return NULL;
++
++    size_t sourceColors = O2ColorSpaceGetNumberOfComponents(source);
++    size_t targetColors = O2ColorSpaceGetNumberOfComponents((O2ColorSpaceRef)colorSpace);
++    O2Float components[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++    O2Float alpha = O2ColorGetAlpha((O2ColorRef)color);
++    const O2Float *sourceComponents = O2ColorGetComponents((O2ColorRef)color);
++
++    if (sourceColors == targetColors) {
++        for (size_t i = 0; i < targetColors; i++)
++            components[i] = sourceComponents[i];
++    } else if (targetColors == 1 && sourceColors == 3) {
++        /* Rec. 709 luminance, the same weights Apple uses for RGB to gray. */
++        components[0] = 0.2126f * sourceComponents[0] +
++                        0.7152f * sourceComponents[1] +
++                        0.0722f * sourceComponents[2];
++    } else if (targetColors == 3 && sourceColors == 1) {
++        components[0] = components[1] = components[2] = sourceComponents[0];
++    } else {
++        return NULL;
++    }
++
++    components[targetColors] = alpha;
++    return CGColorCreate(colorSpace, components);
++}
++
+ CGColorRef CGColorCreateCopy(CGColorRef self) {
+     return (CGColorRef)O2ColorCreateCopy((O2ColorRef)self);
+ }
+diff --git a/CoreGraphics/CGColorSpace.m b/CoreGraphics/CGColorSpace.m
+index e0ca9572f0b71b921304f17abe10b4a490bb63a5..fd97b1cdaff4338ebaecdcb272f8d641d59678ac 100644
+--- a/CoreGraphics/CGColorSpace.m
++++ b/CoreGraphics/CGColorSpace.m
+@@ -51,6 +51,8 @@ const CFStringRef kCGColorSpaceExtendedGray =
+ const CFStringRef kCGColorSpaceLinearGray = CFSTR("kCGColorSpaceLinearGray");
+ const CFStringRef kCGColorSpaceExtendedLinearGray =
+         CFSTR("kCGColorSpaceExtendedLinearGray");
++const CFStringRef kCGColorSpaceExtendedLinearITUR_2020 =
++        CFSTR("kCGColorSpaceExtendedLinearITUR_2020");
+ 
+ CGColorSpaceRef CGColorSpaceRetain(CGColorSpaceRef colorSpace) {
+     return (CGColorSpaceRef)O2ColorSpaceRetain((O2ColorSpaceRef)colorSpace);
+@@ -88,6 +90,29 @@ CGColorSpaceRef CGColorSpaceCreateWithName(CFStringRef name) {
+     return (CGColorSpaceRef) O2ColorSpaceCreateWithName(name);
+ }
+ 
++CFStringRef CGColorSpaceCopyName(CGColorSpaceRef self) {
++    CFStringRef name = O2ColorSpaceCopyName((O2ColorSpaceRef) self);
++    return name ? (CFStringRef) CFRetain(name) : NULL;
++}
++
++CGColorSpaceRef CGColorSpaceCreateICCBased(size_t nComponents, const CGFloat *range,
++                                           CGDataProviderRef profile,
++                                           CGColorSpaceRef alternate) {
++    (void) range;
++    (void) profile;
++
++    switch (nComponents) {
++    case 1:
++        return CGColorSpaceCreateDeviceGray();
++    case 3:
++        return alternate ? CGColorSpaceRetain(alternate) : CGColorSpaceCreateDeviceRGB();
++    case 4:
++        return CGColorSpaceCreateDeviceCMYK();
++    default:
++        return NULL;
++    }
++}
++
+ CFDataRef CGColorSpaceCopyICCData(CGColorSpaceRef self) {
+     /* No ICC profile store in Darling yet; callers (e.g. Chromium display
+      * setup) treat NULL as "use default sRGB", consistent with what
+diff --git a/CoreGraphics/CGDirectDisplay.m b/CoreGraphics/CGDirectDisplay.m
+index 9dc3da020e3afdc502ea5f87ddde5decb32c76a2..f2d492ae939e9f805bee49f48ad40f426510bd85 100644
+--- a/CoreGraphics/CGDirectDisplay.m
++++ b/CoreGraphics/CGDirectDisplay.m
+@@ -569,6 +569,22 @@ CGColorSpaceRef CGDisplayCopyColorSpace(CGDirectDisplayID display) {
+     return CGColorSpaceCreateDeviceRGB();
+ }
+ 
++id CGDirectDisplayCopyCurrentMetalDevice(CGDirectDisplayID displayID) {
++    NSDisplay *display = currentDisplay();
++    if (display == nil || screenForDisplayID([display screens], displayID) == nil)
++        return NULL;
++
++    typedef id (*MTLCreateSystemDefaultDeviceFn)(void);
++    MTLCreateSystemDefaultDeviceFn create =
++        (MTLCreateSystemDefaultDeviceFn) dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
++    if (create == NULL) {
++        dlopen("/System/Library/Frameworks/Metal.framework/Versions/A/Metal",
++               RTLD_LAZY | RTLD_GLOBAL);
++        create = (MTLCreateSystemDefaultDeviceFn) dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
++    }
++    return create ? create() : NULL;
++}
++
+ CGImageRef CGDisplayCreateImage(CGDirectDisplayID displayID) {
+     /* Screen capture not implemented; callers must handle NULL. */
+     (void)displayID;
+diff --git a/CoreGraphics/CGDisplayStream.m b/CoreGraphics/CGDisplayStream.m
+index f9adca0d055477934ff36d72d22e724d55dd7bd4..fa12695171d133e669984d433343a74c73b273b4 100644
+--- a/CoreGraphics/CGDisplayStream.m
++++ b/CoreGraphics/CGDisplayStream.m
+@@ -24,3 +24,120 @@ const CFStringRef kCGDisplayStreamColorSpace = CFSTR("kCGDisplayStreamColorSpace
+ const CFStringRef kCGDisplayStreamDestinationRect = CFSTR("kCGDisplayStreamDestinationRect");
+ const CFStringRef kCGDisplayStreamMinimumFrameTime = CFSTR("kCGDisplayStreamMinimumFrameTime");
+ const CFStringRef kCGDisplayStreamPreserveAspectRatio = CFSTR("kCGDisplayStreamPreserveAspectRatio");
++
++@interface CGDisplayStream : NSObject {
++@public
++    CGDirectDisplayID _displayID;
++    size_t _outputWidth;
++    size_t _outputHeight;
++    int32_t _pixelFormat;
++    NSDictionary *_properties;
++    id _handler;
++    CFRunLoopSourceRef _runLoopSource;
++    BOOL _running;
++}
++@end
++
++@interface CGDisplayStreamUpdate : NSObject
++@end
++
++@implementation CGDisplayStream
++
++- (void)dealloc
++{
++    [_properties release];
++    [(id) _handler release];
++    if (_runLoopSource != NULL)
++        CFRelease(_runLoopSource);
++    [super dealloc];
++}
++
++@end
++
++@implementation CGDisplayStreamUpdate
++@end
++
++CGDisplayStreamRef CGDisplayStreamCreate(CGDirectDisplayID display, size_t outputWidth,
++                                         size_t outputHeight, int32_t pixelFormat,
++                                         CFDictionaryRef properties,
++                                         CGDisplayStreamFrameAvailableHandler handler)
++{
++    if (handler == NULL || outputWidth == 0 || outputHeight == 0)
++        return NULL;
++
++    CGDisplayStream *stream = [[CGDisplayStream alloc] init];
++    stream->_displayID = display;
++    stream->_outputWidth = outputWidth;
++    stream->_outputHeight = outputHeight;
++    stream->_pixelFormat = pixelFormat;
++    stream->_properties = [(NSDictionary *) properties copy];
++    stream->_handler = [(id) handler copy];
++    return (CGDisplayStreamRef) stream;
++}
++
++CFRunLoopSourceRef CGDisplayStreamGetRunLoopSource(CGDisplayStreamRef streamRef)
++{
++    CGDisplayStream *stream = (CGDisplayStream *) streamRef;
++    if (stream == nil)
++        return NULL;
++
++    if (stream->_runLoopSource == NULL) {
++        CFRunLoopSourceContext context = {0};
++        stream->_runLoopSource = CFRunLoopSourceCreate(NULL, 0, &context);
++    }
++    return stream->_runLoopSource;
++}
++
++CGError CGDisplayStreamStart(CGDisplayStreamRef streamRef)
++{
++    CGDisplayStream *stream = (CGDisplayStream *) streamRef;
++    if (stream == nil)
++        return kCGErrorIllegalArgument;
++
++    stream->_running = YES;
++    return kCGErrorSuccess;
++}
++
++CGError CGDisplayStreamStop(CGDisplayStreamRef streamRef)
++{
++    CGDisplayStream *stream = (CGDisplayStream *) streamRef;
++    if (stream == nil)
++        return kCGErrorIllegalArgument;
++
++    if (stream->_running) {
++        stream->_running = NO;
++        CGDisplayStreamFrameAvailableHandler handler = (CGDisplayStreamFrameAvailableHandler) stream->_handler;
++        if (handler != NULL)
++            handler(kCGDisplayStreamFrameStatusStopped, 0, NULL, NULL);
++    }
++    return kCGErrorSuccess;
++}
++
++const CGRect *CGDisplayStreamUpdateGetRects(CGDisplayStreamUpdateRef updateRef,
++                                            CGDisplayStreamUpdateRectType rectType,
++                                            size_t *rectCount)
++{
++    (void) updateRef;
++    (void) rectType;
++    if (rectCount != NULL)
++        *rectCount = 0;
++    return NULL;
++}
++
++CGDisplayStreamUpdateRef CGDisplayStreamUpdateCreateMergedUpdate(
++    CGDisplayStreamUpdateRef firstUpdate, CGDisplayStreamUpdateRef secondUpdate)
++{
++    (void) firstUpdate;
++    (void) secondUpdate;
++    return (CGDisplayStreamUpdateRef) [[CGDisplayStreamUpdate alloc] init];
++}
++
++void CGDisplayStreamUpdateGetMovedRectsDelta(CGDisplayStreamUpdateRef updateRef,
++                                             CGFloat *dx, CGFloat *dy)
++{
++    (void) updateRef;
++    if (dx != NULL)
++        *dx = 0;
++    if (dy != NULL)
++        *dy = 0;
++}
+diff --git a/CoreGraphics/CGFont.m b/CoreGraphics/CGFont.m
+index 51e89ae29e94fa92fab03d003e4141b81841b559..9f13d4191cd94203b3f872f9808166f2d16fc47c 100644
+--- a/CoreGraphics/CGFont.m
++++ b/CoreGraphics/CGFont.m
+@@ -120,3 +120,21 @@ CFStringRef CGFontCopyPostScriptName(CGFontRef self) {
+         return (CFStringRef) CFRetain(CFSTR("DarlingSans"));
+     return (CFStringRef)[(O2Font *)self copyPostScriptName];
+ }
++
++
++/* Whether the user turned off font smoothing. Darwin keeps this in the
++ * AppleFontSmoothing global default, where 0 means smoothing is disabled. */
++bool CGFontRenderingGetFontSmoothingDisabled(void) {
++    Boolean disabled = false;
++    CFPropertyListRef value = CFPreferencesCopyAppValue(CFSTR("AppleFontSmoothing"),
++                                                        kCFPreferencesAnyApplication);
++    if (value != NULL) {
++        if (CFGetTypeID(value) == CFNumberGetTypeID()) {
++            CFIndex smoothing = 0;
++            if (CFNumberGetValue((CFNumberRef)value, kCFNumberCFIndexType, &smoothing))
++                disabled = smoothing == 0;
++        }
++        CFRelease(value);
++    }
++    return disabled;
++}
+diff --git a/CoreGraphics/CGPDFPage.m b/CoreGraphics/CGPDFPage.m
+index 612defafe81ffedb288353196ff02b1f07a0b9c6..b3af495bf83f61b74032eb8ab2f5fa1fd1034dd3 100644
+--- a/CoreGraphics/CGPDFPage.m
++++ b/CoreGraphics/CGPDFPage.m
+@@ -38,6 +38,10 @@ CGRect CGPDFPageGetBoxRect(CGPDFPageRef self, CGPDFBox box) {
+     return result;
+ }
+ 
++int CGPDFPageGetRotationAngle(CGPDFPageRef self) {
++    return [(O2PDFPage *) self rotationAngle];
++}
++
+ CGAffineTransform CGPDFPageGetDrawingTransform(CGPDFPageRef self, CGPDFBox box,
+                                                CGRect rect,
+                                                int clockwiseDegrees,
+diff --git a/CoreGraphics/CGS.m b/CoreGraphics/CGS.m
+index 813e44eb4e8316dd500ca874aed689f939f54fd3..f7acfb3f301205b659a97f866d2dd4113334fe0d 100644
+--- a/CoreGraphics/CGS.m
++++ b/CoreGraphics/CGS.m
+@@ -274,6 +274,53 @@ extern CGError CGSSetWindowOpacity(CGSConnectionID cid, CGSWindowID wid, bool is
+ extern CGError CGSSetWindowAlpha(CGSConnectionID cid, CGSWindowID wid, float alpha);
+ extern CGError CGSSetWindowLevel(CGSConnectionID cid, CGSWindowID wid, CGWindowLevel level);
+ 
++CGError CGSSetWindowAlpha(CGSConnectionID cid, CGSWindowID wid, float alpha)
++{
++	CGSWindow* window;
++	CGError err = getWindow(cid, wid, &window);
++
++	if (err != kCGSErrorSuccess)
++		return err;
++
++	if (alpha < 0.0f)
++		alpha = 0.0f;
++	else if (alpha > 1.0f)
++		alpha = 1.0f;
++
++	[window setAlphaValue: alpha];
++	return kCGSErrorSuccess;
++}
++
++/* X11 windows cannot be transformed or warped after they are mapped, and
++ * Darling has no window-capture backend to exclude a shape from. The display
++ * server accepts these calls for existing windows so that callers which only
++ * use them for visual effects do not treat the platform as broken. */
++CGError CGSSetWindowTransform(CGSConnectionID cid, CGSWindowID wid, CGAffineTransform transform)
++{
++	CGSWindow* window;
++	CGError err = getWindow(cid, wid, &window);
++	(void) transform;
++	return err;
++}
++
++CGError CGSSetWindowWarp(CGSConnectionID cid, CGSWindowID wid, int w, int h, float *mesh)
++{
++	CGSWindow* window;
++	CGError err = getWindow(cid, wid, &window);
++	(void) w;
++	(void) h;
++	(void) mesh;
++	return err;
++}
++
++CGError CGSSetWindowCaptureExcludeShape(CGSConnectionID cid, CGSWindowID wid, CGRegionRef shape)
++{
++	CGSWindow* window;
++	CGError err = getWindow(cid, wid, &window);
++	(void) shape;
++	return err;
++}
++
+ CGError CGSGetWindowProperty(CGSConnectionID cid, CGSWindowID wid, CFStringRef key, CFTypeRef *outValue)
+ {
+ 	CGSWindow* window;
+diff --git a/CoreGraphics/CGSRegion.m b/CoreGraphics/CGSRegion.m
+index f26fd6ca03841ffbda3ca33b68de4aa0df2b2815..8a0d70c47b32eee0a45dfff917561a65efe98aa4 100644
+--- a/CoreGraphics/CGSRegion.m
++++ b/CoreGraphics/CGSRegion.m
+@@ -55,3 +55,17 @@ void CGSRegionToRect(CGSRegionRef reg, CGRect *rect) {
+ bool CGSRegionIsRectangular(CGSRegionRef reg) {
+     return TRUE;
+ }
++
++
++/* CGRegion is the private CoreGraphics region type. Like CGSRegion it can only
++ * represent a rectangle for now. */
++CGRegionRef CGRegionCreateWithRect(CGRect rect) {
++    CGSRegion *region = [CGSRegion new];
++    region.rect = rect;
++    return (CGRegionRef) region;
++}
++
++void CGRegionRelease(CGRegionRef region) {
++    CGSRegion *r = (CGSRegion *) region;
++    [r release];
++}
+diff --git a/CoreGraphics/CGSWindow.m b/CoreGraphics/CGSWindow.m
+index f050b6e8a955a68ded1e34965971cad62baf18a8..7a5bd84fa23a87e9425f42855f62934401da4452 100644
+--- a/CoreGraphics/CGSWindow.m
++++ b/CoreGraphics/CGSWindow.m
+@@ -148,6 +148,40 @@ CFArrayRef __nullable CGWindowListCreate(CGWindowListOption option, CGWindowID r
+     return nil;
+ }
+ 
++/* Descriptions of the given windows, in the order of the array, skipping
++ * numbers whose window no longer exists, like the window server does. */
++CFArrayRef __nullable CGWindowListCreateDescriptionFromArray(CFArrayRef windowArray)
++{
++	if (windowArray == NULL)
++		return NULL;
++
++	CFArrayRef all = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, 0);
++	NSMutableArray<NSDictionary*>* descriptions = [[NSMutableArray alloc] init];
++
++	for (CFIndex i = 0; i < CFArrayGetCount(windowArray); i++)
++	{
++		CFNumberRef number = (CFNumberRef) CFArrayGetValueAtIndex(windowArray, i);
++		if (number == NULL || CFGetTypeID(number) != CFNumberGetTypeID())
++			continue;
++
++		unsigned int windowID = 0;
++		if (!CFNumberGetValue(number, kCFNumberSInt32Type, &windowID))
++			continue;
++
++		for (NSDictionary* window in (NSArray*) all)
++		{
++			if ([window[(NSString*) kCGWindowNumber] unsignedIntValue] == windowID)
++			{
++				[descriptions addObject: window];
++				break;
++			}
++		}
++	}
++
++	[all release];
++	return (CFArrayRef) descriptions;
++}
++
+ CGImageRef __nullable CGWindowListCreateImage(CGRect screenBounds,
+                                               CGWindowListOption listOption,
+                                               CGWindowID windowID,
+@@ -157,3 +191,15 @@ CGImageRef __nullable CGWindowListCreateImage(CGRect screenBounds,
+     return nil;
+ }
+ 
++/* Window capture needs the display server to hand back a surface; Darling has
++ * no such path yet, so there is no image to return for a set of windows. */
++CGImageRef __nullable CGWindowListCreateImageFromArray(CGRect screenBounds,
++                                                       CFArrayRef windowArray,
++                                                       CGWindowImageOption imageOption)
++{
++    (void) screenBounds;
++    (void) windowArray;
++    (void) imageOption;
++    return NULL;
++}
++
+diff --git a/CoreGraphics/CMakeLists.txt b/CoreGraphics/CMakeLists.txt
+index e702dfb37df39956ea80e289901812d751a78d6f..d832aa47b96c4975faadd80c47975ad5a7d15cd8 100644
+--- a/CoreGraphics/CMakeLists.txt
++++ b/CoreGraphics/CMakeLists.txt
+@@ -66,6 +66,8 @@ include_directories(
+ 	${PC_CAIRO_INCLUDE_DIRS}
+ )
+ 
++set_source_files_properties(CGDisplayStream.m PROPERTIES COMPILE_FLAGS "-fblocks")
++
+ set(CoreGraphics_sources
+ 	CGAffineTransform.m
+ 	CGBitmapContext.m
+diff --git a/CoreGraphics/include/CoreGraphics/CGColor.h b/CoreGraphics/include/CoreGraphics/CGColor.h
+index 2c2d78bbb3f8bddd9ac7ed02b1c655bb61448f06..081a5fd2b244ee28089fd75e2d64cb4c6a90e7c4 100644
+--- a/CoreGraphics/include/CoreGraphics/CGColor.h
++++ b/CoreGraphics/include/CoreGraphics/CGColor.h
+@@ -47,8 +47,18 @@ COREGRAPHICS_EXPORT CGColorRef CGColorCreateCopy(CGColorRef self);
+ COREGRAPHICS_EXPORT CGColorRef CGColorCreateCopyWithAlpha(CGColorRef self,
+                                                           CGFloat a);
+ 
++COREGRAPHICS_EXPORT CFTypeID CGColorGetTypeID(void);
++
+ COREGRAPHICS_EXPORT bool CGColorEqualToColor(CGColorRef self, CGColorRef other);
+ 
++/* Returns a copy of the color expressed in colorSpace. Color management is
++ * not available yet, so the conversion is exact only when both spaces have
++ * the same component count; gray and RGB values are otherwise converted
++ * with the standard luminance weights. */
++COREGRAPHICS_EXPORT CGColorRef CGColorCreateCopyByMatchingToColorSpace(
++    CGColorSpaceRef colorSpace, CGColorRenderingIntent intent, CGColorRef color,
++    CFDictionaryRef options);
++
+ COREGRAPHICS_EXPORT CGColorSpaceRef CGColorGetColorSpace(CGColorRef self);
+ COREGRAPHICS_EXPORT size_t CGColorGetNumberOfComponents(CGColorRef self);
+ COREGRAPHICS_EXPORT const CGFloat *CGColorGetComponents(CGColorRef self);
+diff --git a/CoreGraphics/include/CoreGraphics/CGColorSpace.h b/CoreGraphics/include/CoreGraphics/CGColorSpace.h
+index 0eec27b9a1d23a59354e084e975167b4978a405f..86d7553c3bbea712df7122b86cb331adcc5f5869 100644
+--- a/CoreGraphics/include/CoreGraphics/CGColorSpace.h
++++ b/CoreGraphics/include/CoreGraphics/CGColorSpace.h
+@@ -9,6 +9,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
+ #include <CoreFoundation/CoreFoundation.h>
+ 
+ #import <CoreGraphics/CGGeometry.h>
++#import <CoreGraphics/CGDataProvider.h>
+ 
+ typedef struct CF_BRIDGED_TYPE(id) O2ColorSpace *CGColorSpaceRef;
+ 
+@@ -37,6 +38,7 @@ COREGRAPHICS_EXPORT const CFStringRef kCGColorSpaceExtendedLinearSRGB;
+ COREGRAPHICS_EXPORT const CFStringRef kCGColorSpaceExtendedGray;
+ COREGRAPHICS_EXPORT const CFStringRef kCGColorSpaceLinearGray;
+ COREGRAPHICS_EXPORT const CFStringRef kCGColorSpaceExtendedLinearGray;
++COREGRAPHICS_EXPORT const CFStringRef kCGColorSpaceExtendedLinearITUR_2020;
+ 
+ typedef enum {
+     kCGRenderingIntentDefault,
+@@ -69,5 +71,15 @@ COREGRAPHICS_EXPORT CGColorSpaceModel CGColorSpaceGetModel(CGColorSpaceRef self)
+ COREGRAPHICS_EXPORT size_t CGColorSpaceGetNumberOfComponents(CGColorSpaceRef self);
+ 
+ COREGRAPHICS_EXPORT CGColorSpaceRef CGColorSpaceCreateWithName(CFStringRef name);
++COREGRAPHICS_EXPORT CFStringRef CGColorSpaceCopyName(CGColorSpaceRef colorSpace);
++
++/* Creates a color space from an ICC profile. Darling has no color management
++ * module, so the profile is not interpreted; the space is the device space
++ * with the same number of components, which keeps rendering correct for the
++ * common sRGB/Display P3 profiles. Returns NULL for unsupported component
++ * counts. */
++COREGRAPHICS_EXPORT CGColorSpaceRef CGColorSpaceCreateICCBased(
++    size_t nComponents, const CGFloat *range, CGDataProviderRef profile,
++    CGColorSpaceRef alternate);
+ 
+ CF_IMPLICIT_BRIDGING_DISABLED
+diff --git a/CoreGraphics/include/CoreGraphics/CGDirectDisplay.h b/CoreGraphics/include/CoreGraphics/CGDirectDisplay.h
+index f17543d7f0d38475523b3d79f5dd8527b75b800b..208ab3ce25ee78f2141c10554a1fe95ebfd3ce28 100644
+--- a/CoreGraphics/include/CoreGraphics/CGDirectDisplay.h
++++ b/CoreGraphics/include/CoreGraphics/CGDirectDisplay.h
+@@ -80,6 +80,14 @@ COREGRAPHICS_EXPORT bool CGDisplayIsBuiltin(CGDirectDisplayID display);
+ COREGRAPHICS_EXPORT double CGDisplayRotation(CGDirectDisplayID display);
+ COREGRAPHICS_EXPORT CGColorSpaceRef CGDisplayCopyColorSpace(CGDirectDisplayID display);
+ COREGRAPHICS_EXPORT CGImageRef CGDisplayCreateImage(CGDirectDisplayID displayID);
++/* The Metal device that renders the display. Darling drives every display
++ * with the system default device, so this returns that device for any active
++ * display and NULL otherwise. */
++#ifdef __OBJC__
++COREGRAPHICS_EXPORT id CGDirectDisplayCopyCurrentMetalDevice(CGDirectDisplayID displayID);
++#else
++COREGRAPHICS_EXPORT void *CGDirectDisplayCopyCurrentMetalDevice(CGDirectDisplayID displayID);
++#endif
+ COREGRAPHICS_EXPORT bool CGDisplayUsesForceToGray(void);
+ COREGRAPHICS_EXPORT bool CGPreflightScreenCaptureAccess(void);
+ COREGRAPHICS_EXPORT bool CGRequestScreenCaptureAccess(void);
+diff --git a/CoreGraphics/include/CoreGraphics/CGDisplayStream.h b/CoreGraphics/include/CoreGraphics/CGDisplayStream.h
+index 856d50099c16aed2b878d0bdef66beacc8099e5a..ada63609776472bdf4255ba60c6fe1e4b448d52f 100644
+--- a/CoreGraphics/include/CoreGraphics/CGDisplayStream.h
++++ b/CoreGraphics/include/CoreGraphics/CGDisplayStream.h
+@@ -18,9 +18,56 @@
+ */
+ 
+ #import <CoreGraphics/CoreGraphicsExport.h>
++#import <CoreGraphics/CGDirectDisplay.h>
++#import <CoreGraphics/CGError.h>
++#import <CoreGraphics/CGGeometry.h>
++#import <IOSurface/IOSurface.h>
++#import <CoreFoundation/CoreFoundation.h>
+ 
+ COREGRAPHICS_EXPORT const CFStringRef kCGDisplayStreamShowCursor;
+ COREGRAPHICS_EXPORT const CFStringRef kCGDisplayStreamColorSpace;
+ COREGRAPHICS_EXPORT const CFStringRef kCGDisplayStreamDestinationRect;
+ COREGRAPHICS_EXPORT const CFStringRef kCGDisplayStreamMinimumFrameTime;
+ COREGRAPHICS_EXPORT const CFStringRef kCGDisplayStreamPreserveAspectRatio;
++
++typedef struct CGDisplayStream *CGDisplayStreamRef;
++typedef struct CGDisplayStreamUpdate *CGDisplayStreamUpdateRef;
++
++typedef CF_ENUM(int32_t, CGDisplayStreamFrameStatus) {
++    kCGDisplayStreamFrameStatusFrameComplete = 0,
++    kCGDisplayStreamFrameStatusFrameIdle = 1,
++    kCGDisplayStreamFrameStatusFrameBlank = 2,
++    kCGDisplayStreamFrameStatusStopped = 3,
++};
++
++typedef CF_ENUM(int32_t, CGDisplayStreamUpdateRectType) {
++    kCGDisplayStreamUpdateRefreshedRects = 0,
++    kCGDisplayStreamUpdateMovedRects = 1,
++    kCGDisplayStreamUpdateDirtyRects = 2,
++    kCGDisplayStreamUpdateReducedDirtyRects = 3,
++};
++
++typedef void (^CGDisplayStreamFrameAvailableHandler)(CGDisplayStreamFrameStatus status,
++                                                     uint64_t displayTime,
++                                                     IOSurfaceRef frameSurface,
++                                                     CGDisplayStreamUpdateRef updateRef);
++
++/* Display capture has no backend in Darling, so a created stream never
++ * produces frames; stopping it reports the stopped status to the handler.
++ * Create returns NULL when the arguments cannot describe a stream. */
++COREGRAPHICS_EXPORT CGDisplayStreamRef CGDisplayStreamCreate(
++    CGDirectDisplayID display, size_t outputWidth, size_t outputHeight,
++    int32_t pixelFormat, CFDictionaryRef properties,
++    CGDisplayStreamFrameAvailableHandler handler);
++
++COREGRAPHICS_EXPORT CFRunLoopSourceRef CGDisplayStreamGetRunLoopSource(CGDisplayStreamRef stream);
++COREGRAPHICS_EXPORT CGError CGDisplayStreamStart(CGDisplayStreamRef stream);
++COREGRAPHICS_EXPORT CGError CGDisplayStreamStop(CGDisplayStreamRef stream);
++
++COREGRAPHICS_EXPORT const CGRect *CGDisplayStreamUpdateGetRects(
++    CGDisplayStreamUpdateRef updateRef, CGDisplayStreamUpdateRectType rectType,
++    size_t *rectCount);
++COREGRAPHICS_EXPORT CGDisplayStreamUpdateRef CGDisplayStreamUpdateCreateMergedUpdate(
++    CGDisplayStreamUpdateRef firstUpdate, CGDisplayStreamUpdateRef secondUpdate);
++COREGRAPHICS_EXPORT void CGDisplayStreamUpdateGetMovedRectsDelta(
++    CGDisplayStreamUpdateRef updateRef, CGFloat *dx, CGFloat *dy);
+diff --git a/CoreGraphics/include/CoreGraphics/CGPDFPage.h b/CoreGraphics/include/CoreGraphics/CGPDFPage.h
+index 531a12654a6be66923b08e4aeb86c4cf15c87505..992646cba37e45104046292631ad302f46857e18 100644
+--- a/CoreGraphics/include/CoreGraphics/CGPDFPage.h
++++ b/CoreGraphics/include/CoreGraphics/CGPDFPage.h
+@@ -34,6 +34,7 @@ CF_IMPLICIT_BRIDGING_ENABLED
+ COREGRAPHICS_EXPORT CGPDFPageRef CGPDFPageRetain(CGPDFPageRef self);
+ COREGRAPHICS_EXPORT void CGPDFPageRelease(CGPDFPageRef self);
+ COREGRAPHICS_EXPORT CGRect CGPDFPageGetBoxRect(CGPDFPageRef self, CGPDFBox box);
++COREGRAPHICS_EXPORT int CGPDFPageGetRotationAngle(CGPDFPageRef self);
+ COREGRAPHICS_EXPORT CGAffineTransform
+ CGPDFPageGetDrawingTransform(CGPDFPageRef self, CGPDFBox box, CGRect rect,
+                              int clockwiseDegrees, bool preserveAspectRatio);
+diff --git a/CoreGraphics/include/CoreGraphics/CoreGraphicsPrivate.h b/CoreGraphics/include/CoreGraphics/CoreGraphicsPrivate.h
+index 8e23218f58502472e2ecf4c33a1e838d7b4e7637..4e47c47f24ef4873c57a59ef963f5ae6335b881c 100644
+--- a/CoreGraphics/include/CoreGraphics/CoreGraphicsPrivate.h
++++ b/CoreGraphics/include/CoreGraphics/CoreGraphicsPrivate.h
+@@ -46,7 +46,12 @@ extern CGSConnectionID CGSMainConnectionID(void);
+ extern CGError CGSSetDenyWindowServerConnections(Boolean deny);
+ extern void CGSShutdownServerConnections(void);
+ 
+-// CGSRegion
++// CGRegion
++typedef CFTypeRef CGRegionRef;
++extern CGRegionRef CGRegionCreateWithRect(CGRect rect);
++extern void CGRegionRelease(CGRegionRef region);
++
++// Regions
+ extern CGError CGSNewRegionWithRect(const CGRect * rect, CGSRegionRef *newRegion);
+ extern void CGSRegionRelease(CGSRegionRef reg);
+ extern void CGSRegionRetain(CGSRegionRef reg);
+@@ -57,6 +62,9 @@ extern CGError CGSNewWindow(CGSConnectionID conn, CFIndex flags, float, float, c
+ extern CGError CGSReleaseWindow(CGSConnectionID cid, CGSWindowID wid);
+ 
+ extern CGError CGSSetWindowShape(CGSConnectionID cid, CGSWindowID wid, float x_offset, float y_offset, const CGSRegionRef shape);
++extern CGError CGSSetWindowTransform(CGSConnectionID cid, CGSWindowID wid, CGAffineTransform transform);
++extern CGError CGSSetWindowWarp(CGSConnectionID cid, CGSWindowID wid, int w, int h, float *mesh);
++extern CGError CGSSetWindowCaptureExcludeShape(CGSConnectionID cid, CGSWindowID wid, CGRegionRef shape);
+ extern OSStatus CGSOrderWindow(CGSConnectionID cid, CGSWindowID wid, CGSWindowOrderingMode place, CGSWindowID relativeToWindow);
+ extern CGError CGSMoveWindow(CGSConnectionID cid, CGSWindowID wid, const CGPoint *window_pos);
+ extern CGError CGSSetWindowOpacity(CGSConnectionID cid, CGSWindowID wid, bool isOpaque);
+@@ -121,6 +129,9 @@ typedef void(*CGSNotifyProcPtr)(CGSNotificationType type, void* data, unsigned l
+ extern CGError CGSRegisterNotifyProc(CGSNotifyProcPtr proc, CGSNotificationType notificationType, void* client);
+ extern CGError CGSRemoveNotifyProc(CGSNotifyProcPtr proc, CGSNotificationType notificationType);
+ 
++/* Whether font smoothing is disabled for the current user. */
++bool CGFontRenderingGetFontSmoothingDisabled(void);
++
+ // Darling extras, e.g. for CGL
+ void* _CGSNativeDisplay(CGSConnectionID connId);
+ void* _CGSNativeWindowForID(CGSConnectionID connId, CGSWindowID winId);
+diff --git a/CoreText/CTFont.m b/CoreText/CTFont.m
+index 00c4a7c97891a06ea0ea6ebdf6b900604a402edd..32f88c00bd9e5cb1dbe0aa18cb7f9d28cf4a7662 100644
+--- a/CoreText/CTFont.m
++++ b/CoreText/CTFont.m
+@@ -543,32 +543,32 @@ void CTFontGetVerticalTranslationsForGlyphs(CTFontRef font, const CGGlyph *glyph
+     printf("STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
++/* macOS never returns NULL from these Copy functions: a face without variation
++ * axes or features reports an empty collection, and callers iterate the result
++ * without a NULL check. */
+ CFArrayRef CTFontCopyVariationAxes(CTFontRef font)
+ {
+-    font = normalizedFont(font);
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+-    return nil;
++    (void) normalizedFont(font);
++    return CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+ }
+ 
+ CFDictionaryRef CTFontCopyVariation(CTFontRef font)
+ {
+-    font = normalizedFont(font);
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+-    return nil;
++    (void) normalizedFont(font);
++    return CFDictionaryCreate(NULL, NULL, NULL, 0,
++        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+ }
+ 
+ CFArrayRef CTFontCopyFeatures(CTFontRef font)
+ {
+-    font = normalizedFont(font);
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+-    return nil;
++    (void) normalizedFont(font);
++    return CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+ }
+ 
+ CFArrayRef CTFontCopyFeatureSettings(CTFontRef font)
+ {
+-    font = normalizedFont(font);
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+-    return nil;
++    (void) normalizedFont(font);
++    return CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+ }
+ 
+ bool CTFontGetGlyphsForCharacters(CTFontRef font, const UniChar *characters,
+diff --git a/CoreText/CTFontCollection.m b/CoreText/CTFontCollection.m
+index 585cb4940bf81ea956dd6fa2e8bd3d78d13b2e36..c121ae6bfef479abb57ed6f75894b93be3b28af0 100644
+--- a/CoreText/CTFontCollection.m
++++ b/CoreText/CTFontCollection.m
+@@ -1,20 +1,100 @@
+ #import <CoreText/CTFontCollection.h>
++#import <CoreText/CTFontDescriptor.h>
++#import <Foundation/Foundation.h>
+ 
+-CTFontCollectionRef CTFontCollectionCreateFromAvailableFonts(CFDictionaryRef options)
++/* A collection stores the descriptors it was created from and nothing else;
++ * matching runs the ordinary descriptor query for each of them. Collections are
++ * dictionaries so CFRetain/CFRelease/CFGetTypeID behave like every other Core
++ * Foundation object here, the same way CTFontDescriptor does. */
++static const CFStringRef kCTFontCollectionQueryDescriptors = CFSTR("kCTFontCollectionQueryDescriptors");
++static const CFStringRef kCTFontCollectionOptions = CFSTR("kCTFontCollectionOptions");
++
++static CTFontCollectionRef CTFontCollectionCreateWithQuery(CFArrayRef queries, CFDictionaryRef options)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+-    return nil;
++    CFMutableDictionaryRef collection = CFDictionaryCreateMutable(NULL, 2,
++        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    if (queries != NULL)
++        CFDictionarySetValue(collection, kCTFontCollectionQueryDescriptors, queries);
++    if (options != NULL)
++        CFDictionarySetValue(collection, kCTFontCollectionOptions, options);
++    return (CTFontCollectionRef) collection;
+ }
+ 
+-CFArrayRef _Nullable CTFontCollectionCreateMatchingFontDescriptors(CTFontCollectionRef collection)
++CTFontCollectionRef CTFontCollectionCreateFromAvailableFonts(CFDictionaryRef options)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+-    return nil;
++    /* No query descriptors: matching enumerates every installed face. */
++    return CTFontCollectionCreateWithQuery(NULL, options);
+ }
+ 
+ CTFontCollectionRef CTFontCollectionCreateWithFontDescriptors(CFArrayRef _Nullable queryDescriptors,
+                                                               CFDictionaryRef _Nullable options)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+-    return nil;
++    return CTFontCollectionCreateWithQuery(queryDescriptors, options);
++}
++
++CFArrayRef _Nullable CTFontCollectionCreateMatchingFontDescriptors(CTFontCollectionRef collection)
++{
++    if (collection == NULL)
++        return NULL;
++
++    CFArrayRef queries = CFDictionaryGetValue((CFDictionaryRef) collection,
++                                              kCTFontCollectionQueryDescriptors);
++    if (queries == NULL || CFArrayGetCount(queries) == 0) {
++        /* An empty query matches every registered face; that is what "all
++         * available fonts" means, and it never returns NULL on macOS. */
++        CFMutableDictionaryRef empty = CFDictionaryCreateMutable(NULL, 0,
++            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++        CTFontDescriptorRef all = CTFontDescriptorCreateWithAttributes(empty);
++        CFRelease(empty);
++        if (all == NULL)
++            return NULL;
++        CFArrayRef matches = CTFontDescriptorCreateMatchingFontDescriptors(all, NULL);
++        CFRelease(all);
++        return matches;
++    }
++
++    /* Several query descriptors can select the same face; keep one entry per
++     * PostScript name so a collection never reports duplicates. */
++    CFMutableArrayRef matches = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
++    CFMutableSetRef seen = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
++    for (CFIndex i = 0; i < CFArrayGetCount(queries); ++i) {
++        CTFontDescriptorRef query = (CTFontDescriptorRef) CFArrayGetValueAtIndex(queries, i);
++        CFArrayRef faceMatches = CTFontDescriptorCreateMatchingFontDescriptors(query, NULL);
++        if (faceMatches == NULL)
++            continue;
++        for (CFIndex j = 0; j < CFArrayGetCount(faceMatches); ++j) {
++            CTFontDescriptorRef match = (CTFontDescriptorRef) CFArrayGetValueAtIndex(faceMatches, j);
++            CFStringRef name = CTFontDescriptorCopyAttribute(match, kCTFontNameAttribute);
++            if (name != NULL) {
++                if (CFSetContainsValue(seen, name)) {
++                    CFRelease(name);
++                    continue;
++                }
++                CFSetAddValue(seen, name);
++                CFRelease(name);
++            }
++            CFArrayAppendValue(matches, match);
++        }
++        CFRelease(faceMatches);
++    }
++    CFRelease(seen);
++    return matches;
++}
++
++CFArrayRef CTFontCollectionCreateMatchingFontDescriptorsForFamily(CTFontCollectionRef collection,
++                                                                 CFStringRef familyName,
++                                                                 CFDictionaryRef options)
++{
++    (void) collection;
++    (void) options;
++    if (!familyName)
++        return NULL;
++    CFMutableDictionaryRef query = CFDictionaryCreateMutable(NULL, 1,
++        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    CFDictionarySetValue(query, kCTFontFamilyNameAttribute, familyName);
++    CTFontDescriptorRef descriptor = CTFontDescriptorCreateWithAttributes(query);
++    CFArrayRef matches = CTFontDescriptorCreateMatchingFontDescriptors(descriptor, NULL);
++    CFRelease(descriptor);
++    CFRelease(query);
++    return matches;
+ }
+diff --git a/CoreText/CTFontDescriptor.m b/CoreText/CTFontDescriptor.m
+index 62dcf2268ce9b0ae1e7085869f6097991e6455ff..e9c1d2209ad46b058abc023445dc7e5314aa5727 100644
+--- a/CoreText/CTFontDescriptor.m
++++ b/CoreText/CTFontDescriptor.m
+@@ -25,6 +25,7 @@ const CFStringRef kCTFontEnabledAttribute = CFSTR("NSCTFontEnabledAttribute");
+ const CFStringRef kCTFontFormatAttribute = CFSTR("NSCTFontFormatAttribute");
+ const CFStringRef kCTFontRegistrationScopeAttribute = CFSTR("NSCTFontRegistrationScopeAttribute");
+ const CFStringRef kCTFontPriorityAttribute = CFSTR("NSCTFontPriorityAttribute");
++const CFStringRef kCTFontVariationAxesAttribute = CFSTR("NSCTFontVariationAxesAttribute");
+ const CFStringRef kCTFontCollectionRemoveDuplicatesOption = CFSTR("kCTFontCollectionRemoveDuplicatesOption");
+ 
+ CTFontDescriptorRef CTFontDescriptorCreateWithAttributes(CFDictionaryRef attributes)
+@@ -35,6 +36,35 @@ CTFontDescriptorRef CTFontDescriptorCreateWithAttributes(CFDictionaryRef attribu
+     return (CTFontDescriptorRef)CFDictionaryCreateCopy(NULL, attributes);
+ }
+ 
++CFTypeID CTFontDescriptorGetTypeID(void)
++{
++    /* Descriptors are stored as dictionaries, so the dictionary type ID is the
++     * one that identifies them here; CFGetTypeID on a descriptor matches it. */
++    return CFDictionaryGetTypeID();
++}
++
++CFDictionaryRef CTFontDescriptorCopyAttributes(CTFontDescriptorRef descriptor)
++{
++    if (!descriptor)
++        return NULL;
++    return CFDictionaryCreateCopy(NULL, (CFDictionaryRef)descriptor);
++}
++
++bool CTFontDescriptorIsSystemUIFont(CTFontDescriptorRef descriptor)
++{
++    if (!descriptor)
++        return false;
++    CFStringRef family = CTFontDescriptorCopyAttribute(descriptor, kCTFontFamilyNameAttribute);
++    bool system = false;
++    if (family) {
++        system = CFStringCompare(family, CFSTR(".AppleSystemUIFont"), 0) == kCFCompareEqualTo ||
++                 CFStringCompare(family, CFSTR(".SF NS"), 0) == kCFCompareEqualTo ||
++                 CFStringCompare(family, CFSTR(".SFNS-Regular"), 0) == kCFCompareEqualTo;
++        CFRelease(family);
++    }
++    return system;
++}
++
+ CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef descriptor, CFStringRef attribute)
+ {
+     CFTypeRef value;
+diff --git a/CoreText/include/CoreText/CTFontCollection.h b/CoreText/include/CoreText/CTFontCollection.h
+index 424340e2c4e56a3aae68718bb70c64ef1e14a1a2..29eecf98b7ac7787dade20f38f614a4c66a30ae1 100644
+--- a/CoreText/include/CoreText/CTFontCollection.h
++++ b/CoreText/include/CoreText/CTFontCollection.h
+@@ -6,3 +6,4 @@ typedef struct __CTFontCollection* CTFontCollectionRef;
+ CORETEXT_EXPORT CTFontCollectionRef CTFontCollectionCreateFromAvailableFonts(CFDictionaryRef options);
+ CORETEXT_EXPORT CFArrayRef CTFontCollectionCreateMatchingFontDescriptors(CTFontCollectionRef collection);
+ CORETEXT_EXPORT CTFontCollectionRef CTFontCollectionCreateWithFontDescriptors(CFArrayRef queryDescriptors, CFDictionaryRef options);
++CORETEXT_EXPORT CFArrayRef CTFontCollectionCreateMatchingFontDescriptorsForFamily(CTFontCollectionRef collection, CFStringRef familyName, CFDictionaryRef options);
+diff --git a/CoreText/include/CoreText/CTFontDescriptor.h b/CoreText/include/CoreText/CTFontDescriptor.h
+index fee68509a6f563d09bfac81fcd820c6a20cf744c..bdd612875c1691280d7d3ab8d43f7ff87b05f680 100644
+--- a/CoreText/include/CoreText/CTFontDescriptor.h
++++ b/CoreText/include/CoreText/CTFontDescriptor.h
+@@ -24,6 +24,7 @@ CORETEXT_EXPORT const CFStringRef kCTFontEnabledAttribute;
+ CORETEXT_EXPORT const CFStringRef kCTFontFormatAttribute;
+ CORETEXT_EXPORT const CFStringRef kCTFontRegistrationScopeAttribute;
+ CORETEXT_EXPORT const CFStringRef kCTFontPriorityAttribute;
++CORETEXT_EXPORT const CFStringRef kCTFontVariationAxesAttribute;
+ CORETEXT_EXPORT const CFStringRef kCTFontSlantTrait;
+ CORETEXT_EXPORT const CFStringRef kCTFontWeightTrait;
+ CORETEXT_EXPORT const CFStringRef kCTFontWidthTrait;
+@@ -52,6 +53,9 @@ typedef enum CTFontOrientation : uint32_t {
+ } CTFontOrientation;
+ 
+ CORETEXT_EXPORT CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef descriptor, CFStringRef attribute);
++CORETEXT_EXPORT CFTypeID CTFontDescriptorGetTypeID(void);
++CORETEXT_EXPORT CFDictionaryRef CTFontDescriptorCopyAttributes(CTFontDescriptorRef descriptor);
++CORETEXT_EXPORT bool CTFontDescriptorIsSystemUIFont(CTFontDescriptorRef descriptor);
+ CORETEXT_EXPORT CTFontDescriptorRef CTFontDescriptorCreateWithAttributes(CFDictionaryRef attributes);
+ 
+ CORETEXT_EXPORT CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(CTFontDescriptorRef descriptor, CFSetRef mandatoryAttributes);
+diff --git a/Onyx2D/O2ColorSpace.m b/Onyx2D/O2ColorSpace.m
+index d1b260cc5ad5e5c95cc59acae3e0934b58627c9d..6efc1ca0baf4b06903a3aad2d7ffb1770eff352d 100644
+--- a/Onyx2D/O2ColorSpace.m
++++ b/Onyx2D/O2ColorSpace.m
+@@ -133,7 +133,6 @@ O2ColorSpaceRef O2ColorSpaceCreateDeviceN(const char **names,
+ }
+ 
+ O2ColorSpaceRef O2ColorSpaceCreateWithName(CFStringRef name) {
+-    printf("CALLED: O2ColorSpaceCreateWithName\n");
+     if (CFStringCompare(name, kO2ColorSpaceSRGB, 0) == kCFCompareEqualTo) {
+         O2ColorSpaceRef cs = [[O2ColorSpace alloc] initWithDeviceRGB];
+         cs->_name = kO2ColorSpaceSRGB;
+@@ -142,6 +141,7 @@ O2ColorSpaceRef O2ColorSpaceCreateWithName(CFStringRef name) {
+     if (CFStringCompare(name, kO2ColorSpaceDisplayP3, 0) == kCFCompareEqualTo) {
+         O2ColorSpaceRef cs = [[O2ColorSpace alloc] init];
+         cs->_type = kO2ColorSpaceModelRGB;
++        cs->_name = kO2ColorSpaceDisplayP3;
+         return cs;
+     }
+     printf("unknown color space name\n");
+@@ -149,6 +149,10 @@ O2ColorSpaceRef O2ColorSpaceCreateWithName(CFStringRef name) {
+     return NULL;
+ }
+ 
++CFStringRef O2ColorSpaceCopyName(O2ColorSpaceRef self) {
++    return self->_name;
++}
++
+ BOOL O2ColorSpaceIsPlatformRGB(O2ColorSpaceRef self) {
+     return self->_isPlatformRGB;
+ }
+diff --git a/Onyx2D/O2Font_freetype.m b/Onyx2D/O2Font_freetype.m
+index 1c7c737dcdbf6b21b2ca5057994ef7eebd7354bc..5d31f7992f0fc9051471b63ff41d82ac01940d80 100644
+--- a/Onyx2D/O2Font_freetype.m
++++ b/Onyx2D/O2Font_freetype.m
+@@ -113,6 +113,17 @@ FcConfig *O2FontSharedFontConfig() {
+     return fontConfig;
+ }
+ 
++static BOOL fontFileIsScalable(NSString *path) {
++    FT_Face face = NULL;
++    if (FT_New_Face(O2FontSharedFreeTypeLibrary(),
++                    [path fileSystemRepresentation], 0, &face) != 0) {
++        return NO;
++    }
++    BOOL scalable = (face->face_flags & FT_FACE_FLAG_SCALABLE) != 0;
++    FT_Done_Face(face);
++    return scalable;
++}
++
+ + (NSString *) filenameForPattern: (NSString *) pattern {
+     FcConfig *config = O2FontSharedFontConfig();
+ 
+@@ -120,23 +131,41 @@ FcConfig *O2FontSharedFontConfig() {
+     FcConfigSubstitute(config, pat, FcMatchPattern);
+     FcDefaultSubstitute(pat);
+ 
++    /* Prefer a scalable face. fontconfig happily ranks bitmap faces (the X11
++     * .pcf fonts) above outline fonts for some generic families, and a bitmap
++     * face has units_per_EM == 0: every metric derived from it is a division
++     * by zero. Chromium subsequently hit a fatal check on the resulting
++     * floating-point garbage, so walk the sorted list and skip them. */
+     FcResult fcResult;
+-    FcPattern *match = FcFontMatch(config, pat, &fcResult);
++    FcFontSet *set = FcFontSort(config, pat, FcTrue, NULL, &fcResult);
+     FcPatternDestroy(pat);
+-    if (match == NULL) {
++    if (set == NULL) {
+         return nil;
+     }
+ 
+-    FcChar8 *filename = NULL;
+-    FcPatternGetString(match, FC_FILE, 0, &filename);
+-
++    NSString *fallback = nil;
+     NSString *res = nil;
+-    if (filename != NULL) {
+-        res = [NSString stringWithUTF8String: (char *) filename];
++    for (int i = 0; i < set->nfont; i++) {
++        FcChar8 *filename = NULL;
++        FcPatternGetString(set->fonts[i], FC_FILE, 0, &filename);
++        if (filename == NULL) {
++            continue;
++        }
++        NSString *path = [NSString stringWithUTF8String: (char *) filename];
++        if (path == nil) {
++            continue;
++        }
++        if (fallback == nil) {
++            fallback = path;
++        }
++        if (fontFileIsScalable(path)) {
++            res = path;
++            break;
++        }
+     }
++    FcFontSetDestroy(set);
+ 
+-    FcPatternDestroy(match);
+-    return res;
++    return res != nil ? res : fallback;
+ }
+ 
+ - (instancetype) initWithDataProvider: (O2DataProviderRef) provider {
+@@ -209,9 +238,6 @@ FcConfig *O2FontSharedFontConfig() {
+     } else if (hasMacRoman) {
+         _ftEncoding = FT_ENCODING_APPLE_ROMAN;
+     } else {
+-        NSLog(@"encoding = %c %c %c %c", face->charmaps[0]->encoding >> 24,
+-              face->charmaps[0]->encoding >> 16,
+-              face->charmaps[0]->encoding >> 8, face->charmaps[0]->encoding);
+         _ftEncoding = face->charmaps[0]->encoding;
+     }
+ 
+@@ -220,10 +246,12 @@ FcConfig *O2FontSharedFontConfig() {
+     }
+ 
+     if (!(face->face_flags & FT_FACE_FLAG_SCALABLE)) {
+-        NSLog(@"FreeType font face is not scalable");
++        NSLog(@"FreeType font face %s is not scalable",
++              face->family_name != NULL ? face->family_name : "(unknown)");
+     }
+ 
+-    _unitsPerEm = (O2Float) face->units_per_EM;
++    /* Bitmap-only faces report no design units; keep the metrics finite. */
++    _unitsPerEm = face->units_per_EM != 0 ? (O2Float) face->units_per_EM : 1000.0f;
+     _ascent = face->ascender;
+     _descent = face->descender;
+     _leading = 0;
+diff --git a/Onyx2D/include/Onyx2D/O2ColorSpace.h b/Onyx2D/include/Onyx2D/O2ColorSpace.h
+index 8368999b99f824ba41771625c62f0ef9f845665e..ef54cce932112180b0e782a138ebf5d4c0579cfd 100644
+--- a/Onyx2D/include/Onyx2D/O2ColorSpace.h
++++ b/Onyx2D/include/Onyx2D/O2ColorSpace.h
+@@ -75,6 +75,9 @@ O2ColorSpaceModel O2ColorSpaceGetModel(O2ColorSpaceRef self);
+ 
+ O2ColorSpaceRef O2ColorSpaceCreateWithName(CFStringRef name);
+ 
++/* The name the color space was created with, or NULL for device spaces. Not retained. */
++CFStringRef O2ColorSpaceCopyName(O2ColorSpaceRef self);
++
+ @end
+ 
+ @interface O2ColorSpace_indexed : O2ColorSpace {
+diff --git a/QuartzCore/CAEDRMetadata.m b/QuartzCore/CAEDRMetadata.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..0aa5b53a194a0e7d8ccb25e04196f31353c661d9
+--- /dev/null
++++ b/QuartzCore/CAEDRMetadata.m
+@@ -0,0 +1,79 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling Developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#import <QuartzCore/CAEDRMetadata.h>
++
++@implementation CAEDRMetadata {
++	float _displayEDRHeadroom;
++	float _potentialEDRHeadroom;
++}
++
+++ (instancetype)metadataWithDisplayEDRHeadroom:(float)displayHeadroom
++                         potentialEDRHeadroom:(float)potentialHeadroom
++{
++	CAEDRMetadata *metadata = [[[self alloc] init] autorelease];
++	metadata->_displayEDRHeadroom = displayHeadroom;
++	metadata->_potentialEDRHeadroom = potentialHeadroom;
++	return metadata;
++}
++
+++ (instancetype)metadataWithContentsOfURL:(NSURL *)url error:(NSError **)error
++{
++	if (error) {
++		*error = [NSError errorWithDomain:@"CAErrorDomain" code:-1 userInfo:nil];
++	}
++	return nil;
++}
++
++- (id)copyWithZone:(NSZone *)zone
++{
++	return [self retain];
++}
++
++- (float)displayEDRHeadroom
++{
++	return _displayEDRHeadroom;
++}
++
++- (float)potentialEDRHeadroom
++{
++	return _potentialEDRHeadroom;
++}
++
++- (BOOL)isHDR10
++{
++	return NO;
++}
++
++- (BOOL)isHLG
++{
++	return NO;
++}
++
++- (BOOL)isLinearDisplayP3
++{
++	return NO;
++}
++
++- (float)opticalOutputScale
++{
++	return 1.0f;
++}
++
++@end
+diff --git a/QuartzCore/CATransform3D.m b/QuartzCore/CATransform3D.m
+index 32c5f4198e59691e557298d553e858635604f9c8..d9b4c20ca4973de9d1fca4fb5f66517ee10db745 100644
+--- a/QuartzCore/CATransform3D.m
++++ b/QuartzCore/CATransform3D.m
+@@ -1,4 +1,19 @@
+ #import <QuartzCore/CATransform3D.h>
+ 
+ const CATransform3D CATransform3DIdentity = {1, 0, 0, 0, 0, 1, 0, 0,
+-                                             0, 0, 1, 0, 0, 0, 0, 1};
+\ No newline at end of file
++                                             0, 0, 1, 0, 0, 0, 0, 1};
++CATransform3D CATransform3DMakeTranslation(CGFloat tx, CGFloat ty, CGFloat tz) {
++    CATransform3D transform = CATransform3DIdentity;
++    transform.m41 = tx;
++    transform.m42 = ty;
++    transform.m43 = tz;
++    return transform;
++}
++
++CATransform3D CATransform3DMakeScale(CGFloat sx, CGFloat sy, CGFloat sz) {
++    CATransform3D transform = CATransform3DIdentity;
++    transform.m11 = sx;
++    transform.m22 = sy;
++    transform.m33 = sz;
++    return transform;
++}
+diff --git a/QuartzCore/CMakeLists.txt b/QuartzCore/CMakeLists.txt
+index 3ab43fd7c2cf5b29f3b4675c9f5a2aeb3dd54116..708d3b9e3578eb58f461800019599e4d512f7c78 100644
+--- a/QuartzCore/CMakeLists.txt
++++ b/QuartzCore/CMakeLists.txt
+@@ -24,6 +24,7 @@ include_directories(
+ set(QuartzCore_sources
+ 	CAAnimationGroup.m
+ 	CAAnimation.m
++	CAEDRMetadata.m
+ 	CABase.m
+ 	CABasicAnimation.m
+ 	CAContext.m
+diff --git a/QuartzCore/include/QuartzCore/CAEDRMetadata.h b/QuartzCore/include/QuartzCore/CAEDRMetadata.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0333c3967b7508c2f31fc1f98a877a2e5ece2ae9
+--- /dev/null
++++ b/QuartzCore/include/QuartzCore/CAEDRMetadata.h
+@@ -0,0 +1,47 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling Developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#ifndef _QUARTZCORE_CAEDRMETADATA_H_
++#define _QUARTZCORE_CAEDRMETADATA_H_
++
++#import <QuartzCore/CABase.h>
++#import <Foundation/Foundation.h>
++
++/* The high-dynamic-range description attached to a CAMetalLayer. Darling
++ * renders through the host window system, which owns the display's EDR
++ * characteristics, so the metadata object only carries the values it was
++ * given. */
++
++@interface CAEDRMetadata : NSObject <NSCopying>
++
+++ (instancetype)metadataWithDisplayEDRHeadroom:(float)displayHeadroom
++                         potentialEDRHeadroom:(float)potentialHeadroom;
+++ (instancetype)metadataWithContentsOfURL:(NSURL *)url
++                                   error:(NSError **)error;
++
++@property(readonly) float displayEDRHeadroom;
++@property(readonly) float potentialEDRHeadroom;
++@property(readonly) BOOL isHDR10;
++@property(readonly) BOOL isHLG;
++@property(readonly) BOOL isLinearDisplayP3;
++@property(readonly) float opticalOutputScale;
++
++@end
++
++#endif // _QUARTZCORE_CAEDRMETADATA_H_
+diff --git a/QuartzCore/include/QuartzCore/CATransform3D.h b/QuartzCore/include/QuartzCore/CATransform3D.h
+index 29df93bba449117a12b71b06d70065d25b19313d..3e6feaa982ad1dac54325742c808559305af40ab 100644
+--- a/QuartzCore/include/QuartzCore/CATransform3D.h
++++ b/QuartzCore/include/QuartzCore/CATransform3D.h
+@@ -9,3 +9,5 @@ typedef struct {
+ } CATransform3D;
+ 
+ CA_EXPORT const CATransform3D CATransform3DIdentity;
++CA_EXPORT CATransform3D CATransform3DMakeTranslation(CGFloat tx, CGFloat ty, CGFloat tz);
++CA_EXPORT CATransform3D CATransform3DMakeScale(CGFloat sx, CGFloat sy, CGFloat sz);
+diff --git a/QuartzCore/include/QuartzCore/CoreAnimation.h b/QuartzCore/include/QuartzCore/CoreAnimation.h
+index ebda40220b286069a430629402c058faaf59b017..745772d11afe6ed276c4ad4cbfde530953f0d433 100644
+--- a/QuartzCore/include/QuartzCore/CoreAnimation.h
++++ b/QuartzCore/include/QuartzCore/CoreAnimation.h
+@@ -9,6 +9,7 @@
+ #import <QuartzCore/CAGradientLayer.h>
+ #import <QuartzCore/CAMetalDrawable.h>
+ #import <QuartzCore/CAMetalLayer.h>
++#import <QuartzCore/CAEDRMetadata.h>
+ #import <QuartzCore/CAOpenGLLayer.h>
+ #import <QuartzCore/CAReplicatorLayer.h>
+ #import <QuartzCore/CAScrollLayer.h>

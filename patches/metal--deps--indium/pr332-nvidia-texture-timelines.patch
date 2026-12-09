@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 13:54:35 +0100
+Subject: perf(indium): drop per-texture timeline semaphores on NVIDIA
+
+Origin: other, darling-lol pull request #332 (merged as 6b54b0716c67)
+Forwarded: no
+
+diff --git a/private-include/indium/device.private.hpp b/private-include/indium/device.private.hpp
+index caaf655f231e97f1751564c7d726204b06bcc5a6..c1d4b25a95103fd22862ce2d3bf7a59e85e58fd8 100644
+--- a/private-include/indium/device.private.hpp
++++ b/private-include/indium/device.private.hpp
+@@ -153,6 +153,9 @@ namespace Indium {
+ 		// Memory type index for a buffer or image of the given storage mode, or SIZE_MAX. Non-virtual and without
+ 		// state in the class, so the layout above is unchanged.
+ 		size_t findMemoryType(uint32_t memoryTypeBits, StorageMode storageMode, bool image);
++		// Whether this device's textures own a timeline semaphore (texture-sync.private.hpp). Non-virtual and without
++		// state in the class, like findMemoryType().
++		bool textureTimelines() const;
+ 	private:
+ 		std::mutex _descriptorPoolMutex;
+ 		std::vector<VkDescriptorPool> _availableDescriptorPools;
+diff --git a/private-include/indium/texture-sync.private.hpp b/private-include/indium/texture-sync.private.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ffccc434de39906ac424229f0a942c851cca0ed
+--- /dev/null
++++ b/private-include/indium/texture-sync.private.hpp
+@@ -0,0 +1,26 @@
++#pragma once
++#include <cstdint>
++
++namespace Indium {
++// Whether the textures of a device own a timeline semaphore.
++//
++// Every texture, texture view and drawable used to take one when it was created, and each command buffer waited on
++// and signalled the semaphore of every texture it read or wrote. All of that goes to one queue under the graphics queue
++// mutex, so the texture semaphores only repeated the submission order, and nothing else reads them.
++//
++// On NVIDIA they cost interrupt time for as long as they exist. The kernel module walks a per-engine list of listeners on
++// each non-stall interrupt, inside the interrupt handler (event_notification.c, _gpuEngineEventNotificationListNotify),
++// and semaphore surfaces register on that list (sem_surf.c). The cost of an interrupt followed the number of textures
++// loaded, and a League match keeps thousands.
++//
++// Without them a submission starts with the batch barrier instead. Its first synchronization scope is every command
++// submitted to the queue before it.
++//
++// NVIDIA devices default to no texture timelines and other vendors keep them. /tmp/metal-texture-timelines forces them
++// on and wins over /tmp/metal-no-texture-timelines, which forces them off.
++inline bool textureTimelinesWanted(uint32_t vendorID, bool forcedOn, bool forcedOff) {
++    if (forcedOn) return true;
++    if (forcedOff) return false;
++    return vendorID != 0x10de;
++}
++}
+diff --git a/src/indium/command-buffer.cpp b/src/indium/command-buffer.cpp
+index 9cb9c04518edaefc97e61ac2234bf1cce769746c..46b7c9ac2fdf3e0e07c355147c6bca320ed9996d 100644
+--- a/src/indium/command-buffer.cpp
++++ b/src/indium/command-buffer.cpp
+@@ -427,9 +427,12 @@ std::vector<VkSemaphore> flushSubmitBatchLocked(bool presenting = false) {
+ 	std::map<VkSemaphore, VkSemaphoreSubmitInfo> waitTimeline, signalTimeline;
+ 	std::vector<VkSemaphoreSubmitInfo> waitBinary, signalBinary;
+ 	std::vector<VkCommandBufferSubmitInfo> commandBuffers;
+-	const VkCommandBuffer barrier = items.size() > 1 ? submitBatchBarrier(device) : VK_NULL_HANDLE;
++	// Without texture timelines the barrier also leads the batch: its first scope covers every command submitted to
++	// this queue before it, which is the ordering the texture waits carried from one batch to the next.
++	const bool leadingBarrier = !device->textureTimelines();
++	const VkCommandBuffer barrier = (items.size() > 1 || leadingBarrier) ? submitBatchBarrier(device) : VK_NULL_HANDLE;
+ 	for (size_t i = 0; i < items.size(); ++i) {
+-		if (i > 0) {
++		if (i > 0 || leadingBarrier) {
+ 			VkCommandBufferSubmitInfo barrierInfo {};
+ 			barrierInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+ 			barrierInfo.commandBuffer = barrier;
+@@ -788,6 +791,9 @@ void Indium::PrivateCommandBuffer::commit() {
+ 			waitInfos.push_back(extraWaitInfo);
+ 		}
+ 
++		// no texture timeline on this device: the submission is ordered by its leading barrier
++		if (sema.semaphore == VK_NULL_HANDLE) return;
++
+ 		VkSemaphoreSubmitInfo waitInfo {};
+ 		waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+ 		waitInfo.semaphore = sema.semaphore;
+@@ -908,10 +914,19 @@ void Indium::PrivateCommandBuffer::commit() {
+ 		commandBufferInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+ 		commandBufferInfo.commandBuffer = _commandBuffer;
+ 
++		// without texture timelines the batch barrier leads this submission too
++		VkCommandBufferSubmitInfo orderedInfos[2] {};
++		uint32_t orderedCount = 0;
++		if (!_privateDevice->textureTimelines()) {
++			orderedInfos[orderedCount].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
++			orderedInfos[orderedCount++].commandBuffer = submitBatchBarrier(_privateDevice);
++		}
++		orderedInfos[orderedCount++] = commandBufferInfo;
++
+ 		VkSubmitInfo2 info {};
+ 		info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+-		info.commandBufferInfoCount = 1;
+-		info.pCommandBufferInfos = &commandBufferInfo;
++		info.commandBufferInfoCount = orderedCount;
++		info.pCommandBufferInfos = orderedInfos;
+ 		info.signalSemaphoreInfoCount = signalInfos.size();
+ 		info.pSignalSemaphoreInfos = signalInfos.data();
+ 		info.waitSemaphoreInfoCount = waitInfos.size();
+diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+index f5d41d7248056b024b926b8cdfae19d35dc51da7..1817510dca5be9f59fc55d72491302a3e5819d47 100644
+--- a/src/indium/device.cpp
++++ b/src/indium/device.cpp
+@@ -1,6 +1,7 @@
+ #include <chrono>
+ #include <cstdio>
+ #include <indium/completion-spin.private.hpp>
++#include <indium/texture-sync.private.hpp>
+ #include <indium/slow-log.private.hpp>
+ #include <indium/device.private.hpp>
+ #include <indium/submit-thread.private.hpp>
+@@ -2009,3 +2010,10 @@ size_t Indium::PrivateDevice::findMemoryType(uint32_t memoryTypeBits, StorageMod
+ 
+ 	return chosen;
+ };
++
++// The override files are read once per process: a texture keeps the choice made when it was created.
++bool Indium::PrivateDevice::textureTimelines() const {
++	static const bool forcedOn = access("/tmp/metal-texture-timelines", F_OK) == 0;
++	static const bool forcedOff = access("/tmp/metal-no-texture-timelines", F_OK) == 0;
++	return textureTimelinesWanted(_properties.vendorID, forcedOn, forcedOff);
++}
+diff --git a/src/indium/texture.cpp b/src/indium/texture.cpp
+index 2ceb810699c7bab19a0697fc9cfec4b3eaf08756..cd144dcce6f88b7af71996d4d82c405ac61b75c5 100644
+--- a/src/indium/texture.cpp
++++ b/src/indium/texture.cpp
+@@ -328,6 +328,14 @@ const Indium::TimelineSemaphore& Indium::PrivateTexture::acquire(uint64_t& waitV
+ 		_extraWaitSemaphore = VK_NULL_HANDLE;
+ 	}
+ 
++	if (!_syncSemaphore) {
++		// no texture timeline on this device: the submission is ordered by its leading barrier
++		static const TimelineSemaphore none {};
++		waitValue = 0;
++		signalValue = 0;
++		return none;
++	}
++
+ 	waitValue = _syncSemaphore->count;
+ 
+ 	++_syncSemaphore->count;
+@@ -360,7 +368,7 @@ std::shared_ptr<Indium::BinarySemaphore> Indium::PrivateTexture::synchronizePres
+ Indium::PrivateTexture::PrivateTexture(std::shared_ptr<PrivateDevice> device):
+ 	_device(device)
+ {
+-	_syncSemaphore = device->getWrappedTimelineSemaphore();
++	if (device->textureTimelines()) _syncSemaphore = device->getWrappedTimelineSemaphore();
+ };
+ 
+ std::shared_ptr<Indium::Device> Indium::PrivateTexture::device() {

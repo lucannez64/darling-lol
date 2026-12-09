@@ -18,6 +18,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 PATCH = 'patches/iokitd.patch'
@@ -29,7 +33,7 @@ PROFILER = ROOT / 'tools/darling-system_profiler.sh'
 def patch_section(path, patch=PATCH):
     """Every section for path, joined: a path may appear more than once."""
     marker = f'diff --git a/{path} b/{path}\n'
-    parts = (ROOT / patch).read_text().split(marker)[1:]
+    parts = patch_file(patch).read_text().split(marker)[1:]
     return '\n'.join(part.split('\ndiff --git ', 1)[0] for part in parts)
 
 
@@ -51,11 +55,11 @@ def registry_function(source):
 class IokitGpuRegistryTests(unittest.TestCase):
     def test_new_files_are_tracked_by_the_manifest(self):
         manifest = json.loads((ROOT / 'upstream/manifest.json').read_text())
-        component = next(c for c in manifest['components'] if c['patch'] == PATCH)
+        component = next(c for c in manifest['components'] if combined_path(c) == PATCH)
         for path in ('src/IOGraphicsAccelerator.h', 'src/IOGraphicsAccelerator.mm', IDS):
             self.assertIn(path, component['new_files'])
             self.assertIn('new file mode', patch_section(path))
-        files = set(re.findall(r'^diff --git \w/(\S+) ', (ROOT / PATCH).read_text(), re.M))
+        files = set(re.findall(r'^diff --git \w/(\S+) ', patch_file(PATCH).read_text(), re.M))
         self.assertEqual(component['modified_files'], len(files - set(component['new_files'])))
 
     def test_accelerator_is_built_and_registered(self):
@@ -66,7 +70,7 @@ class IokitGpuRegistryTests(unittest.TestCase):
 
     def test_ethernet_interface_is_built_registered_and_matches_platform_rom(self):
         manifest = json.loads((ROOT / 'upstream/manifest.json').read_text())
-        component = next(c for c in manifest['components'] if c['patch'] == PATCH)
+        component = next(c for c in manifest['components'] if combined_path(c) == PATCH)
         for path in ('src/IOEthernetInterface.h', 'src/IOEthernetInterface.mm'):
             self.assertIn(path, component['new_files'])
             self.assertIn('new file mode', patch_section(path))

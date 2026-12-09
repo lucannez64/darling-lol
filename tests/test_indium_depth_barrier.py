@@ -2,12 +2,16 @@
 from pathlib import Path
 import re
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def added(name):
-    patch = (ROOT / 'patches/metal--deps--indium.patch').read_text()
+    patch = patch_file('metal--deps--indium').read_text()
     marker = f'diff --git a/{name} b/{name}\n'
     section = patch.split(marker, 1)[1].split('\ndiff --git ', 1)[0]
     return ''.join(line[1:] + '\n' for line in section.splitlines() if line.startswith('+'))

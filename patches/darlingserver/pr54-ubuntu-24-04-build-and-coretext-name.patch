@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 14:02:24 +0200
+Subject: Fix darlingserver build on Ubuntu 24.04 and implement
+ CTFontCopyLocalizedName
+
+Origin: other, darling-lol pull request #54 (merged as e019bba72773)
+Forwarded: no
+
+diff --git a/src/process.cpp b/src/process.cpp
+index 180f37205a7c3cd6495e1cd625a440f4319bfed7..4faec1d535d8c3bb1240f99a6b25b2308d8cb6dd 100644
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -547,6 +547,37 @@ static bool parseMapsLine(const std::string& line, uintptr_t& start, uintptr_t&
+ #include <sys/ioctl.h>
+ #include <linux/fs.h>
+ #include <fcntl.h>
++// Distribution headers older than Linux 6.11 (Ubuntu 24.04 ships 6.8) lack the ioctl; its ABI is
++// fixed, so define it here. On an older running kernel the ioctl fails and the text parser is used.
++#ifndef PROCMAP_QUERY
++#include <linux/types.h>
++enum procmap_query_flags {
++	PROCMAP_QUERY_VMA_READABLE = 0x01,
++	PROCMAP_QUERY_VMA_WRITABLE = 0x02,
++	PROCMAP_QUERY_VMA_EXECUTABLE = 0x04,
++	PROCMAP_QUERY_VMA_SHARED = 0x08,
++	PROCMAP_QUERY_COVERING_OR_NEXT_VMA = 0x10,
++	PROCMAP_QUERY_FILE_BACKED_VMA = 0x20,
++};
++struct procmap_query {
++	__u64 size;
++	__u64 query_flags;
++	__u64 query_addr;
++	__u64 vma_start;
++	__u64 vma_end;
++	__u64 vma_flags;
++	__u64 vma_page_size;
++	__u64 vma_offset;
++	__u64 inode;
++	__u32 dev_major;
++	__u32 dev_minor;
++	__u32 vma_name_size;
++	__u32 build_id_size;
++	__u64 vma_name_addr;
++	__u64 build_id_addr;
++};
++#define PROCMAP_QUERY _IOWR('f', 17, struct procmap_query)
++#endif
+ static std::atomic<bool> procmapQueryUnsupported(false);
+ 
+ // Returns 0 on success, ENOENT when no VMA matches, -1 when the ioctl cannot be used (callers fall back to parsing

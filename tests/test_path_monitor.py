@@ -116,7 +116,7 @@ class PathMonitorTests(unittest.TestCase):
 
     def test_manifest_counts_the_patched_files(self):
         manifest = json.loads((ROOT / 'upstream/manifest.json').read_text())
-        component = next(c for c in manifest['components'] if c['patch'] == PATCH)
+        component = next(c for c in manifest['components'] if c.get('patch') == PATCH)
         files = set(re.findall(r'^diff --git \w/(\S+) ', (ROOT / PATCH).read_text(), re.M))
         self.assertEqual(component['modified_files'], len(files - set(component['new_files'])))
 

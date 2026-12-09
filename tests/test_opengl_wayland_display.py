@@ -7,6 +7,10 @@ the Wayland display, and the present path that must not touch it.
 """
 from pathlib import Path
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 PATCH = 'patches/darling.patch'
@@ -15,7 +19,7 @@ CGL_INTERNAL_H = 'src/frameworks/OpenGL/include/OpenGL/CGLInternal.h'
 
 
 def _section(path):
-    sections = (ROOT / PATCH).read_text().split('diff --git ')
+    sections = patch_file(PATCH).read_text().split('diff --git ')
     return next(s for s in sections if s.startswith('a/' + path + ' b/'))
 
 

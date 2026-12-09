@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 11:58:04 +0100
+Subject: fix(metal): prevent the League 16.23 loading-screen crash
+
+Origin: other, darling-lol pull request #243 (merged as 395cd5a74ea9)
+Forwarded: no
+
+diff --git a/include/Metal/MTLCommandBuffer.h b/include/Metal/MTLCommandBuffer.h
+index 9045a84e3837e6131c47a0cd16dd14caf130dcf0..a4b545cdaa7d4eaac3e15958c5ca9c3947936609 100644
+--- a/include/Metal/MTLCommandBuffer.h
++++ b/include/Metal/MTLCommandBuffer.h
+@@ -26,6 +26,15 @@ typedef NS_ENUM(NSUInteger, MTLDispatchType) {
+ 	MTLDispatchTypeConcurrent = 1,
+ };
+ 
++typedef NS_ENUM(NSUInteger, MTLCommandBufferStatus) {
++	MTLCommandBufferStatusNotEnqueued = 0,
++	MTLCommandBufferStatusEnqueued = 1,
++	MTLCommandBufferStatusCommitted = 2,
++	MTLCommandBufferStatusScheduled = 3,
++	MTLCommandBufferStatusCompleted = 4,
++	MTLCommandBufferStatusError = 5,
++};
++
+ typedef void (^MTLCommandBufferHandler)(id<MTLCommandBuffer>);
+ 
+ @protocol MTLCommandBuffer <NSObject>
+@@ -33,6 +42,9 @@ typedef void (^MTLCommandBufferHandler)(id<MTLCommandBuffer>);
+ @property(readonly) id<MTLCommandQueue> commandQueue;
+ @property (readonly) id<MTLDevice> device;
+ @property(nullable, copy, atomic) NSString* label;
++@property(readonly) MTLCommandBufferStatus status;
++@property(readonly) CFTimeInterval GPUStartTime;
++@property(readonly) CFTimeInterval GPUEndTime;
+ 
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor: (MTLComputePassDescriptor*)computePassDescriptor;
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType: (MTLDispatchType)dispatchType;
+diff --git a/src/Metal/MTLCommandBuffer.mm b/src/Metal/MTLCommandBuffer.mm
+index 5eca9911c730403703cffc14b3665a92baad0e22..443f4e8d65ca5c10658eb091aed0f6ea741d8db7 100644
+--- a/src/Metal/MTLCommandBuffer.mm
++++ b/src/Metal/MTLCommandBuffer.mm
+@@ -256,6 +256,11 @@ struct MTLCommandBufferHandlerWrapper {
+ 
+ {
+ 	std::shared_ptr<Indium::CommandBuffer> _commandBuffer;
++	// League 16.23 polls `status` for MTLCommandBufferStatusCompleted; read from any thread.
++	std::atomic<NSUInteger> _status;
++	// Commit and completion times in seconds on the monotonic clock (Darling's mach_absolute_time base).
++	std::atomic<double> _gpuStartTime;
++	std::atomic<double> _gpuEndTime;
+ }
+ 
+ @synthesize device = _device;
+@@ -268,6 +273,9 @@ struct MTLCommandBufferHandlerWrapper {
+ 	self = [super init];
+ 	if (self != nil) {
+ 		_commandBuffer = commandBuffer;
++		_status.store(MTLCommandBufferStatusNotEnqueued, std::memory_order_relaxed);
++		_gpuStartTime.store(0, std::memory_order_relaxed);
++		_gpuEndTime.store(0, std::memory_order_relaxed);
+ 		_device = [commandQueue.device retain];
+ 		_commandQueue = [commandQueue retain];
+ 	}
+@@ -400,6 +408,21 @@ struct MTLCommandBufferHandlerWrapper {
+ 	return result;
+ }
+ 
++- (MTLCommandBufferStatus)status
++{
++	return (MTLCommandBufferStatus) _status.load(std::memory_order_acquire);
++}
++
++- (CFTimeInterval)GPUStartTime
++{
++	return _gpuStartTime.load(std::memory_order_acquire);
++}
++
++- (CFTimeInterval)GPUEndTime
++{
++	return _gpuEndTime.load(std::memory_order_acquire);
++}
++
+ - (void)addScheduledHandler:(MTLCommandBufferHandler)block
+ {
+     _commandBuffer->addScheduledHandler(MTLCommandBufferHandlerWrapper(block, self));
+@@ -509,6 +532,14 @@ struct MTLCommandBufferHandlerWrapper {
+ 	if (MTLDebugEnabled()) {
+ 		MTLDebugFlushPass(self);
+ 	}
++	_gpuStartTime.store(MTLTraceNow(), std::memory_order_release);
++	_status.store(MTLCommandBufferStatusCommitted, std::memory_order_release);
++	// The wrapper keeps this buffer alive until the handler has run, like every other completed handler here.
++	_commandBuffer->addCompletedHandler(MTLCommandBufferHandlerWrapper(^(id<MTLCommandBuffer> finished) {
++		MTLCommandBufferInternal* buffer = (MTLCommandBufferInternal*) finished;
++		buffer->_gpuEndTime.store(MTLTraceNow(), std::memory_order_release);
++		buffer->_status.store(MTLCommandBufferStatusCompleted, std::memory_order_release);
++	}, self));
+ 	_commandBuffer->commit();
+ 	if (MTLTimingEnabled()) {
+ 		MTLTraceTiming("commitCall", MTLTraceNow() - commitStart);

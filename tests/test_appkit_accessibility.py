@@ -2,6 +2,10 @@
 
 from pathlib import Path
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -9,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class AppKitAccessibilityChecks(unittest.TestCase):
     def test_full_screen_button_uses_macos_attribute_name(self):
-        patch = (ROOT / 'patches/cocotron.patch').read_text()
+        patch = patch_file('cocotron').read_text()
         expected = {
             'AppKit/include/AppKit/NSAccessibilityConstants.h':
                 '+APPKIT_EXPORT NSString *const NSAccessibilityFullScreenButtonAttribute;\n',

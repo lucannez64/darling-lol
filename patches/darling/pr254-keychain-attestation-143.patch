@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:21:13 +0100
+Subject: add: software Keychain support, RC 143 attestation findings,
+ process-name check on the configured prefix
+
+Origin: other, darling-lol pull request #254 (merged as 0b7567c51659)
+Forwarded: no
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 54f134873f90303cec4d8e431f3a62f7d24618ff..14db906129d974bf0a2f1a574a4bc3917e5aacc1 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -244,6 +244,12 @@ if (COMPONENT_system)
+ 	add_subdirectory(external/swift)
+ endif()
+ 
++# Security's software EC keys use the OpenSSL libcrypto dylib.
++if (COMPONENT_cli OR COMPONENT_dev_gui_common)
++	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "cli_gui_common")
++	add_subdirectory(external/openssl/src)
++endif()
++
+ if (COMPONENT_cli)
+ 	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "cli")
+ 
+@@ -251,7 +257,6 @@ if (COMPONENT_cli)
+ 	add_subdirectory(external/libutil)
+ 	add_subdirectory(xtrace)
+ 	add_subdirectory(external/libxslt)
+-	add_subdirectory(external/openssl/src)
+ 	add_subdirectory(external/nghttp2)
+ 	add_subdirectory(external/passwordserver_sasl)
+ 	add_subdirectory(external/curl)

@@ -1,15 +1,13 @@
 """The pipeline cache is saved by a per-device worker, never on a game or submission thread."""
-from pathlib import Path
 import re
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / 'patches/metal--deps--indium.patch'
+from patch_sources import patch_text
 
 
 def section(name):
     marker = f'diff --git a/{name} b/{name}\n'
-    return PATCH.read_text().split(marker, 1)[1].split('\ndiff --git ', 1)[0]
+    return patch_text('metal--deps--indium').split(marker, 1)[1].split('\ndiff --git ', 1)[0]
 
 
 def postimages(name):

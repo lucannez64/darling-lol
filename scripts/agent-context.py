@@ -130,7 +130,7 @@ SOURCES = (
     "tools/run-riot-client.sh",
     "tools/session-supervisor.py",
     "tools/exec-guest.py",
-    "patches/darlingserver.patch",
+    "patches/darlingserver/series",
 )
 
 MARKDOWN_LINK = re.compile(r"\[[^\]]*\]\(\s*<?([^)>\s]+)>?(?:\s+[^)]*)?\)")
@@ -308,9 +308,15 @@ def check(root=ROOT, reads=READS, scripts=SCRIPTS, flags=FLAGS,
         if not source.is_file():
             errors.append(f"missing flag source: {path}")
             continue
-        source_body = _read_utf8(source, errors, "flag source", path)
-        if source_body is not None:
-            source_text.append(_code_without_comments(source_body, source))
+        files = [source]
+        if source.name == "series":
+            # A patch series (docs/PATCH_QUEUE.md): read every patch it lists.
+            listed = [line.split("#", 1)[0].strip() for line in source.read_text().splitlines()]
+            files = [source.parent / name for name in listed if name]
+        for file in files:
+            source_body = _read_utf8(file, errors, "flag source", str(file.relative_to(root)))
+            if source_body is not None:
+                source_text.append(_code_without_comments(source_body, file))
     source_code = "\n".join(source_text)
 
     _check_flag_entries("rendered Markdown index",
