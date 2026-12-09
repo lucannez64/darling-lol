@@ -472,7 +472,14 @@ class RuntimeDevTests(unittest.TestCase):
         self.assertEqual(status, 'fail')
         self.assertIn('/home/u/.darling/dev in the prefix hides', message)
         self.assertIn('random_device got EOF', message)
-        self.assertIn('`sudo rm -rf /home/u/.darling/dev`', message)
+        self.assertIn('`sudo rm -rf -- /home/u/.darling/dev`', message)
+
+    def test_a_prefix_dev_with_spaces_is_shell_quoted(self):
+        status, message = doctor.check_runtime_dev(facts(runtime_dir='/usr/local/libexec/darling',
+                                                         prefix='/home/u/Darling Prefix',
+                                                         prefix_dev={'kind': 'dir', 'target': ''}))
+        self.assertEqual(status, 'fail')
+        self.assertIn("`sudo rm -rf -- '/home/u/Darling Prefix/dev'`", message)
 
     def test_a_prefix_dev_is_cleared_with_the_relink(self):
         status, message = doctor.check_runtime_dev(facts(runtime_dir='/usr/local/libexec/darling',
@@ -480,7 +487,7 @@ class RuntimeDevTests(unittest.TestCase):
                                                          runtime_dev={'kind': 'dir', 'target': ''},
                                                          prefix_dev={'kind': 'file', 'target': ''}))
         self.assertEqual(status, 'fail')
-        self.assertIn('`sudo rm -rf /home/u/.darling/dev && sudo rm -rf /usr/local/libexec/darling/dev && '
+        self.assertIn('`sudo rm -rf -- /home/u/.darling/dev && sudo rm -rf /usr/local/libexec/darling/dev && '
                       'sudo ln -s /Volumes/SystemRoot/dev /usr/local/libexec/darling/dev`', message)
 
     def test_gather_reads_the_prefix_dev(self):

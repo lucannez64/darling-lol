@@ -920,10 +920,10 @@ sudo rm -rf /usr/local/libexec/darling/dev
 sudo ln -s /Volumes/SystemRoot/dev /usr/local/libexec/darling/dev
 ```
 
-If the installer still stops with `random_device got EOF` after the relink ([issue #432](https://github.com/lucannez64/darling-lol/issues/432)), the prefix holds its own `dev` from the time the link was broken. Darling mounts the prefix over `libexec/darling`, so that directory still hides the link, and `/dev/urandom` reads as an empty file. Outside Darling, `~/.darling` shows only what the guest wrote; Darling never writes a `dev` there itself. The doctor reports it under "Darling /dev". With the clients closed:
+If the installer still stops with `random_device got EOF` after the relink ([issue #432](https://github.com/lucannez64/darling-lol/issues/432)), the prefix holds its own `dev` from the time the link was broken. Darling mounts the prefix over `libexec/darling`, so that directory still hides the link, and `/dev/urandom` reads as an empty file. Outside Darling, the active prefix (`~/.darling` by default, or the path configured with `--set-prefix`) shows only what the guest wrote; Darling never writes a `dev` there itself. The doctor reports the exact path under "Darling /dev". With the clients closed (replacing `~/.darling` with your active prefix if moved):
 
 ```sh
-sudo rm -rf ~/.darling/dev
+sudo rm -rf -- ~/.darling/dev
 ```
 
 ## Task bar shows a generic X11 icon for the Riot and League windows

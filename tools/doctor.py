@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -839,7 +840,7 @@ def check_runtime_dev(facts):
     # empty files, and the installer stops with `random_device got EOF`.
     prefix_dev = str(Path(facts.get('prefix', '~/.darling')) / 'dev')
     shadowed = (facts.get('prefix_dev') or {'kind': 'missing'})['kind'] != 'missing'
-    clear = '%srm -rf %s' % (sudo, prefix_dev)
+    clear = '%srm -rf -- %s' % (sudo, shlex.quote(prefix_dev))
     if state['kind'] == 'link' and state['target'].rstrip('/') == GUEST_HOST_DEV:
         if shadowed:
             return 'fail', ('%s in the prefix hides the runtime /dev link, so the guest reads empty '
