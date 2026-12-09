@@ -171,12 +171,19 @@ def split(component: dict[str, Any], repo: Path, ref: str = 'HEAD', root: Path =
         pending.clear()
     if pending:
         notes.append('the newest history entries never applied; the branch stops before them')
-    current = (root / patchseries.combined_path(component))
-    if current.is_file():
-        want = tree_with(repo, base, [('current patch', current.read_text())])
-        if want != tree:
-            raise QueueError(f'{branch}: history does not rebuild the current {current.name}; '
-                             'commit or stash local edits to it first')
+    if patchseries.is_series(component):
+        if (root / component['series']).is_file():
+            want = tree_with(repo, base, [('current series', patchseries.component_patch_text(component, root))])
+            if want != tree:
+                raise QueueError(f'{branch}: history does not rebuild {component["series"]}; '
+                                 'commit or stash local edits to it first')
+    else:
+        current = root / component['patch']
+        if current.is_file():
+            want = tree_with(repo, base, [('current patch', current.read_text())])
+            if want != tree:
+                raise QueueError(f'{branch}: history does not rebuild the current {current.name}; '
+                                 'commit or stash local edits to it first')
     git(repo, 'update-ref', f'refs/heads/{branch}', tip)
     return tip, notes
 
@@ -226,6 +233,15 @@ def import_queue(component: dict[str, Any], repo: Path, worktree: Path, root: Pa
 
 # ---------------------------------------------------------------- export
 
+SAFE_STEM_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+
+
+def validate_stem(stem: str, commit: str) -> str:
+    if not SAFE_STEM_RE.fullmatch(stem) or '..' in stem:
+        raise QueueError(f'{commit[:12]}: invalid {NAME_TRAILER}: {stem!r}')
+    return stem
+
+
 def strip_trailer(mail: str) -> str:
     head, sep, rest = mail.partition('\ndiff --git ')
     head = re.sub(rf'(?m)^{NAME_TRAILER}: .*\n', '', head)
@@ -252,7 +268,7 @@ def export(component: dict[str, Any], repo: Path, base: str | None = None, branc
     for commit in commits:
         msg = str(git(repo, 'log', '-1', '--format=%B', commit))
         trailer = re.search(rf'(?m)^{NAME_TRAILER}: (\S+)\s*$', msg)
-        stem = trailer.group(1) if trailer else slug(msg.splitlines()[0] if msg else commit[:12])
+        stem = validate_stem(trailer.group(1), commit) if trailer else slug(msg.splitlines()[0] if msg else commit[:12])
         mail = str(git(repo, 'format-patch', '-1', '--stdout', '--zero-commit', '--no-signature',
                        '--no-stat', '--keep-subject', '--full-index', '--no-renames', commit))
         if '\ndiff --git ' not in mail:
@@ -272,6 +288,4 @@ def export(component: dict[str, Any], repo: Path, base: str | None = None, branc
     for stale in old - {f for f, _ in files}:
         (folder / stale).unlink(missing_ok=True)
     (folder / 'series').write_text(''.join(f + '\n' for f, _ in files))
-    if convert and not patchseries.is_series(component):
-        (root / component['patch']).unlink(missing_ok=True)
     return [f for f, _ in files]

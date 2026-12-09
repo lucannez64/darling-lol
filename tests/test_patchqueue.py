@@ -210,6 +210,23 @@ class PatchQueueTests(unittest.TestCase):
         self.assertEqual(status["patch"], "patches/demo/series")
         self.assertEqual(status["hunk_errors"], [])
 
+    def test_export_rejects_unsafe_pq_name_trailers(self) -> None:
+        self.split_and_convert()
+        worktree = Path(self.tmp.name) / "pq-bad-name"
+        self.assertEqual(self.f.pq("import", "demo", "--force", "--worktree", str(worktree)), 0, self.f.output)
+        for bad in ("../escape", "/abs", "fix#1"):
+            msg = git(worktree, "log", "-1", "--format=%B")
+            patched = "\n".join(l for l in msg.splitlines() if not l.startswith("Pq-Name:")) + f"\nPq-Name: {bad}\n"
+            git(worktree, "commit", "--amend", "-q", "-m", patched)
+            self.assertEqual(self.f.pq("export", "demo"), 1)
+            self.assertIn("invalid Pq-Name", self.f.output)
+
+    def test_hunk_verifier_ignores_git_format_patch_signature(self) -> None:
+        self.split_and_convert()
+        first = (self.f.project / "patches/demo" / self.f.series()[0]).read_text()
+        with_sig = first.rstrip("\n") + "\n-- \n2.47.0\n\n"
+        self.assertEqual(patchkit.verify_hunk_counts(with_sig, "signed.patch"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -395,7 +395,11 @@ def verify_hunk_counts(patch_text: str, label: str = "<patch>") -> list[str]:
             i += 1
             while i < len(lines) and not lines[i].startswith("@@ "):
                 body_line = lines[i]
-                if body_line.startswith("+"):
+                if body_line == "-- " and got_old == exp_old and got_new == exp_new:
+                    # git format-patch mail signature footer after a complete hunk
+                    i = len(lines)
+                    break
+                elif body_line.startswith("+"):
                     got_new += 1
                 elif body_line.startswith("-"):
                     got_old += 1
@@ -1326,6 +1330,7 @@ def cmd_pq(args: argparse.Namespace) -> int:
         else:
             with _file_lock(root / "patches" / f".{name}.pq.lock"):
                 was_series = patchseries.is_series(comp)
+                old_patch = None if was_series else (root / comp["patch"])
                 entries = patchqueue.export(comp, repo, args.base, args.branch, root, convert=args.convert)
                 # Keep the manifest's key order: "series" takes the place of "patch".
                 fields = [(("series", f"patches/{name}/series") if key == "patch" else (key, value))
@@ -1341,6 +1346,8 @@ def cmd_pq(args: argparse.Namespace) -> int:
                 if "new_files" in comp:
                     comp["new_files"] = new
                 save_manifest(manifest, root)
+                if old_patch is not None:
+                    old_patch.unlink(missing_ok=True)
                 verb = "Wrote" if was_series else "Converted to"
                 print(f"{verb} {comp['series']}: {len(entries)} patch(es)")
     except patchqueue.QueueError as exc:

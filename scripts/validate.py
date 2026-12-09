@@ -68,6 +68,7 @@ for c in manifest['components']:
             hunk_line=i+1;i+=1;old_got=new_got=0
             while i<len(lines) and not lines[i].startswith(('diff --git ','@@ ','--- ','+++ ')):
                 ln=lines[i]
+                if ln=='-- ' and old_got==old_exp and new_got==new_exp:i=len(lines);break
                 if ln.startswith('-'):old_got+=1
                 elif ln.startswith('+'):new_got+=1
                 elif ln.startswith(' '):old_got+=1;new_got+=1
