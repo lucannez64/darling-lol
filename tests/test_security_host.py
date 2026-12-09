@@ -59,6 +59,18 @@ class SecurityHostTests(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertEqual(added_file(patch, path), expected)
 
+    def test_libxml_include_stays_outside_extern_c(self):
+        # libxml2 built with ICU (Ubuntu 24.04 and derivatives) includes
+        # <unicode/ucnv.h> from encoding.h, which defines C++ templates;
+        # inside an extern "C" block those fail with "templates must have
+        # C++ linkage". cs_verify.cpp is the only C++ consumer of the header.
+        source = added_file('patches/darlingserver.patch', 'src/cs_verify.cpp')
+        start = source.index('extern "C" {')
+        close = source.index('\n}', start)
+        include = '#include <darlingserver/dc_entitlements.h>'
+        self.assertNotIn(include, source[start:close])
+        self.assertIn(include, source[close:])
+
     def test_plist_policy(self):
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'libxml-2.0'], text=True).split()
         result = self.compile_run((ROOT / 'tests/security/host_entitlements.c').read_text(), flags)
