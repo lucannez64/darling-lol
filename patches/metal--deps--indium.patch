@@ -3652,7 +3652,7 @@ index 322e186..1817510 100644
  
  	for (const auto& index: queueFamilyIndices) {
  		VkQueue queue;
-@@ -294,9 +608,458 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
+@@ -294,9 +608,466 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
  			abort();
  		}
  	}
@@ -4068,13 +4068,21 @@ index 322e186..1817510 100644
 +	std::lock_guard<std::mutex> lock(_pipelineCacheMutex);
 +	if (_pipelineCachePath.empty() || _pipelineCacheUnsaved.load(std::memory_order_relaxed) == 0) return;
 +
++	/* darling-lol: claim the pending count before snapshotting the cache. Clearing it after
++	 * the write instead discards an increment another thread made between the snapshot and
++	 * the clear, and that pipeline is then never persisted unless a later creation
++	 * re-dirties the counter. Every early return restores the claim. */
++	const uint32_t claimed = _pipelineCacheUnsaved.exchange(0, std::memory_order_relaxed);
++
 +	size_t dataSize = 0;
 +	if (DynamicVK::vkGetPipelineCacheData(_device, _pipelineCache, &dataSize, nullptr) != VK_SUCCESS ||
 +	    dataSize < sizeof(VkPipelineCacheHeaderVersionOne)) {
++		_pipelineCacheUnsaved.fetch_add(claimed, std::memory_order_relaxed);
 +		return;
 +	}
 +	std::vector<uint8_t> data(dataSize);
 +	if (DynamicVK::vkGetPipelineCacheData(_device, _pipelineCache, &dataSize, data.data()) != VK_SUCCESS) {
++		_pipelineCacheUnsaved.fetch_add(claimed, std::memory_order_relaxed);
 +		return;
 +	}
 +	std::string tmpPath = _pipelineCachePath + ".tmp." + std::to_string(getpid());
@@ -4082,12 +4090,12 @@ index 322e186..1817510 100644
 +		bool ok = fwrite(data.data(), 1, dataSize, f) == dataSize;
 +		fclose(f);
 +		if (ok && rename(tmpPath.c_str(), _pipelineCachePath.c_str()) == 0) {
-+			_pipelineCacheUnsaved.store(0, std::memory_order_relaxed);
 +			_pipelineCacheLastSaveNs.store(monotonicNs(), std::memory_order_relaxed);
 +			return;
 +		}
 +	}
 +	unlink(tmpPath.c_str());
++	_pipelineCacheUnsaved.fetch_add(claimed, std::memory_order_relaxed);
 +}
 +
 +namespace {
