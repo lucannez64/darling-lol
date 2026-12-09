@@ -129,7 +129,7 @@ class FetchPathspecsTests(unittest.TestCase):
         }
         with patch.dict(os.environ, clean, clear=False):
             self.assertEqual(self.namespace['fetch_pathspecs'](self.checkout),
-                             ['src/external/xnu', 'src/external/WTF'])
+                             ['src/external/xnu', 'src/external/WTF', 'src/external/ruby'])
         with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'stock'}):
             self.assertEqual(
                 self.namespace['fetch_pathspecs'](self.checkout),
@@ -142,9 +142,9 @@ class FetchPathspecsTests(unittest.TestCase):
                                      'RCLOL_SKIP_OPENJDK': 'OFF'}):
             self.assertEqual(
                 self.namespace['fetch_pathspecs'](self.checkout),
-                ['src/external/xnu', 'src/external/WTF', 'src/external/libressl-2.2.9',
-                 'src/external/libressl-2.5.5', 'src/external/libressl-2.6.5',
-                 'src/external/openjdk'],
+                ['src/external/xnu', 'src/external/WTF', 'src/external/ruby',
+                 'src/external/libressl-2.2.9', 'src/external/libressl-2.5.5',
+                 'src/external/libressl-2.6.5', 'src/external/openjdk'],
             )
         with patch.dict(os.environ, {**clean, 'RCLOL_FETCH_ALL_SUBMODULES': '1'}):
             self.assertEqual(len(self.namespace['fetch_pathspecs'](self.checkout)), 16)
@@ -179,7 +179,8 @@ class FetchPathspecsTests(unittest.TestCase):
         with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'webkit'}):
             self.assertEqual(
                 self.namespace['fetch_pathspecs'](self.checkout),
-                ['src/external/xnu', 'src/external/WTF', 'src/external/bmalloc'],
+                ['src/external/xnu', 'src/external/WTF', 'src/external/bmalloc',
+                 'src/external/ruby'],
             )
 
     def test_component_semicolons_and_cmake_false_values_match_cmake(self):
@@ -209,9 +210,9 @@ class FetchPathspecsTests(unittest.TestCase):
             ):
                 self.assertEqual(
                     self.namespace['fetch_pathspecs'](self.checkout),
-                    ['src/external/xnu', 'src/external/WTF', 'src/external/libressl-2.2.9',
-                     'src/external/libressl-2.5.5', 'src/external/libressl-2.6.5',
-                     'src/external/openjdk'],
+                    ['src/external/xnu', 'src/external/WTF', 'src/external/ruby',
+                     'src/external/libressl-2.2.9', 'src/external/libressl-2.5.5',
+                     'src/external/libressl-2.6.5', 'src/external/openjdk'],
                 )
 
 
@@ -237,29 +238,40 @@ class SkippedSubmoduleLinkTests(unittest.TestCase):
             fetched = set(ns['fetch_pathspecs'](SOURCE))
         skipped = sorted(all_submodules - fetched)
         # prepare.py's scrubbed environment: a hook's GIT_INDEX_FILE must not pick the index.
-        listing = ns['git_run'](['git', '-C', str(SOURCE), 'ls-files', '-s', '--', 'src'],
-                                text=True, capture_output=True, check=True).stdout
-        links = []
-        for line in listing.splitlines():
-            meta, path = line.split('\t', 1)
-            mode, blob, _ = meta.split(' ')
-            if mode == '120000':
-                links.append((path, blob))
-        # The index holds the link target, so a link missing from the worktree is still checked.
-        targets = load_prepare()['git_run'](
-            ['git', '-C', str(SOURCE), 'cat-file', '--batch'],
-            input=''.join(blob + '\n' for _, blob in links).encode(),
-            capture_output=True, check=True).stdout
-        offenders = []
-        offset = 0
-        for path, _ in links:
-            header_end = targets.index(b'\n', offset)
-            size = int(targets[offset:header_end].split()[2])
-            target = targets[header_end + 1:header_end + 1 + size].decode()
-            offset = header_end + 1 + size + 1
-            resolved = os.path.normpath(os.path.join(os.path.dirname(path), target))
-            if any(resolved == s or resolved.startswith(s + '/') for s in skipped):
-                offenders.append(f'{path} -> {resolved}')
+        git_run = ns['git_run']
+
+        def scan_links(repo, base_rel, *ls_args):
+            listing = git_run(['git', '-C', str(repo), 'ls-files', '-s', *ls_args],
+                              text=True, capture_output=True, check=True).stdout
+            links = []
+            for line in listing.splitlines():
+                meta, path = line.split('\t', 1)
+                mode, blob, _ = meta.split(' ')
+                if mode == '120000':
+                    links.append((path, blob))
+            if not links:
+                return []
+            targets = git_run(
+                ['git', '-C', str(repo), 'cat-file', '--batch'],
+                input=''.join(blob + '\n' for _, blob in links).encode(),
+                capture_output=True, check=True).stdout
+            found = []
+            offset = 0
+            for path, _ in links:
+                header_end = targets.index(b'\n', offset)
+                size = int(targets[offset:header_end].split()[2])
+                target = targets[header_end + 1:header_end + 1 + size].decode()
+                offset = header_end + 1 + size + 1
+                full_path = os.path.join(base_rel, path) if base_rel else path
+                resolved = os.path.normpath(os.path.join(os.path.dirname(full_path), target))
+                if any(resolved == s or resolved.startswith(s + '/') for s in skipped):
+                    found.append(f'{full_path} -> {resolved}')
+            return found
+
+        offenders = scan_links(SOURCE, '', '--', 'src')
+        for sub in sorted(fetched):
+            if (SOURCE / sub / '.git').exists():
+                offenders.extend(scan_links(SOURCE / sub, sub))
         self.assertEqual(offenders, [])
 
 

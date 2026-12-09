@@ -8304,7 +8304,7 @@ index bfe3839..8d7d1cb 100644
  - (void) frameChanged;
  - (void) setLastKnownCursorPosition: (CGPoint) point;
 diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
-index f4925b6..2e39c16 100644
+index f4925b6..1691599 100644
 --- a/AppKit/X11.backend/X11Window.m
 +++ b/AppKit/X11.backend/X11Window.m
 @@ -18,13 +18,17 @@
@@ -8477,7 +8477,7 @@ index f4925b6..2e39c16 100644
      if (path == nil) {
          NSLog(@"Cannot find an icon file named %@", name);
          return nil;
-@@ -91,16 +214,42 @@ static NSData *makeWindowIcon() {
+@@ -91,39 +214,75 @@ static NSData *makeWindowIcon() {
          return nil;
      }
  
@@ -8519,16 +8519,26 @@ index f4925b6..2e39c16 100644
 +            [image release];
 +            continue;
 +        }
-+        [sizes addIndex: edge];
  
-         // Render the image in ARGB.
+-        // Render the image in ARGB.
++        // Render the image in ARGB. A rendition whose context or pixels cannot
++        // be allocated is skipped; its size stays free for a later image.
          O2BitmapContext *context = (O2BitmapContext *) O2BitmapContextCreate(
-@@ -108,22 +257,22 @@ static NSData *makeWindowIcon() {
+                 NULL, width, height, 8, width * 4, colorSpace,
                  kO2ImageAlphaPremultipliedFirst | kO2BitmapByteOrder32Host);
++        if (context == nil) {
++            [image release];
++            continue;
++        }
  
          [context drawImage: image inRect: O2RectMake(0, 0, width, height)];
 -        int *imageData = O2BitmapContextGetData(context);
 +        uint32_t *imageData = O2BitmapContextGetData(context);
++        if (imageData == NULL) {
++            [context release];
++            [image release];
++            continue;
++        }
  
 -        // Convert to the format accepted by Xlib.
 +        // Convert to the format accepted by Xlib: one long per pixel holding
@@ -8551,10 +8561,11 @@ index f4925b6..2e39c16 100644
 -        [res appendData: data];
 +        [icon appendBytes: &size length: sizeof(size)];
 +        [icon appendData: data];
++        [sizes addIndex: edge];
  
          [context release];
          [image release];
-@@ -132,6 +281,12 @@ static NSData *makeWindowIcon() {
+@@ -132,6 +291,12 @@ static NSData *makeWindowIcon() {
      [colorSpace release];
      [imageSource release];
  
@@ -8567,7 +8578,7 @@ index f4925b6..2e39c16 100644
      return res;
  }
  
-@@ -158,53 +313,88 @@ static NSData *makeWindowIcon() {
+@@ -158,53 +323,88 @@ static NSData *makeWindowIcon() {
      X11Display* x11disp = (X11Display *) [NSDisplay currentDisplay];
      _display = [x11disp display];
  
@@ -8693,7 +8704,7 @@ index f4925b6..2e39c16 100644
  
      [self syncDelegateProperties];
  
-@@ -217,7 +407,20 @@ static NSData *makeWindowIcon() {
+@@ -217,7 +417,20 @@ static NSData *makeWindowIcon() {
                              .res_class = (char *) name};
      XSetClassHint(_display, _window, &classHint);
  
@@ -8715,7 +8726,7 @@ index f4925b6..2e39c16 100644
  
      _isModal = [delegate isSheet] || [NSApp modalWindow] == delegate;
      // FIXME: There should be no need for this.
-@@ -245,7 +448,9 @@ static NSData *makeWindowIcon() {
+@@ -245,7 +458,9 @@ static NSData *makeWindowIcon() {
      if (isTransient && [NSApp mainWindow]) {
          X11Window *mainWindow =
                  (X11Window *) [[NSApp mainWindow] platformWindow];
@@ -8726,7 +8737,7 @@ index f4925b6..2e39c16 100644
      }
  
      _xic = XCreateIC(x11disp->_xim,
-@@ -254,19 +459,96 @@ static NSData *makeWindowIcon() {
+@@ -254,19 +469,96 @@ static NSData *makeWindowIcon() {
          XNFocusWindow, _window,
          NULL);
  
@@ -8829,7 +8840,7 @@ index f4925b6..2e39c16 100644
  }
  
  - (void) dealloc {
-@@ -279,24 +561,72 @@ static NSData *makeWindowIcon() {
+@@ -279,24 +571,72 @@ static NSData *makeWindowIcon() {
      return _styleMask;
  }
  
@@ -8918,7 +8929,7 @@ index f4925b6..2e39c16 100644
      if (!_mapped) {
          long states[2];
          int states_cnt = 0;
-@@ -304,7 +634,7 @@ static NSData *makeWindowIcon() {
+@@ -304,7 +644,7 @@ static NSData *makeWindowIcon() {
              states[states_cnt++] =
                      (long) XInternAtom(_display, "_NET_WM_STATE_MODAL", False);
          }
@@ -8927,7 +8938,7 @@ index f4925b6..2e39c16 100644
              states[states_cnt++] = (long) XInternAtom(
                      _display, "_NET_WM_STATE_FULLSCREEN", False);
          }
-@@ -312,14 +642,13 @@ static NSData *makeWindowIcon() {
+@@ -312,14 +652,13 @@ static NSData *makeWindowIcon() {
                          XInternAtom(_display, "_NET_WM_STATE", False), XA_ATOM,
                          32, PropModeReplace, (const unsigned char *) states,
                          states_cnt);
@@ -8944,7 +8955,7 @@ index f4925b6..2e39c16 100644
          event.data.l[1] =
                  (long) XInternAtom(_display, "_NET_WM_STATE_FULLSCREEN", False);
          event.data.l[3] = 1;
-@@ -327,6 +656,48 @@ static NSData *makeWindowIcon() {
+@@ -327,6 +666,48 @@ static NSData *makeWindowIcon() {
                     SubstructureNotifyMask | SubstructureRedirectMask,
                     (XEvent *) &event);
      }
@@ -8993,7 +9004,7 @@ index f4925b6..2e39c16 100644
  }
  
  - (void) setStyleMask: (NSUInteger) mask {
-@@ -338,7 +709,6 @@ static NSData *makeWindowIcon() {
+@@ -338,7 +719,6 @@ static NSData *makeWindowIcon() {
  }
  
  + (void) removeDecorationForWindow: (Window) w onDisplay: (Display *) dpy {
@@ -9001,7 +9012,7 @@ index f4925b6..2e39c16 100644
      struct {
          unsigned long flags;
          unsigned long functions;
-@@ -356,11 +726,25 @@ static NSData *makeWindowIcon() {
+@@ -356,11 +736,25 @@ static NSData *makeWindowIcon() {
  
  - (void) ensureMapped {
      if (!_mapped) {
@@ -9027,7 +9038,7 @@ index f4925b6..2e39c16 100644
  - (void) showWindowWithoutActivation {
      [self ensureMapped];
  }
-@@ -377,15 +761,27 @@ static NSData *makeWindowIcon() {
+@@ -377,15 +771,27 @@ static NSData *makeWindowIcon() {
  - (void) syncDelegateProperties {
      long mask = KeyPressMask | KeyReleaseMask | ExposureMask |
                  StructureNotifyMask | EnterWindowMask | LeaveWindowMask |
@@ -9060,7 +9071,7 @@ index f4925b6..2e39c16 100644
      // TODO: background color
  }
  
-@@ -393,6 +789,24 @@ static NSData *makeWindowIcon() {
+@@ -393,6 +799,24 @@ static NSData *makeWindowIcon() {
      // This is essentially dealloc; we release our contexts
      // and windows, but unlike dealloc, this method can be called
      // several times, so set everything to nil/NULL/0.
@@ -9085,7 +9096,7 @@ index f4925b6..2e39c16 100644
      [_context release];
      _context = nil;
  
-@@ -421,10 +835,254 @@ static NSData *makeWindowIcon() {
+@@ -421,10 +845,254 @@ static NSData *makeWindowIcon() {
      }
  }
  
@@ -9340,7 +9351,7 @@ index f4925b6..2e39c16 100644
  - (O2Context *) createCGContextIfNeeded {
      if (_context == nil) {
          O2ColorSpaceRef colorSpace = O2ColorSpaceCreateDeviceRGB();
-@@ -470,14 +1128,33 @@ static NSData *makeWindowIcon() {
+@@ -470,14 +1138,33 @@ static NSData *makeWindowIcon() {
      const char *text = [title cString];
      XStringListToTextProperty((char **) &text, 1, &prop);
      XSetWMName(_display, _window, &prop);
@@ -9375,7 +9386,7 @@ index f4925b6..2e39c16 100644
  }
  
  - (void) setHasShadow: (BOOL) value {
-@@ -488,6 +1165,25 @@ static NSData *makeWindowIcon() {
+@@ -488,6 +1175,25 @@ static NSData *makeWindowIcon() {
      _level = value;
  }
  
@@ -9401,7 +9412,7 @@ index f4925b6..2e39c16 100644
  - (void) setOpaque: (BOOL) value {
      _isOpaque = value;
  }
-@@ -516,9 +1212,15 @@ static NSData *makeWindowIcon() {
+@@ -516,9 +1222,15 @@ static NSData *makeWindowIcon() {
      _mapped = NO;
  }
  
@@ -9419,7 +9430,7 @@ index f4925b6..2e39c16 100644
  
      if (!other) {
          XRaiseWindow(_display, _window);
-@@ -529,8 +1231,8 @@ static NSData *makeWindowIcon() {
+@@ -529,8 +1241,8 @@ static NSData *makeWindowIcon() {
  }
  
  - (void) placeBelowWindow: (NSInteger) otherNumber {
@@ -9430,7 +9441,7 @@ index f4925b6..2e39c16 100644
  
      if (!other) {
          XLowerWindow(_display, _window);
-@@ -541,8 +1243,23 @@ static NSData *makeWindowIcon() {
+@@ -541,8 +1253,23 @@ static NSData *makeWindowIcon() {
  }
  
  - (void) makeKey {
@@ -9455,7 +9466,7 @@ index f4925b6..2e39c16 100644
  }
  
  - (void) makeMain {
-@@ -559,7 +1276,29 @@ static NSData *makeWindowIcon() {
+@@ -559,7 +1286,29 @@ static NSData *makeWindowIcon() {
      XRaiseWindow(_display, _window);
  }
  
@@ -9485,7 +9496,7 @@ index f4925b6..2e39c16 100644
      Atom wmState = XInternAtom(_display, "_NET_WM_STATE", FALSE);
      Atom hiddenState = XInternAtom(_display, "_NET_WM_STATE_HIDDEN", FALSE);
  
-@@ -593,8 +1332,10 @@ static NSData *makeWindowIcon() {
+@@ -593,8 +1342,10 @@ static NSData *makeWindowIcon() {
      if (_cglContext == NULL) {
          CGLError error;
  
@@ -9498,7 +9509,7 @@ index f4925b6..2e39c16 100644
              NSLog(@"CGLCreateContext failed at %s %d with error %d", __FILE__,
                    __LINE__, error);
  
-@@ -615,6 +1356,14 @@ static NSData *makeWindowIcon() {
+@@ -615,6 +1366,14 @@ static NSData *makeWindowIcon() {
  }
  
  - (void) openGLFlushBuffer {
@@ -9513,7 +9524,7 @@ index f4925b6..2e39c16 100644
      CGLError error;
  
      CGLContextObj prevContext = CGLGetCurrentContext();
-@@ -652,7 +1401,7 @@ static NSData *makeWindowIcon() {
+@@ -652,7 +1411,7 @@ static NSData *makeWindowIcon() {
  }
  
  - (O2Rect) frame {
@@ -9522,7 +9533,7 @@ index f4925b6..2e39c16 100644
  }
  
  static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
-@@ -666,6 +1415,7 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
+@@ -666,6 +1425,7 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
  }
  
  - (void) frameChanged {
@@ -9530,7 +9541,7 @@ index f4925b6..2e39c16 100644
      XErrorHandler previousHandler = XSetErrorHandler(ignoreBadWindow);
      @try {
          Window root, parent;
-@@ -710,19 +1460,13 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
+@@ -710,19 +1470,13 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
      [_deviceDictionary addEntriesFromDictionary: entries];
  }
  
@@ -20232,14 +20243,15 @@ index 48693da0c..536e06df2 100644
  - (void)prepareRender;
  
 diff --git a/Onyx2D/O2ImageSource_ICNS.m b/Onyx2D/O2ImageSource_ICNS.m
-index d2ecdf3..8f8ecd5 100644
+index d2ecdf3..1a8b2f7 100644
 --- a/Onyx2D/O2ImageSource_ICNS.m
 +++ b/Onyx2D/O2ImageSource_ICNS.m
-@@ -21,6 +21,237 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+@@ -21,6 +21,261 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
  #import <Onyx2D/O2DataProvider.h>
  #import <Onyx2D/O2Image.h>
  #import <Onyx2D/O2ImageSource_ICNS.h>
 +#include <string.h>
++#include <pthread.h>
 +#include <stdlib.h>
 +
 +/* darling-lol: JPEG 2000 entries. Older iconutil and Icon Composer releases
@@ -20288,6 +20300,11 @@ index d2ecdf3..8f8ecd5 100644
 +    kICNSOpenJPEGParametersSize = 64 * 1024,
 +    kICNSMaxJPEG2000Edge = 1024,
 +};
++
++static const uint8_t kICNSPNGSignature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
++static const uint8_t kICNSJP2Signature[12] = {0, 0, 0, 0x0C, 'j', 'P', ' ', ' ',
++                                              0x0D, 0x0A, 0x87, 0x0A};
++static const uint8_t kICNSJ2KSignature[4] = {0xFF, 0x4F, 0xFF, 0x51};
 +
 +typedef struct ICNSJPEG2000Stream {
 +    const uint8_t *bytes;
@@ -20345,14 +20362,13 @@ index d2ecdf3..8f8ecd5 100644
 +static uint8_t *icnsDecodeJPEG2000(const ICNSOpenJPEG *opj, const uint8_t *bytes,
 +                                   size_t length, uint32_t *width, uint32_t *height)
 +{
-+    static const uint8_t jp2Signature[12] = {0, 0, 0, 0x0C, 'j', 'P', ' ', ' ',
-+                                             0x0D, 0x0A, 0x87, 0x0A};
-+    static const uint8_t j2kSignature[4] = {0xFF, 0x4F, 0xFF, 0x51};
 +    int format;
 +
-+    if (length >= sizeof(jp2Signature) && memcmp(bytes, jp2Signature, sizeof(jp2Signature)) == 0)
++    if (length >= sizeof(kICNSJP2Signature) &&
++        memcmp(bytes, kICNSJP2Signature, sizeof(kICNSJP2Signature)) == 0)
 +        format = kICNSOpenJPEGCodecJP2;
-+    else if (length >= sizeof(j2kSignature) && memcmp(bytes, j2kSignature, sizeof(j2kSignature)) == 0)
++    else if (length >= sizeof(kICNSJ2KSignature) &&
++             memcmp(bytes, kICNSJ2KSignature, sizeof(kICNSJ2KSignature)) == 0)
 +        format = kICNSOpenJPEGCodecJ2K;
 +    else
 +        return NULL;
@@ -20376,12 +20392,25 @@ index d2ecdf3..8f8ecd5 100644
 +    opj->stream_set_user_data_length(stream, length);
 +    if (!opj->read_header(stream, codec, &image) || image == NULL)
 +        goto done;
-+    if (!opj->decode(codec, stream, image) || !opj->end_decompress(codec, stream))
-+        goto done;
-+
++    // The header already gives every component's size: refuse an oversized
++    // image before decode allocates its sample buffers.
 +    uint32_t count = image->numcomps;
 +    if (count < 1 || count > 4 || image->comps == NULL)
 +        goto done;
++    for (uint32_t c = 0; c < count; c++) {
++        const ICNSOpenJPEGComponent *component = &image->comps[c];
++        if (component->w == 0 || component->h == 0 ||
++            component->w > kICNSMaxJPEG2000Edge || component->h > kICNSMaxJPEG2000Edge)
++            goto done;
++    }
++    if (!opj->decode(codec, stream, image) || !opj->end_decompress(codec, stream))
++        goto done;
++    // A JP2 palette (pclr) is expanded during decode: OpenJPEG then replaces
++    // image->comps and image->numcomps, so read and check them again.
++    count = image->numcomps;
++    if (count < 1 || count > 4 || image->comps == NULL)
++        goto done;
++
 +    uint32_t w = image->comps[0].w, h = image->comps[0].h;
 +    if (w == 0 || h == 0 || w > kICNSMaxJPEG2000Edge || h > kICNSMaxJPEG2000Edge)
 +        goto done;
@@ -20429,15 +20458,16 @@ index d2ecdf3..8f8ecd5 100644
 +#include <dlfcn.h>
 +#endif
 +
-+/* OpenJPEG from the host, or NULL when it is not installed. Looked up once;
-+ * a missing library or symbol only disables JPEG 2000 icons. */
-+static const ICNSOpenJPEG *icnsOpenJPEG(void) {
-+    static ICNSOpenJPEG api;
-+    static int state; // 0: not tried, 1: loaded, -1: unavailable
++/* OpenJPEG from the host, or NULL when it is not installed. Looked up once,
++ * under pthread_once so concurrent first callers wait for the lookup; a
++ * missing library or symbol only disables JPEG 2000 icons. */
++static ICNSOpenJPEG icnsOpenJPEGAPI;
++static bool icnsOpenJPEGLoaded;
++static pthread_once_t icnsOpenJPEGOnce = PTHREAD_ONCE_INIT;
 +
-+    if (state != 0)
-+        return state > 0 ? &api : NULL;
-+    state = -1;
++static void icnsLoadOpenJPEG(void) {
++    ICNSOpenJPEG api;
++
 +#ifdef DARLING
 +    void *library = _elfcalls->dlopen("libopenjp2.so.7");
 +#define ICNS_OPENJPEG_SYMBOL(name) _elfcalls->dlsym(library, name)
@@ -20446,10 +20476,10 @@ index d2ecdf3..8f8ecd5 100644
 +#define ICNS_OPENJPEG_SYMBOL(name) dlsym(library, name)
 +#endif
 +    if (library == NULL)
-+        return NULL;
++        return;
 +#define ICNS_OPENJPEG_LOAD(field, name)                                        \
 +    if ((*(void **) &api.field = ICNS_OPENJPEG_SYMBOL(name)) == NULL)          \
-+        return NULL;
++        return;
 +    ICNS_OPENJPEG_LOAD(create_decompress, "opj_create_decompress")
 +    ICNS_OPENJPEG_LOAD(set_default_decoder_parameters, "opj_set_default_decoder_parameters")
 +    ICNS_OPENJPEG_LOAD(setup_decoder, "opj_setup_decoder")
@@ -20467,13 +20497,18 @@ index d2ecdf3..8f8ecd5 100644
 +    ICNS_OPENJPEG_LOAD(image_destroy, "opj_image_destroy")
 +#undef ICNS_OPENJPEG_LOAD
 +#undef ICNS_OPENJPEG_SYMBOL
-+    state = 1;
-+    return &api;
++    icnsOpenJPEGAPI = api;
++    icnsOpenJPEGLoaded = true;
++}
++
++static const ICNSOpenJPEG *icnsOpenJPEG(void) {
++    pthread_once(&icnsOpenJPEGOnce, icnsLoadOpenJPEG);
++    return icnsOpenJPEGLoaded ? &icnsOpenJPEGAPI : NULL;
 +}
  
  typedef struct O2ICNSNode {
      struct O2ICNSNode *next;
-@@ -232,9 +463,100 @@ static uint32_t nextUnsigned32(O2ImageSource_ICNS *self) {
+@@ -232,9 +487,132 @@ static uint32_t nextUnsigned32(O2ImageSource_ICNS *self) {
      return result;
  }
  
@@ -20497,6 +20532,33 @@ index d2ecdf3..8f8ecd5 100644
 +    default:
 +        return false;
 +    }
++}
++
++typedef enum ICNSEntryKind {
++    kICNSEntryClassic,  // not a modern entry type: the bitmap decoder below handles it
++    kICNSEntryPNG,
++    kICNSEntryJPEG2000,
++    kICNSEntrySkip,     // a modern entry holding neither, or running past the file
++} ICNSEntryKind;
++
++/* What one entry's payload of `length` bytes holds; `available` is what is
++ * left of the file after the entry header. */
++static ICNSEntryKind icnsModernEntryKind(uint32_t type, const uint8_t *payload,
++                                         size_t length, size_t available)
++{
++    if (!isModernIconType(type))
++        return kICNSEntryClassic;
++    if (length > available)
++        return kICNSEntrySkip;
++    if (length >= sizeof(kICNSPNGSignature) &&
++        memcmp(payload, kICNSPNGSignature, sizeof(kICNSPNGSignature)) == 0)
++        return kICNSEntryPNG;
++    if ((length >= sizeof(kICNSJP2Signature) &&
++         memcmp(payload, kICNSJP2Signature, sizeof(kICNSJP2Signature)) == 0) ||
++        (length >= sizeof(kICNSJ2KSignature) &&
++         memcmp(payload, kICNSJ2KSignature, sizeof(kICNSJ2KSignature)) == 0))
++        return kICNSEntryJPEG2000;
++    return kICNSEntrySkip;
 +}
 +
 +- (void) addPNGImageWithBytes: (const uint8_t *) bytes length: (NSUInteger) length {
@@ -20547,30 +20609,68 @@ index d2ecdf3..8f8ecd5 100644
 +}
 +
  - (void) parseIcon {
-+    static const uint8_t pngSignature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
      uint32_t type = nextUnsigned32(self);
      uint32_t length = nextUnsigned32(self) - 8;
++    const uint8_t *payload = _bytes + _position;
++    size_t available = _length - _position;
 +
-+    if (isModernIconType(type) && length >= sizeof(pngSignature) &&
-+        length <= _length - _position &&
-+        memcmp(_bytes + _position, pngSignature, sizeof(pngSignature)) == 0) {
-+        [self addPNGImageWithBytes: _bytes + _position length: length];
++    switch (icnsModernEntryKind(type, payload, length, available)) {
++    case kICNSEntryClassic:
++        break;
++    case kICNSEntryPNG:
++        [self addPNGImageWithBytes: payload length: length];
++        _position += length;
++        return;
++    case kICNSEntryJPEG2000: {
++        const ICNSOpenJPEG *opj = icnsOpenJPEG();
++        uint32_t width = 0, height = 0;
++        uint8_t *pixels = opj != NULL
++                ? icnsDecodeJPEG2000(opj, payload, length, &width, &height)
++                : NULL;
++        if (pixels != NULL)
++            [self addRGBAImage: pixels width: width height: height];
 +        _position += length;
 +        return;
 +    }
-+
-+    if (isModernIconType(type) && length > 0 && length <= _length - _position &&
-+        icnsOpenJPEG() != NULL) {
-+        uint32_t width = 0, height = 0;
-+        uint8_t *pixels = icnsDecodeJPEG2000(icnsOpenJPEG(), _bytes + _position,
-+                                             length, &width, &height);
-+        if (pixels != NULL) {
-+            [self addRGBAImage: pixels width: width height: height];
-+            _position += length;
-+            return;
-+        }
++    case kICNSEntrySkip:
++        // Undecodable modern data: go on with the next entry.
++        _position += length <= available ? length : available;
++        return;
 +    }
 +
      uint32_t width = 0;
      uint32_t height = 0;
      uint32_t bitsPerPixel = 0;
+diff --git a/Onyx2D/O2ImageSource_PNG.m b/Onyx2D/O2ImageSource_PNG.m
+index 3f03161..16c4b16 100644
+--- a/Onyx2D/O2ImageSource_PNG.m
++++ b/Onyx2D/O2ImageSource_PNG.m
+@@ -707,19 +707,18 @@ unsigned char *stbi_png_load_from_memory(const unsigned char *buffer, int len, i
+     if (pixels == NULL)
+         return nil;
+ 
+-    // clamp premultiplied data, this should probably be moved into the O2Image
+-    // init
++    // PNG stores straight alpha and the image is described as premultiplied
++    // below. darling-lol: premultiply (rounded) rather than clamping each
++    // channel to alpha, which kept a red 64 at alpha 128 as 64 instead of 32,
++    // so semi-transparent pixels came out too bright wherever they were drawn
++    // or un-premultiplied again.
+     int i;
+     for (i = 0; i < bytesPerRow * height; i += 4) {
+-        unsigned char a = pixels[i + 3];
++        unsigned int a = pixels[i + 3];
+         if (a != 0xff) {
+-            unsigned char r = pixels[i + 0];
+-            unsigned char g = pixels[i + 1];
+-            unsigned char b = pixels[i + 2];
+-
+-            pixels[i + 0] = MIN(r, a);
+-            pixels[i + 1] = MIN(g, a);
+-            pixels[i + 2] = MIN(b, a);
++            pixels[i + 0] = (unsigned char) ((pixels[i + 0] * a + 127) / 255);
++            pixels[i + 1] = (unsigned char) ((pixels[i + 1] * a + 127) / 255);
++            pixels[i + 2] = (unsigned char) ((pixels[i + 2] * a + 127) / 255);
+         }
+     }
+ 

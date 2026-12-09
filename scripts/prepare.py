@@ -49,8 +49,11 @@ LFS_POINTER=b'version https://git-lfs.github.com/spec/v1\n'
 # the RCLOL_SKIP_* overrides. mDNSResponder stays in the fetch because the
 # generated SDK symlinks usr/include/dns_sd.h into it for libresolv. WTF stays
 # too: the tracked src/softlinking/include/SoftLinking/WeakLinking.h links into
-# it, and vim, configd and mDNSResponder include that header (issue #404). Set
-# RCLOL_FETCH_ALL_SUBMODULES=1 to restore a full fetch.
+# it, and vim, configd and mDNSResponder include that header (issue #404).
+# ruby also stays whenever COMPONENT_dev_gui_common is enabled (including the
+# default cli,gui_frameworks,gui_stubs set) because vim builds if_ruby.c
+# unconditionally against src/external/vim/darling/submodules/ruby, which links
+# into src/external/ruby. Set RCLOL_FETCH_ALL_SUBMODULES=1 to restore a full fetch.
 SUBMODULE_SKIP_FETCH=('src/external/WebCore','src/external/xcbuild',
                       'src/external/OpenAL','src/external/TextEdit','src/external/glut')
 def fetch_pathspecs(checkout):
@@ -75,7 +78,11 @@ def fetch_pathspecs(checkout):
         skip.add('src/external/bmalloc')
     if not ({'stock','all','python','cli_dev'}&tokens):
         skip.update(('src/external/python','src/external/python_modules','src/external/pyobjc'))
-    if not ({'stock','all','ruby','cli_dev'}&tokens):
+    ruby_components={'stock','all','ruby','cli_dev','cli_dev_gui_stubs',
+                     'gui','gui_frameworks','gui_stubs',
+                     'dev_gui_common','dev_gui_frameworks_common','dev_gui_stubs_common',
+                     'webkit'}
+    if not (ruby_components&tokens):
         skip.add('src/external/ruby')
     if not ({'stock','all','perl','cli_dev'}&tokens):
         skip.add('src/external/perl')
