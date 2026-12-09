@@ -65,6 +65,48 @@ class CreateDesktopEntryTests(unittest.TestCase):
         entry.parent.mkdir(parents=True)
         entry.write_text('[Desktop Entry]\nExec=toolbox run -c old-box /path/to/launch-shortcut.sh\n')
 
+    def run_entry_session(self, *args, desktop=None, window_entries=None):
+        """Run the wrapper with the session (and optional override) under test."""
+        env = {**os.environ, 'HOME': str(self.home),
+               'PATH': str(self.bin) + os.pathsep + os.environ['PATH'],
+               'DARLING_TOOLBOX_ENV': str(self.repo / 'missing-toolboxenv'),
+               'DARLING_CONTAINER_ENV': str(self.repo / 'missing-containerenv'),
+               'DARLING_LOL_TOOLBOX': '0'}
+        env.pop('CONTAINER_ID', None)
+        env.pop('DARLING_LOL_WINDOW_ENTRIES', None)
+        env.pop('XDG_CURRENT_DESKTOP', None)
+        if desktop is not None:
+            env['XDG_CURRENT_DESKTOP'] = desktop
+        if window_entries is not None:
+            env['DARLING_LOL_WINDOW_ENTRIES'] = window_entries
+        result = subprocess.run(['sh', str(self.repo / 'scripts/create-desktop-entry.sh'), *args],
+                                env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_gnome_session_asks_for_the_window_entries(self):
+        for desktop in ('GNOME', 'ubuntu:GNOME', 'pop:GNOME'):
+            with self.subTest(desktop=desktop):
+                self.assertIn('--window-entries', self.run_entry_session(desktop=desktop))
+
+    def test_other_sessions_get_no_window_entries(self):
+        for desktop in ('KDE', 'XFCE', 'Hyprland', ''):
+            with self.subTest(desktop=desktop):
+                self.assertNotIn('--window-entries', self.run_entry_session(desktop=desktop))
+        self.assertNotIn('--window-entries', self.run_entry_session(desktop=None))
+
+    def test_the_window_entries_can_be_declined_in_gnome(self):
+        self.assertNotIn('--window-entries',
+                         self.run_entry_session('--no-window-entries', desktop='GNOME'))
+        self.assertNotIn('--window-entries',
+                         self.run_entry_session(desktop='GNOME', window_entries='0'))
+
+    def test_the_window_entries_can_be_forced_outside_gnome(self):
+        self.assertIn('--window-entries',
+                      self.run_entry_session('--window-entries', desktop='KDE'))
+        self.assertIn('--window-entries',
+                      self.run_entry_session(desktop='KDE', window_entries='1'))
+
     def test_host_uses_recorded_toolbox(self):
         self.record_toolbox()
         args, _ = self.run_entry('--window-entries')

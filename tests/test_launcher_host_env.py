@@ -555,3 +555,62 @@ class ShaderCacheDirectories(HostEnvFixture):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DesktopSessionReport(HostEnvFixture):
+    """The launcher's one-line session report and its GNOME/Xwayland notes."""
+    BLOCK = launcher_text('session_desktop=${XDG_CURRENT_DESKTOP:-unknown}',
+                          '# Experimental native Wayland')
+
+    def report(self, **env):
+        script = Path(self.tmp.name) / 'session.sh'
+        script.write_text('set -eu\n' + self.BLOCK)
+        base = {'PATH': str(self.bin), 'HOME': str(self.home)}
+        base.update(env)
+        result = subprocess.run([SH, str(script)], env=base,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stderr
+
+    def test_the_session_line_names_the_desktop_and_the_session_type(self):
+        self.assertEqual(
+            self.report(XDG_CURRENT_DESKTOP='GNOME', XDG_SESSION_TYPE='wayland', DISPLAY=':0'),
+            'session: GNOME (wayland)\n')
+        self.assertEqual(
+            self.report(XDG_CURRENT_DESKTOP='KDE', XDG_SESSION_TYPE='x11', DISPLAY=':0'),
+            'session: KDE (x11)\n')
+
+    def test_an_unknown_session_still_reports_one_line(self):
+        self.assertEqual(self.report(DISPLAY=':0'), 'session: unknown (unknown)\n')
+
+    def test_a_wayland_session_without_xwayland_warns_once(self):
+        stderr = self.report(XDG_CURRENT_DESKTOP='GNOME', XDG_SESSION_TYPE='wayland')
+        self.assertIn('Wayland session without DISPLAY', stderr)
+        self.assertIn('Xwayland', stderr)
+
+    def test_the_xwayland_warning_is_silent_with_a_display_or_native_client_windows(self):
+        with_display = self.report(XDG_CURRENT_DESKTOP='GNOME', XDG_SESSION_TYPE='wayland',
+                                   DISPLAY=':0')
+        self.assertNotIn('without DISPLAY', with_display)
+        # RCLOL_WAYLAND=1 puts the client windows on the compositor, so a
+        # missing X11 display is the expected state, not a problem.
+        native = self.report(XDG_CURRENT_DESKTOP='GNOME', XDG_SESSION_TYPE='wayland',
+                             RCLOL_WAYLAND='1')
+        self.assertNotIn('without DISPLAY', native)
+
+    def test_gnome_gets_the_mutter_focus_and_tearing_note_only_for_full_wayland(self):
+        full = self.report(XDG_CURRENT_DESKTOP='ubuntu:GNOME', XDG_SESSION_TYPE='wayland',
+                           DISPLAY=':0', RCLOL_WAYLAND='1')
+        self.assertIn('cannot take focus', full)
+        self.assertIn('RCLOL_WAYLAND=game', full)
+
+        for mode in ('game', '0'):
+            with self.subTest(mode=mode):
+                quiet = self.report(XDG_CURRENT_DESKTOP='GNOME', XDG_SESSION_TYPE='wayland',
+                                    DISPLAY=':0', RCLOL_WAYLAND=mode)
+                self.assertNotIn('cannot take focus', quiet)
+
+    def test_other_desktops_never_get_the_gnome_note(self):
+        stderr = self.report(XDG_CURRENT_DESKTOP='KDE', XDG_SESSION_TYPE='wayland',
+                             DISPLAY=':0', RCLOL_WAYLAND='1')
+        self.assertEqual(stderr, 'session: KDE (wayland)\n')

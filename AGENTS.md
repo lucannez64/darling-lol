@@ -112,7 +112,7 @@ guest probes; do not run the guest probes on your own.
 | `scripts/patchkit.py` | Patch-stack status, hunk/manifest verification, single-file resplice, patch queue and overlay ledger |
 | `scripts/configure.py` | Render local paths, region and locale into `build/config.json` and `build/runtime/tools/*` |
 | `scripts/install-runtime.sh` | Install the paired per-user runtime overlays; never copies game files |
-| `scripts/update.sh` | After `git pull`: re-apply changed patches, rebuild and reinstall the runtime; stops a Toolbox container it started |
+| `scripts/update.sh` | After `git pull`: re-apply changed patches, rebuild and reinstall the runtime; report the FFmpeg ABI the AV wrappers are rebuilt against; stops a Toolbox container it started |
 | `scripts/run.sh` | Thin launcher: no arguments, optional `gamemoderun`, delegates to `run-riot-client.sh` |
 | `scripts/installer.sh` | Run Riot's installer inside the prefix for one region code |
 | `scripts/uninstall.sh` | Remove Riot software from the prefix; destructive; keeps the Darling runtime |
@@ -120,7 +120,7 @@ guest probes; do not run the guest probes on your own.
 | `scripts/preflight.py` | Check host versions and build/runtime prerequisites |
 | `scripts/validate.py` | Audit tracked source, rendered shell/Python syntax, pinned revisions and patches |
 | `scripts/create-shortcuts.sh` | Interactive shortcut manager; calls the rendered `desktop-entry.py` |
-| `scripts/create-desktop-entry.sh` | Non-interactive launcher, icon and opt-in window entries |
+| `scripts/create-desktop-entry.sh` | Non-interactive launcher, icon and session-dependent window entries |
 | `scripts/desktop-run.sh` | Menu entry: log output to `build/desktop-launch.log`, then `run.sh` |
 | `scripts/launch-shortcut.sh` | Menu first run: install the client when missing, else `desktop-run.sh` |
 | `scripts/open-guest-url.sh` | Handle `riotclient://` sign-in links for the running guest |
@@ -198,10 +198,17 @@ guest probes; do not run the guest probes on your own.
 
 ## Project invariants
 
-- Desktop window entries are opt-in (`--window-entries` or
-  `DARLING_LOL_WINDOW_ENTRIES=1`), hidden (`NoDisplay=true`), and use
-  `StartupWMClass` values `LeagueClientUx`, `LeagueofLegends` and `Riot Client`.
-  The launcher itself matches `RiotClientServices`.
+- Desktop window entries follow the session: created in GNOME
+  (`XDG_CURRENT_DESKTOP` contains `GNOME`, the only shell that matches
+  `StartupWMClass`), skipped elsewhere, and decided explicitly by
+  `--window-entries`/`--no-window-entries` or
+  `DARLING_LOL_WINDOW_ENTRIES=1`/`0`. They stay hidden (`NoDisplay=true`) and
+  keep the `StartupWMClass` values
+  `LeagueClientUx`, `LeagueofLegends` and `Riot Client`;
+  the launcher itself matches `RiotClientServices`. They are generated locally
+  only: no entry is committed and the launcher entry keeps no third-party
+  product name. `tools/desktop-entry.py` never resolves the session
+  itself, so a declined answer in `create-shortcuts.sh` is not overridden.
 - The build is x86-64 only and uses Unix Makefiles. Keep `CMAKE_BUILD_TYPE`
   empty: `Release` breaks the objc4 debug macros. Global flags stay
   `-O3 -march=native -mtune=generic`; `bsdthread_register.c` and `sigexc.c`

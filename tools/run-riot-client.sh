@@ -338,6 +338,25 @@ case "$guest_home" in
  "$prefix"/*) guest_path=/${guest_home#"$prefix"/} ;;
  *) echo "RIOT_GUEST_HOME must be inside DPREFIX" >&2; exit 1 ;;
 esac
+# One line naming the desktop session, so a launch log carries it without being
+# asked for. The clients and the game reach the host through Xwayland unless
+# RCLOL_WAYLAND=1 moves the client windows to the compositor, so a Wayland
+# session without an X11 display cannot show them. GNOME is named because its
+# window entries (scripts/create-shortcuts.sh) and the Mutter limits below apply
+# to it only.
+session_desktop=${XDG_CURRENT_DESKTOP:-unknown}
+session_type=${XDG_SESSION_TYPE:-unknown}
+echo "session: $session_desktop ($session_type)" >&2
+if [ "$session_type" = wayland ] && [ -z "${DISPLAY:-}" ] && [ "${RCLOL_WAYLAND:-0}" != 1 ]; then
+ echo "WARNING: Wayland session without DISPLAY: the Riot Client and the League client need Xwayland, which GNOME starts by default. Start it, or set RCLOL_WAYLAND=1 for the experimental native Wayland client windows (see docs/SETUP.md)." >&2
+fi
+case "$session_desktop" in
+ *GNOME*|*gnome*)
+  if [ "${RCLOL_WAYLAND:-0}" = 1 ]; then
+   echo "session: on GNOME a client window cannot take focus without recent user input, and Mutter offers no tearing control, so \"VSync off\" does not reach native Wayland windows. RCLOL_WAYLAND=game keeps the clients on Xwayland." >&2
+  fi
+  ;;
+esac
 # Experimental native Wayland, off by default. RCLOL_WAYLAND=1 covers the game window and the
 # League client and Riot Client windows (scope all); RCLOL_WAYLAND=game covers the game window
 # only (scope game), and the clients stay on Xwayland. The game process loads

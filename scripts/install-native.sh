@@ -36,16 +36,33 @@ readonly -a LOCALES=(
   vi_VN zh_CN zh_MY zh_TW
 )
 
+# Supported FFmpeg releases as 'release:avcodec/avformat/avutil/swresample' ABI
+# majors. FFmpeg 7 is what Debian 13 (trixie) ships; 8 and 9 are what Fedora,
+# Arch, Debian 14 and Ubuntu 26.04 ship. The AudioToolbox audio converter
+# compiles against all three (LIBAVCODEC_VERSION_MAJOR >= 61).
+FFMPEG_ABI_SETS=(
+  '7:61/61/59/5'
+  '8:62/62/60/6'
+  '9:63/63/61/7'
+)
+
 VERBOSE=0
 USE_TOOLBOX=0
 CONTAINER_INSTALL=0
 INSIDE_TOOLBOX=0
 CONTAINER_BACKEND=''
 TOOLBOX_RELEASE=''
-# 1 when the hidden League/Riot Client window entries were requested
-# (--window-entries or DARLING_LOL_WINDOW_ENTRIES=1); never created by default.
+# 1 when the hidden League/Riot Client window entries will be created. They
+# only do something in GNOME, which matches windows to desktop entries by
+# StartupWMClass, so resolve_window_entries turns them on there and leaves them
+# off everywhere else. --window-entries/--no-window-entries and
+# DARLING_LOL_WINDOW_ENTRIES=1/0 decide instead of the session.
 WINDOW_ENTRIES=0
-if [[ ${DARLING_LOL_WINDOW_ENTRIES:-0} == 1 ]]; then WINDOW_ENTRIES=1; fi
+WINDOW_ENTRIES_EXPLICIT=0
+case ${DARLING_LOL_WINDOW_ENTRIES:-} in
+  1) WINDOW_ENTRIES=1; WINDOW_ENTRIES_EXPLICIT=1 ;;
+  0) WINDOW_ENTRIES=0; WINDOW_ENTRIES_EXPLICIT=1 ;;
+esac
 YES=0
 NO_CONFIRM=0
 FAMILY=''
@@ -280,9 +297,11 @@ Options:
                       with --yes or without a terminal: ${DEFAULT_LOCALE})
                       A prefix that already ran the client keeps its saved
                       language unless RCLOL_LOCALE is exported at launch.
-      --window-entries  Also create hidden desktop entries that name and icon the
+      --window-entries  Create the hidden desktop entries that name and icon the
                       League client, game and Riot Client windows in the GNOME
-                      overview (off by default; the launcher itself stays neutral)
+                      overview, whatever the session is (the default in a GNOME
+                      session; the launcher itself stays neutral)
+      --no-window-entries  Never create them, not even in a GNOME session
   -h, --help          Show this help
 
 Environment:
@@ -293,7 +312,9 @@ Environment:
                              hosts (default: ${DEFAULT_FEDORA_RELEASE})
   DARLING_LOL_DESKTOP_ENTRY  Create the desktop entry without asking (1/0);
                              when unset, ask at the end of an interactive install
-  DARLING_LOL_WINDOW_ENTRIES Same as --window-entries when set to 1
+  DARLING_LOL_WINDOW_ENTRIES Same as --window-entries when set to 1, same as
+                             --no-window-entries when set to 0; when unset, the
+                             entries follow the desktop session (GNOME only)
   NO_COLOR                   Disable colored output
   XDG_CACHE_HOME             Where the install log is written
 EOF
@@ -305,7 +326,8 @@ parse_args() {
       -v|--verbose) VERBOSE=1 ;;
       -t|--toolbox) USE_TOOLBOX=1 ;;
       -y|--yes) YES=1 ;;
-      --window-entries) WINDOW_ENTRIES=1 ;;
+      --window-entries) WINDOW_ENTRIES=1; WINDOW_ENTRIES_EXPLICIT=1 ;;
+      --no-window-entries) WINDOW_ENTRIES=0; WINDOW_ENTRIES_EXPLICIT=1 ;;
       --no-confirm) NO_CONFIRM=1 ;;
       --region)
         (( $# >= 2 )) || fail '--region requires a value.'
@@ -489,13 +511,17 @@ detect_distribution() {
         [[ $ver_major =~ ^[0-9]+$ ]] && (( ver_major >= 26 )) ||
           fail 'Ubuntu 26.04 or newer is required (FFmpeg 8 or 9).'
       elif [[ $os_id == debian ]]; then
+        # Debian 13 (trixie) ships FFmpeg 7, which the AudioToolbox converter
+        # supports through its LIBAVCODEC_VERSION_MAJOR >= 61 path; 12
+        # (bookworm) ships FFmpeg 5, which it does not. verify_ffmpeg still
+        # checks the ABI set actually installed.
         if [[ $ver_major =~ ^[0-9]+$ ]]; then
-          (( ver_major >= 14 )) ||
-            fail 'Debian 14 (forky) or newer is required (FFmpeg 8 or 9).'
+          (( ver_major >= 13 )) ||
+            fail 'Debian 13 (trixie) or newer is required (FFmpeg 7, 8 or 9).'
         else
           case "$os_codename" in
-            forky|sid) ;;
-            *) fail 'Debian 14 (forky) or newer is required (FFmpeg 8 or 9).' ;;
+            trixie|forky|sid) ;;
+            *) fail 'Debian 13 (trixie) or newer is required (FFmpeg 7, 8 or 9).' ;;
           esac
         fi
       else
@@ -504,7 +530,7 @@ detect_distribution() {
       FAMILY=debian
       ;;
     *)
-      fail 'Supported distributions: Fedora 44+, Arch Linux (and Artix), Debian 14+ and Ubuntu 26.04+.'
+      fail 'Supported distributions: Fedora 44+, Arch Linux (and Artix), Debian 13+ and Ubuntu 26.04+.'
       ;;
   esac
 
@@ -550,9 +576,10 @@ detect_distribution() {
         build-essential cmake make clang lld llvm-dev llvm-runtime
         bison flex xz-utils libfuse-dev libudev-dev pkg-config libc6-dev-i386
         libcap2-bin git git-lfs curl unzip ca-certificates python3 python3-dev
-        python3-venv python3-pip libglu1-mesa-dev libcairo2-dev
-        libgl1-mesa-dev libtiff-dev libfreetype6-dev libxml2-dev
-        libegl1-mesa-dev libfontconfig1-dev libbsd-dev libxrandr-dev
+        python3-venv python3-pip 'libglu1-mesa-dev|libglu-dev' libcairo2-dev
+        'libgl1-mesa-dev|libgl-dev' libtiff-dev 'libfreetype-dev|libfreetype6-dev'
+        libxml2-dev
+        'libegl1-mesa-dev|libegl-dev' libfontconfig1-dev libbsd-dev libxrandr-dev
         libxcursor-dev libgif-dev libpulse-dev libavformat-dev
         libavcodec-dev libavutil-dev libswresample-dev libdbus-1-dev libxkbfile-dev
         libssl-dev libvulkan-dev libcurl4-openssl-dev libedit-dev
@@ -777,6 +804,64 @@ use_installed_ffmpeg_devel() {
   PACKAGES=("${kept[@]}" ffmpeg-devel)
 }
 
+# 0 when $1 is an upstream FFmpeg release listed in FFMPEG_ABI_SETS.
+ffmpeg_release_supported() {
+  local set_entry
+  for set_entry in "${FFMPEG_ABI_SETS[@]}"; do
+    [[ ${set_entry%%:*} == "$1" ]] && return 0
+  done
+  return 1
+}
+
+# 'FFmpeg 7 (ABI 61), FFmpeg 8 (ABI 62) or FFmpeg 9 (ABI 63)' from the table.
+ffmpeg_supported_releases() {
+  local set_entry parts=() avcodec
+  for set_entry in "${FFMPEG_ABI_SETS[@]}"; do
+    avcodec=${set_entry#*:}
+    parts+=("FFmpeg ${set_entry%%:*} (ABI ${avcodec%%/*})")
+  done
+  local last=${parts[-1]}
+  unset 'parts[-1]'
+  if (( ${#parts[@]} )); then
+    local joined
+    printf -v joined '%s, ' "${parts[@]}"
+    printf '%s or %s\n' "${joined%, }" "$last"
+  else
+    printf '%s\n' "$last"
+  fi
+}
+
+# 0 when apt knows an installation candidate for package $1.
+apt_has_candidate() {
+  local candidate
+  candidate=$(apt-cache policy -- "$1" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)
+  [[ -n $candidate && $candidate != '(none)' ]]
+}
+
+# Debian renames development packages across releases: the Mesa stubs became
+# libgl-dev/libegl-dev/libglu-dev and libfreetype6-dev became libfreetype-dev,
+# with transitional packages that exist in some releases only. The Debian list
+# writes those as 'preferred|fallback' entries; keep the first name apt can
+# install so one list covers trixie, forky and sid. When apt knows none of the
+# alternatives, the first stays so apt-get names it in its own error.
+resolve_debian_alternatives() {
+  local package name resolved=() picked
+  for package in "${PACKAGES[@]}"; do
+    if [[ $package != *'|'* ]]; then
+      resolved+=("$package")
+      continue
+    fi
+    picked=''
+    while IFS= read -r name; do
+      [[ -n $name ]] || continue
+      if [[ -z $picked ]] && apt_has_candidate "$name"; then picked=$name; fi
+    done <<<"${package//|/$'\n'}"
+    if [[ -z $picked ]]; then picked=${package%%|*}; fi
+    resolved+=("$picked")
+  done
+  PACKAGES=("${resolved[@]}")
+}
+
 check_repo_ffmpeg() {
   local candidate='' upstream='' major='' devel=libavcodec-free-devel
 
@@ -797,8 +882,8 @@ check_repo_ffmpeg() {
   if [[ -n $candidate ]]; then
     upstream=${candidate#*:}
     major=${upstream%%.*}
-    if [[ $major =~ ^[0-9]+$ ]] && (( major != 8 && major != 9 )); then
-      fail "Unsupported repository FFmpeg version '$candidate' (major $major). Darling-LoL requires FFmpeg 8 (ABI 62) or FFmpeg 9 (ABI 63). Update your distribution repositories before running this installer."
+    if [[ $major =~ ^[0-9]+$ ]] && ! ffmpeg_release_supported "$major"; then
+      fail "Unsupported repository FFmpeg version '$candidate' (major $major). Darling-LoL requires $(ffmpeg_supported_releases). Update your distribution repositories before running this installer."
     fi
   fi
 }
@@ -832,15 +917,45 @@ verify_ffmpeg() {
     esac
   done
 
-  if [[ $avcodec_major == 62 && $avformat_major == 62 && $avutil_major == 60 && $swresample_major == 6 ]]; then
-    return 0
-  fi
+  # One entry per supported FFmpeg release: avcodec/avformat/avutil/swresample
+  # ABI majors. FFmpeg 7 (Debian 13 trixie) is accepted because the
+  # AudioToolbox converter takes its LIBAVCODEC_VERSION_MAJOR >= 61 path there.
+  local set_entry
+  for set_entry in "${FFMPEG_ABI_SETS[@]}"; do
+    if [[ "$avcodec_major/$avformat_major/$avutil_major/$swresample_major" == "${set_entry#*:}" ]]; then
+      return 0
+    fi
+  done
 
-  if [[ $avcodec_major == 63 && $avformat_major == 63 && $avutil_major == 61 && $swresample_major == 7 ]]; then
-    return 0
-  fi
+  local expected=()
+  for set_entry in "${FFMPEG_ABI_SETS[@]}"; do
+    expected+=("FFmpeg ${set_entry%%:*} (${set_entry#*:})")
+  done
+  local joined
+  printf -v joined '%s, ' "${expected[@]}"
+  fail "Incompatible or mismatched FFmpeg libraries detected (${summary[*]}). Darling-LoL requires a consistent ${joined%, } installation. Align your FFmpeg development packages without downgrading unrelated system packages.$hint"
+}
 
-  fail "Incompatible or mismatched FFmpeg libraries detected (${summary[*]}). Darling-LoL requires a consistent FFmpeg 8 (62/62/60/6) or FFmpeg 9 (63/63/61/7) installation. Align your FFmpeg development packages without downgrading unrelated system packages.$hint"
+# Prints one line when the detected FFmpeg major is not the newest supported
+# one. The Darling AV wrappers bake the DT_SONAME of the library they were
+# generated from (libavcodec.so.61 for FFmpeg 7), so a later FFmpeg major
+# upgrade on the host needs scripts/update.sh to rebuild them.
+report_ffmpeg_soname_pin() {
+  command -v pkg-config >/dev/null 2>&1 || return 0
+  local version major
+  version=$(pkg-config --modversion libavcodec 2>/dev/null || true)
+  major=${version%%.*}
+  [[ $major =~ ^[0-9]+$ ]] || return 0
+  local newest=0 release='' set_entry entry_major
+  for set_entry in "${FFMPEG_ABI_SETS[@]}"; do
+    entry_major=${set_entry#*:}
+    entry_major=${entry_major%%/*}
+    if (( entry_major > newest )); then newest=$entry_major; fi
+    if [[ $entry_major == "$major" ]]; then release=${set_entry%%:*}; fi
+  done
+  if [[ -n $release ]] && (( major < newest )); then
+    info "FFmpeg $release detected: the Darling AV wrappers will bind libav*.so.${major} and friends. After an FFmpeg major upgrade on this host, re-run scripts/update.sh to regenerate them."
+  fi
 }
 
 install_toolbox() {
@@ -851,7 +966,13 @@ install_toolbox() {
   local args=(--no-confirm --region "$REGION" --locale "$LOCALE")
   if (( YES )); then args+=(--yes); fi
   if (( VERBOSE )); then args+=(--verbose); fi
-  if (( WINDOW_ENTRIES )); then args+=(--window-entries); fi
+  # Pass the resolved choice either way: the container inherits the desktop
+  # session's variables, so the inner installer must not resolve it again.
+  if (( WINDOW_ENTRIES )); then
+    args+=(--window-entries)
+  else
+    args+=(--no-window-entries)
+  fi
 
   # Forward the desktop-entry choice only when set: the inner installer treats
   # unset as "prompt" and 0 as "suppress the prompt without creating an entry".
@@ -937,7 +1058,13 @@ show_banner() {
   printf '\n%s%sDarling-LoL installer%s\n' "$BOLD" "$CYAN" "$RESET"
   printf '%s%s%s\n' "$DIM" "$distribution" "$RESET"
   printf '%sRiot Client region: %s%s\n' "$DIM" "$region_note" "$RESET"
-  printf '%sRiot Client locale: %s%s\n\n' "$DIM" "$locale_note" "$RESET"
+  printf '%sRiot Client locale: %s%s\n' "$DIM" "$locale_note" "$RESET"
+  if (( WINDOW_ENTRIES )); then
+    printf '%sGNOME window entries: yes (the overview names the client and game windows)%s\n\n' \
+      "$DIM" "$RESET"
+  else
+    printf '%sGNOME window entries: no%s\n\n' "$DIM" "$RESET"
+  fi
   printf '%sBuild dependencies will be installed and Darling-LoL will be compiled from source.%s\n\n' "$DIM" "$RESET"
 }
 
@@ -1142,6 +1269,7 @@ install_packages() {
       sudo pacman "${pacman_opts[@]}" -- "${PACKAGES[@]}" || return $?
       ;;
     debian)
+      resolve_debian_alternatives
       sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${PACKAGES[@]}" || return $?
       ;;
   esac
@@ -1307,6 +1435,30 @@ launcher_entry_uses_shortcut_script() {
   # manual runtime instructions must stay visible.
   local entry="${HOME:-}/.local/share/applications/darling-launcher.desktop"
   [[ -f $entry ]] && grep -q 'scripts/launch-shortcut.sh' "$entry"
+}
+
+# The hidden window entries only help GNOME: gnome-shell matches client windows
+# to desktop entries by StartupWMClass to name and icon them in the overview and
+# the dash. Other sessions ignore them. Kept identical to the check in
+# scripts/create-shortcuts.sh.
+is_gnome_session() {
+  case ${XDG_CURRENT_DESKTOP:-} in
+    *GNOME*|*gnome*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Decide the window entries when neither a flag nor DARLING_LOL_WINDOW_ENTRIES
+# said so: on in a GNOME session, off everywhere else.
+resolve_window_entries() {
+  if (( WINDOW_ENTRIES_EXPLICIT )); then
+    return 0
+  fi
+  if is_gnome_session; then
+    WINDOW_ENTRIES=1
+  else
+    WINDOW_ENTRIES=0
+  fi
 }
 
 create_desktop_entry() {
@@ -1491,6 +1643,7 @@ main() {
   trap 'printf "\n%s%s Unexpected failure at line %s: %s%s\n" "$RED" "$ICON_ERR" "$LINENO" "$BASH_COMMAND" "$RESET" >&2' ERR
 
   parse_args "$@"
+  resolve_window_entries
 
   CONTAINER_INSTALL=0
   if (( USE_TOOLBOX && ! INSIDE_TOOLBOX )); then
@@ -1544,6 +1697,7 @@ main() {
 
   command -v python3 >/dev/null 2>&1 || fail 'Python 3 is required.'
   run 'Checking FFmpeg compatibility' verify_ffmpeg
+  report_ffmpeg_soname_pin
   run 'Running project preflight checks' python3 "$TARGET_DIR/scripts/preflight.py"
   run 'Preparing Python and signing tools' prepare_host_tools
   run 'Configuring Darling-LoL' configure_project

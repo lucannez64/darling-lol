@@ -11,7 +11,7 @@ sources in `tools/` and `scripts/`, never the generated copies.
 | `install-native.sh` | Full native or `--toolbox` install: dependencies, build, runtime and optional desktop entries. Main installer and option reference. |
 | `build.sh` | Preflight, configure, fetch/apply the pinned patches and build incrementally. |
 | `install-runtime.sh` | Install the paired per-user runtime overlays; never copies game files. |
-| `update.sh` | After `git pull`: re-apply changed patches, rebuild and reinstall the runtime; stops a Toolbox container it started. |
+| `update.sh` | After `git pull`: re-apply changed patches, rebuild and reinstall the runtime; reports the FFmpeg ABI the AV wrappers are rebuilt against; stops a Toolbox container it started. |
 | `installer.sh` | Run Riot's installer inside the prefix for one region code. |
 | `uninstall.sh` | Remove Riot software from the prefix so the installer can start clean; destructive, keeps the Darling runtime. |
 | `clean-prefix.sh` | Back up and clean local Riot/League logs, `machine.cfg` and client session data/caches, and regenerate synthetic platform identity; keeps runtime and game. |
@@ -24,7 +24,7 @@ sources in `tools/` and `scripts/`, never the generated copies.
 | `run.sh` | Thin launch wrapper: takes no arguments, optionally uses `gamemoderun`, delegates to the rendered `run-riot-client.sh`. |
 | `desktop-run.sh` | Menu entry: logs to `build/desktop-launch.log`, then runs `run.sh`. |
 | `launch-shortcut.sh` | Menu first run: installs the client when missing, otherwise hands off to `desktop-run.sh`. |
-| `create-desktop-entry.sh` | Non-interactive launcher, icon and opt-in GNOME window entries. |
+| `create-desktop-entry.sh` | Non-interactive launcher, icon and GNOME window entries (created in a GNOME session; `--no-window-entries` skips them). |
 | `create-shortcuts.sh` | Interactive shortcut manager: name, window entries, launch flags, icon and Toolbox target. |
 | `open-guest-url.sh` | `riotclient://` handler for sign-in links opened on the host. |
 | `hide-league-splash-window.sh` | Opt-in helper that unmaps the 512x216 League splash window. |

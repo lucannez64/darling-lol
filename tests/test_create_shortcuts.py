@@ -297,6 +297,14 @@ exit 1
         self.assertTrue(self.window_entry('darling-league-game.desktop').is_file())
         self.assertTrue(self.window_entry('darling-riot-client.desktop').is_file())
 
+    def test_no_window_entries_declines_them_on_gnome(self):
+        self.fake_repo()
+        result = self.run_script('--yes', '--create', '--no-window-entries', desktop='GNOME')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ('darling-league-client.desktop', 'darling-league-game.desktop',
+                     'darling-riot-client.desktop'):
+            self.assertFalse(self.window_entry(name).exists(), name)
+
     def test_create_with_every_option(self):
         self.fake_repo()
         (self.home / 'Desktop').mkdir()
