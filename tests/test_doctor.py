@@ -464,6 +464,39 @@ class RuntimeDevTests(unittest.TestCase):
         self.assertIn('is missing', message)
         self.assertNotIn('sudo', message)
 
+    def test_a_dev_left_in_the_prefix_fails_after_relinking(self):
+        # Issue #432: the prefix is the overlay's upper layer, so its `dev` hides the link.
+        status, message = doctor.check_runtime_dev(facts(runtime_dir='/usr/local/libexec/darling',
+                                                         prefix='/home/u/.darling',
+                                                         prefix_dev={'kind': 'dir', 'target': ''}))
+        self.assertEqual(status, 'fail')
+        self.assertIn('/home/u/.darling/dev in the prefix hides', message)
+        self.assertIn('random_device got EOF', message)
+        self.assertIn('`sudo rm -rf -- /home/u/.darling/dev`', message)
+
+    def test_a_prefix_dev_with_spaces_is_shell_quoted(self):
+        status, message = doctor.check_runtime_dev(facts(runtime_dir='/usr/local/libexec/darling',
+                                                         prefix='/home/u/Darling Prefix',
+                                                         prefix_dev={'kind': 'dir', 'target': ''}))
+        self.assertEqual(status, 'fail')
+        self.assertIn("`sudo rm -rf -- '/home/u/Darling Prefix/dev'`", message)
+
+    def test_a_prefix_dev_is_cleared_with_the_relink(self):
+        status, message = doctor.check_runtime_dev(facts(runtime_dir='/usr/local/libexec/darling',
+                                                         prefix='/home/u/.darling',
+                                                         runtime_dev={'kind': 'dir', 'target': ''},
+                                                         prefix_dev={'kind': 'file', 'target': ''}))
+        self.assertEqual(status, 'fail')
+        self.assertIn('`sudo rm -rf -- /home/u/.darling/dev && sudo rm -rf /usr/local/libexec/darling/dev && '
+                      'sudo ln -s /Volumes/SystemRoot/dev /usr/local/libexec/darling/dev`', message)
+
+    def test_gather_reads_the_prefix_dev(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / 'dev').mkdir()
+            self.assertEqual(doctor.runtime_dev_state(folder)['kind'], 'dir')
+        source = (Path(__file__).resolve().parents[1] / 'tools/doctor.py').read_text()
+        self.assertIn("'prefix_dev': runtime_dev_state(prefix)", source)
+
     def test_a_link_elsewhere_fails(self):
         status, message = doctor.check_runtime_dev(facts(runtime_dev={'kind': 'link', 'target': '/dev'}))
         self.assertEqual(status, 'fail')
