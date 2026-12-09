@@ -451,6 +451,49 @@ def configured_prefix(env, roots=None):
     return Path.home() / '.darling'
 
 
+GAMEMODE_RULES_DIRS = (Path('/etc/polkit-1/rules.d'), Path('/usr/share/polkit-1/rules.d'))
+GAMEMODE_GROUP_RULE = 'isInGroup("gamemode")'
+
+
+def gamemode_state(env, which, rules_dirs=GAMEMODE_RULES_DIRS, group=None, user=None,
+                   process_gids=None):
+    """How GameMode will behave for the launcher's `gamemoderun`, read-only.
+
+    gamemoded changes the CPU governor and split-lock mitigation through
+    pkexec helpers. Distributions that ship gamemode.rules only authorize
+    the `gamemode` group for them (the shipped policy denies even the active
+    session), so a user outside that group gets "Not authorized" for every
+    change while games still run under GameMode.
+    """
+    state = {'setting': env.get('RCLOL_GAMEMODE', 'auto'), 'gamemoderun': which('gamemoderun') or '',
+             'rule_requires_group': False, 'group_exists': False, 'member': False, 'active': False}
+    if not state['gamemoderun']:
+        return state
+    for folder in rules_dirs:
+        try:
+            files = sorted(Path(folder).glob('*.rules'))
+        except OSError:
+            continue
+        if any(GAMEMODE_GROUP_RULE in read_text(path) for path in files):
+            state['rule_requires_group'] = True
+            break
+    if group is None:
+        try:
+            import grp
+            entry = grp.getgrnam('gamemode')
+            group = {'gid': entry.gr_gid, 'members': list(entry.gr_mem)}
+        except (ImportError, KeyError):
+            group = None
+    if not group:  # no `gamemode` group (False: tests say so explicitly)
+        return state
+    user = user or env.get('USER') or env.get('LOGNAME') or ''
+    gids = set(os.getgroups() if process_gids is None else process_gids)
+    state['group_exists'] = True
+    state['active'] = group['gid'] in gids
+    state['member'] = state['active'] or user in group['members']
+    return state
+
+
 def gather(prefix=None, env=None, proc_root=Path('/proc'), sys_root=Path('/sys'), which=None,
            host_tmp=Path('/tmp'), perf_probe=probe_perf_event_open):
     """Collect facts once; checks below only interpret them and stay testable."""
@@ -514,6 +557,7 @@ def gather(prefix=None, env=None, proc_root=Path('/proc'), sys_root=Path('/sys')
         'wayland': wayland_facts(env),
         'overlay_stamp': {'path': str(overlay_stamp), 'found': overlay_stamp.is_file()},
         'tools':{name: which(name) for name in ('xprop', 'xdpyinfo', 'vulkaninfo', 'dmesg', 'coredumpctl')},
+        'gamemode': gamemode_state(env, which),
     }
 
 
@@ -817,6 +861,26 @@ def check_stale_markers(facts):
     return 'ok', 'No stale runtime markers'
 
 
+def check_gamemode(facts):
+    state = facts.get('gamemode') or {}
+    if state.get('setting') == '0':
+        return 'ok', 'GameMode disabled (RCLOL_GAMEMODE=0)'
+    if not state.get('gamemoderun'):
+        return 'ok', 'gamemoderun not installed; the launcher runs without GameMode'
+    if state.get('rule_requires_group') and state.get('group_exists'):
+        if not state.get('member'):
+            return 'warn', (
+                'The launcher runs under GameMode, but its polkit rule only lets the `gamemode` '
+                'group change the CPU governor and split-lock mitigation, and this user is not in '
+                'it: gamemoded logs "Not authorized" and applies neither. Run '
+                '`sudo usermod -aG gamemode $USER` and log out and back in, or set '
+                'RCLOL_GAMEMODE=0; see docs/TROUBLESHOOTING.md')
+        if not state.get('active'):
+            return 'warn', ('This user was added to the `gamemode` group, but this session predates '
+                            'it: log out and back in so GameMode can change the CPU governor')
+    return 'ok', 'GameMode is used (%s)' % state['gamemoderun']
+
+
 CHECKS = (
     ('kernel', 'Kernel', check_kernel),
     ('memory', 'Memory', check_memory),
@@ -833,6 +897,7 @@ CHECKS = (
     ('psr', 'Panel self-refresh', check_psr),
     ('perf_event_paranoid', 'Perf event access', check_perf_event_paranoid),
     ('perf_event_open', 'Perf event syscall', check_perf_event_open),
+    ('gamemode', 'GameMode', check_gamemode),
     ('platform_identity', 'Platform identity', check_platform_identity),
     ('runtime_signing', 'Runtime signing', check_runtime_signing),
     ('prefix', 'Darling prefix', check_prefix),
