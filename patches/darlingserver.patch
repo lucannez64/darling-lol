@@ -6850,10 +6850,10 @@ index 0000000..6eedb66
 +#endif
 diff --git a/src/cs_verify.cpp b/src/cs_verify.cpp
 new file mode 100644
-index 0000000..9ba30d2
+index 0000000..9eb7eca
 --- /dev/null
 +++ b/src/cs_verify.cpp
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,458 @@
 +/**
 + * This file is part of Darling.
 + *
@@ -6886,8 +6886,10 @@ index 0000000..9ba30d2
 +
 +extern "C" {
 +#include "dc_codesign.h"
-+#include <darlingserver/dc_entitlements.h>
 +}
++/* libxml2 pulls in ICU's C++ templates when it is built with ICU (Ubuntu 24.04
++ * and derivatives), and templates are not allowed inside extern "C". */
++#include <darlingserver/dc_entitlements.h>
 +
 +namespace {
 +	struct CacheKey {
