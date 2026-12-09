@@ -1,5 +1,9 @@
 import unittest
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'tools/darling-wayland-api.h'
@@ -17,7 +21,7 @@ class WaylandApiHeader(unittest.TestCase):
         self.assertEqual(SOURCE.read_bytes(), GUEST_COPY.read_bytes())
 
     def test_cocotron_patch_copy_is_identical(self):
-        patch = (ROOT / 'patches/cocotron.patch').read_text()
+        patch = patch_file('cocotron').read_text()
         marker = 'diff --git a/AppKit/X11.backend/DarlingWaylandAPI.h b/AppKit/X11.backend/DarlingWaylandAPI.h\n'
         self.assertIn(marker, patch)
         section = patch.split(marker, 1)[1].split('diff --git ', 1)[0]

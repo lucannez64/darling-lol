@@ -1,0 +1,359 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 17:32:34 +0100
+Subject: fix(appkit): League client stops decoding its videos behind the
+ fullscreen game
+
+Origin: other, darling-lol pull request #236 (merged as cd8d425be40a)
+Forwarded: no
+
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 8869df17e0bdfcacc0c9806aaa850f2e2ffa49dc..f010dd4708faf64cdff552b60e3a5d0c761ba56f 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -1857,9 +1857,18 @@ static void traceGeometryTree(NSView *view, unsigned depth, unsigned *remaining)
+  * report the reserved 1 << 2 bit: &-based readers (Electron's own
+  * windowDidChangeOcclusionState:, Chromium) still see the Visible bit set,
+  * while the exact == test is false and unpatched Electron resolves IsVisible()
+- * correctly without a Riot binary patch. */
++ * correctly without a Riot binary patch.
++ *
++ * An ordered-in window that the platform reports as hidden (covered by a
++ * focused fullscreen window, or hidden by the WM) has no Visible bit, as on
++ * macOS. Chromium then pauses muted videos and stops painting it. */
+ - (NSUInteger) occlusionState {
+-    return _isVisible ? (NSUInteger)((1 << 1) | (1 << 2)) : (NSUInteger)0;
++    if (!_isVisible)
++        return 0;
++    if ([_platformWindow respondsToSelector: @selector(isOccluded)] &&
++        [(id) _platformWindow isOccluded])
++        return 0;
++    return (NSUInteger)((1 << 1) | (1 << 2));
+ }
+ 
+ - (BOOL) isRestorable {
+diff --git a/AppKit/X11.backend/X11Display.h b/AppKit/X11.backend/X11Display.h
+index 12cde429c34afa895cfeb52bc73dcbc555dc85a7..ab8f29a324a5f7209439349e59b3062f83687aec 100644
+--- a/AppKit/X11.backend/X11Display.h
++++ b/AppKit/X11.backend/X11Display.h
+@@ -63,12 +63,21 @@ BOOL X11RootRectCoversMonitor(Display *display, NSRect rect);
+     // Root-window rectangle of the primary monitor (macOS's global origin).
+     NSRect _primaryRootFrame;
+     BOOL _primaryRootFrameValid;
++    /* Occlusion tracking: root properties and the focused foreign window
++     * (_occlusionWatchWindow) are watched; updates run once per event batch. */
++    BOOL _occlusionEnabled;
++    BOOL _occlusionDirty;
++    Window _occlusionWatchWindow;
++    Atom _netActiveWindowAtom, _netClientListStackingAtom, _netWMStateAtom;
++    Atom _netWMStateHiddenAtom, _netWMStateFullscreenAtom, _netWMWindowOpacityAtom;
+ 
+ @public
+     XIM _xim;
+ }
+ 
+ - (void) updateMouseConfinementForWindow:(X11Window *)window;
++- (void) _startOcclusionTracking;
++- (void) _updateOcclusion;
+ - (Display *) display;
+ - (BOOL) activateProcessIdentifier: (pid_t) processIdentifier;
+ 
+diff --git a/AppKit/X11.backend/X11Display.m b/AppKit/X11.backend/X11Display.m
+index c42adf2f2695b0be4def4ab029d2d182ee398f61..107cf56bc2e64471c824861f506c3a69ffb1afc4 100644
+--- a/AppKit/X11.backend/X11Display.m
++++ b/AppKit/X11.backend/X11Display.m
+@@ -131,9 +131,11 @@ static RclolTraceChannel rclolSetCursorChannel = RCLOL_CHANNEL("setCursor", 20);
+ static RclolTraceChannel rclolFocusChannel = RCLOL_CHANNEL("focus", 60);
+ static RclolTraceChannel rclolConfineChannel = RCLOL_CHANNEL("confinement", 60);
+ static RclolTraceChannel rclolErrorChannel = RCLOL_CHANNEL("xerror", 40);
++static RclolTraceChannel rclolOcclusionChannel = RCLOL_CHANNEL("occlusion", 60);
+ static RclolTraceChannel *rclolChannels[] = {
+     &rclolWarpAppChannel, &rclolWarpRewarpChannel, &rclolHideChannel,
+     &rclolUnhideChannel, &rclolSetCursorChannel, &rclolFocusChannel, &rclolConfineChannel, &rclolErrorChannel,
++    &rclolOcclusionChannel,
+ };
+ 
+ static struct {
+@@ -407,6 +409,7 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
+         /* Xwayland forwards pointer warps to the compositor only while the X cursor is hidden. */
+         int xwaylandOpcode, xwaylandEvent, xwaylandError;
+         _isXwayland = XQueryExtension(_display, "XWAYLAND", &xwaylandOpcode, &xwaylandEvent, &xwaylandError);
++        [self _startOcclusionTracking];
+         rclolTraceStartup(_display);
+ 
+         lastFocusedWindow = nil;
+@@ -1723,11 +1726,224 @@ static unsigned int rclolModifierMask(unsigned int key) {
+     }
+ }
+ 
++/* darling-lol: macOS reports a window hidden by others without the Visible occlusion bit, and
++ * Chromium then pauses muted videos and stops painting it. X11 has no occlusion state, and some
++ * WMs (Hyprland) keep windows on hidden workspaces mapped. So a window counts as occluded only
++ * when the focused window belongs to another client, is opaque and fullscreen (EWMH state, or a
++ * borderless window covering a monitor as League's game does), is stacked above it and contains
++ * it. The focused window is on the visible workspace of its monitor, so this also holds when the
++ * covered window sits on a hidden workspace. Without a stacking order nothing is occluded. */
++static BOOL rclolForeignWindowOccludes(int ownX, int ownY, int ownWidth, int ownHeight,
++                                       int coverX, int coverY, int coverWidth, int coverHeight,
++                                       BOOL coverFullscreen, BOOL coverOpaque,
++                                       long ownStackIndex, long coverStackIndex)
++{
++    if (!coverFullscreen || !coverOpaque)
++        return NO;
++    if (ownWidth <= 0 || ownHeight <= 0 || coverWidth <= 0 || coverHeight <= 0)
++        return NO;
++    if (ownStackIndex < 0 || coverStackIndex <= ownStackIndex)
++        return NO;
++    return coverX <= ownX && coverY <= ownY &&
++           (long) coverX + coverWidth >= (long) ownX + ownWidth &&
++           (long) coverY + coverHeight >= (long) ownY + ownHeight;
++}
++
++static long rclolStackIndex(const unsigned long *stack, unsigned long count, Window window) {
++    for (unsigned long i = 0; i < count; ++i)
++        if (stack[i] == window)
++            return (long) i;
++    return -1;
++}
++
++- (void) _startOcclusionTracking {
++    const char *setting = getenv("RCLOL_X11_OCCLUSION");
++    _occlusionEnabled = !(setting && setting[0] == '0');
++    if (!_occlusionEnabled)
++        return;
++    _netActiveWindowAtom = XInternAtom(_display, "_NET_ACTIVE_WINDOW", False);
++    _netClientListStackingAtom = XInternAtom(_display, "_NET_CLIENT_LIST_STACKING", False);
++    _netWMStateAtom = XInternAtom(_display, "_NET_WM_STATE", False);
++    _netWMStateHiddenAtom = XInternAtom(_display, "_NET_WM_STATE_HIDDEN", False);
++    _netWMStateFullscreenAtom = XInternAtom(_display, "_NET_WM_STATE_FULLSCREEN", False);
++    _netWMWindowOpacityAtom = XInternAtom(_display, "_NET_WM_WINDOW_OPACITY", False);
++    /* Nothing else in this client selects input on the root window; RandR keeps its own mask. */
++    XSelectInput(_display, DefaultRootWindow(_display), PropertyChangeMask);
++}
++
++- (BOOL) _window: (Window) window hasState: (Atom) wanted {
++    Atom type = None;
++    int format = 0;
++    unsigned long count = 0, remaining = 0;
++    unsigned char *data = NULL;
++    BOOL found = NO;
++    if (XGetWindowProperty(_display, window, _netWMStateAtom, 0, 64, False, XA_ATOM, &type,
++                           &format, &count, &remaining, &data) == Success &&
++        type == XA_ATOM && format == 32 && data) {
++        for (unsigned long i = 0; i < count; ++i)
++            if (((Atom *) data)[i] == wanted)
++                found = YES;
++    }
++    if (data)
++        XFree(data);
++    return found;
++}
++
++- (BOOL) _windowIsTranslucent: (Window) window {
++    Atom type = None;
++    int format = 0;
++    unsigned long count = 0, remaining = 0;
++    unsigned char *data = NULL;
++    BOOL translucent = NO;
++    if (XGetWindowProperty(_display, window, _netWMWindowOpacityAtom, 0, 1, False, XA_CARDINAL,
++                           &type, &format, &count, &remaining, &data) == Success &&
++        type == XA_CARDINAL && format == 32 && count == 1 && data)
++        translucent = (*(unsigned long *) data & 0xffffffffUL) != 0xffffffffUL;
++    if (data)
++        XFree(data);
++    return translucent;
++}
++
++/* Marks the occlusion state dirty for events that can change it. Returns YES for root and
++ * watched foreign-window events, which nothing else handles. */
++- (BOOL) _noteOcclusionEvent: (XEvent *) ev window: (X11Window *) window {
++    Window target = ev->xany.window;
++    if (target == DefaultRootWindow(_display)) {
++        if (ev->type != PropertyNotify)
++            return NO; /* RandR notifications */
++        if (ev->xproperty.atom == _netActiveWindowAtom ||
++            ev->xproperty.atom == _netClientListStackingAtom)
++            _occlusionDirty = YES;
++        return YES;
++    }
++    if (window == nil) {
++        if (target == None || target != _occlusionWatchWindow)
++            return NO;
++        if (ev->type == DestroyNotify)
++            _occlusionWatchWindow = None;
++        if (ev->type != PropertyNotify || ev->xproperty.atom == _netWMStateAtom || ev->xproperty.atom == _netWMWindowOpacityAtom)
++            _occlusionDirty = YES;
++        return YES;
++    }
++    switch (ev->type) {
++    case MapNotify:
++    case UnmapNotify:
++    case ConfigureNotify:
++        _occlusionDirty = YES;
++        break;
++    case PropertyNotify:
++        if (ev->xproperty.atom == _netWMStateAtom)
++            _occlusionDirty = YES;
++        break;
++    }
++    return NO;
++}
++
++- (void) _updateOcclusion {
++    _occlusionDirty = NO;
++    Window root = DefaultRootWindow(_display);
++
++    Window active = None;
++    Atom type = None;
++    int format = 0;
++    unsigned long count = 0, remaining = 0;
++    unsigned char *data = NULL;
++    if (XGetWindowProperty(_display, root, _netActiveWindowAtom, 0, 1, False, XA_WINDOW, &type,
++                           &format, &count, &remaining, &data) == Success &&
++        type == XA_WINDOW && format == 32 && count == 1 && data)
++        active = (Window) *(unsigned long *) data;
++    if (data)
++        XFree(data);
++    /* This client's own windows never occlude each other here. */
++    if (active != None && [self windowForID: active] != nil)
++        active = None;
++
++    /* Watch the focused foreign window for size, fullscreen and unmap changes. */
++    if (active != _occlusionWatchWindow) {
++        if (_occlusionWatchWindow != None)
++            XSelectInput(_display, _occlusionWatchWindow, NoEventMask);
++        _occlusionWatchWindow = active;
++        if (active != None)
++            XSelectInput(_display, active, StructureNotifyMask | PropertyChangeMask);
++    }
++
++    NSSet *windows = [NSSet setWithArray: [_windowsByID allValues]];
++    int coverX = 0, coverY = 0, coverWidth = 0, coverHeight = 0;
++    BOOL coverFullscreen = NO, coverOpaque = NO;
++    unsigned long *stack = NULL, stackCount = 0;
++    if (active != None && [windows count] > 0) {
++        XWindowAttributes attributes;
++        Window child;
++        if (XGetWindowAttributes(_display, active, &attributes) &&
++            attributes.map_state == IsViewable && attributes.class == InputOutput &&
++            XTranslateCoordinates(_display, active, root, 0, 0, &coverX, &coverY, &child)) {
++            coverWidth = attributes.width;
++            coverHeight = attributes.height;
++            coverOpaque = attributes.depth != 32 && ![self _windowIsTranslucent: active];
++            coverFullscreen = [self _window: active hasState: _netWMStateFullscreenAtom] ||
++                X11RootRectCoversMonitor(_display, NSMakeRect(coverX, coverY, coverWidth, coverHeight));
++        }
++        if (coverFullscreen && coverOpaque) {
++            data = NULL;
++            if (XGetWindowProperty(_display, root, _netClientListStackingAtom, 0, 4096, False,
++                                   XA_WINDOW, &type, &format, &stackCount, &remaining,
++                                   &data) == Success &&
++                type == XA_WINDOW && format == 32 && data)
++                stack = (unsigned long *) data;
++            else {
++                if (data)
++                    XFree(data);
++                stackCount = 0;
++            }
++        }
++    }
++
++    for (X11Window *platform in windows) {
++        if (![platform isKindOfClass: [X11Window class]])
++            continue;
++        NSWindow *delegate = [platform delegate];
++        Window handle = [platform windowHandle];
++        BOOL occluded = NO;
++        if (delegate && [delegate isVisible] && handle != None) {
++            if ([self _window: handle hasState: _netWMStateHiddenAtom]) {
++                occluded = YES;
++            } else if (stack) {
++                XWindowAttributes attributes;
++                Window child;
++                int x, y;
++                if (XGetWindowAttributes(_display, handle, &attributes) &&
++                    attributes.map_state == IsViewable &&
++                    XTranslateCoordinates(_display, handle, root, 0, 0, &x, &y, &child))
++                    occluded = rclolForeignWindowOccludes(
++                        x, y, attributes.width, attributes.height,
++                        coverX, coverY, coverWidth, coverHeight, coverFullscreen, coverOpaque,
++                        rclolStackIndex(stack, stackCount, handle),
++                        rclolStackIndex(stack, stackCount, active));
++            }
++        }
++        if (occluded == [platform isOccluded])
++            continue;
++        [platform setOccluded: occluded];
++        if (rclolTraceOn())
++            rclolTraceRated(&rclolOcclusionChannel, "window=%lu occluded=%d by=%lu",
++                            (unsigned long) handle, occluded, (unsigned long) active);
++        if (delegate)
++            [[NSNotificationCenter defaultCenter]
++                postNotificationName: NSWindowDidChangeOcclusionStateNotification
++                              object: delegate];
++    }
++    if (stack)
++        XFree(stack);
++}
++
+ - (void) postXEvent: (XEvent *) ev {
+     id event = nil;
+     NSEventType type;
+     X11Window* window = (X11Window*) [self windowForID: ev->xany.window];
+ 
++    if (_occlusionEnabled && [self _noteOcclusionEvent: ev window: window])
++        return;
++
+     id delegate = [window delegate];
+     rclolLoadServerModifiers(_display);
+     static int inputTrace = -1;
+@@ -2376,6 +2592,8 @@ static unsigned int rclolModifierMask(unsigned int key) {
+         else
+             [self postXEvent: &e];
+     }
++    if (_occlusionDirty)
++        [self _updateOcclusion];
+ }
+ 
+ - (int) handleError: (XErrorEvent *) errorEvent {
+diff --git a/AppKit/X11.backend/X11Window.h b/AppKit/X11.backend/X11Window.h
+index bc592711fd14864e4a874612d1841f837abba9b7..5682b9348249ff74a1bb090198d246f10b17eb96 100644
+--- a/AppKit/X11.backend/X11Window.h
++++ b/AppKit/X11.backend/X11Window.h
+@@ -74,6 +74,8 @@
+     BOOL _remoteFrameShmPumping;
+     BOOL _remoteFrameSoftwarePublisher;
+     BOOL _remoteFrameTimerSlow;
++    /* darling-lol: hidden by another window or by the WM; set by X11Display. */
++    BOOL _occluded;
+ 
+ @public
+     XIC _xic;
+@@ -87,6 +89,8 @@
+ - (NSPoint) transformPoint: (NSPoint) pos;
+ 
+ - (Window) windowHandle;
++- (BOOL) isOccluded;
++- (void) setOccluded: (BOOL) occluded;
+ - (void *) layerDrawableFor: (id) owner;
+ - (void) acquireLayerDrawable: (id) owner;
+ - (void) releaseLayerDrawable: (id) owner;
+diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
+index b565b91528854beea9573356834455e77d9663c0..b4935f4b089f94b50fbb8d71de71c557b7fbb95c 100644
+--- a/AppKit/X11.backend/X11Window.m
++++ b/AppKit/X11.backend/X11Window.m
+@@ -1153,6 +1153,14 @@ selectedFrame:
+     return _window;
+ }
+ 
++- (BOOL) isOccluded {
++    return _occluded;
++}
++
++- (void) setOccluded: (BOOL) occluded {
++    _occluded = occluded;
++}
++
+ - (O2Context *) createCGContextIfNeeded {
+     if (_context == nil) {
+         O2ColorSpaceRef colorSpace = O2ColorSpaceCreateDeviceRGB();

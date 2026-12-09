@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 21:05:59 +0100
+Subject: fix(compat): memory protection and mlock answer like macOS
+
+Origin: other, darling-lol pull request #389 (merged as d715dd159f24)
+Forwarded: no
+
+diff --git a/duct-tape/internal-include/darlingserver/duct-tape/thread.h b/duct-tape/internal-include/darlingserver/duct-tape/thread.h
+index 75a3965e97404af113cb0df5db65f075ca6fe5e2..51b000b66886122032245cf1fb1aab9f88b324e7 100644
+--- a/duct-tape/internal-include/darlingserver/duct-tape/thread.h
++++ b/duct-tape/internal-include/darlingserver/duct-tape/thread.h
+@@ -53,6 +53,12 @@ struct dtape_thread {
+ 	int (*uu_continuation)(int);
+ 	const char* uu_wmesg;
+ 
++	// darling-lol: x86_DEBUG_STATE64 kept per thread as XNU keeps it in the
++	// PCB (dr0..dr3, dr6, dr7; dr4/dr5 read as 0). thread_set_state cannot arm
++	// a real hardware breakpoint, so only disabled state is accepted and
++	// stored here, and thread_get_state returns it. Zeroed for a fresh thread.
++	uint64_t debug_state[8];
++
+ 	struct thread xnu_thread;
+ };
+ 
+diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
+index 132ff616fb9d1f44f55f26fe3d05ee98e601f602..378f9a9501f2c0a62daab2771e99075957a21447 100644
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -14,6 +14,7 @@
+ 
+ #include <mach_debug/mach_debug.h>
+ 
++
+ struct zone {
+ 	const char* name;
+ 	vm_size_t size;
+@@ -1545,6 +1546,22 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
+ 		memflags |= dtape_memory_flag_overwrite;
+ 	}
+ 
++	// darling-lol: read the source region's protection BEFORE allocating the
++	// destination. A fixed-overwrite copy can remap a page onto itself, so the
++	// allocation below would replace the source's protection with rwx and a
++	// later query would read rwx. The source must be one region spanning the
++	// whole copied range; otherwise the copy keeps the old rwx/report-rw
++	// behaviour. See the protection step after the copy.
++	const uintptr_t src_page = (uintptr_t) sysconf(_SC_PAGESIZE);
++	dtape_memory_region_info_t src_region;
++	vm_prot_t src_prot = VM_PROT_NONE;
++	bool src_uniform = size != 0 &&
++	    dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, (uintptr_t) memory_address, &src_region) &&
++	    src_region.start_address <= (uintptr_t) memory_address &&
++	    src_region.start_address + src_region.page_count * src_page >= (uintptr_t) memory_address + size;
++	if (src_uniform)
++		src_prot = dtape_prot_from_region(src_region.protection);
++
+ 	int prot = PROT_READ | PROT_WRITE;
+ 
+ 	// TODO: properly determine when to make memory executable by looking at the protection of the source region;
+@@ -1569,11 +1586,31 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
+ 	// a successful copy-out consumes the copy
+ 	mem_copy = NULL;
+ 
+-	dtape_stub_safe("Determine correct protections for copied memory");
+-	*max_protection = VM_PROT_ALL;
+-	// LLDB doesn't like it when we tell it that memory is executable;
+-	// so don't tell it that it's executable, even if it is
+-	*cur_protection = VM_PROT_READ | VM_PROT_WRITE;
++	// darling-lol: XNU's copy keeps the source's current protection and
++	// reports it as cur_protection, with the full maximum (measured on macOS
++	// 15: a copy of r-x __TEXT comes back cur r-x, max rwx). The destination
++	// was allocated rwx so the data could be written; tighten it to the
++	// source's protection, captured above before the allocation. Only the
++	// single uniform-region source is handled (libobjc's block trampolines
++	// copy an r-x template and only execute it; mach_vm_read-style copies take
++	// one segment). The protection is applied to exactly the destination
++	// allocation [addr, addr + round_up(size)), never beyond it. Anything else
++	// (a split source, an unreadable region, a failed change) keeps the old
++	// behaviour: left rwx, reported rw.
++	{
++		const size_t dest_pages = dtape_byte_count_to_page_count_round_up(size);
++		bool uniform = src_uniform;
++		if (uniform) {
++			int linux_prot = ((src_prot & VM_PROT_READ) ? PROT_READ : 0) |
++			    ((src_prot & VM_PROT_WRITE) ? PROT_WRITE : 0) |
++			    ((src_prot & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
++			if (linux_prot != (PROT_READ | PROT_WRITE | PROT_EXEC) &&
++			    !dtape_hooks->task_change_protection(target_map->dtape_task->context, addr, dest_pages, linux_prot))
++				uniform = false; /* could not tighten: fall back, leave it rwx */
++		}
++		*max_protection = VM_PROT_ALL;
++		*cur_protection = uniform ? src_prot : (VM_PROT_READ | VM_PROT_WRITE);
++	}
+ 	*address = addr;
+ 
+ out:
+diff --git a/duct-tape/src/thread.c b/duct-tape/src/thread.c
+index 0d26e975cd1899187dc4de9e742a29d5a199101c..e4060ee3348388e5e3dd3749deeb8dabe9464a6b 100644
+--- a/duct-tape/src/thread.c
++++ b/duct-tape/src/thread.c
+@@ -53,6 +53,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
+ 	thread->processing_signal = false;
+ 	thread->name = NULL;
+ 	thread->waiting_suspended = false;
++	memset(thread->debug_state, 0, sizeof(thread->debug_state));
+ 	libsimple_lock_init(&thread->block_suspend_gate);
+ 	LIST_INIT(&thread->user_states);
+ 	dtape_mutex_init(&thread->suspension_mutex);
+@@ -880,9 +881,48 @@ thread_set_state(
+ 
+ 				return KERN_SUCCESS;
+ #else
+-				// TODO
+-				dtape_stub("debug state");
+-				return KERN_NOT_SUPPORTED;
++				if (state_count < x86_DEBUG_STATE64_COUNT)
++					return KERN_INVALID_ARGUMENT;
++				if (dtask->architecture != dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++
++				const x86_debug_state64_t* s = (x86_debug_state64_t*) state;
++
++				// darling-lol: validate dr7 like XNU's dr7d_is_valid before
++				// accepting the state. Reject the global-enable bits (G0..G3),
++				// and any breakpoint whose R/W field is 00 (execute) while its
++				// LEN field is non-zero.
++				if (s->dr7 & 0xaa)
++					return KERN_INVALID_ARGUMENT;
++				for (int i = 0; i < 4; i++) {
++					uint32_t rw = (s->dr7 >> (16 + i * 4)) & 0x3;
++					uint32_t len = (s->dr7 >> (18 + i * 4)) & 0x3;
++					if (rw == 0 && len != 0)
++						return KERN_INVALID_ARGUMENT;
++				}
++
++				// A local-enable bit would need a real per-thread hardware
++				// breakpoint, which this path cannot arm.
++				if (s->dr7 & 0x55) {
++					dtape_stub("debug state");
++					return KERN_NOT_SUPPORTED;
++				}
++
++				// Disabled state: store it so a later get returns it, as XNU
++				// keeps the registers in the PCB even with the enables clear.
++				// dr7's reserved bits are fixed as XNU fixes them (bit 10 set;
++				// 11,12,14,15 clear). dr4/dr5 always read back 0.
++				uint64_t dr7 = (s->dr7 | (1ull << 10)) &
++				    ~((1ull << 11) | (1ull << 12) | (1ull << 14) | (1ull << 15));
++				dthread->debug_state[0] = s->dr0;
++				dthread->debug_state[1] = s->dr1;
++				dthread->debug_state[2] = s->dr2;
++				dthread->debug_state[3] = s->dr3;
++				dthread->debug_state[4] = 0;
++				dthread->debug_state[5] = 0;
++				dthread->debug_state[6] = s->dr6;
++				dthread->debug_state[7] = dr7;
++				return KERN_SUCCESS;
+ #endif
+ 			}
+ 			default:
+@@ -1133,8 +1173,25 @@ thread_get_state_internal(
+ 
+ 				return KERN_SUCCESS;
+ #else
+-				// TODO
+-				return KERN_NOT_SUPPORTED;
++				if (*state_count < x86_DEBUG_STATE64_COUNT)
++					return KERN_INVALID_ARGUMENT;
++				if (dtask->architecture != dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++
++				// darling-lol: return the debug state thread_set_state stored
++				// (XNU's get_debug_state64: the PCB registers, or zeroed when
++				// none was ever set). dr4/dr5 read back 0.
++				x86_debug_state64_t* ds = (x86_debug_state64_t*) state;
++				ds->dr0 = dthread->debug_state[0];
++				ds->dr1 = dthread->debug_state[1];
++				ds->dr2 = dthread->debug_state[2];
++				ds->dr3 = dthread->debug_state[3];
++				ds->dr4 = 0;
++				ds->dr5 = 0;
++				ds->dr6 = dthread->debug_state[6];
++				ds->dr7 = dthread->debug_state[7];
++				*state_count = x86_DEBUG_STATE64_COUNT;
++				return KERN_SUCCESS;
+ #endif
+ 			}
+ 			default:

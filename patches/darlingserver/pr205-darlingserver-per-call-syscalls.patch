@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 20:05:38 +0100
+Subject: perf(darlingserver): the server spends less CPU on every call from
+ the client
+
+Origin: other, darling-lol pull request #205 (merged as 2d4144c6bea8)
+Forwarded: no
+
+diff --git a/internal-include/darlingserver/thread.hpp b/internal-include/darlingserver/thread.hpp
+index 57117f2a77467316437a74a1749fc8d106836625..fd55feead5045932a4c1667fede8de509eaf1799 100644
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -21,6 +21,7 @@
+ #define _DARLINGSERVER_THREAD_HPP_
+ 
+ #include <memory>
++#include <atomic>
+ #include <sys/types.h>
+ #include <mutex>
+ #include <shared_mutex>
+@@ -88,6 +89,8 @@ namespace DarlingServer {
+ 		bool _terminating = false;
+ 		std::shared_ptr<Call> _activeCall = nullptr;
+ 		std::shared_ptr<Thread> _impersonating = nullptr;
++		// darling-lol: true only while `_impersonating` is set, so the current-thread hooks can skip `_rwlock`
++		std::atomic<bool> _isImpersonating = false;
+ 		bool _processingSignal = false;
+ 		bool _pendingCallOverride = false;
+ 		dtape_semaphore_t* _s2cPerformSempahore = nullptr;
+diff --git a/src/server.cpp b/src/server.cpp
+index 20926bcf61189c6673fc70f5bc84b231041e4cd2..c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -642,6 +642,10 @@ void DarlingServer::Server::start() {
+ 	// perform dtape initialization that requires a microthread context
+ 	Thread::kernelSync(dtape_init_in_thread);
+ 
++	// the eventfd is registered armed (EPOLLIN | EPOLLONESHOT) in the constructor
++	bool wakeupArmed = true;
++	bool wakeupFired = false;
++
+ 	while (true) {
+ 		if (_canRead) {
+ 			_canRead = _inbox.receiveMany(_listenerSocket);
+@@ -656,9 +660,14 @@ void DarlingServer::Server::start() {
+ 			}
+ 		}
+ 
+-		// reset the eventfd by reading from it
+-		eventfd_t value;
+-		eventfd_read(_wakeupFD, &value);
++		/* darling-lol: the eventfd only needs to be reset after it actually woke us.
++		 * If it is written while we skip the read, it is still armed (see below),
++		 * so the next epoll_wait returns at once and we reset it then. */
++		if (wakeupFired) {
++			wakeupFired = false;
++			eventfd_t value;
++			eventfd_read(_wakeupFD, &value);
++		}
+ 
+ 		if (_canWrite || !_outbox.empty()) {
+ 			_canWrite = _outbox.sendMany(_listenerSocket);
+@@ -668,10 +677,17 @@ void DarlingServer::Server::start() {
+ 		settings.data.ptr = &_wakeupFD;
+ 		// keep the wakeup armed while replies may still be waiting for the socket
+ 		// to become writable again, so a producer's failed direct send is retried
+-		settings.events = (_canWrite || !_outbox.empty()) ? (EPOLLIN | EPOLLONESHOT) : 0;
+-
+-		if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _wakeupFD, &settings) < 0) {
+-			throw std::system_error(errno, std::generic_category(), "Failed to modify eventfd in epoll context");
++		bool wantWakeup = _canWrite || !_outbox.empty();
++		settings.events = wantWakeup ? (EPOLLIN | EPOLLONESHOT) : 0;
++
++		/* darling-lol: the registration is one-shot, so it only changes when the
++		 * eventfd fires (which disarms it) or when we change it here. Re-arming it
++		 * on every pass cost one epoll_ctl per message for no effect. */
++		if (wantWakeup != wakeupArmed) {
++			if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _wakeupFD, &settings) < 0) {
++				throw std::system_error(errno, std::generic_category(), "Failed to modify eventfd in epoll context");
++			}
++			wakeupArmed = wantWakeup;
+ 		}
+ 
+ 		struct epoll_event events[16];
+@@ -699,6 +715,9 @@ void DarlingServer::Server::start() {
+ 			} else if (event->data.ptr == &_wakeupFD) {
+ 				// we allow the loop to go back to the top and try to send some messages
+ 				// (if _canWrite is true, the eventfd will be reset; otherwise, there's no point in resetting it)
++				// the one-shot registration is now disarmed and the eventfd has a count to reset
++				wakeupArmed = false;
++				wakeupFired = true;
+ 			} else if (event->data.ptr == &_timerFD) {
+ 				std::unique_lock lock(_timerLock);
+ 				uint64_t expirations = 0;
+diff --git a/src/thread.cpp b/src/thread.cpp
+index 5563ad92cea6ff5f717abc55ec330b6a215a6ab6..c07ba94168571e3254a718520b4f3623138964a3 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -717,6 +717,7 @@ void DarlingServer::Thread::impersonate(std::shared_ptr<Thread> thread) {
+ 		std::unique_lock lock(_rwlock);
+ 		oldThread = _impersonating;
+ 		_impersonating = thread;
++		_isImpersonating.store(!!thread, std::memory_order_release);
+ 	}
+ 
+ 	if (oldThread) {
+@@ -730,6 +731,13 @@ void DarlingServer::Thread::impersonate(std::shared_ptr<Thread> thread) {
+ };
+ 
+ std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::impersonatingThread() const {
++	/* darling-lol: this runs on every current_thread()/current_task() lookup, and a
++	 * thread is almost never impersonating another one (only while a kqchan
++	 * delivers on its behalf). Skip the lock in the common case. */
++	if (!_isImpersonating.load(std::memory_order_acquire)) {
++		return nullptr;
++	}
++
+ 	std::shared_lock lock(_rwlock);
+ 	return _impersonating;
+ };

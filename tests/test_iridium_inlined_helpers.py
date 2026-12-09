@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -56,7 +58,7 @@ class IridiumInlinedHelpersTest(unittest.TestCase):
         archive = subprocess.run(['git', '-C', str(lifetime.CHECKOUT), 'archive',
                                   lifetime.pinned_revision()], capture_output=True, check=True).stdout
         subprocess.run(['tar', '-x', '-C', str(tree)], input=archive, check=True)
-        subprocess.run(['git', 'apply', str(ROOT / 'patches/metal--deps--indium.patch')],
+        subprocess.run(['git', 'apply', str(patch_file('metal--deps--indium'))],
                        cwd=tree, check=True)
         library = Path(llvm_tools.config('--libdir')) / llvm_tools.config('--link-shared',
                                                                            '--libnames')

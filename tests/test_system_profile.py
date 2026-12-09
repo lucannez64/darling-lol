@@ -4,6 +4,10 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = ROOT / 'tools/system.prop'
@@ -51,7 +55,7 @@ class SystemProfileTests(unittest.TestCase):
         self.assertNotIn('DARLING_METAL_MAC_GPU_NAME=1', launcher.split('if [ "$profile" = compat ]', 1)[0])
 
     def test_guest_sysctls_use_the_launcher_values(self):
-        xnu = (ROOT / 'patches/xnu.patch').read_text()
+        xnu = patch_file('xnu').read_text()
         self.assertIn('getenv("RCLOL_CPU_BRAND")', xnu)
         # host_info runs this from dyld before libc exists: a raw environ read,
         # never getenv() (that crashed launchd at boot).

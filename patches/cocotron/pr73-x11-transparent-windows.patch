@@ -1,0 +1,416 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 20:56:29 +0200
+Subject: X11: give transparent windows an alpha visual, float translucent
+ splash windows
+
+Origin: other, darling-lol pull request #73 (merged as f4f01dae129e)
+Forwarded: no
+
+diff --git a/AppKit/X11.backend/X11Window.h b/AppKit/X11.backend/X11Window.h
+index e8c8828f23a76ede629e3b13f17eb0795d1e10ca..48cfac4c259e11584b594e3e8be08f21653ed339 100644
+--- a/AppKit/X11.backend/X11Window.h
++++ b/AppKit/X11.backend/X11Window.h
+@@ -50,6 +50,8 @@
+     BOOL _overrideRedirect;
+     BOOL _fullscreenRequested;
+     BOOL _isOpaque;
++    BOOL _hasAlpha; // created with the 32-bit ARGB visual
++    BOOL _wasMapped; // the visual is settled at the first map
+     BOOL _hasShadow;
+     NSTimer *_remoteFrameTimer;
+     Window _remoteFrameWindow;
+diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
+index 0296203bc02474a567653f9aab4b6b7b3deb3707..730d469206472303d024df81c7ffe8947060157d 100644
+--- a/AppKit/X11.backend/X11Window.m
++++ b/AppKit/X11.backend/X11Window.m
+@@ -18,6 +18,8 @@
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE. */
+ 
++#import <AppKit/NSColor.h>
++#import <AppKit/NSGraphics.h>
+ #import <AppKit/NSMenuWindow.h>
+ #import <AppKit/NSPanel.h>
+ #import <AppKit/NSPopUpWindow.h>
+@@ -68,6 +70,82 @@ typedef struct {
+     uint64_t dataSize;
+ } DarlingCARemoteFrame;
+ 
++static XVisualInfo *X11OpaqueVisualInfo(Display *display) {
++    static XVisualInfo *visualInfo;
++    if (visualInfo != NULL)
++        return visualInfo;
++
++    // TODO: get rid of these glX calls
++    GLint att[] = {GLX_RGBA,
++                   GLX_DOUBLEBUFFER,
++                   GLX_RED_SIZE,
++                   4,
++                   GLX_GREEN_SIZE,
++                   4,
++                   GLX_BLUE_SIZE,
++                   4,
++                   GLX_DEPTH_SIZE,
++                   4,
++                   None};
++
++    int screen = DefaultScreen(display);
++
++    // Rendering goes through EGL. NVIDIA's glXChooseVisual can return a GLX-only visual that every
++    // eglCreateWindowSurface rejects (EGL_BAD_CONFIG), so prefer the default visual when usable.
++    XVisualInfo visualTemplate;
++    int visualCount = 0;
++    visualTemplate.visualid = XVisualIDFromVisual(DefaultVisual(display, screen));
++    visualTemplate.screen = screen;
++    visualInfo = XGetVisualInfo(display, VisualIDMask | VisualScreenMask, &visualTemplate, &visualCount);
++    if (visualInfo != NULL && (visualInfo->class != TrueColor || visualInfo->depth < 24)) {
++        XFree(visualInfo);
++        visualInfo = NULL;
++    }
++    if (visualInfo == NULL && (visualInfo = glXChooseVisual(display, screen, att)) == NULL) {
++        NSLog(@"glXChooseVisual failed at %s %d", __FILE__, __LINE__);
++    }
++    return visualInfo;
++}
++
++// 32-bit ARGB, for windows that let what is behind them show through.
++static XVisualInfo *X11AlphaVisualInfo(Display *display) {
++    static XVisualInfo visualInfo;
++    static BOOL checked;
++    if (!checked) {
++        checked = YES;
++        XVisualInfo visualTemplate = {.screen = DefaultScreen(display), .depth = 32, .class = TrueColor};
++        int count = 0;
++        XVisualInfo *visuals = XGetVisualInfo(display, VisualScreenMask | VisualDepthMask | VisualClassMask,
++                                              &visualTemplate, &count);
++        for (int i = 0; i < count && visualInfo.visual == NULL; i++) {
++            if (visuals[i].red_mask == 0xff0000 && visuals[i].green_mask == 0x00ff00 &&
++                visuals[i].blue_mask == 0x0000ff)
++                visualInfo = visuals[i];
++        }
++        if (visuals)
++            XFree(visuals);
++    }
++    return visualInfo.visual ? &visualInfo : NULL;
++}
++
++// Set when the driver has no alpha config for the ARGB visual: later windows stay opaque.
++static BOOL alphaSurfaceFailed;
++
++static BOOL windowPropertyHasAtom(Display *display, Window window, Atom property, Atom atom) {
++    Atom type;
++    int format;
++    unsigned long count, bytesAfter;
++    unsigned char *data = NULL;
++    BOOL found = NO;
++    if (XGetWindowProperty(display, window, property, 0, 64, False, XA_ATOM, &type, &format,
++                           &count, &bytesAfter, &data) == Success && data != NULL) {
++        for (unsigned long i = 0; i < count && !found; i++)
++            found = ((Atom *) data)[i] == atom;
++        XFree(data);
++    }
++    return found;
++}
++
+ @implementation X11Window
+ 
+ + (Visual *) visual {
+@@ -191,45 +269,24 @@ static NSData *makeWindowIcon() {
+     BOOL isPanel = [delegate isKindOfClass: [NSPanel class]];
+     if (isPanel && _styleMask & NSDocModalWindowMask)
+         _styleMask = NSBorderlessWindowMask;
+-    // TODO: get rid of these glX calls
+-    GLint att[] = {GLX_RGBA,
+-                   GLX_DOUBLEBUFFER,
+-                   GLX_RED_SIZE,
+-                   4,
+-                   GLX_GREEN_SIZE,
+-                   4,
+-                   GLX_BLUE_SIZE,
+-                   4,
+-                   GLX_DEPTH_SIZE,
+-                   4,
+-                   None};
+ 
+-    int screen = DefaultScreen(_display);
++    _hasAlpha = [self wantsAlphaVisual];
++    [self createXWindow];
+ 
+-    // Rendering goes through EGL. NVIDIA's glXChooseVisual can return a GLX-only visual that every
+-    // eglCreateWindowSurface rejects (EGL_BAD_CONFIG), so prefer the default visual when usable.
+-    XVisualInfo visualTemplate;
+-    int visualCount = 0;
+-    visualTemplate.visualid = XVisualIDFromVisual(DefaultVisual(_display, screen));
+-    visualTemplate.screen = screen;
+-    _visualInfo = XGetVisualInfo(_display, VisualIDMask | VisualScreenMask, &visualTemplate, &visualCount);
+-    if (_visualInfo != NULL && (_visualInfo->class != TrueColor || _visualInfo->depth < 24)) {
+-        XFree(_visualInfo);
+-        _visualInfo = NULL;
+-    }
+-    if (_visualInfo == NULL && (_visualInfo = glXChooseVisual(_display, screen, att)) == NULL) {
+-        NSLog(@"glXChooseVisual failed at %s %d", __FILE__, __LINE__);
+-    }
++    /* Chromium windows consume cross-process CA frames. League's native Metal window owns its
++     * drawable; a same-size client surface must never be raised above that drawable. */
++    if (!X11IsLeagueGameWindow(_display, None, delegate))
++        _remoteFrameTimer = [[NSTimer scheduledTimerWithTimeInterval: 1.0 / 60.0
++            target: self selector: @selector(presentRemoteCAFrame:)
++            userInfo: nil repeats: YES] retain];
+ 
+-    Colormap cmap =
+-            XCreateColormap(_display, RootWindow(_display, _visualInfo->screen),
+-                            _visualInfo->visual, AllocNone);
++    return self;
++}
+ 
+-    if (cmap < 0) {
+-        NSLog(@"XCreateColormap failed");
+-        [self release];
+-        return nil;
+-    }
++- (void) createXWindow {
++    NSWindow *delegate = _delegate;
++    X11Display* x11disp = (X11Display *) [NSDisplay currentDisplay];
++    BOOL isPanel = [delegate isKindOfClass: [NSPanel class]];
+ 
+     XSetWindowAttributes xattr;
+     unsigned long xattr_mask;
+@@ -243,16 +300,34 @@ static NSData *makeWindowIcon() {
+              [delegate isKindOfClass:[NSPopUpWindow class]] ||
+              ![delegate canBecomeKeyWindow]) ? True : False;
+     _overrideRedirect = xattr.override_redirect;
+-    xattr_mask = CWOverrideRedirect | CWColormap;
+-    xattr.colormap = cmap;
+-
+-    _window = XCreateWindow(
+-            _display, DefaultRootWindow(_display), _frame.origin.x,
+-            _frame.origin.y, _frame.size.width, _frame.size.height, 0,
+-            (_visualInfo == NULL) ? CopyFromParent : _visualInfo->depth,
+-            InputOutput,
+-            (_visualInfo == NULL) ? CopyFromParent : _visualInfo->visual,
+-            xattr_mask, &xattr);
++    xattr.border_pixel = 0;
++
++    for (;;) {
++        _visualInfo = _hasAlpha ? X11AlphaVisualInfo(_display) : X11OpaqueVisualInfo(_display);
++        xattr.colormap =
++                XCreateColormap(_display, RootWindow(_display, _visualInfo->screen),
++                                _visualInfo->visual, AllocNone);
++        // A depth other than the root's needs its own border pixel, or BadMatch.
++        xattr_mask = CWOverrideRedirect | CWColormap | (_hasAlpha ? CWBorderPixel : 0);
++
++        _window = XCreateWindow(
++                _display, DefaultRootWindow(_display), _frame.origin.x,
++                _frame.origin.y, _frame.size.width, _frame.size.height, 0,
++                (_visualInfo == NULL) ? CopyFromParent : _visualInfo->depth,
++                InputOutput,
++                (_visualInfo == NULL) ? CopyFromParent : _visualInfo->visual,
++                xattr_mask, &xattr);
++        if (!_hasAlpha)
++            break;
++        // Without an alpha EGL config for this visual, draw opaque rather than not at all.
++        _cglWindow = CGLGetWindowWithAlpha((void *) _window, _visualInfo->visualid);
++        if (_cglWindow != NULL)
++            break;
++        XDestroyWindow(_display, _window);
++        XFreeColormap(_display, xattr.colormap);
++        _hasAlpha = NO;
++        alphaSurfaceFailed = YES;
++    }
+ 
+     /* Keep Cocoa's process identifier available to cross-process activation. */
+     unsigned long windowPID = (unsigned long)getpid();
+@@ -280,7 +355,11 @@ static NSData *makeWindowIcon() {
+                         XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&bypass, 1);
+     }
+ 
+-    XSetWindowBackgroundPixmap(_display, _window, None);
++    // A translucent window shows its background until the first frame: make it clear, not black.
++    if (_hasAlpha)
++        XSetWindowBackground(_display, _window, 0);
++    else
++        XSetWindowBackgroundPixmap(_display, _window, None);
+ 
+     _isModal = [delegate isSheet] || [NSApp modalWindow] == delegate;
+     // FIXME: There should be no need for this.
+@@ -317,7 +396,8 @@ static NSData *makeWindowIcon() {
+         XNFocusWindow, _window,
+         NULL);
+ 
+-    _cglWindow = CGLGetWindow((void *) _window);
++    if (!_hasAlpha)
++        _cglWindow = CGLGetWindow((void *) _window);
+ 
+     [(X11Display *) [NSDisplay currentDisplay] setWindow: self forID: _window];
+ 
+@@ -328,15 +408,88 @@ static NSData *makeWindowIcon() {
+     [self setStyleMaskInternal: _styleMask force: YES];
+ 
+     [self setWindowIcon];
++}
+ 
+-    /* Chromium windows consume cross-process CA frames. League's native Metal window owns its
+-     * drawable; a same-size client surface must never be raised above that drawable. */
+-    if (!isGame)
+-        _remoteFrameTimer = [[NSTimer scheduledTimerWithTimeInterval: 1.0 / 60.0
+-            target: self selector: @selector(presentRemoteCAFrame:)
+-            userInfo: nil repeats: YES] retain];
++// Only when the background can show through (a pattern image may): League's game window is
++// non-opaque on an opaque background, and a 32-bit parent costs Xwayland a copy of its GL child.
++- (BOOL) isTranslucent {
++    if ([_delegate isOpaque] ||
++        X11IsLeagueGameWindow(_display, None, _delegate))
++        return NO;
++    NSColor *background = [_delegate backgroundColor];
++    return background == nil || [background alphaComponent] < 1.0 ||
++           [[background colorSpaceName] isEqualToString: NSPatternColorSpace];
++}
+ 
+-    return self;
++- (BOOL) wantsAlphaVisual {
++    return !alphaSurfaceFailed && X11AlphaVisualInfo(_display) != NULL && [self isTranslucent];
++}
++
++// The visual is fixed at creation, which often comes before the app sets its opacity and
++// background: swap the window while it is unmapped, keeping its children.
++- (void) recreateXWindowWithAlpha: (BOOL) alpha {
++    Window oldWindow = _window;
++
++    [_caContext release];
++    _caContext = nil;
++    if (_cglContext != NULL) {
++        CGLReleaseContext(_cglContext);
++        _cglContext = NULL;
++    }
++    if (_cglWindow != NULL) {
++        CGLDestroyWindow(_cglWindow);
++        _cglWindow = NULL;
++    }
++    XDestroyIC(_xic);
++    [(X11Display *) [NSDisplay currentDisplay] setWindow: nil forID: oldWindow];
++
++    _hasAlpha = alpha;
++    [self createXWindow];
++
++    Window root, parent, *children = NULL;
++    unsigned int count = 0;
++    if (XQueryTree(_display, oldWindow, &root, &parent, &children, &count)) {
++        for (unsigned int i = 0; i < count; i++) {
++            XWindowAttributes attributes;
++            if (XGetWindowAttributes(_display, children[i], &attributes))
++                XReparentWindow(_display, children[i], _window, attributes.x, attributes.y);
++        }
++        if (children)
++            XFree(children);
++    }
++    XDestroyWindow(_display, oldWindow);
++
++    NSString *title = [_delegate title];
++    if (title != nil)
++        [self setTitle: title];
++}
++
++// Opacity and background are set by the time the window gets content or is first shown.
++- (void) settleVisual {
++    if (_wasMapped || _window == 0 || _delegate == nil)
++        return;
++    BOOL alpha = [self wantsAlphaVisual];
++    if (alpha != _hasAlpha && _remoteFrameWindow == 0)
++        [self recreateXWindowWithAlpha: alpha];
++}
++
++// Translucent windows above the normal level (splashes, overlays) float over the others on macOS,
++// without a frame. Window managers float splash windows and leave them undecorated.
++- (void) markFloatingBeforeMap {
++    Atom typeProperty = XInternAtom(_display, "_NET_WM_WINDOW_TYPE", False);
++    if (windowPropertyHasAtom(_display, _window, typeProperty,
++                              XInternAtom(_display, "_NET_WM_WINDOW_TYPE_NORMAL", False))) {
++        long splash = (long) XInternAtom(_display, "_NET_WM_WINDOW_TYPE_SPLASH", False);
++        XChangeProperty(_display, _window, typeProperty, XA_ATOM, 32, PropModeReplace,
++                        (const unsigned char *) &splash, 1);
++    }
++    Atom stateProperty = XInternAtom(_display, "_NET_WM_STATE", False);
++    Atom above = XInternAtom(_display, "_NET_WM_STATE_ABOVE", False);
++    if (!windowPropertyHasAtom(_display, _window, stateProperty, above)) {
++        long state = (long) above;
++        XChangeProperty(_display, _window, stateProperty, XA_ATOM, 32, PropModeAppend,
++                        (const unsigned char *) &state, 1);
++    }
+ }
+ 
+ - (void) dealloc {
+@@ -459,7 +612,12 @@ static NSData *makeWindowIcon() {
+ 
+ - (void) ensureMapped {
+     if (!_mapped) {
++        [self settleVisual];
++        if (!_wasMapped && _delegate != nil && [_delegate level] > NSNormalWindowLevel &&
++            [self isTranslucent])
++            [self markFloatingBeforeMap];
+         XMapWindow(_display, _window);
++        _wasMapped = YES;
+         _mapped = YES;
+         _remoteFrameTargetRefresh = 0;
+     }
+@@ -1191,8 +1349,10 @@ static struct { Window window; uint64_t stamp; BOOL value; } rclolMini[RCLOL_MIN
+     if (_cglContext == NULL) {
+         CGLError error;
+ 
+-        if ((error = CGLCreateContext(NULL, NULL, &_cglContext)) !=
+-            kCGLNoError) {
++        // An alpha surface needs a context from its own config.
++        error = _hasAlpha ? CGLCreateContextForWindow(_cglWindow, &_cglContext)
++                          : CGLCreateContext(NULL, NULL, &_cglContext);
++        if (error != kCGLNoError) {
+             NSLog(@"CGLCreateContext failed at %s %d with error %d", __FILE__,
+                   __LINE__, error);
+ 
+@@ -1320,6 +1480,8 @@ static int ignoreBadWindow(Display *display, XErrorEvent *errorEvent) {
+ }
+ 
+ - (X11SubWindow *) createSubWindowWithFrame: (CGRect) frame {
++    // Subwindows take the parent's visual: settle it before they exist.
++    [self settleVisual];
+     return [[[X11SubWindow alloc] initWithParentWindow: self
+                                                  frame: frame] autorelease];
+ }
+diff --git a/CoreGraphics/CGWindowLevel.m b/CoreGraphics/CGWindowLevel.m
+index e03fbf8090b16d75f02ae28ca4fc2f888107ddab..a0206b078ea80d77679da50ae3aa7ed165d65684 100644
+--- a/CoreGraphics/CGWindowLevel.m
++++ b/CoreGraphics/CGWindowLevel.m
+@@ -1,6 +1,33 @@
+ #import <CoreGraphics/CGWindowLevel.h>
+ 
++// The levels macOS returns: SDK headers turn NSFloatingWindowLevel and friends into calls to this
++// function, so returning the normal level for every key hid alwaysOnTop and panel levels.
+ CGWindowLevel CGWindowLevelForKey(CGWindowLevelKey key)
+ {
+-    return kCGNormalWindowLevel;
++    static const int32_t levels[kCGNumberOfWindowLevelKeys] = {
++        [kCGBaseWindowLevelKey] = INT32_MIN,
++        [kCGMinimumWindowLevelKey] = INT32_MIN + 1,
++        [kCGDesktopWindowLevelKey] = INT32_MIN + 1 + 20,
++        [kCGBackstopMenuLevelKey] = -20,
++        [kCGNormalWindowLevelKey] = 0,
++        [kCGFloatingWindowLevelKey] = 3,
++        [kCGTornOffMenuWindowLevelKey] = 3,
++        [kCGDockWindowLevelKey] = 20,
++        [kCGMainMenuWindowLevelKey] = 24,
++        [kCGStatusWindowLevelKey] = 25,
++        [kCGModalPanelWindowLevelKey] = 8,
++        [kCGPopUpMenuWindowLevelKey] = 101,
++        [kCGDraggingWindowLevelKey] = 500,
++        [kCGScreenSaverWindowLevelKey] = 1000,
++        [kCGMaximumWindowLevelKey] = INT32_MAX - 16,
++        [kCGOverlayWindowLevelKey] = 102,
++        [kCGHelpWindowLevelKey] = 200,
++        [kCGUtilityWindowLevelKey] = 19,
++        [kCGDesktopIconWindowLevelKey] = INT32_MIN + 1 + 20 + 20,
++        [kCGCursorWindowLevelKey] = INT32_MAX - 17,
++        [kCGAssistiveTechHighWindowLevelKey] = 1500,
++    };
++    if ((int) key < 0 || key >= kCGNumberOfWindowLevelKeys)
++        return 0;
++    return levels[key];
+ }

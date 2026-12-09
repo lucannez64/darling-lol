@@ -5,6 +5,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -67,7 +71,7 @@ int main() {
 
 
 def darling_patch_section(relpath):
-    patch = (ROOT / 'patches/darling.patch').read_text()
+    patch = patch_file('darling').read_text()
     header = f'diff --git a/{relpath} b/{relpath}'
     start = patch.index(header)
     next_diff = patch.find('\ndiff --git ', start + 1)

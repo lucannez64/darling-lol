@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Tue, 13 Oct 2026 15:09:23 +0200
+Subject: Fix Darling runtime performance and new-PC compatibility
+
+Origin: other, darling-lol commit 5609d96f169d
+Forwarded: no
+
+diff --git a/internal-include/darlingserver/message.hpp b/internal-include/darlingserver/message.hpp
+index 56218a52ea90789dac0245aecd79448c55d0030b..e68cd287af6a1586e1b35110344da36cb6c95542 100644
+--- a/internal-include/darlingserver/message.hpp
++++ b/internal-include/darlingserver/message.hpp
+@@ -28,6 +28,7 @@
+ #include <mutex>
+ #include <optional>
+ #include <functional>
++#include <array>
+ 
+ namespace DarlingServer {
+ 	class Address {
+@@ -166,6 +167,8 @@ namespace DarlingServer {
+ 	class MessageQueue {
+ 	private:
+ 		std::deque<Message> _messages;
++		// Retain unused receive storage; queued Messages own their buffers and FDs.
++		std::array<std::optional<Message>, 16> _receiveMessages;
+ 		mutable std::mutex _lock;
+ 		std::function<void()> _messageArrivalNotificationCallback = nullptr;
+ 
+diff --git a/src/call.cpp b/src/call.cpp
+index 8c8d6b3d66bc0cdad2cc957211fc8ee43a978139..7df0056e79c135de9080e1b6cd5562a4abce2e44 100644
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -194,9 +194,11 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
+ 		}
+ 	}
+ 
+-	auto pidString = (process) ? (std::to_string(process->id()) + " (" + std::to_string(process->nsid()) + ")") : (std::to_string(header->pid) + " (-1)");
+-	auto tidString = (thread) ? (std::to_string(thread->id()) + " (" + std::to_string(thread->nsid()) + ")") : (std::to_string(header->tid) + " (-1)");
+-	callLog.debug() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from PID " << pidString << ", TID " << tidString << callLog.endLog;
++	if (callLog.levelEnabled(1)) {
++		auto pidString = (process) ? (std::to_string(process->id()) + " (" + std::to_string(process->nsid()) + ")") : (std::to_string(header->pid) + " (-1)");
++		auto tidString = (thread) ? (std::to_string(thread->id()) + " (" + std::to_string(thread->nsid()) + ")") : (std::to_string(header->tid) + " (-1)");
++		callLog.debug() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from PID " << pidString << ", TID " << tidString << callLog.endLog;
++	}
+ 
+ 	/* darling-lol M634: rate-limited trace of EVERY call through dserver, to
+ 	 * see which RPCs the launcher's blocked service threads are waiting on
+diff --git a/src/message.cpp b/src/message.cpp
+index 995e1849ec45480d9b098c72e07d192b030a1dc4..06b3f678ec8fccfe43fa689375832406d7ff469e 100644
+--- a/src/message.cpp
++++ b/src/message.cpp
+@@ -25,6 +25,8 @@
+ #include <mutex>
+ #include <system_error>
+ #include <pthread.h>
++#include <cstdio>
++#include <cstring>
+ 
+ namespace {
+ 	std::optional<struct ucred> serverCredentials;
+@@ -72,6 +74,8 @@ void DarlingServer::Address::setRawSize(size_t newRawSize) {
+ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std::function<void()> sendNotificationCallback):
+ 	_sendNotificationCallback(sendNotificationCallback)
+ {
++	// Allocate the vector first: if it throws, there is no raw control buffer to leak.
++	_buffer.resize(bufferSpace);
+ 	size_t controlLen = CMSG_SPACE(sizeof(struct ucred)) + (descriptorSpace > 0 ? CMSG_SPACE(sizeof(int) * descriptorSpace) : 0);
+ 	_controlHeader = static_cast<decltype(_controlHeader)>(malloc(controlLen));
+ 
+@@ -97,8 +101,6 @@ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std:
+ 		}
+ 	}
+ 
+-	_buffer.resize(bufferSpace);
+-
+ 	_header.msg_name = &_socketAddress.raw();
+ 	_header.msg_namelen = _socketAddress.rawSize();
+ 	_header.msg_iov = &_dataDescriptor;
+@@ -613,10 +615,11 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
+ 	int ret = 0;
+ 
+ 	while (ret >= 0) {
+-		std::array<Message, sizeof(mmsgs) / sizeof(*mmsgs)> messages;
+-
+-		for (size_t i = 0; i < messages.size(); ++i) {
+-			mmsgs[i].msg_hdr = messages[i].rawHeader();
++		for (size_t i = 0; i < _receiveMessages.size(); ++i) {
++			if (!_receiveMessages[i]) {
++				_receiveMessages[i].emplace();
++			}
++			mmsgs[i].msg_hdr = _receiveMessages[i]->rawHeader();
+ 			mmsgs[i].msg_len = 0;
+ 		}
+ 
+@@ -633,12 +636,25 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
+ 			}
+ 		}
+ 
+-		for (size_t i = 0; i < ret; ++i) {
+-			messages[i].rawHeader() = mmsgs[i].msg_hdr;
+-			messages[i].data().resize(mmsgs[i].msg_len);
+-			messages[i].setAddress(Address(*(const struct sockaddr_un*)mmsgs[i].msg_hdr.msg_name, mmsgs[i].msg_hdr.msg_namelen));
+-			m58ak_log_message("recv", socket, &messages[i].address().raw(), messages[i].data().data(), messages[i].data().size());
+-			_messages.push_back(std::move(messages[i]));
++		// Adopt every returned control header before anything can throw, so all
++		// received descriptors have an owner even if deque allocation later fails.
++		for (size_t i = 0; i < static_cast<size_t>(ret); ++i) {
++			_receiveMessages[i]->rawHeader() = mmsgs[i].msg_hdr;
++		}
++		struct ReceivedMessages {
++			decltype(_receiveMessages)& slots;
++			size_t count;
++			~ReceivedMessages() {
++				for (size_t i = 0; i < count; ++i) slots[i].reset();
++			}
++		} receivedMessages{_receiveMessages, static_cast<size_t>(ret)};
++
++		for (size_t i = 0; i < static_cast<size_t>(ret); ++i) {
++			auto& message = *_receiveMessages[i];
++			message.data().resize(mmsgs[i].msg_len);
++			message.setAddress(Address(*(const struct sockaddr_un*)mmsgs[i].msg_hdr.msg_name, mmsgs[i].msg_hdr.msg_namelen));
++			m58ak_log_message("recv", socket, &message.address().raw(), message.data().data(), message.data().size());
++			_messages.push_back(std::move(message));
+ 		}
+ 	}
+ 

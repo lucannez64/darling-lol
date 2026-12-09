@@ -5,6 +5,10 @@ import shutil
 import unittest
 
 import test_runtime_compatibility as sources
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = 'darling/src/libsystem_kernel/emulation/'
@@ -112,7 +116,7 @@ class M7SipGates(unittest.TestCase):
         return '#define HAS_PATH %d\n' % has_path + body
 
     def test_patch_gates_every_m7_wrapper(self):
-        patch = (ROOT / 'patches/xnu.patch').read_text()
+        patch = patch_file('xnu').read_text()
         for path, check in GATED.items():
             marker = 'diff --git a/' + path + ' b/' + path + '\n'
             self.assertIn(marker, patch, path + ' is not patched')

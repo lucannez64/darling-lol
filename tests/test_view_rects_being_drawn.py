@@ -2,6 +2,10 @@
 from pathlib import Path
 import re
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,7 +14,7 @@ IMPLEMENTATION = 'AppKit/NSView.m'
 
 def patch_lines(path, prefixes):
     marker = f'diff --git a/{path} b/{path}\n'
-    section = (ROOT / 'patches/cocotron.patch').read_text().split(marker, 1)[1]
+    section = patch_file('cocotron').read_text().split(marker, 1)[1]
     section = section.split('\ndiff --git ', 1)[0]
     return '\n'.join(line[1:] for line in section.splitlines()
                      if line[:1] in prefixes and not line.startswith('+++'))

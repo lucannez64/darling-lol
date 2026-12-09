@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -272,7 +274,7 @@ SKIP = prerequisites()
 
 class Iridium1623BuiltinsTests(unittest.TestCase):
     def test_patch_handles_16_23_parameter_kinds(self):
-        patch = (ROOT / 'patches/metal--deps--indium.patch').read_text()
+        patch = patch_file('metal--deps--indium').read_text()
         section = patch.split('diff --git a/src/iridium/air.cpp b/src/iridium/air.cpp\n', 1)[1]
         section = section.split('\ndiff --git ', 1)[0]
         added = ''.join(line[1:] + '\n' for line in section.splitlines() if line.startswith('+'))
@@ -302,7 +304,7 @@ class Iridium1623BuiltinsTests(unittest.TestCase):
             archive = subprocess.run(['git', '-C', str(CHECKOUT), 'archive', pinned_revision()],
                                      capture_output=True, check=True).stdout
             subprocess.run(['tar', '-x', '-C', str(tree)], input=archive, check=True)
-            subprocess.run(['git', 'apply', str(ROOT / 'patches/metal--deps--indium.patch')],
+            subprocess.run(['git', 'apply', str(patch_file('metal--deps--indium'))],
                            cwd=tree, check=True)
 
             library = Path(llvm_tools.config('--libdir')) / llvm_tools.config('--link-shared', '--libnames')

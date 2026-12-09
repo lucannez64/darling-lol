@@ -5,8 +5,12 @@ a zero type makes every interface look like none of them.
 """
 import unittest
 from pathlib import Path
+import sys
 
-PATCH = Path(__file__).resolve().parent.parent / 'patches/xnu.patch'
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
+
+PATCH = patch_file('xnu')
 FILE = 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c'
 
 

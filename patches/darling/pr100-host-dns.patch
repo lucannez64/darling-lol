@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 19 Oct 2026 18:22:17 +0200
+Subject: Use the host DNS resolver in Darling
+
+Origin: other, darling-lol pull request #100 (merged as 6865e1eb6e97)
+Forwarded: no
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0556080654c18a6ecc173b9316c5d60b7e1d7a8d..918cdd1423ac9e5670f481eeb17c778dd8f012fe 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -204,8 +204,9 @@ install(DIRECTORY DESTINATION libexec/darling/private/tmp)
+ InstallSymlink(private/etc ${CMAKE_INSTALL_PREFIX}/libexec/darling/etc)
+ InstallSymlink(private/var ${CMAKE_INSTALL_PREFIX}/libexec/darling/var)
+ 
+-install(FILES etc/resolv.conf
+-	DESTINATION libexec/darling/private/etc)
++# Follow the host resolver, including local DNS proxies and network changes.
++# Prefix-local resolver overrides still take precedence over this base symlink.
++InstallSymlink(/Volumes/SystemRoot/etc/resolv.conf ${CMAKE_INSTALL_PREFIX}/libexec/darling/private/etc/resolv.conf)
+ InstallSymlink(/Volumes/SystemRoot/etc/machine-id ${CMAKE_INSTALL_PREFIX}/libexec/darling/private/etc/machine-id)
+ InstallSymlink(/Volumes/SystemRoot/etc/nsswitch.conf ${CMAKE_INSTALL_PREFIX}/libexec/darling/private/etc/nsswitch.conf)
+ 

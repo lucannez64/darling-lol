@@ -86,7 +86,7 @@ guest probes; do not run the guest probes on your own.
 - A component names either one `"patch"` or an ordered `"series"`
   (`patches/<name>/series`). Edit a series through `patchkit.py pq`, never by
   hand-editing hunks; tests read either form through
-  `patchseries.patch_text()`. See `docs/PATCH_QUEUE.md`.
+  `tests/patch_sources.py` (`patch_file('xnu')`). See `docs/PATCH_QUEUE.md`.
 
 ## Read on demand
 

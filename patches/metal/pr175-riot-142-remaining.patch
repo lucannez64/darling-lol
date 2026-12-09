@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 19:38:05 +0100
+Subject: fix(compat): Riot Client 142 stops crashing on click, paste and GPU
+ startup (rest of #157)
+
+Origin: other, darling-lol pull request #175 (merged as 19a4fc17c802)
+Forwarded: no
+
+diff --git a/include/Metal/MTLDevice.h b/include/Metal/MTLDevice.h
+index 299c0387e7702df8b234bd4d4ffa0fc070c97970..4205a41ce2f7297ee14deca24db9928e12beb487 100644
+--- a/include/Metal/MTLDevice.h
++++ b/include/Metal/MTLDevice.h
+@@ -57,6 +57,13 @@ typedef NS_ENUM(NSInteger, MTLReadWriteTextureTier) {
+ 	MTLReadWriteTextureTier2 = 2,
+ };
+ 
++typedef NS_ENUM(NSUInteger, MTLDeviceLocation) {
++	MTLDeviceLocationBuiltIn = 0,
++	MTLDeviceLocationSlot = 1,
++	MTLDeviceLocationExternal = 2,
++	MTLDeviceLocationUnspecified = NSUIntegerMax,
++};
++
+ @protocol MTLDevice <NSObject>
+ 
+ @property (readonly) MTLReadWriteTextureTier readWriteTextureSupport;
+@@ -74,6 +81,14 @@ typedef NS_ENUM(NSInteger, MTLReadWriteTextureTier) {
+ - (BOOL)supportsFamily: (NSUInteger)family;
+ - (BOOL)supportsFeatureSet: (NSUInteger)featureSet;
+ - (BOOL)supportsTextureSampleCount: (NSUInteger)sampleCount;
++/* darling-lol: further feature queries of the current Riot Client's ANGLE and Dawn. */
++@property (readonly) BOOL supports32BitFloatFiltering;
++@property (readonly) BOOL supportsBCTextureCompression;
++@property (readonly) BOOL supportsPullModelInterpolation;
++@property (readonly, getter=areProgrammableSamplePositionsSupported) BOOL programmableSamplePositionsSupported;
++@property (readonly, getter=areRasterOrderGroupsSupported) BOOL rasterOrderGroupsSupported;
++@property (readonly) MTLDeviceLocation location;
++@property (readonly) NSArray* counterSets;
+ - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount: (NSUInteger)maxCommandBufferCount;
+ 
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor: (MTLComputePipelineDescriptor*)descriptor
+diff --git a/src/Metal/MTLDevice.mm b/src/Metal/MTLDevice.mm
+index 2c4560893e6bbefd39b099104b9289bde47c2316..88ec70f53705724982f8cf94da570da0232d020c 100644
+--- a/src/Metal/MTLDevice.mm
++++ b/src/Metal/MTLDevice.mm
+@@ -26,6 +26,8 @@
+ #import <Metal/MTLDeviceInfo.h>
+ #if DARLING_METAL_ENABLED
+ #include <indium/device.private.hpp>
++#include <indium/dynamic-vk.hpp>
++#include <initializer_list>
+ #include <cstdlib>
+ #endif
+ 
+@@ -288,6 +290,54 @@ std::string MTLDebugReflectionFor(void* pso)
+ - (BOOL)supportsFamily: (NSUInteger)family { return YES; }
+ - (BOOL)supportsFeatureSet: (NSUInteger)featureSet { return YES; }
+ - (BOOL)supportsTextureSampleCount: (NSUInteger)sampleCount { return sampleCount <= 4; }
++/* darling-lol: further feature queries of the current Riot Client's ANGLE.
++ * Float filtering and BC sampling are what the Vulkan device reports for the
++ * formats Indium maps them to; pull-model interpolation, programmable sample
++ * positions and raster order groups are not exposed by Indium. */
++- (BOOL)supports32BitFloatFiltering
++{
++	return [self formats: { VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT }
++	         haveFeatures: VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT];
++}
++- (BOOL)supportsBCTextureCompression
++{
++	return [self formats: { VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC3_UNORM_BLOCK,
++	                        VK_FORMAT_BC4_UNORM_BLOCK, VK_FORMAT_BC5_UNORM_BLOCK, VK_FORMAT_BC6H_UFLOAT_BLOCK,
++	                        VK_FORMAT_BC7_UNORM_BLOCK }
++	         haveFeatures: VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT];
++}
++- (BOOL)formats: (std::initializer_list<VkFormat>)formats haveFeatures: (VkFormatFeatureFlags)required
++{
++	auto priv = dynamic_cast<Indium::PrivateDevice*>(_device.get());
++	if (!priv || priv->physicalDevice() == VK_NULL_HANDLE) {
++		return NO;
++	}
++	for (VkFormat format : formats) {
++		VkFormatProperties properties {};
++		Indium::DynamicVK::vkGetPhysicalDeviceFormatProperties(priv->physicalDevice(), format, &properties);
++		if ((properties.optimalTilingFeatures & required) != required) {
++			return NO;
++		}
++	}
++	return YES;
++}
++// No GPU counters; Dawn enumerates them when it probes the device for WebGPU.
++- (NSArray *)counterSets { return @[]; }
++- (BOOL)supportsPullModelInterpolation { return NO; }
++- (BOOL)areProgrammableSamplePositionsSupported { return NO; }
++- (BOOL)areRasterOrderGroupsSupported { return NO; }
++- (MTLDeviceLocation)location { return MTLDeviceLocationSlot; }
++/* Indium loads compiled libraries only; there is no Metal Shading Language
++ * compiler, so source fails with MTLLibraryErrorCompileFailure. */
++- (id<MTLLibrary>)newLibraryWithSource: (NSString*)source
++                               options: (id)options
++                                 error: (NSError**)error
++{
++	if (error)
++		*error = [NSError errorWithDomain: @"MTLLibraryErrorDomain" code: 3
++		                         userInfo: @{ NSLocalizedDescriptionKey: @"Metal Shading Language source is not supported" }];
++	return nil;
++}
+ - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount: (NSUInteger)maxCommandBufferCount
+ {
+ 	return [self newCommandQueue];
+diff --git a/src/Metal/MTLLibrary.mm b/src/Metal/MTLLibrary.mm
+index e0c0e93e8620e8960924e81b1a1bcdcfa9d1d971..a88794fafc3e64a33b0ca43bab2673b08c25d389 100644
+--- a/src/Metal/MTLLibrary.mm
++++ b/src/Metal/MTLLibrary.mm
+@@ -136,6 +136,19 @@ MTL_UNSUPPORTED_CLASS
+ 	return [[MTLFunctionInternal alloc] initWithFunction: func device: _device];
+ }
+ 
++// darling-lol: linked by the current Riot Client's ANGLE. Indium cannot
++// specialize function constants, and ignoring them would build a different
++// shader, so specialization fails with MTLLibraryErrorFunctionNotFound.
++- (id<MTLFunction>)newFunctionWithName: (NSString*)functionName
++                        constantValues: (id)constantValues
++                                 error: (NSError**)error
++{
++	if (error)
++		*error = [NSError errorWithDomain: @"MTLLibraryErrorDomain" code: 5
++		                         userInfo: @{ NSLocalizedDescriptionKey: @"Function constants are not supported" }];
++	return nil;
++}
++
+ #else
+ 
+ @dynamic installName;
+diff --git a/src/Metal/Metal.mm b/src/Metal/Metal.mm
+index dfe5174d84a9807c1b142374e2b4a7a06fd96070..d9282ad0efeccc74474dd511fd95299cf91df9d6 100644
+--- a/src/Metal/Metal.mm
++++ b/src/Metal/Metal.mm
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: MPL-2.0
+ 
+ #import <Metal/Metal.h>
++#import <objc/runtime.h>
+ #if DARLING_METAL_ENABLED
+ #include <indium/indium.hpp>
+ #endif
+@@ -40,3 +41,56 @@ static void finitMetal(void) {
+ };
+ 
+ #endif
++
++// darling-lol: counter constants and descriptor classes linked by the current
++// Riot Client's Electron (ANGLE). Darling's Metal has no counters, argument
++// buffers, indirect command buffers or capture descriptors; a message the
++// classes do not implement returns nil or 0 instead of raising.
++#import <Foundation/NSInvocation.h>
++#import <Foundation/NSMethodSignature.h>
++
++extern "C" NSString* const MTLCommonCounterSetTimestamp = @"timestamp";
++extern "C" NSString* const MTLCommonCounterTimestamp = @"GPUTimestamp";
++
++static void rclolReturnZero(NSInvocation* invocation)
++{
++	char zero[64] = {0};
++	NSUInteger length = [[invocation methodSignature] methodReturnLength];
++	if (length > 0 && length <= sizeof(zero))
++		[invocation setReturnValue:zero];
++}
++
++/* One object argument per colon in the selector, so a stub accepts the
++ * arguments of the message it answers (a fixed "@@:" made NSInvocation reject
++ * setters with "invoked with 3 args, but 2 expected"). */
++static NSMethodSignature* rclolStubSignature(SEL sel)
++{
++	char types[64] = "@@:";
++	size_t length = 3;
++	for (const char *c = sel_getName(sel); *c != '\0' && length < sizeof(types) - 1; ++c) {
++		if (*c == ':')
++			types[length++] = '@';
++	}
++	types[length] = '\0';
++	return [NSMethodSignature signatureWithObjCTypes:types];
++}
++
++#define RCLOL_NIL_STUB_CLASS(name) \
++	@interface name : NSObject @end \
++	@implementation name \
++	+ (NSMethodSignature*)methodSignatureForSelector:(SEL)sel { \
++		return [super methodSignatureForSelector:sel] ?: rclolStubSignature(sel); \
++	} \
++	+ (void)forwardInvocation:(NSInvocation*)invocation { rclolReturnZero(invocation); } \
++	- (NSMethodSignature*)methodSignatureForSelector:(SEL)sel { \
++		return [super methodSignatureForSelector:sel] ?: rclolStubSignature(sel); \
++	} \
++	- (void)forwardInvocation:(NSInvocation*)invocation { rclolReturnZero(invocation); } \
++	@end
++
++RCLOL_NIL_STUB_CLASS(MTLArgumentDescriptor)
++RCLOL_NIL_STUB_CLASS(MTLBlitPassDescriptor)
++RCLOL_NIL_STUB_CLASS(MTLCaptureDescriptor)
++RCLOL_NIL_STUB_CLASS(MTLCounterSampleBufferDescriptor)
++RCLOL_NIL_STUB_CLASS(MTLFunctionConstantValues)
++RCLOL_NIL_STUB_CLASS(MTLIndirectCommandBufferDescriptor)

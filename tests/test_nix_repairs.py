@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -35,7 +37,7 @@ def init(repo):
 
 def shutdown_patch():
     return 'diff --git a/tools/shutdown-user.sh b/tools/shutdown-user.sh\n' + (
-        ROOT / 'patches/darling.patch').read_text().split(
+        patch_file('darling')).read_text().split(
         'diff --git a/tools/shutdown-user.sh b/tools/shutdown-user.sh\n', 1)[1].split('\ndiff --git ', 1)[0] + '\n'
 
 

@@ -5,6 +5,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = 'private-include/Metal/MTLDeviceInfo.h'
@@ -12,7 +16,7 @@ HEADER = 'private-include/Metal/MTLDeviceInfo.h'
 
 def header_from_patch():
     """MTLDeviceInfo.h is a new file in the patch, so its text is the section's added lines."""
-    patch = (ROOT / 'patches/metal.patch').read_text()
+    patch = patch_file('metal').read_text()
     section = re.search(r'(?ms)^diff --git a/%s b/%s\n.*?^@@ [^\n]*\n(.*?)(?=^diff --git |\Z)' % (HEADER, HEADER), patch)
     if not section:
         raise AssertionError(HEADER + ' is not a new file in patches/metal.patch')
@@ -45,7 +49,7 @@ class MetalDeviceInfoTests(unittest.TestCase):
             self.assertIn('PASS feature set queries', result.stdout)
 
     def test_mtldevice_delegates_family_and_feature_set_queries(self):
-        patch = (ROOT / 'patches/metal.patch').read_text()
+        patch = patch_file('metal').read_text()
         self.assertIn(
             '+- (BOOL)supportsFamily: (NSUInteger)family { return MTLDeviceInfo::supportsFamily(family) ? YES : NO; }',
             patch,
@@ -59,7 +63,7 @@ class MetalDeviceInfoTests(unittest.TestCase):
 
     def test_mtldevice_reports_the_working_set_of_its_mac_name(self):
         # The VRAM override must not be applied to a device named as the UHD 630.
-        patch = (ROOT / 'patches/metal.patch').read_text()
+        patch = patch_file('metal').read_text()
         self.assertIn(
             '+\tworkingSet = MTLDeviceInfo::reportedWorkingSet(nameOverridden ? nullptr : mac, vramOverride, workingSet);',
             patch,
