@@ -10,13 +10,17 @@ for a GPU helper that had any short-lived thread.
 import re
 from pathlib import Path
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def patched_function(patch, path, name):
     """`name` as the patch leaves `path`: only its hunks (context and added lines)."""
-    sections = (ROOT / patch).read_text().split('diff --git ')
+    sections = patch_file(patch).read_text().split('diff --git ')
     section = next(s for s in sections if s.startswith('a/' + path + ' b/'))
     new_side = '\n'.join(line[1:] for line in section.splitlines()
                          if line[:1] in (' ', '+') and not line.startswith('+++'))

@@ -6,6 +6,10 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNEL = 'darling/src/libsystem_kernel/emulation/'
@@ -16,7 +20,7 @@ SELFUSAGE_NEW = [KERNEL + 'include/xnu_syscall/bsd/impl/misc/thread_selfusage.h'
 def patch_section(patch, path):
     """Every section of the patch for path, joined: a path may appear twice."""
     marker = f'diff --git a/{path} b/{path}\n'
-    text = (ROOT / patch).read_text()
+    text = patch_file(patch).read_text()
     parts = text.split(marker)[1:]
     if not parts:
         return None
@@ -54,7 +58,7 @@ class RiotClient142RemainingTests(unittest.TestCase):
         self.assertIn('[482] = sys_thread_selfusage,', table)
         self.assertIn('thread_selfusage.c', added_lines(patch_section('patches/xnu.patch', KERNEL + 'CMakeLists.txt')))
         manifest = json.loads((ROOT / 'upstream/manifest.json').read_text())
-        component = next(c for c in manifest['components'] if c['patch'] == 'patches/xnu.patch')
+        component = next(c for c in manifest['components'] if combined_path(c) == 'patches/xnu.patch')
         for path in SELFUSAGE_NEW:
             self.assertIn(path, component['new_files'])
             self.assertIn('new file mode', patch_section('patches/xnu.patch', path))
@@ -158,11 +162,14 @@ class RiotClient142RemainingTests(unittest.TestCase):
         self.assertIn('owner: [NSToolTipRectOwner sharedOwner]', source)
         self.assertIn('hideToolTipOfArea(area);', source)
 
-    def test_nsview_change_is_a_separate_section(self):
-        # The NSView.m change follows main's section instead of rewriting it,
-        # so the hunk headers other patches edit there stay the same.
-        text = (ROOT / 'patches/cocotron.patch').read_text()
-        self.assertEqual(text.count('diff --git a/AppKit/NSView.m b/AppKit/NSView.m\n'), 2)
+    def test_nsview_change_is_a_separate_patch(self):
+        # The NSView.m change is its own patch of the cocotron series (#397),
+        # so the other changes to that file keep their own hunks.
+        series = ROOT / 'patches/cocotron/series'
+        touching = [line for line in series.read_text().split()
+                    if 'diff --git a/AppKit/NSView.m b/AppKit/NSView.m\n' in (series.parent / line).read_text()]
+        self.assertIn('pr175-riot-142-remaining.patch', touching)
+        self.assertGreater(len(touching), 1)
 
     def test_contents_of_url_loaders_accept_a_null_error(self):
         for path in ('NSDictionary.m', 'NSArray.m'):
@@ -262,7 +269,7 @@ int main(void) {
     def test_ported_parts_do_not_redefine_what_main_has(self):
         # main provides these classes and functions already; the port must not
         # define them a second time.
-        cocotron = added_lines((ROOT / 'patches/cocotron.patch').read_text())
+        cocotron = added_lines(patch_file('cocotron').read_text())
         self.assertEqual(cocotron.count('@implementation CAEDRMetadata'), 1)
         self.assertNotIn('RCLOL_NIL_STUB_CLASS(CAEDRMetadata)', cocotron)
         self.assertNotIn('RCLOL_NIL_STUB_CLASS(NSColorSampler)', cocotron)

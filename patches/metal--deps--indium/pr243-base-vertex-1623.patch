@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 11:58:04 +0100
+Subject: fix(metal): prevent the League 16.23 loading-screen crash
+
+Origin: other, darling-lol pull request #243 (merged as 395cd5a74ea9)
+Forwarded: no
+
+diff --git a/private-include/iridium/spirv.hpp b/private-include/iridium/spirv.hpp
+index 8fa6b1a38b1e1c2d4c8faec512951dc2f0d86162..fc34de10365d8c1dbbb0f3af6444a35d8dffbc25 100644
+--- a/private-include/iridium/spirv.hpp
++++ b/private-include/iridium/spirv.hpp
+@@ -61,6 +61,9 @@ namespace Iridium {
+ 			SubgroupId = 40,
+ 			SubgroupLocalInvocationId = 41,
+ 			VertexIndex = 42,
++			InstanceIndex = 43,
++			BaseVertex = 4424,
++			BaseInstance = 4425,
+ 		};
+ 
+ 		enum class StorageClass: uint32_t {
+@@ -84,6 +87,7 @@ namespace Iridium {
+ 			Int16 = 22,
+ 			Int8 = 39,
+ 			ImageQuery = 50,
++			DrawParameters = 4427,
+ 			PhysicalStorageBufferAddresses = 5347,
+ 		};
+ 
+diff --git a/src/iridium/air.cpp b/src/iridium/air.cpp
+index f6c628368938862e1ac39f9453363cddaedf2f96..db748d9decf5c05d48b9597236287de2a3514764 100644
+--- a/src/iridium/air.cpp
++++ b/src/iridium/air.cpp
+@@ -1296,6 +1296,18 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+             auto var=builder.addGlobalVariable(ptrIntType,SPIRV::StorageClass::Input);
+             builder.addDecoration(var,SPIRV::Decoration{SPIRV::DecorationType::Builtin,{43}});builder.referenceGlobalVariable(var);
+             auto load=builder.encodeLoad(intType,var);_parameterIDs.push_back(load);builder.associateExistingResultID(load,llparamVal);builder.setResultType(load,intType);
++        } else if (kind == "air.base_vertex" || kind == "air.base_instance") {
++            // Metal's [[base_vertex]]/[[base_instance]] are Vulkan's draw parameters (core since SPIR-V 1.3,
++            // shaderDrawParameters is enabled with every other device feature). League 16.23 particle quads use them.
++            auto builtin = kind == "air.base_vertex" ? SPIRV::BuiltinID::BaseVertex : SPIRV::BuiltinID::BaseInstance;
++            builder.requireCapability(SPIRV::Capability::DrawParameters);
++            auto var = builder.addGlobalVariable(ptrIntType, SPIRV::StorageClass::Input);
++            builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(builtin) } });
++            builder.referenceGlobalVariable(var);
++            auto load = builder.encodeLoad(intType, var);
++            _parameterIDs.push_back(load);
++            builder.associateExistingResultID(load, llparamVal);
++            builder.setResultType(load, intType);
+         } else if (kind == "air.front_facing") {
+             auto boolType = builder.declareType(SPIRV::Type(SPIRV::Type::BooleanTag{}));
+             auto boolPtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag{}, SPIRV::StorageClass::Input, boolType, 8));

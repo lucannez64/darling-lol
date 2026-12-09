@@ -25,8 +25,9 @@ from typing import Any, Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTEXT = 3
-HUNK_RE = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
-HEADER_RE = re.compile(r'^diff --git a/(.+) b/(.+)$')
+HUNK_RE = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)')
+# git's diff.mnemonicPrefix writes i/ w/ c/ o/ instead of a/ b/; git apply accepts any of them.
+HEADER_RE = re.compile(r'^diff --git [abciow]/(.+) [abciow]/(.+)$')
 NO_NEWLINE = '\\ No newline at end of file\n'
 
 
@@ -128,6 +129,7 @@ class Hunk:
     new_start: int
     new_len: int
     lines: list[tuple[str, str]]  # (' '|'-'|'+', text including its LF if any)
+    heading: str = ''             # what follows the second "@@", such as " int main(void)"
 
 
 @dataclass
@@ -206,7 +208,8 @@ def parse_patch(text: str, label: str = '<patch>') -> tuple[str, list[FileDiff]]
             old_len = int(match.group(2)) if match.group(2) is not None else 1
             new_len = int(match.group(4)) if match.group(4) is not None else 1
             body, i = _hunk_lines(lines, i + 1, old_len, new_len, f'{label}: {diff.path}')
-            diff.hunks.append(Hunk(int(match.group(1)), old_len, int(match.group(3)), new_len, body))
+            diff.hunks.append(Hunk(int(match.group(1)), old_len, int(match.group(3)), new_len, body,
+                                   match.group(5).rstrip('\n')))
         # Whatever follows the last hunk (a format-patch signature) is not part of the diff.
         diff.text = ''.join(lines[start:i])
         files.append(diff)
@@ -217,22 +220,23 @@ def parse_patch(text: str, label: str = '<patch>') -> tuple[str, list[FileDiff]]
 # A file diff becomes a list of operations over the whole file: ('=', text, n)
 # keeps n lines (text is None when the diff never showed them, for n >= 1),
 # ('-', text, 1) removes one and ('+', text, 1) adds one. REST stands for the
-# unseen remainder of the old file.
+# unseen remainder of the old file. The fourth field is the heading of the
+# hunk a line came from, so a composed hunk keeps its function name.
 
-REST = ('=', None, None)
+REST = ('=', None, None, '')
 
 
-def to_ops(diff: FileDiff) -> list[tuple[str, str | None, int | None]]:
-    ops: list[tuple[str, str | None, int | None]] = []
+def to_ops(diff: FileDiff) -> list[tuple[str, str | None, int | None, str]]:
+    ops: list[tuple[str, str | None, int | None, str]] = []
     position = 1
     for hunk in diff.hunks:
         first = hunk.old_start if hunk.old_len else hunk.old_start + 1
         if first < position:
             raise ValueError(f'{diff.path}: overlapping hunks')
         if first > position:
-            ops.append(('=', None, first - position))
+            ops.append(('=', None, first - position, ''))
         for mark, text in hunk.lines:
-            ops.append(('=' if mark == ' ' else mark, text, 1))
+            ops.append(('=' if mark == ' ' else mark, text, 1, hunk.heading))
         position = first + hunk.old_len
     if diff.kind == 'modify':
         ops.append(REST)
@@ -261,17 +265,17 @@ def compose_ops(first: list, second: list, path: str) -> list:
         for queue, op in ((a, x), (b, y)):
             queue.popleft()
             if op[2] is not None and op[2] > count:
-                queue.appendleft((op[0], op[1], op[2] - count))
+                queue.appendleft((op[0], op[1], op[2] - count, op[3]))
             elif op[2] is None:
                 queue.appendleft(op)
         if x[1] is not None and y[1] is not None and x[1] != y[1]:
             raise CompositionError(f'{path}: patches disagree about a line: {x[1]!r} vs {y[1]!r}')
         if x[0] == '=' and y[0] == '=':
-            out.append(('=', x[1] if x[1] is not None else y[1], count))
+            out.append(('=', x[1] if x[1] is not None else y[1], count, x[3] or y[3]))
         elif x[0] == '=':                       # kept, then removed
-            out.append(('-', y[1] if y[1] is not None else x[1], 1))
+            out.append(('-', y[1] if y[1] is not None else x[1], 1, y[3]))
         elif y[0] == '=':                       # added, then kept
-            out.append(('+', x[1], 1))
+            out.append(('+', x[1], 1, x[3]))
         # added, then removed: nothing
     # Leftovers past the end of one side: only the unseen remainder may stay.
     for queue, side in ((a, 'first'), (b, 'second')):
@@ -302,9 +306,9 @@ def _normalize(ops: list) -> list:
         while (tail < min(len(removed), len(added)) - head
                and removed[-1 - tail][1] == added[-1 - tail][1]):
             tail += 1
-        out += [('=', op[1], 1) for op in removed[:head]]
+        out += [('=', op[1], 1, op[3]) for op in removed[:head]]
         out += removed[head:len(removed) - tail] + added[head:len(added) - tail]
-        out += [('=', op[1], 1) for op in removed[len(removed) - tail:]]
+        out += [('=', op[1], 1, op[3]) for op in removed[len(removed) - tail:]]
         i = j
     return out
 
@@ -342,9 +346,24 @@ def _hunks(ops: list, context: int = CONTEXT) -> list[Hunk]:
         old_len = sum(mark in ' -' for mark, _ in lines)
         new_len = sum(mark in ' +' for mark, _ in lines)
         old_first, new_first = rows[start][1], rows[start][2]
+        # The function name of the hunk the first change came from.
+        heading = next((op[3] for op, _, _ in rows[first:last + 1] if op[0] != '=' and op[3]), '')
         hunks.append(Hunk(old_first if old_len else old_first - 1, old_len,
-                          new_first if new_len else new_first - 1, new_len, lines))
+                          new_first if new_len else new_first - 1, new_len, lines, heading))
     return hunks
+
+
+def _context(diffs: list[FileDiff]) -> int:
+    """The widest context any input hunk used, at least the git default.
+
+    A section made with a large context (one whole-file hunk) stays that way.
+    """
+    widest = CONTEXT
+    for diff in diffs:
+        for hunk in diff.hunks:
+            marks = ''.join(mark for mark, _ in hunk.lines)
+            widest = max(widest, len(marks) - len(marks.lstrip(' ')), len(marks) - len(marks.rstrip(' ')))
+    return widest
 
 
 def _range(start: int, length: int) -> str:
@@ -364,7 +383,8 @@ def format_diff(diff: FileDiff) -> str:
         out.append('--- /dev/null\n' if diff.kind == 'new' else f'--- a/{diff.path}\n')
         out.append('+++ /dev/null\n' if diff.kind == 'delete' else f'+++ b/{diff.path}\n')
     for hunk in diff.hunks:
-        out.append(f'@@ -{_range(hunk.old_start, hunk.old_len)} +{_range(hunk.new_start, hunk.new_len)} @@\n')
+        out.append(f'@@ -{_range(hunk.old_start, hunk.old_len)} +{_range(hunk.new_start, hunk.new_len)} @@'
+                   f'{hunk.heading}\n')
         for mark, text in hunk.lines:
             out.append(mark + text)
             if not text.endswith('\n'):
@@ -385,7 +405,7 @@ def compose_file(diffs: list[FileDiff]) -> FileDiff | None:
     if not existed and not exists:
         return None
     kind = 'modify' if existed and exists else 'new' if exists else 'delete'
-    hunks = _hunks(_normalize(ops))
+    hunks = _hunks(_normalize(ops), _context(diffs))
     if kind == 'modify' and not hunks:
         return None
     # A new file keeps the mode it was created with; a deletion names the mode it removes.

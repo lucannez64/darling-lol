@@ -12,20 +12,24 @@ in the guest by tools/riot-url-event-check.m.
 from pathlib import Path
 import re
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def new_side(patch, path):
     """`path` as the patch leaves it: context and added lines of its hunks."""
-    sections = (ROOT / patch).read_text().split('diff --git ')
+    sections = patch_file(patch).read_text().split('diff --git ')
     section = next(s for s in sections if s.startswith('a/' + path + ' b/'))
     return '\n'.join(line[1:] for line in section.splitlines()
                      if line[:1] in (' ', '+') and not line.startswith('+++'))
 
 
 def added(patch, path):
-    sections = (ROOT / patch).read_text().split('diff --git ')
+    sections = patch_file(patch).read_text().split('diff --git ')
     section = next(s for s in sections if s.startswith('a/' + path + ' b/'))
     return '\n'.join(line[1:] for line in section.splitlines()
                      if line.startswith('+') and not line.startswith('+++'))
@@ -61,7 +65,7 @@ class AppleEventFoundationTests(unittest.TestCase):
     def test_manifest_counts_the_descriptor(self):
         import json
         manifest = json.loads((ROOT / 'upstream/manifest.json').read_text())
-        component = next(c for c in manifest['components'] if c['patch'] == 'patches/foundation.patch')
+        component = next(c for c in manifest['components'] if combined_path(c) == 'patches/foundation.patch')
         sections = (ROOT / 'patches/foundation.patch').read_text().split('\ndiff --git ')
         new = sum('\nnew file mode' in s.split('\n@@', 1)[0] for s in sections)
         self.assertEqual(component['modified_files'], len(sections) - new)

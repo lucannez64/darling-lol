@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nb <40745505+nicolai455@users.noreply.github.com>
+Date: Tue, 20 Oct 2026 12:24:10 +0200
+Subject: fix(appkit): add NSSavePanel tag-name compatibility (#112)
+
+Origin: other, darling-lol commit 0a9a75e820c1
+Forwarded: no
+
+diff --git a/AppKit/NSSavePanel.subproj/NSSavePanel.m b/AppKit/NSSavePanel.subproj/NSSavePanel.m
+index be5a84634797b399afffd04cdaa970e1d9587272..7cedcf4dba7819be228677a8744838e20c6f1f87 100644
+--- a/AppKit/NSSavePanel.subproj/NSSavePanel.m
++++ b/AppKit/NSSavePanel.subproj/NSSavePanel.m
+@@ -203,6 +203,14 @@ static NSSavePanel *_newPanel = nil;
+     return NO;
+ }
+ 
++- (void) setTagNames: (NSArray *) names {
++    (void)names;
++}
++
++- (NSArray *) tagNames {
++    return [NSArray array];
++}
++
+ - (void) setExtensionHidden: (BOOL) flag {
+ }
+ 
+diff --git a/AppKit/include/AppKit/NSSavePanel.h b/AppKit/include/AppKit/NSSavePanel.h
+index 3c6adfb7d27d3c493ff8f2dd2f515896cd50c107..5728b16aeaaccc916c43431024962aff9f14afdd 100644
+--- a/AppKit/include/AppKit/NSSavePanel.h
++++ b/AppKit/include/AppKit/NSSavePanel.h
+@@ -92,6 +92,8 @@ enum {
+ - (NSString *) nameFieldLabel;
+ - (void) setShowsTagField: (BOOL) flag;
+ - (BOOL) showsTagField;
++- (void) setTagNames: (NSArray *) names;
++- (NSArray *) tagNames;
+ - (void) setExtensionHidden: (BOOL) flag;
+ - (BOOL) isExtensionHidden;
+ - (void) setCanSelectHiddenExtension: (BOOL) flag;

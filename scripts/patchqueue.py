@@ -242,6 +242,82 @@ def validate_stem(stem: str, commit: str) -> str:
     return stem
 
 
+CONTEXT_FILE = 'context'
+WHOLE_FILE = 1000000
+SECTION_RE = re.compile(r'(?m)^diff --git a/(\S+) b/')
+
+
+def context_overrides(folder: Path) -> dict[str, int]:
+    """Files written with more than git's three context lines, from <series dir>/context.
+
+    Each line is ``<path> [lines]``; without a number the section holds the
+    whole file. Tests that rebuild code from the patch alone (CI has no Darling
+    checkout) read these wider sections.
+    """
+    listing = folder / CONTEXT_FILE
+    if not listing.is_file():
+        return {}
+    found = {}
+    for raw in listing.read_text().splitlines():
+        fields = raw.split('#', 1)[0].split()
+        if fields:
+            found[fields[0]] = int(fields[1]) if len(fields) > 1 else WHOLE_FILE
+    return found
+
+
+def measure_context(combined: str) -> dict[str, int]:
+    """Context each section of a combined patch was written with, where wider than git's default.
+
+    The context is at least every leading and trailing run of unchanged lines
+    and half of every inner run. A wider-than-default section that is one hunk
+    from line 1 is kept as the whole file.
+    """
+    _, files = patchseries.parse_patch(combined, 'combined patch')
+    found: dict[str, int] = {}
+    for diff in files:
+        if diff.kind != 'modify':
+            continue
+        widest = 0
+        for hunk in diff.hunks:
+            marks = ''.join(mark for mark, _ in hunk.lines)
+            runs = [len(run) for run in re.findall(' +', marks.strip(' '))]
+            widest = max([widest, len(marks) - len(marks.lstrip(' ')), len(marks) - len(marks.rstrip(' ')),
+                          *((run + 1) // 2 for run in runs)])
+        if widest <= patchseries.CONTEXT:
+            continue
+        one_from_top = len(diff.hunks) == 1 and diff.hunks[0].old_start == 1
+        found[diff.path] = WHOLE_FILE if one_from_top else widest
+    return found
+
+
+def write_context(folder: Path, overrides: dict[str, int]) -> None:
+    lines = ['# Sections written with more context than git\'s default (docs/PATCH_QUEUE.md).\n']
+    for path, lines_ in sorted(overrides.items()):
+        lines.append(path + ('' if lines_ >= WHOLE_FILE else f' {lines_}') + '\n')
+    (folder / CONTEXT_FILE).write_text(''.join(lines))
+
+
+def widen(repo: Path, commit: str, mail: str, overrides: dict[str, int]) -> str:
+    """Rewrite the listed files' sections of a format-patch mail with their wider context."""
+    starts = [(m.start(), m.group(1)) for m in SECTION_RE.finditer(mail)]
+    if not set(overrides) & {path for _, path in starts}:
+        return mail
+    out, last = [], 0
+    for n, (start, path) in enumerate(starts):
+        end = starts[n + 1][0] if n + 1 < len(starts) else len(mail)
+        if path not in overrides:
+            continue
+        section = mail[start:end]
+        wide = str(git(repo, 'diff', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', '--full-index',
+                       '--no-renames', f'-U{overrides[path]}', f'{commit}^', commit, '--', path))
+        # Keep whatever trailed the last section (format-patch's closing blank line).
+        tail = section[len(section.rstrip('\n')) + 1:] if n + 1 == len(starts) else ''
+        out += [mail[last:start], wide, tail]
+        last = end
+    out.append(mail[last:])
+    return ''.join(out)
+
+
 def strip_trailer(mail: str) -> str:
     head, sep, rest = mail.partition('\ndiff --git ')
     head = re.sub(rf'(?m)^{NAME_TRAILER}: .*\n', '', head)
@@ -265,14 +341,24 @@ def export(component: dict[str, Any], repo: Path, base: str | None = None, branc
     series_rel = f'patches/{name}/series'
     taken: set[str] = set()
     files: list[tuple[str, str]] = []
+    if convert and not patchseries.is_series(component) and not (folder / CONTEXT_FILE).exists():
+        # Keep the layout the combined patch had, so readers of its sections still match.
+        measured = measure_context((root / component['patch']).read_text())
+        if measured:
+            folder.mkdir(parents=True, exist_ok=True)
+            write_context(folder, measured)
+    overrides = context_overrides(folder)
     for commit in commits:
         msg = str(git(repo, 'log', '-1', '--format=%B', commit))
         trailer = re.search(rf'(?m)^{NAME_TRAILER}: (\S+)\s*$', msg)
         stem = validate_stem(trailer.group(1), commit) if trailer else slug(msg.splitlines()[0] if msg else commit[:12])
         mail = str(git(repo, 'format-patch', '-1', '--stdout', '--zero-commit', '--no-signature',
-                       '--no-stat', '--keep-subject', '--full-index', '--no-renames', commit))
+                       '--no-stat', '--keep-subject', '--full-index', '--no-renames', '--no-color',
+                       '--src-prefix=a/', '--dst-prefix=b/', commit))
         if '\ndiff --git ' not in mail:
             continue  # upstream already has it: the commit is empty
+        if overrides:
+            mail = widen(repo, commit, mail, overrides)
         files.append((unique(stem, taken) + '.patch', strip_trailer(mail)))
     if not files:
         raise QueueError(f'{branch} has no changes left; drop the component from the manifest instead')

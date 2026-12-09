@@ -55,7 +55,7 @@ card_vram_bytes() { # amdgpu's mem_info_vram_total in bytes, 0 when absent or no
 # AMD card with more VRAM (an APU's carve-out is far smaller than a dGPU's memory).
 # The mac name then presents it as the MacBookPro16,1's integrated UHD Graphics 630, so
 # an APU + dGPU host shows the Mac's pair instead of two Radeon Pro 5500Ms. Same rule as
-# presentedAsIntegrated in patches/iokitd.patch and patches/metal.patch.
+# presentedAsIntegrated in patches/iokitd/ and patches/metal/.
 presented_as_integrated() {
  [ "$(sed 's/^0x//' "$1/device/vendor" 2>/dev/null)" = 1002 ] || return 1
  own_device=$(sed 's/^0x//' "$1/device/device" 2>/dev/null)

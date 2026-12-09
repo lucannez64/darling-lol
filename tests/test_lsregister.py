@@ -10,6 +10,10 @@ failed. These checks read the patch; CI cannot run Darling.
 from pathlib import Path
 import json
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 PATCH = 'patches/darling.patch'
@@ -17,7 +21,7 @@ LSD = 'src/frameworks/CoreServices/src/LaunchServices/launchservicesd/'
 
 
 def section(path):
-    sections = (ROOT / PATCH).read_text().split('diff --git ')
+    sections = patch_file(PATCH).read_text().split('diff --git ')
     return next(s for s in sections if s.startswith('a/' + path + ' b/'))
 
 

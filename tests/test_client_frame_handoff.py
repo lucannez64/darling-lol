@@ -16,12 +16,16 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def _patch_section(patch_rel, file_path):
-    text = (ROOT / patch_rel).read_text()
+    text = patch_file(patch_rel).read_text()
     marker = 'diff --git a/' + file_path + ' b/' + file_path + '\n'
     return text.split(marker, 1)[1].split('\ndiff --git ', 1)[0]
 

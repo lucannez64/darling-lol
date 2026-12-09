@@ -5,6 +5,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -71,7 +75,7 @@ int main(void) {
 
 
 def opengl_patch_section():
-    patch = (ROOT / 'patches/darling.patch').read_text()
+    patch = patch_file('darling').read_text()
     start = patch.index('diff --git a/src/frameworks/OpenGL/OpenGL.c b/src/frameworks/OpenGL/OpenGL.c')
     next_diff = patch.find('\ndiff --git ', start + 1)
     return patch[start:] if next_diff == -1 else patch[start:next_diff]

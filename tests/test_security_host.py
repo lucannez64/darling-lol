@@ -8,12 +8,16 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def added_file(patch, path):
-    sections = (ROOT / patch).read_text().split('diff --git ')
+    sections = patch_file(patch).read_text().split('diff --git ')
     section = next(s for s in sections if s.startswith('a/' + path + ' b/'))
     return '\n'.join(line[1:] for line in section.splitlines()
                      if line.startswith('+') and not line.startswith('+++')) + '\n'
@@ -110,7 +114,7 @@ class SecurityHostTests(unittest.TestCase):
             data[4096:4124] = struct.pack('<7I', 0xfeedface, 7, 3, 2, 0, 0, 0)
             return data + image
 
-        section = next(s for s in (ROOT / 'patches/darling.patch').read_text().split('diff --git ')
+        section = next(s for s in patch_file('darling').read_text().split('diff --git ')
                        if s.startswith('a/src/startup/mldr/mldr.c b/'))
         source = '\n'.join(l[1:] for l in section.splitlines() if l.startswith('+') and not l.startswith('+++')) + '\n'
         state = added_file('patches/darlingserver.patch', 'include/darlingserver/cs_state.h')

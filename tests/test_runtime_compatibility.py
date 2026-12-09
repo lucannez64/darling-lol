@@ -6,6 +6,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,14 +29,14 @@ def function(source, name):
 class CompatibilityChecks(unittest.TestCase):
     def patched(self, name, path):
         component = next(c for c in json.loads((ROOT / 'upstream/manifest.json').read_text())['components']
-                         if c['patch'] == 'patches/' + name + '.patch')
+                         if combined_path(c) == 'patches/' + name + '.patch')
         repo = ROOT / 'build/darling-src' / component['path']
         if not (repo / '.git').exists():
             self.skipTest('prepared Darling sources required')
         original = (None if path in component['new_files'] else
                     subprocess.check_output(['git', '-C', str(repo), 'show', component['revision'] + ':' + path]))
         marker = 'diff --git a/' + path + ' b/' + path + '\n'
-        patch_text = (ROOT / component['patch']).read_text()
+        patch_text = patch_file(name).read_text()
         if marker not in patch_text:
             return original.decode()
         patch = patch_text.split(marker, 1)[1].split('\ndiff --git ', 1)[0]

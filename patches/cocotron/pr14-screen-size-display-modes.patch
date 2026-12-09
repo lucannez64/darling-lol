@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Fri, 16 Oct 2026 16:57:55 +0200
+Subject: Return a real physical size from CGDisplayScreenSize; never return
+ NULL display modes
+
+Origin: other, darling-lol pull request #14 (merged as 8453c07ca97b)
+Forwarded: no
+
+diff --git a/CoreGraphics/CGDirectDisplay.m b/CoreGraphics/CGDirectDisplay.m
+index 569d77f215ad86ceca430a54aa5f805f529cf9cb..9dc3da020e3afdc502ea5f87ddde5decb32c76a2 100644
+--- a/CoreGraphics/CGDirectDisplay.m
++++ b/CoreGraphics/CGDirectDisplay.m
+@@ -344,10 +344,15 @@ CFStringRef CGDisplayModeCopyPixelEncoding(CGDisplayModeRef mode) {
+ CFArrayRef CGDisplayCopyAllDisplayModes(CGDirectDisplayID displayIndex,
+                                         CFDictionaryRef options)
+ {
++    /* League reads the id from [[window screen] deviceDescription], which is
++     * 0 while the window is off every screen, and passes the result straight
++     * to CFArrayGetCount. Fall back to the main display, then to an empty
++     * array, so callers never get NULL. */
+     NSDisplay *display = currentDisplay();
+-    if (!display)
+-        return NULL;
+-    return (CFArrayRef)[[display modesForScreen: displayIndex - 1] retain];
++    NSArray *modes = [display modesForScreen: displayIndex - 1];
++    if (modes == nil)
++        modes = [display modesForScreen: CGMainDisplayID() - 1];
++    return (CFArrayRef)[(modes ? modes : @[]) retain];
+ }
+ 
+ CGError CGDisplaySetDisplayMode(CGDirectDisplayID displayId,
+@@ -378,17 +383,33 @@ static NSData *edidForDisplay(CGDirectDisplayID displayId) {
+ }
+ 
+ CGSize CGDisplayScreenSize(CGDirectDisplayID display) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    /* League divides by this size to get its camera aspect ratio; a zero size
++     * made every 3D vertex NaN (blue screen, world clicks ignored). Use the
++     * main display for an unknown id (an off-screen window reports 0). */
++    if (CGDisplayBounds(display).size.width <= 0)
++        display = CGMainDisplayID();
+ 
+     NSData *edid = edidForDisplay(display);
+-
+-    if (!edid) {
+-        CGRect bounds = CGDisplayBounds(display);
+-
+-        return bounds.size;
++    if (edid && [edid length] >= 128) {
++        const uint8_t *bytes = [edid bytes];
++        /* First detailed timing descriptor: image size in mm. */
++        double width = bytes[66] | ((bytes[68] & 0xf0) << 4);
++        double height = bytes[67] | ((bytes[68] & 0x0f) << 8);
++        /* DTV timings may encode only an aspect ratio in these fields. */
++        bool aspectRatioOnly = (width == 16 && height == 9) ||
++                               (width == 4 && height == 3);
++        /* Basic display parameters: maximum image size in cm. */
++        if (width <= 0 || height <= 0 || aspectRatioOnly) {
++            width = bytes[21] * 10.0;
++            height = bytes[22] * 10.0;
++        }
++        if (width > 0 && height > 0)
++            return (CGSize){.width = width, .height = height};
+     }
+ 
+-    return (CGSize){.width = 0, .height = 0};
++    /* No usable EDID size: assume 96 dpi. */
++    CGSize pixels = CGDisplayBounds(display).size;
++    return (CGSize){.width = pixels.width * 25.4 / 96, .height = pixels.height * 25.4 / 96};
+ }
+ 
+ uint32_t CGDisplaySerialNumber(CGDirectDisplayID displayId) {

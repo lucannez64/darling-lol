@@ -28,6 +28,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = 'src/UserEventAgent/main.c'
@@ -37,7 +41,7 @@ CORE = 'src/launchd/src/core.c'
 
 def additions(path):
     """Return added lines of a patch section, or empty text if absent."""
-    for section in (ROOT / 'patches/darling.patch').read_text().split('diff --git '):
+    for section in patch_file('darling').read_text().split('diff --git '):
         if section.startswith('a/' + path + ' b/'):
             return '\n'.join(line[1:] for line in section.splitlines()
                              if line.startswith('+') and not line.startswith('+++'))
@@ -47,7 +51,7 @@ def additions(path):
 def hunks(path):
     """Return (header, lines) for each hunk of a patch section."""
     result = []
-    for section in (ROOT / 'patches/darling.patch').read_text().split('diff --git '):
+    for section in patch_file('darling').read_text().split('diff --git '):
         if not section.startswith('a/' + path + ' b/'):
             continue
         for line in section.splitlines():
@@ -211,7 +215,7 @@ class FSEventsMonitorSourceTests(unittest.TestCase):
                             for path in main['new_files']))
 
     def test_system_launchdaemon_has_eventmonitor_and_macos_program_path(self):
-        patch = (ROOT / 'patches/darling.patch').read_text()
+        patch = patch_file('darling').read_text()
         paths = re.findall(r'^diff --git a/(\S*UserEventAgent\S*\.plist) b/', patch, re.M)
         self.assertTrue(paths, 'a UserEventAgent LaunchDaemon must be distributed')
         plist = plistlib.loads(additions(paths[0]).encode())

@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:42:31 +0100
+Subject: fix(compat): list the macOS groups and give sessions the user's
+ groups
+
+Origin: other, darling-lol pull request #395 (merged as 6c1874a85ac7)
+Forwarded: no
+
+diff --git a/src/shellspawn/shellspawn.c b/src/shellspawn/shellspawn.c
+index 53d04ad3da35869126b716ac90aea9924c9b31fd..44745f8a887304235973b63252455321bc9eb349 100644
+--- a/src/shellspawn/shellspawn.c
++++ b/src/shellspawn/shellspawn.c
+@@ -33,6 +33,9 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ #include <sys/event.h>
+ #include <sys/ioctl.h>
+ #include <signal.h>
++#include <limits.h>
++#include <pwd.h>
++#include <grp.h>
+ #include "shellspawn.h"
+ #include "shellspawn-fds.h"
+ #include "duct_signals.h"
+@@ -49,6 +52,35 @@ void setupSigchild(void);
+ void restoreSigchild(void);
+ void reapAll(void);
+ 
++// darling-lol: give the session the user's supplementary groups from the
++// guest's group database, as login and loginwindow do (initgroups) on macOS.
++// Without this the guest saw the Linux account's groups.
++static void setupSessionGroups(uid_t uid, gid_t gid)
++{
++	struct passwd* pw = getpwuid(uid);
++	int found[NGROUPS_MAX];
++	gid_t groups[NGROUPS_MAX];
++	int count = NGROUPS_MAX;
++	int unique = 0;
++
++	if (!pw)
++		return;
++	// -1 means more groups than fit: keep the first NGROUPS_MAX, as XNU does.
++	if (getgrouplist(pw->pw_name, (int) gid, found, &count) < 0 || count > NGROUPS_MAX)
++		count = NGROUPS_MAX;
++
++	for (int i = 0; i < count; i++)
++	{
++		bool seen = false;
++		for (int j = 0; j < unique; j++)
++			seen |= groups[j] == (gid_t) found[i];
++		if (!seen)
++			groups[unique++] = (gid_t) found[i];
++	}
++	if (unique > 0)
++		setgroups(unique, groups);
++}
++
+ int main(int argc, const char** argv)
+ {
+ 	// darling-lol M58F40: ignore SIGPIPE.  shellspawn writes to client/child
+@@ -261,6 +293,8 @@ void spawnShell(int fd)
+ 					break;
+ 				}
+ 
++				// Groups first: they need the root credentials setuid drops.
++				setupSessionGroups(ids[0], ids[1]);
+ 				setuid(ids[0]);
+ 				setgid(ids[1]);
+ 				free(param);
+diff --git a/src/startup/darling.c b/src/startup/darling.c
+index f5af4002797a31b861f93ea30d456d7d2adda1cf..1e10ad5e4ff06d43df3e57f284ca83a14876579f 100644
+--- a/src/startup/darling.c
++++ b/src/startup/darling.c
+@@ -1018,13 +1018,74 @@ int formatPasswd(char* buf, size_t len, const struct passwd* pw, int uid, int gi
+ 		pw->pw_name, uid, gid, realName, pw->pw_name);
+ }
+ 
+-// /etc/group for the guest.
++// The groups macOS 15 lists in /etc/group. `user` marks the ones Setup
++// Assistant puts the first (administrator) account in; on macOS membership of
++// everyone, localaccounts and staff comes from Directory Services, which
++// Darling does not have, so the file lists the user there too.
++static const struct
++{
++	const char* name;
++	int gid;
++	const char* members;
++	bool user;
++} macosGroups[] = {
++	{ "nobody", -2, "", false },
++	{ "nogroup", -1, "", false },
++	{ "wheel", 0, "root", false },
++	{ "daemon", 1, "root", false },
++	{ "kmem", 2, "root", false },
++	{ "sys", 3, "root", false },
++	{ "tty", 4, "root", false },
++	{ "operator", 5, "root", false },
++	{ "mail", 6, "", false },
++	{ "bin", 7, "", false },
++	{ "procview", 8, "root", false },
++	{ "procmod", 9, "root", false },
++	{ "owner", 10, "", false },
++	{ "everyone", 12, "", true },
++	{ "group", 16, "", false },
++	{ "staff", 20, "root", true },
++	{ "_appstore", 33, "", true },
++	{ "localaccounts", 61, "", true },
++	{ "_appserverusr", 79, "", true },
++	{ "admin", 80, "root", true },
++	{ "_appserveradm", 81, "", true },
++	{ "_lpadmin", 98, "", true },
++	{ "_lpoperator", 100, "", true },
++	{ "_developer", 204, "", true },
++	{ "_analyticsusers", 250, "", true },
++};
++
++// /etc/group for the guest. A primary gid macOS has no group for gets one
++// named after the user, so it still resolves.
+ int formatGroup(char* buf, size_t len, const struct passwd* pw, int gid)
+ {
+-	return snprintf(buf, len,
+-		"wheel:*:0:root,%s\n"
+-		"%s:*:%d:%s\n",
+-		pw->pw_name, pw->pw_name, gid, pw->pw_name);
++	size_t used = 0;
++	bool primaryListed = false;
++
++	for (size_t i = 0; i < sizeof(macosGroups) / sizeof(macosGroups[0]); i++)
++	{
++		const char* members = macosGroups[i].members;
++		const char* user = macosGroups[i].user ? pw->pw_name : "";
++		const char* comma = (*members && *user) ? "," : "";
++		int n = snprintf(buf + used, used < len ? len - used : 0, "%s:*:%d:%s%s%s\n",
++			macosGroups[i].name, macosGroups[i].gid, members, comma, user);
++
++		if (n < 0)
++			return n;
++		used += n;
++		primaryListed |= macosGroups[i].gid == gid;
++	}
++
++	if (!primaryListed)
++	{
++		int n = snprintf(buf + used, used < len ? len - used : 0, "%s:*:%d:%s\n",
++			pw->pw_name, gid, pw->pw_name);
++		if (n < 0)
++			return n;
++		used += n;
++	}
++	return (int) used;
+ }
+ 
+ // Replace `path` with `content` unless it already holds exactly that, so a

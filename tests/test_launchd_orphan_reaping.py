@@ -4,6 +4,10 @@ import shutil
 import unittest
 
 import test_runtime_compatibility as sources
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 
 @unittest.skipUnless(shutil.which('cc'), 'C compiler required')
@@ -11,7 +15,7 @@ class OrphanReapingTests(unittest.TestCase):
     run_c = sources.CompatibilityChecks.run_c
 
     def test_only_untracked_zombie_children_are_reaped(self):
-        patch = (Path(__file__).resolve().parents[1] / 'patches/darling.patch').read_text()
+        patch = patch_file('darling').read_text()
         section = patch.split('diff --git a/src/launchd/src/core.c ', 1)[1]
         added = '\n'.join(line[1:] for line in section.splitlines()
                           if line.startswith('+') and not line.startswith('+++'))

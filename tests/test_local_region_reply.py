@@ -12,6 +12,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 TRAPS = 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c'
@@ -20,7 +24,7 @@ SERVER_REPLY_SHA256 = 'b0cbb8d78cda878778db8059b1c28880b8a40d2f17903e491b4714d13
 
 
 def patched_lines(patch, path):
-    text = (ROOT / 'patches' / patch).read_text()
+    text = patch_file(patch).read_text()
     section = text.split(f'diff --git a/{path} b/{path}\n', 1)[1].split('\ndiff --git ', 1)[0]
     return '\n'.join(line[1:] for line in section.splitlines()
                      if line.startswith(('+', ' ')) and not line.startswith('+++'))

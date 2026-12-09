@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sun, 25 Oct 2026 19:09:59 +0100
+Subject: Extend idle select() backoff to LeagueClientUx (refs #82, #84)
+
+Origin: other, darling-lol pull request #90 (merged as 00786aa404e5)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/select.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/select.c
+index 831e8cb182653286fabd23aa8b228da4cdd5cbd8..fe8f7222d7881b8306e0ba618350d250632def26 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/select.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/select.c
+@@ -103,7 +103,7 @@ static int rclol_client_poll_backoff_enabled(void)
+ {
+ 	char argv0[512];
+ 	const char* basename = argv0;
+-	const char* clients[] = { "LeagueClient", "RiotClientServices" };
++	const char* clients[] = { "LeagueClient", "LeagueClientUx", "RiotClientServices" }; /* Ux: CEF browser main thread, issue #82 */
+ 	long fd, length;
+ 	unsigned i, j;
+ 	if (LINUX_SYSCALL(__NR_access, "/tmp/rclol-no-select-backoff", 0) == 0)

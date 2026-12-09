@@ -23,13 +23,17 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 CC = shutil.which('cc') or shutil.which('clang') or shutil.which('gcc')
 
 
 def patched_function(patch, path, signature):
-    sections = (ROOT / patch).read_text().split('diff --git ')
+    sections = patch_file(patch).read_text().split('diff --git ')
     section = next(s for s in sections if s.startswith('a/' + path + ' b/'))
     new_side = '\n'.join(line[1:] for line in section.splitlines()
                          if line[:1] in (' ', '+') and not line.startswith('+++'))
@@ -108,13 +112,13 @@ SOURCE = Path(os.environ.get('DARLING_LOL_SOURCE', ROOT / 'build/darling-src'))
 def patched_bitmap():
     '''The bitmap type and socket_bitmap_get/put/place as the build compiles them.'''
     component = next(c for c in json.loads((ROOT / 'upstream/manifest.json').read_text())['components']
-                     if c['patch'] == 'patches/darling.patch')
+                     if combined_path(c) == 'patches/darling.patch')
     repo = SOURCE / component['path']
     if not (repo / '.git').exists() or not shutil.which('patch'):
         raise unittest.SkipTest('prepared Darling sources and patch required')
     original = subprocess.check_output(['git', '-C', str(repo), 'show', component['revision'] + ':' + MLDR])
     marker = f'diff --git a/{MLDR} b/{MLDR}\n'
-    section = marker + (ROOT / component['patch']).read_text().split(marker, 1)[1].split('\ndiff --git ', 1)[0] + '\n'
+    section = marker + patch_file(combined_path(component)).read_text().split(marker, 1)[1].split('\ndiff --git ', 1)[0] + '\n'
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / MLDR
         target.parent.mkdir(parents=True)
@@ -297,7 +301,7 @@ class RpcSocketPlacementTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_abort_message_reports_errno_and_limit(self):
-        sections = (ROOT / 'patches/darling.patch').read_text().split('diff --git ')
+        sections = patch_file('darling').read_text().split('diff --git ')
         section = next(s for s in sections if s.startswith('a/src/startup/mldr/elfcalls/threads.c '))
         self.assertIn('Failed to create socket: %s (errno %d, RLIMIT_NOFILE %llu)', section)
 

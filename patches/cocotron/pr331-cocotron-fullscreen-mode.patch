@@ -1,0 +1,464 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 14:06:50 +0100
+Subject: cocotron: align the game window, framebuffer and pointer in a smaller
+ fullscreen mode
+
+Origin: other, darling-lol pull request #331 (merged as 18c580c2152b)
+Forwarded: no
+
+diff --git a/AppKit/X11.backend/X11Display.h b/AppKit/X11.backend/X11Display.h
+index 6549492ba59fb7eaf2eacc015080fe0f92839cda..e7ccec052dd41b300aba51f824515dd193e18bf5 100644
+--- a/AppKit/X11.backend/X11Display.h
++++ b/AppKit/X11.backend/X11Display.h
+@@ -103,6 +103,13 @@ Time X11ActivationTime(Display *display);
+     unsigned char _modifierKeysDown[256];
+     int _rrEventBase;
+     NSArray* _lastScreens;
++    /* darling-lol: exclusive display modes emulated for League's game process.
++     * display id -> NSValue(NSSize); the matching NSScreen reports that mode's
++     * frame while it is active, as macOS does after a real mode change. */
++    NSMutableDictionary *_emulatedModes;
++    /* display id -> NSValue(NSRect): the physical monitor frame a mode must
++     * fit and the EWMH fullscreen policy compares window coverage against. */
++    NSMutableDictionary *_physicalScreenFrames;
+     // Root-window rectangle of the primary monitor (macOS's global origin).
+     NSRect _primaryRootFrame;
+     BOOL _primaryRootFrameValid;
+@@ -156,6 +163,22 @@ Time X11ActivationTime(Display *display);
+ - (NSRect) rootRectForFrame: (NSRect) frame;
+ - (NSRect) frameForRootRect: (NSRect) rect;
+ 
++/* Rebuilds the cached screens. -screens serializes it with the mode emulation,
++ * which a game may ask for from a worker thread. */
++- (NSArray *) _screensLocked;
++
++/* Whether a window frame (in root coordinates) covers a physical monitor. An
++ * emulated exclusive mode shrinks the NSScreen frame a game reads back, so the
++ * EWMH fullscreen policy must compare the monitor geometry X reports. */
++- (BOOL) frameCoversPhysicalScreen: (NSRect) frame;
++
++/* Whether a window rectangle (in root coordinates) matches the frame of an
++ * emulated exclusive mode (setMode:forScreen:) on its monitor. The game fills
++ * that frame, which is smaller than the monitor, so the monitor check above
++ * misses it while the pointer must still stay inside. */
++- (BOOL) rootRectMatchesEmulatedMode: (NSRect) rect;
++- (void) refreshMouseConfinement;
++
+ /* Key and modifier handling shared by X key events and native Wayland key events. */
+ - (BOOL) postModifierKeyIfNeeded: (unsigned int) key pressed: (BOOL) pressed state: (unsigned int) state
+                           window: (id) delegate;
+diff --git a/AppKit/X11.backend/X11Display.m b/AppKit/X11.backend/X11Display.m
+index 4f39471295f5da1ac9967aad09f301e6f45a55af..fc378acfc3d2c500cb9664a230530bc1f801450b 100644
+--- a/AppKit/X11.backend/X11Display.m
++++ b/AppKit/X11.backend/X11Display.m
+@@ -449,6 +449,8 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
+     [_windowsByID release];
+     [_waylandWindowsByID release];
+     [_waylandPopups release];
++    [_emulatedModes release];
++    [_physicalScreenFrames release];
+     [super dealloc];
+ }
+ 
+@@ -643,11 +645,13 @@ Time X11ActivationTime(Display *display) {
+ }
+ 
+ - (void) _invalidateRRCache {
+-    if (_lastScreens) {
+-        [_lastScreens release];
+-        _lastScreens = nil;
++    @synchronized (self) {
++        if (_lastScreens) {
++            [_lastScreens release];
++            _lastScreens = nil;
++        }
++        _primaryRootFrameValid = NO;
+     }
+-    _primaryRootFrameValid = NO;
+ }
+ 
+ /* Cocoa's global origin is the bottom-left corner of the primary screen, with
+@@ -678,7 +682,73 @@ Time X11ActivationTime(Display *display) {
+                       fmax(rect.size.height, 1.0));
+ }
+ 
++- (BOOL) frameCoversPhysicalScreen: (NSRect) frame {
++    @synchronized (self) {
++        [self screens]; /* records _physicalScreenFrames */
++        for (NSValue *value in [_physicalScreenFrames allValues]) {
++            NSRect physical = [value rectValue];
++            if (!NSIsEmptyRect(physical) &&
++                NSEqualRects([self rootRectForFrame: physical], frame))
++                return YES;
++        }
++    }
++    return NO;
++}
++
++/* Defined with the display-mode helpers below; the screen cache is rebuilt
++ * before them, so the compiler needs the declaration first. */
++static NSRect X11ScreenFrameForMode(NSRect physicalFrame, NSSize mode);
++
++/* Two root rectangles describe the same window placement, within the 2 px
++ * tolerance X11RootRectCoversMonitor allows. */
++static BOOL X11RootRectsMatch(NSRect a, NSRect b) {
++    return fabs(NSMinX(a) - NSMinX(b)) <= 2 && fabs(NSMinY(a) - NSMinY(b)) <= 2 &&
++           fabs(NSWidth(a) - NSWidth(b)) <= 2 && fabs(NSHeight(a) - NSHeight(b)) <= 2;
++}
++
++- (BOOL) rootRectMatchesEmulatedMode: (NSRect) rect {
++    @synchronized (self) {
++        if ([_emulatedModes count] == 0)
++            return NO;
++        [self screens]; /* records _physicalScreenFrames */
++        for (NSNumber *displayKey in _emulatedModes) {
++            NSValue *physicalValue = [_physicalScreenFrames objectForKey: displayKey];
++            if (physicalValue == nil || NSIsEmptyRect([physicalValue rectValue]))
++                continue;
++            NSRect physical = [physicalValue rectValue];
++            NSRect modeFrame = X11ScreenFrameForMode(
++                    physical, [[_emulatedModes objectForKey: displayKey] sizeValue]);
++            /* A mode that does not fit leaves the monitor frame, which the
++             * monitor check already handles. */
++            if (NSEqualSizes(modeFrame.size, physical.size))
++                continue;
++            if (X11RootRectsMatch(rect, [self rootRectForFrame: modeFrame]))
++                return YES;
++        }
++    }
++    return NO;
++}
++
++/* Re-check the pointer confinement after an emulated mode change. The game
++ * normally resizes its window right after the change, and that ConfigureNotify
++ * re-checks it too; this covers a mode change without a resize. */
++- (void) refreshMouseConfinement {
++    X11Window *window = _confinedWindow != None
++            ? [self windowForID: _confinedWindow]
++            : (X11Window *) [lastFocusedWindow platformWindow];
++    if (window)
++        [self updateMouseConfinementForWindow: window];
++}
++
+ - (NSArray *) screens {
++    /* A worker thread may emulate an exclusive mode while the main thread
++     * rebuilds or reads this cache. */
++    @synchronized (self) {
++        return [self _screensLocked];
++    }
++}
++
++- (NSArray *) _screensLocked {
+ 
+     NSArray* last = [_lastScreens retain];
+     if (last) {
+@@ -733,6 +803,7 @@ Time X11ActivationTime(Display *display) {
+         NSMutableArray<NSScreen *> *retval =
+                 [NSMutableArray arrayWithCapacity: screen->noutput];
+         NSMutableArray<NSScreen *> *inactive = [NSMutableArray array];
++        NSMutableDictionary *physicalFrames = [[NSMutableDictionary alloc] init];
+ 
+         Atom edidAtom = XInternAtom(_display, "EDID", FALSE);
+ 
+@@ -740,7 +811,14 @@ Time X11ActivationTime(Display *display) {
+             NSScreen *nsscreen;
+ 
+             if (!NSIsEmptyRect(rootFrames[i])) {
+-                NSRect frame = [self frameForRootRect: rootFrames[i]];
++                NSRect physicalFrame = [self frameForRootRect: rootFrames[i]];
++                NSNumber *displayKey = [NSNumber numberWithInt: i + 1];
++                [physicalFrames setObject: [NSValue valueWithRect: physicalFrame]
++                                   forKey: displayKey];
++                NSValue *emulated = [_emulatedModes objectForKey: displayKey];
++                NSRect frame = physicalFrame;
++                if (emulated)
++                    frame = X11ScreenFrameForMode(physicalFrame, [emulated sizeValue]);
+ 
+                 nsscreen =
+                         [[[NSScreen alloc] initWithFrame: frame
+@@ -776,6 +854,8 @@ Time X11ActivationTime(Display *display) {
+         }
+         [retval addObjectsFromArray: inactive];
+ 
++        [_physicalScreenFrames release];
++        _physicalScreenFrames = physicalFrames;
+         free(rootFrames);
+         XRRFreeScreenResources(screen);
+ 
+@@ -787,11 +867,19 @@ Time X11ActivationTime(Display *display) {
+ }
+ 
+ - (NSArray *) _rootScreenFallback {
+-    NSRect frame = NSMakeRect(
++    NSRect physicalFrame = NSMakeRect(
+             0, 0, DisplayWidth(_display, DefaultScreen(_display)),
+             DisplayHeight(_display, DefaultScreen(_display)));
+-    _primaryRootFrame = frame;
++    _primaryRootFrame = physicalFrame;
+     _primaryRootFrameValid = YES;
++    NSNumber *displayKey = [NSNumber numberWithInt: 1];
++    if (_physicalScreenFrames == nil)
++        _physicalScreenFrames = [[NSMutableDictionary alloc] init];
++    [_physicalScreenFrames setObject: [NSValue valueWithRect: physicalFrame]
++                              forKey: displayKey];
++    NSValue *emulated = [_emulatedModes objectForKey: displayKey];
++    NSRect frame = emulated
++            ? X11ScreenFrameForMode(physicalFrame, [emulated sizeValue]) : physicalFrame;
+     NSScreen *nsscreen = [[[NSScreen alloc] initWithFrame: frame
+                                              visibleFrame: frame] autorelease];
+     [nsscreen setCgDirectDisplayID: 1];
+@@ -861,15 +949,132 @@ static NSDictionary *modeInfoToDictionary(const XRRModeInfo *mi, int depth) {
+     }
+ }
+ 
+-- (BOOL) setMode: (NSDictionary *) mode forScreen: (int) screenIndex {
+-    int eventBase, errorBase;
++static BOOL rclolHasGameTitle(NSString *title);
+ 
+-    if (XRRQueryExtension(_display, &eventBase, &errorBase)) {
+-        // TODO: Use XRRSetCrtcConfig
+-        // https://cgit.freedesktop.org/xorg/lib/libXrandr/tree/include/X11/extensions/Xrandr.h#n283
++/* A requested mode can be emulated only when it fits the monitor. */
++static BOOL X11ModeFitsScreen(NSSize mode, NSRect screenFrame) {
++    return mode.width > 0 && mode.height > 0 &&
++           mode.width <= NSWidth(screenFrame) && mode.height <= NSHeight(screenFrame);
++}
++
++/* macOS keeps the monitor's top-left corner fixed when an exclusive-fullscreen
++ * mode changes; Cocoa window frames have their origin at the bottom-left. */
++static NSRect X11FrameForModeOnScreen(NSRect screenFrame, NSSize mode) {
++    return NSMakeRect(NSMinX(screenFrame), NSMaxY(screenFrame) - mode.height,
++                      mode.width, mode.height);
++}
++
++/* The frame an NSScreen reports while an emulated mode is active. A mode that
++ * does not fit the physical monitor leaves the screen untouched. */
++static NSRect X11ScreenFrameForMode(NSRect physicalFrame, NSSize mode) {
++    return X11ModeFitsScreen(mode, physicalFrame)
++            ? X11FrameForModeOnScreen(physicalFrame, mode) : physicalFrame;
++}
++
++/* macOS changes the monitor mode for an exclusive-fullscreen game. Xwayland
++ * cannot switch the host mode, and changing it would resize the whole desktop
++ * on every monitor. Emulate the result the game depends on instead: the target
++ * NSScreen reports the mode's frame, so the game's own window placement (it
++ * reads [NSScreen frame] after this call) lands on the mode size, and the
++ * window, drawable, framebuffer and pointer share one coordinate space.
++ *
++ * League reads the old mode with CGDisplayCopyDisplayMode before asking for a
++ * new one and restores that mode when it leaves fullscreen. Requesting the
++ * monitor's own size therefore ends the emulation. */
++- (BOOL) setMode: (NSDictionary *) mode forScreen: (int) screenIndex {
++    /* The native Wayland path scales a lower-resolution game buffer into the
++     * fullscreen surface already; resizing its window would undo that. */
++    if (X11WaylandModeActive())
++        return FALSE;
++    /* Only League's game asks for an exclusive mode. The League client and
++     * unrelated processes keep the X11 desktop geometry untouched. */
++    if (!X11IsLeagueGameProcess())
++        return FALSE;
++    NSSize requested = NSMakeSize([[mode objectForKey: @"Width"] unsignedIntegerValue],
++                                  [[mode objectForKey: @"Height"] unsignedIntegerValue]);
++    if (screenIndex < 0 || requested.width <= 0 || requested.height <= 0)
++        return FALSE;
++
++    NSRect physicalFrame;
++    @synchronized (self) {
++        /* Reading the screens also records each monitor's physical frame. Read
++         * it before replacing the emulated mode: a second mode change while the
++         * previous one is active must still fit the real monitor. */
++        NSScreen *target = nil;
++        for (NSScreen *screen in [self screens]) {
++            if ([screen cgDirectDisplayID] == (CGDirectDisplayID)(screenIndex + 1)) {
++                target = screen;
++                break;
++            }
++        }
++        if (target == nil)
++            return FALSE;
++        NSNumber *displayKey = [NSNumber numberWithInt: screenIndex + 1];
++        NSValue *storedPhysical = [_physicalScreenFrames objectForKey: displayKey];
++        physicalFrame = storedPhysical ? [storedPhysical rectValue] : [target frame];
++        if (NSIsEmptyRect(physicalFrame) || !X11ModeFitsScreen(requested, physicalFrame))
++            return FALSE;
++
++        if (NSEqualSizes(requested, physicalFrame.size)) {
++            [_emulatedModes removeObjectForKey: displayKey];
++        } else {
++            if (_emulatedModes == nil)
++                _emulatedModes = [[NSMutableDictionary alloc] init];
++            [_emulatedModes setObject: [NSValue valueWithSize: requested] forKey: displayKey];
++        }
++        /* The cached NSScreens still carry the previous frame. Drop them so the
++         * next [NSScreen screens] rebuild applies the new mode. */
++        [_lastScreens release];
++        _lastScreens = nil;
+     }
+ 
+-    return FALSE;
++    /* The pointer confinement follows the emulated mode. The main thread owns
++     * the grab, and a worker thread may ask for the mode. */
++    if (pthread_main_np())
++        [self refreshMouseConfinement];
++    else
++        [self performSelectorOnMainThread: @selector(refreshMouseConfinement)
++                               withObject: nil
++                            waitUntilDone: NO];
++
++    /* The game places its own window from [NSScreen frame] right after this
++     * call, so the resize below is only a fallback for callers that do not.
++     * Resize only a window that already shows the whole physical monitor: at
++     * startup League has not configured or mapped its window yet, and touching
++     * it there interrupts the game's own fullscreen setup. AppKit window calls
++     * must also stay on the main thread. */
++    if (!pthread_main_np() || NSEqualSizes(requested, physicalFrame.size))
++        return YES;
++
++    NSRect frame = X11ScreenFrameForMode(physicalFrame, requested);
++
++    /* The splash and helper windows are borderless too. Only the game window
++     * that currently fills the monitor is a candidate, and a title match wins:
++     * a 512x216 splash must never take the resize. */
++    NSWindow *titledGame = nil, *largest = nil;
++    CGFloat largestArea = 0;
++    for (NSWindow *window in [NSApp windows]) {
++        if (![window isVisible] || ([window styleMask] & NSTitledWindowMask) != 0)
++            continue;
++        if (!X11IsLeagueGameWindow(_display, None, window))
++            continue;
++        if (!NSEqualRects([window frame], physicalFrame))
++            continue;
++        if (rclolHasGameTitle([window title])) {
++            titledGame = window;
++            break;
++        }
++        NSRect windowFrame = [window frame];
++        CGFloat area = NSWidth(windowFrame) * NSHeight(windowFrame);
++        if (area > largestArea) {
++            largestArea = area;
++            largest = window;
++        }
++    }
++    NSWindow *game = titledGame ? titledGame : largest;
++    if (game != nil)
++        [game setFrame: frame display: YES];
++    return YES;
+ }
+ 
+ - (NSDictionary *) currentModeForScreen: (int) screenIndex {
+@@ -3051,10 +3256,20 @@ void CGNativeBorderFrameWidthsForStyle(NSUInteger styleMask, CGFloat *top,
+     /* League's borderless fullscreen does not set the EWMH fullscreen bit.
+      * Recognize a borderless window covering one monitor, including monitor 2. */
+     BOOL borderless = !([[window delegate] styleMask] & NSTitledWindowMask);
++    BOOL emulatedMode = NO;
+     if (!fullscreen && borderless) {
+         Window child; int x, y;
+         XTranslateCoordinates(_display, win, DefaultRootWindow(_display), 0, 0, &x, &y, &child);
+-        fullscreen = X11RootRectCoversMonitor(_display, NSMakeRect(x, y, attrs.width, attrs.height));
++        NSRect rootRect = NSMakeRect(x, y, attrs.width, attrs.height);
++        fullscreen = X11RootRectCoversMonitor(_display, rootRect);
++        /* An emulated exclusive mode leaves the game in a window smaller than the
++         * monitor, at its top-left corner. macOS keeps the pointer on the display
++         * in that mode, so confine it to the mode's frame. Only the game process
++         * records emulated modes; the frame must match, so leaving the mode or
++         * resizing the window releases the grab below. */
++        if (!fullscreen && [self rootRectMatchesEmulatedMode: rootRect] &&
++            X11IsLeagueGameWindow(_display, win, [window delegate]))
++            fullscreen = emulatedMode = YES;
+     }
+     /* X11Window owns EWMH requests on frame/style changes. Confinement only observes the
+      * resulting state; issuing another fullscreen request here races WM resize decisions. */
+@@ -3084,8 +3299,8 @@ void CGNativeBorderFrameWidthsForStyle(NSUInteger styleMask, CGFloat *top,
+         win, None, CurrentTime);
+     if (getenv("RCLOL_INPUT_TRACE")) fprintf(stderr,"CONFINEMENT fullscreen=%d window=%lu result=%d\n",fullscreen,win,status);
+     if (rclolTraceOn())
+-        rclolTraceRated(&rclolConfineChannel, "confine window=%lu fullscreen=%d ewmh=%d size=%dx%d XGrabPointer=%d(%s)",
+-                        (unsigned long) win, fullscreen, rclolEwmhFullscreen, attrs.width, attrs.height, status,
++        rclolTraceRated(&rclolConfineChannel, "confine window=%lu fullscreen=%d ewmh=%d emulated=%d size=%dx%d XGrabPointer=%d(%s)",
++                        (unsigned long) win, fullscreen, rclolEwmhFullscreen, emulatedMode, attrs.width, attrs.height, status,
+                         rclolGrabResultName(status));
+     /* AlreadyGrabbed means another client holds the pointer: nothing is confined. */
+     if (status == GrabSuccess) {
+diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
+index 909a9d5b3e1fb53a1396e6fc70f1ec4ffb1970f0..ef13e8d9a4a6a8fbbb05a990bd4bf97954ccbdf0 100644
+--- a/AppKit/X11.backend/X11Window.m
++++ b/AppKit/X11.backend/X11Window.m
+@@ -486,22 +486,35 @@ static NSData *makeWindowIcon() {
+     return _styleMask;
+ }
+ 
++/* EWMH fullscreen pins a managed window to a monitor. A game that asks for an
++ * explicit fullscreen style at a lower resolution must not be pinned: the
++ * compositor would keep the window at the monitor size while the game resizes
++ * its framebuffer and input space. Ordinary Cocoa fullscreen keeps the explicit
++ * request so non-game windows still become fullscreen. */
++static BOOL X11ShouldRequestFullscreen(BOOL game, BOOL explicitFullscreen,
++                                       BOOL titled, BOOL coversMonitor) {
++    if (explicitFullscreen)
++        return !game || coversMonitor;
++    if (titled)
++        return NO;
++    return coversMonitor;
++}
++
+ /* A borderless application covering a monitor needs EWMH fullscreen so the
+- * compositor places it above desktop panels. Compare full monitor bounds,
+- * never the work area, and leave unmanaged menus/popups alone. */
++ * compositor places it above desktop panels. Compare the physical monitor
++ * geometry, never the work area and never the emulated NSScreen frame: a game
++ * in an emulated exclusive mode reports a smaller screen, and EWMH fullscreen
++ * would pin it back to the real monitor. Leave unmanaged menus/popups alone. */
+ - (BOOL) wantsFullscreenWithStyleMask: (NSUInteger) mask rootFrame: (O2Rect) frame {
+     if (_overrideRedirect || [_delegate isKindOfClass:[NSPanel class]] ||
+         [_delegate isKindOfClass:[NSMenuWindow class]] || [_delegate isKindOfClass:[NSPopUpWindow class]] ||
+         [_delegate isKindOfClass:NSClassFromString(@"NSToolTipWindow")]) return NO;
+-    if (mask & NSWindowStyleMaskFullScreen) return YES;
+-    if (mask & NSTitledWindowMask) return NO;
+     X11Display *display = (X11Display *) [NSDisplay currentDisplay];
+-    for (NSScreen *screen in [display screens]) {
+-        if (!NSIsEmptyRect([screen frame]) &&
+-            NSEqualRects([display rootRectForFrame: [screen frame]], frame))
+-            return YES;
+-    }
+-    return NO;
++    BOOL coversMonitor = [display frameCoversPhysicalScreen: frame];
++    return X11ShouldRequestFullscreen(X11IsLeagueGameWindow(_display, _window, _delegate),
++                                      (mask & NSWindowStyleMaskFullScreen) != 0,
++                                      (mask & NSTitledWindowMask) != 0,
++                                      coversMonitor);
+ }
+ 
+ /* Keep the game on one opaque managed surface. Mutter's VRR frame clock
+diff --git a/CoreGraphics/CGDirectDisplay.m b/CoreGraphics/CGDirectDisplay.m
+index f2d492ae939e9f805bee49f48ad40f426510bd85..ca3f2d831b66bd7c9adb3e2569ef017e34c9ca6e 100644
+--- a/CoreGraphics/CGDirectDisplay.m
++++ b/CoreGraphics/CGDirectDisplay.m
+@@ -66,16 +66,22 @@ static NSScreen *screenForDisplayID(NSArray<NSScreen *> *screens,
+ }
+ 
+ /* NSScreen frames have y up from the primary's bottom edge; CoreGraphics
+- * global coordinates have y down from the primary's top edge. */
+-static CGRect globalRectForFrame(NSArray<NSScreen *> *screens, NSRect frame) {
+-    if (NSIsEmptyRect(frame) || [screens count] == 0)
++ * global coordinates have y down from the primary's top edge. The reference is
++ * the primary frame's top edge, which an emulated display mode moves. */
++static CGRect globalRectForFrameOnPrimary(NSRect primary, NSRect frame) {
++    if (NSIsEmptyRect(frame))
+         return frame;
+-    CGFloat primaryHeight = NSHeight([[screens objectAtIndex: 0] frame]);
+     return CGRectMake(frame.origin.x,
+-                      primaryHeight - frame.origin.y - frame.size.height,
++                      NSMaxY(primary) - NSMaxY(frame),
+                       frame.size.width, frame.size.height);
+ }
+ 
++static CGRect globalRectForFrame(NSArray<NSScreen *> *screens, NSRect frame) {
++    if (NSIsEmptyRect(frame) || [screens count] == 0)
++        return frame;
++    return globalRectForFrameOnPrimary([[screens objectAtIndex: 0] frame], frame);
++}
++
+ CGDirectDisplayID CGMainDisplayID(void) {
+     NSDisplay *display = currentDisplay();
+     if (!display)

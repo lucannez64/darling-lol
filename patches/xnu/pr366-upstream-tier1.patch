@@ -1,0 +1,438 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 16:38:45 +0100
+Subject: fix(runtime): backport upstream Darling fixes for hangs, crashes and
+ slow paths
+
+Origin: other, darling-lol pull request #366 (merged as 1ead7f3309a1)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.h
+index 35e1ca19d64116aed6d39e7edd9691d0ad5daac8..48826e932a4aa9ff444f8ece37f41f92689a5c67 100644
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.h
+@@ -3,7 +3,7 @@
+ 
+ #include <stdint.h>
+ 
+-long sys_psynch_cvsignal(void* cv, uint32_t cvlsgen, uint32_t cvugen, int thread_port, void* mutex, uint32_t mugen,
++long sys_psynch_cvsignal(void* cv, uint64_t cvlsgen, uint32_t cvugen, int thread_port, void* mutex, uint64_t mugen,
+ 		uint64_t tid, uint32_t flags);
+ 
+ #endif // LINUX_PSYNCH_CVSIGNAL_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c b/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
+index bb30b3ffc04a9cee19c4af130177a45396c5cce8..bc691bfe80b1d5c3e9229c3c494296f02369f793 100644
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
+@@ -40,6 +40,12 @@ void handler_linux_to_bsd(int linux_signum, struct linux_siginfo* info, void* ct
+ 	if (lc != NULL)
+ 	{
+ 		ucontext_linux_to_bsd(lc, &bc, (struct bsd_mcontext*) __builtin_alloca(sizeof(struct bsd_mcontext)));
++#if !defined(__aarch64__) && !defined(__arm64__)
++		// On x86 the Linux context has no fault address; the exception state
++		// carries the address of the faulting access, as siginfo does.
++		if (info && (linux_signum == LINUX_SIGSEGV || linux_signum == LINUX_SIGBUS))
++			bc.uc_mcontext->es.faultvaddr = (unsigned long)info->si_addr;
++#endif
+ 		if (lc->uc_link != NULL)
+ 		{
+ 			struct bsd_ucontext* bc_link = (struct bsd_ucontext*) __builtin_alloca(sizeof(struct bsd_ucontext));
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index e82c33ffc9338d2c45fad64659d3d1a512172197..d20ce14cae3466f20b9d9a0ac0c3294e2f0a7ee1 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -6,6 +6,7 @@
+ #include <_libkernel_init.h>
+ 
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/sigaction.h>
++#include <darling/emulation/conversion/signal/duct_signals.h>
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/exit.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+@@ -506,7 +507,10 @@ normal:
+ 			kern_printf("sigexc: will forward signal to app handler (%p)\n", sig_handlers[linux_signum]);
+ 
+ 			// Update the signal mask to what the application actually wanted
+-			linux_sigset_t set = sig_masks[linux_signum];
++			// sig_masks holds the Darwin-numbered mask given to sigaction()
++			sigset_t bsd_mask = sig_masks[linux_signum];
++			linux_sigset_t set;
++			sigset_bsd_to_linux(&bsd_mask, &set);
+ 
+ 			// Keep the current signal blocked, which is the default behavior
+ 			if (!(sig_flags[linux_signum] & LINUX_SA_NODEFER))
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
+index 009ca4b72041009d91e342862f22b63e34ee4a5d..87ec832ff36fc6e9dca9d86038efa0a65222adde 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
+@@ -43,7 +43,9 @@ extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
+ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* buflen)
+ {
+ 	int fd, ret = 0;
+-	char dents[256];
++	// Must be at least as large as the longest directory record, so that
++	// sys_getdirentries never has to drop an entry that does not fit.
++	char dents[1024];
+ 	long basep = 0;
+ 	int nproc = 0;
+ 	struct kinfo_proc_chain *first = NULL, *last = NULL;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_create.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_create.c
+index c5f6d08062cf7e44be885e0a6180350fe2ad0201..414202f16be76024d3b530c76ca858a7dfd2ae1e 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_create.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_create.c
+@@ -70,9 +70,18 @@ long sys_bsdthread_create(void* thread_start, void* arg,
+ 	ret = darling_thread_create((void**) stack, pthread_entry_point_wrapper, thread_start,
+ 			arg, stacksize, flags);
+ #else
+-	return __darling_thread_create(((uintptr_t)stack), pthread_obj_size,
++	void* created = __darling_thread_create(((uintptr_t)stack), pthread_obj_size,
+ 			pthread_entry_point_wrapper, thread_start, arg, (uintptr_t) stack, flags,
+ 			&callbacks, pthread);
++
++	// __darling_thread_create returns NULL when the native thread could not
++	// be created. Report that as a resource shortage, which is the error
++	// pthread_create() documents for it; returning NULL would tell libpthread
++	// that the thread was started.
++	if (created == NULL)
++		return -EAGAIN;
++
++	return (long) created;
+ #endif
+ 
+ 	if (ret < 0)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
+index 0a7e492793eed79485e5e97bf0c02fe10541efdc..9b9003174dcd88fb6a0b87049c2856898cff5e90 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
+@@ -1,139 +1,201 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/dirent/getdirentries.h>
+ 
+ #include <sys/dirent.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/dirent/getdirentries.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/conversion/duct_errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ #define LINUX_SEEK_SET 0
+ #define LINUX_SEEK_CUR 1
+ 
+ extern __SIZE_TYPE__ strlen(const char* s);
+ extern char* strcpy(char* dest, const char* src);
+ extern int strcmp(const char* str1, const char* str2);
+ 
+ #ifndef min
+ #	define min(a,b) ((a) < (b)) ? (a) : (b)
+ #endif
+ 
+ #define ALIGN(x, alignment) (((x) + (alignment - 1)) & ~(alignment - 1))
+-#define BSD_DIRENT_MIN_SIZE ALIGN(sizeof(struct bsd_dirent) + 2, 4)
+-#define BSD_DIRENT64_MIN_SIZE ALIGN(sizeof(struct bsd_dirent64) + 2, 4)
+-#define LINUX_DIRENT64_MIN_SIZE ALIGN(sizeof(struct linux_dirent64) + 2, 8)
+ 
+ static inline void round_to_4(unsigned short* reclen)
+ {
+ 	if (*reclen & 3)
+ 	{
+ 		*reclen += 3;
+ 		*reclen /= 4;
+ 		*reclen *= 4;
+ 	}
+ }
+ 
+-long sys_getdirentries(int fd, char* ibuf, unsigned int len, long* basep)
++// Both calls read Linux records into a host buffer, convert them and stop at
++// the first converted record that does not fit in the caller's buffer. A
++// getdirentries64 record (ALIGN(22 + namelen, 8)) can be 8 bytes longer than
++// its Linux record (ALIGN(20 + namelen, 8)), and the host read must be able to
++// return a longest Linux record (255-byte name) even when the caller's buffer
++// is smaller, so the host read can return records that do not fit. The
++// directory offset is then put back on the first record not returned, so the
++// next call returns it and no entry is ever dropped.
++#define LINUX_DIRENT64_LARGEST_RECORD 280
++#define GETDIRENTRIES_HOST_BUF_MAX 2048
++
++// The largest converted record of either call: a getdirentries64 record with
++// a 255-byte name. Smaller caller buffers may not fit the first record.
++#define BSD_DIRENT_LARGEST_RECORD 280
++
++static unsigned int getdirentries_host_len(unsigned int len)
+ {
+-	int ret, bpos = 0, opos = 0;
++	if (len < LINUX_DIRENT64_LARGEST_RECORD)
++		return LINUX_DIRENT64_LARGEST_RECORD;
++	if (len > GETDIRENTRIES_HOST_BUF_MAX)
++		return GETDIRENTRIES_HOST_BUF_MAX;
++	return len;
++}
++
++// Called when records were read but not returned. resume is the d_off of the
++// last returned record, or the offset before the read (start) when none was.
++// Returns opos, or an error when no record could be returned.
++static long getdirentries_unread(int fd, int opos, long long resume, long long start)
++{
++	long ret;
++
++	if (opos == 0)
++	{
++		// The first record does not fit in the caller's buffer. start is
++		// always known here: it is read whenever len is small enough for
++		// that to happen.
++		if (start < 0)
++			return errno_linux_to_bsd(-LINUX_EINVAL);
++		resume = start;
++	}
+ 
+-	unsigned int max_entry_count = len / BSD_DIRENT_MIN_SIZE;
++	ret = LINUX_SYSCALL(__NR_lseek, fd, resume, LINUX_SEEK_SET);
++	if (opos == 0)
++		return errno_linux_to_bsd(ret < 0 ? ret : -LINUX_EINVAL);
++	return opos;
++}
+ 
+-	// don't want to blow up the stack
+-	if (max_entry_count > 20)
+-		max_entry_count = 20;
++long sys_getdirentries(int fd, char* ibuf, unsigned int len, long* basep)
++{
++	int ret, bpos = 0, opos = 0;
++	long long start = -1, resume = 0;
+ 
+-	char buf[max_entry_count * LINUX_DIRENT64_MIN_SIZE];
++	// bounded, so this doesn't blow up the stack
++	char buf[GETDIRENTRIES_HOST_BUF_MAX];
+ 
+ 	if (basep)
+ 		*basep = 0;
+ 
+-	ret = LINUX_SYSCALL(__NR_getdents64, fd, buf, sizeof(buf));
++	// The offset before the read, needed only when the caller's buffer may be
++	// too small for the first record.
++	if (len < BSD_DIRENT_LARGEST_RECORD)
++	{
++		start = LINUX_SYSCALL(__NR_lseek, fd, 0, LINUX_SEEK_CUR);
++		if (start < 0)
++			return errno_linux_to_bsd(start);
++	}
++
++	ret = LINUX_SYSCALL(__NR_getdents64, fd, buf, getdirentries_host_len(len));
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+ 	while (bpos < ret && opos < len)
+ 	{
+ 		struct linux_dirent64* l64;
+ 		struct bsd_dirent* bsd;
+ 		int slen;
+ 
+ 		l64 = (struct linux_dirent64*) (buf + bpos);
+ 		bsd = (struct bsd_dirent*) (ibuf + opos);
+ 		slen = strlen(l64->d_name);
+ 
+-		if (len-opos < sizeof(struct bsd_dirent) + slen + 1)
++		if (len-opos < ALIGN(sizeof(struct bsd_dirent) + slen + 1, 4))
+ 			break;
+ 
+ 		bsd->d_ino = l64->d_ino;
+ 		bsd->d_type = l64->d_type;
+ 		strcpy(bsd->d_name, l64->d_name);
+ 
+ 		bsd->d_reclen = sizeof(struct bsd_dirent) + slen + 1;
+ 		bsd->d_namlen = slen;
+ 
+ 		round_to_4(&bsd->d_reclen);
+ 
+ 		opos += bsd->d_reclen;
+ 		bpos += l64->d_reclen;
++		resume = l64->d_off;
+ 	}
+ 
++	if (bpos < ret)
++		return getdirentries_unread(fd, opos, resume, start);
++
+ 	return opos;
+ }
+ 
+ struct dirent64 __DARWIN_STRUCT_DIRENTRY;
+ 
+ long sys_getdirentries64(int fd, char* ibuf, unsigned int len, long* basep)
+ {
+ 	int ret, bpos = 0, opos = 0;
++	long long start = -1, resume = 0;
+ 
+-	unsigned int max_entry_count = len / BSD_DIRENT64_MIN_SIZE;
+-
+-	// don't want to blow up the stack
+-	if (max_entry_count > 20)
+-		max_entry_count = 20;
+-
+-	char buf[max_entry_count * LINUX_DIRENT64_MIN_SIZE];
++	// bounded, so this doesn't blow up the stack
++	char buf[GETDIRENTRIES_HOST_BUF_MAX];
+ 
+ 	if (basep)
+ 		*basep = 0;
+ 
+-	ret = LINUX_SYSCALL(__NR_getdents64, fd, buf, sizeof(buf));
++	// The offset before the read, needed only when the caller's buffer may be
++	// too small for the first record.
++	if (len < BSD_DIRENT_LARGEST_RECORD)
++	{
++		start = LINUX_SYSCALL(__NR_lseek, fd, 0, LINUX_SEEK_CUR);
++		if (start < 0)
++			return errno_linux_to_bsd(start);
++	}
++
++	ret = LINUX_SYSCALL(__NR_getdents64, fd, buf, getdirentries_host_len(len));
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+ 	while (bpos < ret && opos < len)
+ 	{
+ 		struct linux_dirent64* l64;
+ 		struct bsd_dirent64* bsd;
+ 		int slen;
++		unsigned short reclen;
+ 
+ 		l64 = (struct linux_dirent64*) (buf + bpos);
+ 		bsd = (struct bsd_dirent64*) (ibuf + opos);
+ 		slen = strlen(l64->d_name);
+ 
+-		if (len-opos < sizeof(struct bsd_dirent64) + slen + 1)
++		reclen = ALIGN(__builtin_offsetof(struct bsd_dirent64, d_name) + slen + 1, 8);
++		if (len - opos < reclen)
+ 			break;
+ 
+ 		bsd->d_ino = l64->d_ino;
+ 		bsd->d_type = l64->d_type;
+-		strcpy(bsd->d_name, l64->d_name);
+-
+-		bsd->d_reclen = sizeof(struct bsd_dirent64) + slen + 1;
+ 		bsd->d_namlen = slen;
+ 		bsd->d_seekoff = 0;
+-
+-		round_to_4(&bsd->d_reclen);
++		bsd->d_reclen = reclen;
++		strcpy(bsd->d_name, l64->d_name);
+ 
+ 		opos += bsd->d_reclen;
+ 		bpos += l64->d_reclen;
++		resume = l64->d_off;
+ 	}
+ 
++	if (bpos < ret)
++		return getdirentries_unread(fd, opos, resume, start);
++
+ 	/*
+ 	if (bpos < ret) {
+ 		__simple_printf("bpos < ret; %d < %d", bpos, ret);
+ 	}
+ 	*/
+ 
+ 	return opos;
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+index b76039135cc8786fa5ad1b6d37b192987a00fdf4..88c32532cef06f72d5490dcc275ef587b3bfe70d 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -27,6 +27,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setpgid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/sigprocmask.h>
+ #include <darling/emulation/other/mach/lkm.h>
++#include <darling/emulation/common/guarded/table.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/process/fork.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/chdir.h>
+@@ -150,6 +151,13 @@ no_fork:
+ 							continue;
+ 						}
+ 
++						// Darling's own descriptors (the RPC socket and the
++						// process lifetime pipe) are not the program's;
++						// leave them as they are
++						if (guard_table_check(fd, guard_flag_prevent_close)) {
++							continue;
++						}
++
+ 						if (desc && desc->factp) {
+ 							// if this FD is one that we're creating, don't set O_CLOEXEC on it
+ 							for (size_t j = 0; j < desc->factp->psfa_act_count; j++) {
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvbroad.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvbroad.c
+index 997b2a8d85987497f871d4f1af7e24e730ee105b..f2dae2820875d951744200911ea40f003784779d 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvbroad.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvbroad.c
+@@ -10,7 +10,7 @@ long sys_psynch_cvbroad(void* cv, uint64_t cvlsgen, uint64_t cvudgen, uint32_t f
+ 		uint64_t tid)
+ {
+ 	uint32_t retval;
+-	int ret = dserver_rpc_psynch_cvbroad(cv, cvlsgen, cvudgen, flags, mugen, mugen, tid, &retval);
++	int ret = dserver_rpc_psynch_cvbroad(cv, cvlsgen, cvudgen, flags, mutex, mugen, tid, &retval);
+ 
+ 	if (ret < 0) {
+ 		__simple_printf("psynch_cvbroad failed internally: %d", ret);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.c
+index a11c77cf48829f644baac340cf072652bba1f188..53cdb047ba40c4d121c651510abfa2e8de46c9a8 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.c
+@@ -6,7 +6,7 @@
+ 
+ #include <darlingserver/rpc.h>
+ 
+-long sys_psynch_cvsignal(void* cv, uint32_t cvlsgen, uint32_t cvugen, int thread_port, void* mutex, uint32_t mugen,
++long sys_psynch_cvsignal(void* cv, uint64_t cvlsgen, uint32_t cvugen, int thread_port, void* mutex, uint64_t mugen,
+ 		uint64_t tid, uint32_t flags)
+ {
+ 	uint32_t retval;
+diff --git a/gen/bsdsyscalls/___fork.S b/gen/bsdsyscalls/___fork.S
+index 9f4de9d66c7fe7575553fac37a9ff1f0a45d9521..9f9fb2552b6d389a24f70eec18f6d04754abe75a 100644
+--- a/gen/bsdsyscalls/___fork.S
++++ b/gen/bsdsyscalls/___fork.S
+@@ -53,9 +53,11 @@ LEAF(___fork, 0)
+ 
+ 	movl 	$ SYS_fork,%eax; 	// code for fork -> eax
+ #ifdef DARLING
++	// a failure comes back as -errno
+ 	call	__darling_bsd_syscall
+-	cmpl	$0, %eax
+-	jnb L1
++	cmpl	$-4095, %eax
++	jb	L1
++	negl	%eax
+ #else
+ 	UNIX_SYSCALL_TRAP		// do the system call
+ 	jnc	L1			// jump if CF==0
+@@ -84,10 +86,12 @@ LEAF(___fork, 0)
+ 	subq  $24, %rsp   // Align the stack, plus room for local storage
+ 
+ #ifdef DARLING
++	// a failure comes back as -errno
+ 	movl	$ SYS_fork, %eax
+ 	call	__darling_bsd_syscall
+-	cmpq	$0, %rax
+-	jnb L1
++	cmpq	$-4095, %rax
++	jb	L1
++	negq	%rax
+ #else
+ 	movl 	$ SYSCALL_CONSTRUCT_UNIX(SYS_fork),%eax; // code for fork -> rax
+ 	UNIX_SYSCALL_TRAP		// do the system call
+diff --git a/gen/bsdsyscalls/___vfork.S b/gen/bsdsyscalls/___vfork.S
+index b159626bb2039418df8f4c8fdb5ec803aa156e16..3146903573e29e22f7cba23ab6987bb6b99cd81f 100644
+--- a/gen/bsdsyscalls/___vfork.S
++++ b/gen/bsdsyscalls/___vfork.S
+@@ -106,10 +106,12 @@ LEAF(___vfork, 0)
+ 	cmpxchgl	%ecx, (%rdx)
+ 	jne		0b
+ #ifdef DARLING
++	// a failure comes back as -errno
+ 	movl	$ SYS_vfork, %eax
+ 	call	__darling_bsd_syscall
+-	cmpq	$0, %rax
+-	jnb L1
++	cmpq	$-4095, %rax
++	jb	L1
++	negq	%rax
+ #else
+ 	popq		%rdi			// return address in %rdi
+ 	movq		$ SYSCALL_CONSTRUCT_UNIX(SYS_vfork), %rax	// code for vfork -> rax

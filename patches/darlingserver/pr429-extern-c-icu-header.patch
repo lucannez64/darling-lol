@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:24:30 +0100
+Subject: fix(security): keep libxml2 include out of extern "C"
+
+Origin: other, darling-lol pull request #429 (merged as 8c5e7755c6e1)
+Forwarded: no
+
+diff --git a/src/cs_verify.cpp b/src/cs_verify.cpp
+index 9ba30d2a116ae09016e8d567451a64cc386e9f58..9eb7eca6a13fb263eb98109b647bec5ce1e6009b 100644
+--- a/src/cs_verify.cpp
++++ b/src/cs_verify.cpp
+@@ -30,8 +30,10 @@
+ 
+ extern "C" {
+ #include "dc_codesign.h"
+-#include <darlingserver/dc_entitlements.h>
+ }
++/* libxml2 pulls in ICU's C++ templates when it is built with ICU (Ubuntu 24.04
++ * and derivatives), and templates are not allowed inside extern "C". */
++#include <darlingserver/dc_entitlements.h>
+ 
+ namespace {
+ 	struct CacheKey {
