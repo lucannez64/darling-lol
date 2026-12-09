@@ -2479,7 +2479,7 @@ index 43f4a84..c05c672 100644
  	auto encoder = std::make_shared<Indium::PrivateComputeCommandEncoder>(shared_from_this(), descriptor);
  	{
  		std::scoped_lock lock(_mutex);
-@@ -91,35 +355,361 @@ std::shared_ptr<Indium::ComputeCommandEncoder> Indium::PrivateCommandBuffer::com
+@@ -91,35 +355,373 @@ std::shared_ptr<Indium::ComputeCommandEncoder> Indium::PrivateCommandBuffer::com
  	return computeCommandEncoder(ComputePassDescriptor { {}, dispatchType });
  };
  
@@ -2673,6 +2673,14 @@ index 43f4a84..c05c672 100644
 +	std::thread([device]() {
 +		auto& state = submitBatchState();
 +		std::mutex wakeMutex;
++		/* darling-lol: this detached thread captures the device by value and never returns, so
++		 * it holds the last strong reference: ~PrivateDevice() does not run at exit and the
++		 * savePipelineCache() in it is unreachable. Save from here instead, so the on-disk
++		 * pipeline cache is at most this stale even when no pipeline is being created (a save
++		 * triggered only from notePipelineCreated never runs once creation stops).
++		 * savePipelineCache() returns immediately when nothing is pending. */
++		constexpr auto cacheSaveInterval = std::chrono::seconds(30);
++		auto lastCacheSave = std::chrono::steady_clock::now();
 +		for (;;) {
 +			{
 +				std::unique_lock<std::mutex> lock(wakeMutex);
@@ -2687,6 +2695,10 @@ index 43f4a84..c05c672 100644
 +				if (!state.items.empty() && std::chrono::steady_clock::now() - state.since >= window) toDestroy = flushSubmitBatchLocked();
 +			}
 +			Indium::destroyBinaryRetirementSemaphores(device->device(), toDestroy);
++			if (std::chrono::steady_clock::now() - lastCacheSave >= cacheSaveInterval) {
++				lastCacheSave = std::chrono::steady_clock::now();
++				device->savePipelineCache();
++			}
 +		}
 +	}).detach();
 +}
@@ -3640,7 +3652,7 @@ index 322e186..1817510 100644
  
  	for (const auto& index: queueFamilyIndices) {
  		VkQueue queue;
-@@ -294,9 +608,453 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
+@@ -294,9 +608,458 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
  			abort();
  		}
  	}
@@ -4033,14 +4045,19 @@ index 322e186..1817510 100644
 +	uint32_t pending = _pipelineCacheUnsaved.fetch_add(1, std::memory_order_relaxed) + 1;
 +	uint64_t now = monotonicNs();
 +	uint64_t last = _pipelineCacheLastSaveNs.load(std::memory_order_relaxed);
-+	// darling-lol: savePipelineCache() rewrites the entire cache file (24 MB once the
-+	// game has been played a while) from whichever thread created the pipeline, so a
-+	// 250 ms interval turns ordinary pipeline churn into a synchronous multi-megabyte
-+	// write four times a second. Inside the prefix overlay on a copy-on-write
-+	// filesystem each rewrite allocates fresh extents and orphans the previous file,
-+	// which measured as ~19 MB/s of bursty writes and multi-second stalls in match.
-+	// Save at most every 30 s, or once a large batch of pipelines has accumulated; a
-+	// crash then costs at most 30 s of recompiled pipelines, rebuilt on next launch.
++	// darling-lol: savePipelineCache() rewrites the entire cache file (24 MB once the game
++	// has been played a while) from whichever thread created the pipeline, so a 250 ms
++	// interval turns ordinary pipeline churn into a synchronous multi-megabyte write four
++	// times a second. Inside the prefix overlay on a copy-on-write filesystem each rewrite
++	// allocates fresh extents and orphans the previous file, which measured as ~19 MB/s of
++	// bursty writes and multi-second stalls in match.
++	//
++	// This check only runs when a pipeline is created, so it bounds the write rate but not
++	// the age of the cache; the 30 s bound itself is enforced by the submit batch timer
++	// thread (see startSubmitBatchTimer in command-buffer.cpp), which also covers the case
++	// where creation stops. The batch threshold is a safety valve for a burst of pipeline
++	// creation. At most the last 30 s of pipelines are lost at exit, because the detached
++	// timer thread holds the device alive and ~PrivateDevice() never runs.
 +	if (pending >= 512 || last == 0 || (now > last && (now - last) >= 30000000000ULL)) {
 +		savePipelineCache();
 +	}
