@@ -924,7 +924,7 @@ sudo ln -s /Volumes/SystemRoot/dev /usr/local/libexec/darling/dev
 
 Each window publishes the icon of its own application bundle as `_NET_WM_ICON`, read from the bundle's `CFBundleIconFile` at run time, as macOS does; nothing is extracted or written to disk. Cocotron used to decode only the classic `.icns` bitmaps, while the Riot Client and League bundles carry modern entries: PNG (`RiotClientServices`) or JPEG 2000 (the `Riot Client` window, `LeagueClientUx` and the game). Those decoded to no image, so KDE, GNOME and other task bars fell back to a generic icon.
 
-PNG entries are decoded by Onyx2D itself. JPEG 2000 entries are decoded with the host's OpenJPEG (`libopenjp2.so.7`: `libopenjp2-7` on Debian/Ubuntu, `openjpeg2` on Fedora and Arch), loaded through Darling's ELF bridge the first time such an icon is read. FFmpeg already depends on it on these distributions. Without it the window keeps the generic icon; nothing else changes. Check a window with `xprop _NET_WM_ICON` (click the window): `not found` means no decodable icon. The opt-in `--window-entries` desktop entries described in [SETUP](SETUP.md#named-windows-in-the-gnome-overview-opt-in) still take precedence where a shell matches windows by `StartupWMClass`.
+PNG entries are decoded by Onyx2D itself. Only JPEG 2000 entries need the host's OpenJPEG (`libopenjp2.so.7`: `libopenjp2-7` on Debian/Ubuntu, `openjpeg2` on Fedora and Arch), loaded through Darling's ELF bridge the first time such an icon is read; FFmpeg already depends on it on these distributions. Without it, a bundle that also carries a PNG or classic bitmap entry still gets that icon, and one with only JPEG 2000 entries keeps the generic icon; nothing else changes. To check a window, run `xprop _NET_WM_ICON` and click it. `not found` only says that the window has no icon property: a missing OpenJPEG is one possible cause, others are a bundle without `CFBundleIconFile`/`CFBundleIconName` or an icon file in a format Onyx2D does not decode. The opt-in `--window-entries` desktop entries described in [SETUP](SETUP.md#named-windows-in-the-gnome-overview-opt-in) still take precedence where a shell matches windows by `StartupWMClass`.
 
 ## Language dropdown closes Riot, or client resize leaves a clipped UI
 
@@ -1090,6 +1090,24 @@ session supervisor pin every game thread to the performance cores the kernel lis
 in `/sys/devices/cpu_core/cpus` when the game starts; the clients keep every core.
 On a CPU without that file it logs that it has nothing to pin. Its FPS effect has
 not been measured over a whole match yet.
+
+## GameMode is used but changes nothing ("Not authorized")
+
+`scripts/run.sh` starts the launcher under `gamemoderun` whenever it is installed (`RCLOL_GAMEMODE=auto`). gamemoded then switches the CPU governor and disables the split-lock mitigation through `pkexec` helpers. GameMode's own polkit policy denies those helpers even to the active session (`allow_active` is `no`), and its `gamemode.rules` allows them only for a privileged group, `gamemode` by default (as packaged on Ubuntu 26.04). The doctor check looks for that rule in `/etc/polkit-1/rules.d` and `/usr/share/polkit-1/rules.d`. A user outside that group gets, in `journalctl --user -u gamemoded`:
+
+```
+Error executing command as another user: Not authorized
+ERROR: Failed to update cpu governor policy
+ERROR: Failed to update split_lock_mitigate
+```
+
+The game still runs under GameMode, but none of those changes happen. `darling-lol --doctor` (or `python3 tools/doctor.py`) reports it as the GameMode check. Fix it once:
+
+```sh
+sudo usermod -aG gamemode "$USER"   # then log out and back in
+```
+
+or set `RCLOL_GAMEMODE=0` to run without GameMode. The `LD_PRELOAD cannot be preloaded` line for `libgamemodeauto.so.0` in `build/desktop-launch.log` is unrelated: processes inside the Darling namespace cannot see the host library path, and GameMode registers the host launcher processes instead.
 
 ## Clients use CPU the game needs
 
