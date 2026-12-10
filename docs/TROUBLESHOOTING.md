@@ -1537,10 +1537,16 @@ also moves the League client and Riot Client windows to native Wayland.
   `RCLOL_HIDE_LEAGUE_SPLASH`, and the X11 occlusion of client windows. Client
   frames also use CPU readback + `wl_shm` rather than `RCLOL_GPU_DIRECT_PRESENT`.
   The process-based `RCLOL_CLOSE_CLIENT_IN_GAME` helper still works.
-- The session supervisor finds client windows through X11 too, so the
-  client-window idle stop (`RCLOL_STOP_AFTER_CLIENT_SECONDS`) is off in this
-  scope, and the session can stay up after the client windows close. Ctrl+C in
-  the launcher terminal stops it.
+- The client-window idle stop (`RCLOL_STOP_AFTER_CLIENT_SECONDS`) still works
+  in this scope. X11 cannot list Wayland windows, so each client process holds
+  a shared lock on `$XDG_RUNTIME_DIR/darling-lol-wayland-windows-<pid>.lock`
+  while it has a window, and the supervisor reads it from `/proc/locks`. Before
+  this the idle stop was off, so a closed client kept the old session running
+  and the next launch reused it until `darling shutdown`
+  ([#436](https://github.com/lucannez64/darling-lol/issues/436)). Without
+  `XDG_RUNTIME_DIR` the launcher says so and the idle stop is off again; Ctrl+C
+  in the launcher terminal stops the session. A client window drawn with GL
+  stays on screen when hidden and keeps the session up.
 - GNOME still decides focus. A client cannot take focus by itself (for example
   when a match is found) without a recent user interaction. Expect a "ready"
   notification instead of the client coming to the front.

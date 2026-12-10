@@ -18,7 +18,9 @@ when its own loader exits.
 Optional idle stop: with RCLOL_STOP_AFTER_CLIENT_SECONDS=N, the supervisor
 stops the session once a managed League/Riot window has been absent for N
 seconds and no game process is running. It is off by default and never stops
-when the window state cannot be read.
+when the window state cannot be read. With native Wayland client windows
+(RCLOL_WAYLAND=1), --wayland-window-lock names a file the Wayland shim holds a
+shared flock on while its process has a window; /proc/locks then shows it.
 
 Riot Client self-update: after updating itself the Riot Client launcher starts
 a new RiotClientServices with --restart-timestamp and exits 0, which ends the
@@ -803,6 +805,58 @@ def managed_client_window(run=subprocess.run):
     return False
 
 
+def wayland_client_window(lock, locks=Path('/proc/locks')):
+    """True/False for a native Wayland window of this session; None when it cannot be read.
+
+    With RCLOL_WAYLAND=1 the client windows are Wayland toplevels that X11 never
+    lists. The Wayland shim holds a shared flock on `lock` while its process has
+    a toplevel, so a lock on that file in /proc/locks is a window on screen. The
+    lock dies with its process. Reading /proc/locks takes no lock itself, so it
+    never makes the guest wait.
+    """
+    if lock is None:
+        return None
+    try:
+        info = os.stat(lock)
+        table = Path(locks).read_text()
+    except OSError:
+        return None
+    wanted = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+    for line in table.splitlines():
+        fields = line.split()
+        if '->' in fields or 'FLOCK' not in fields:
+            continue  # a waiter, or a POSIX/OFD lock the shim never takes
+        for field in fields:
+            parts = field.split(':')
+            if len(parts) != 3:
+                continue
+            try:
+                found = (int(parts[0], 16), int(parts[1], 16), int(parts[2]))
+            except ValueError:
+                continue
+            if found == wanted:
+                return True
+    return False
+
+
+def client_windows(run=subprocess.run, wayland_lock=None, locks=Path('/proc/locks')):
+    """Managed client windows over X11 and, when watched, native Wayland.
+
+    A Wayland client process falls back to X11 windows when its connection
+    fails, so both are read. A window seen on either side counts; otherwise an
+    unreadable side makes the whole answer unknown, which never stops a session.
+    """
+    x11 = managed_client_window(run)
+    if wayland_lock is None:
+        return x11
+    wayland = wayland_client_window(wayland_lock, locks)
+    if x11 or wayland:
+        return True
+    if x11 is None or wayland is None:
+        return None
+    return False
+
+
 def game_running(prefix, proc_root=Path('/proc')):
     """True/False for a game of this prefix; None when /proc cannot prove it."""
     if not proc_root.exists():
@@ -1140,7 +1194,8 @@ def run_supervised(command, prefix, darling, stop_after=0, clean=True,
                    sleep=time.sleep, out=sys.stdout, poll=POLL_SECONDS,
                    own_namespace=None, runtime_at_start=None, guest_log=None,
                    league_exit=None, league_load=None, container=None,
-                   stoppable=True, session_base=None, pin_game=None, pcore_cpus=PCORE_CPUS):
+                   stoppable=True, session_base=None, pin_game=None, pcore_cpus=PCORE_CPUS,
+                   wayland_lock=None):
     """Run command, forward termination signals, then clean the session.
 
     Cleanup only runs when this launcher started the runtime. A second launch
@@ -1243,7 +1298,7 @@ def run_supervised(command, prefix, darling, stop_after=0, clean=True,
             if stop_after > 0:
                 now = time.monotonic()
                 seen_client, idle_since, stop_now = idle_decision(
-                    seen_client, idle_since, now, managed_client_window(run),
+                    seen_client, idle_since, now, client_windows(run, wayland_lock),
                     league_game_present(prefix, namespace, proc_root, own_namespace),
                     stop_after)
                 if stop_now:
@@ -1335,6 +1390,9 @@ def main(argv=None):
     parser.add_argument('--stop-after', type=int,
                         default=env_seconds('RCLOL_STOP_AFTER_CLIENT_SECONDS'),
                         help='stop after the client window has been gone this many seconds')
+    parser.add_argument('--wayland-window-lock', type=Path,
+                        help='lock file the native Wayland shim holds while a window is up '
+                             '(removed when the session ends)')
     parser.add_argument('--no-clean', action='store_true',
                         help='leave the runtime alone after the child exits')
     parser.add_argument('command', nargs=argparse.REMAINDER)
@@ -1353,10 +1411,18 @@ def main(argv=None):
     stoppable = (container is not None
                  and os.environ.get('RCLOL_STOP_TOOLBOX', '1') != '0'
                  and not started_by_shell())
-    return run_supervised(command, prefix, args.darling, stop_after=max(0, args.stop_after),
-                          clean=clean, runtime_at_start=args.runtime_at_start,
-                          guest_log=args.guest_log, container=container,
-                          stoppable=stoppable)
+    try:
+        return run_supervised(command, prefix, args.darling, stop_after=max(0, args.stop_after),
+                              clean=clean, runtime_at_start=args.runtime_at_start,
+                              guest_log=args.guest_log, container=container,
+                              stoppable=stoppable, wayland_lock=args.wayland_window_lock)
+    finally:
+        # Guest processes that outlive this session keep their open descriptor.
+        if args.wayland_window_lock is not None:
+            try:
+                args.wayland_window_lock.unlink()
+            except OSError:
+                pass
 
 
 if __name__ == '__main__':

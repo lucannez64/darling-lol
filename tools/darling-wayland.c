@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -318,6 +319,43 @@ static void maybe_mint_handoff_token(struct window *w, uint32_t serial) {
     xdg_activation_token_v1_set_surface(t, w->surface);
     xdg_activation_token_v1_commit(t);
     flush_best_effort();
+}
+
+/* ------------------------------------------------------------ window lock */
+
+/* The launcher's session supervisor stops the session once no client window has been up for a while. It cannot
+ * see Wayland windows through X11, so every process holds a shared flock on RCLOL_WAYLAND_WINDOW_LOCK (a host
+ * path the launcher creates) while it has at least one toplevel; the supervisor reads /proc/locks. The lock goes
+ * away with the process, so a crash never leaves a window counted. Kept outside `g`: reset_state() clears that. */
+static struct {
+    int fd; /* 0 = not opened yet, -1 = unavailable */
+    unsigned toplevels;
+} window_lock;
+
+static void window_lock_update(void) {
+    if (window_lock.fd == 0) {
+        const char *path = getenv("RCLOL_WAYLAND_WINDOW_LOCK");
+        window_lock.fd = -1;
+        if (path && path[0] == '/') {
+            /* Not created here: a missing file means the supervisor does not watch this session. */
+            int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            if (fd >= 0)
+                window_lock.fd = fd;
+            else
+                LOG("window lock %s unavailable: %s", path, strerror(errno));
+        }
+    }
+    if (window_lock.fd < 0) return;
+    if (flock(window_lock.fd, window_lock.toplevels ? LOCK_SH | LOCK_NB : LOCK_UN) != 0)
+        LOG("window lock %s failed: %s", window_lock.toplevels ? "take" : "release", strerror(errno));
+}
+
+static void window_lock_toplevel(bool created) {
+    if (created) {
+        if (window_lock.toplevels++ == 0) window_lock_update();
+    } else if (window_lock.toplevels > 0 && --window_lock.toplevels == 0) {
+        window_lock_update();
+    }
 }
 
 /* ------------------------------------------------------------------ cursor */
@@ -1135,6 +1173,7 @@ static int32_t dwl_window_create(int32_t width, int32_t height, const char *titl
     /* The initial commit without a buffer asks the compositor for the first configure. */
     wl_surface_commit(w->surface);
     g.windows[g.window_count++] = w;
+    window_lock_toplevel(true);
     flush_best_effort();
     return w->id;
 }
@@ -1167,7 +1206,10 @@ static void dwl_window_destroy(int32_t window) {
     if (w->egl) wl_egl_window_destroy(w->egl);
     for (int i = 0; i < SHM_BUFFERS; i++) shmbuf_free(&w->bufs[i]);
     if (w->popup) xdg_popup_destroy(w->popup);
-    if (w->toplevel) xdg_toplevel_destroy(w->toplevel);
+    if (w->toplevel) {
+        xdg_toplevel_destroy(w->toplevel);
+        window_lock_toplevel(false);
+    }
     if (w->xdg_surface) xdg_surface_destroy(w->xdg_surface);
     if (w->surface) {
         wl_surface_set_user_data(w->surface, NULL);
