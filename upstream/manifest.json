@@ -73,6 +73,14 @@
       ]
     },
     {
+      "path": "src/external/dyld",
+      "revision": "5e30a5f48a7423220ac54dcdaeed912ac1019fb9",
+      "repository": "https://github.com/darlinghq/darling-dyld.git",
+      "patch": "patches/dyld.patch",
+      "modified_files": 1,
+      "new_files": []
+    },
+    {
       "path": "src/external/foundation",
       "revision": "8b0fe3afad59a2dd59b34212c947a15fcb6353f4",
       "repository": "https://github.com/darlinghq/darling-foundation.git",

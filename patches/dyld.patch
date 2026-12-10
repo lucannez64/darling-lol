@@ -1,0 +1,40 @@
+diff --git a/src/dyld2.cpp b/src/dyld2.cpp
+index d1499ec..c0c65c2 100644
+--- a/src/dyld2.cpp
++++ b/src/dyld2.cpp
+@@ -287,6 +287,13 @@ static bool darlingHasTrueEntitlement(const char* key)
+ //
+ // SealImages applies only to hardened programs without get-task-allow, so
+ // that programs built for debugging stay debuggable.
++//
++// darling-lol: whatever the policy, a hardened program without get-task-allow
++// or allow-dyld-environment-variables ignores DYLD_INSERT_LIBRARIES, as on
++// macOS. Path variables, @paths and fallbacks stay allowed, because the
++// runtime overlays are found through them.
++static bool sDarlingIgnoreInsertLibraries = false;
++
+ int amfi_check_dyld_policy_self(uint64_t input_flags, uint64_t* output_flags)
+ {
+ 	const uint64_t allowEverything =
+@@ -302,6 +309,10 @@ int amfi_check_dyld_policy_self(uint64_t input_flags, uint64_t* output_flags)
+ 	(void)input_flags;
+ 	*output_flags = allowEverything;
+ 
++	uint32_t csFlags = 0;
++	if ( csops(0, CS_OPS_STATUS, &csFlags, sizeof(csFlags)) == 0 && (csFlags & CS_RUNTIME) && !(csFlags & CS_GET_TASK_ALLOW) )
++		sDarlingIgnoreInsertLibraries = !darlingHasTrueEntitlement("com.apple.security.cs.allow-dyld-environment-variables");
++
+ 	dserver_system_config_t config;
+ 	if ( __darling_get_system_config(&config) != 0 )
+ 		return 0;
+@@ -2705,6 +2716,10 @@ static void checkEnvironmentVariables(const char* envp[])
+ 				key[keyLen] = '\0';
+ 				if ( (strncmp(key, "DYLD_PRINT_", 11) == 0) && !gLinkContext.allowEnvVarsPrint )
+ 					continue;
++#ifdef DARLING
++				if ( sDarlingIgnoreInsertLibraries && strcmp(key, "DYLD_INSERT_LIBRARIES") == 0 )
++					continue;
++#endif
+ 				processDyldEnvironmentVariable(key, value, NULL);
+ 			}
+ 		}
