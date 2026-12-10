@@ -62,20 +62,18 @@ ENV_ALLOWLIST = (
 # Variables that only add tracing. Left set, they slow the client or change its
 # behaviour (the input trace once made the game see stray clicks), so the
 # doctor names them; their values are never collected.
-TRACE_ENV = re.compile(r'^(?:RCLOL_[A-Z0-9_]*(?:TRACE|DEBUG|DUMP)[A-Z0-9_]*|DARLING_METAL_DEVICE_LOG)$')
-# Opt-in switch files. Guest files live in the prefix's /private/tmp, which
-# Darling empties when it starts; host files are read by the game process at
-# start (docs/SETUP.md, "Game-process switches").
-GUEST_DIAGNOSTIC_SWITCHES = ('rclol-input-trace', 'metal-debug-waits', 'metal-gpu')
+TRACE_ENV = re.compile(r'^RCLOL_[A-Z0-9_]*(?:TRACE|DEBUG|DUMP)[A-Z0-9_]*$')
+# Opt-in switch files the pinned sources still read. Guest files live in the
+# prefix's /private/tmp, which Darling empties when it starts; host files are
+# read by the game process at start (docs/SETUP.md, "Game-process switches").
+GUEST_DIAGNOSTIC_SWITCHES = ('rclol-cpuid-trace',)
 GUEST_TUNING_SWITCHES = (
-    'metal-present-dispatch-wait', 'metal-deferred-blit', 'metal-worker-lease',
-    'metal-skip-cpu-devices', 'metal-all-devices', 'metal-no-drawable-vram',
-    'metal-no-lazy-wakeup', 'metal-submit-batch-us', 'metal-submit-batch-max',
-    'metal-texture-timelines', 'metal-no-texture-timelines',
+    'metal-no-drawable-vram', 'metal-submit-batch-us', 'metal-submit-batch-max',
+    'metal-no-submit-batch', 'metal-texture-timelines', 'metal-no-texture-timelines',
 )
 HOST_TUNING_SWITCHES = (
-    'rclol-no-local-mutex', 'rclol-no-local-condvars', 'rclol-no-local-semaphores',
-    'rclol-core-isolation', 'rclol-region-pace-us', 'rclol-rpc-spin-us',
+    'rclol-no-local-condvars', 'rclol-no-local-semaphores',
+    'rclol-core-isolation', 'rclol-region-pace-us',
 )
 DISCRETE_DRIVERS = ('nvidia', 'nouveau')
 INTEGRATED_DRIVERS = ('i915', 'xe', 'amdgpu', 'radeon')
@@ -607,9 +605,6 @@ def check_hybrid(facts):
     environment = facts['environment']
     offload = environment.get('__NV_PRIME_RENDER_OFFLOAD') == '1' or environment.get('DRI_PRIME')
     guide = 'see docs/TROUBLESHOOTING.md, "Hybrid graphics laptops"'
-    if 'metal-gpu' in facts.get('switches', {}).get('diagnostic', ()):
-        return 'warn', ('/tmp/metal-gpu moves only Vulkan; with two GPUs, OpenGL stays on the other one and '
-                        'frames cannot be presented. Remove it and use PRIME offload; ' + guide)
     if not offload:
         return 'warn', ('Hybrid graphics without PRIME offload in this environment: Vulkan and OpenGL can '
                         'land on different GPUs (black window or stuck at 93%%). If you start the launcher '

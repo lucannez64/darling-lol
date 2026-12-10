@@ -271,12 +271,14 @@ class HybridAndSwitchTests(unittest.TestCase):
         self.assertEqual(status, 'warn')
         self.assertIn('__VK_LAYER_NV_optimus', message)
 
-    def test_metal_gpu_alone_splits_the_hybrid_path(self):
-        data = facts(gpus=[INTEL, NVIDIA], environment=PRIME,
-                     switches={'diagnostic': ['metal-gpu'], 'tuning': []})
-        status, message = doctor.check_hybrid(data)
-        self.assertEqual(status, 'warn')
-        self.assertIn('/tmp/metal-gpu', message)
+    def test_switch_lists_name_only_files_the_pins_still_read(self):
+        # The ecc27af9 pins dropped these; a leftover file does nothing, so the doctor stays quiet about it.
+        listed = (doctor.GUEST_DIAGNOSTIC_SWITCHES + doctor.GUEST_TUNING_SWITCHES
+                  + doctor.HOST_TUNING_SWITCHES)
+        for dropped in ('metal-gpu', 'metal-debug-waits', 'rclol-input-trace', 'metal-deferred-blit',
+                        'metal-no-lazy-wakeup', 'rclol-no-local-mutex', 'rclol-rpc-spin-us'):
+            self.assertNotIn(dropped, listed)
+        self.assertIn('metal-no-submit-batch', listed)
 
     def test_toolbox_nvidia_egl_location(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -319,10 +321,10 @@ class HybridAndSwitchTests(unittest.TestCase):
 
     def test_switches_report_diagnostics_before_tuning(self):
         self.assertEqual(doctor.check_switches(facts())[0], 'ok')
-        traced = facts(switches={'diagnostic': ['rclol-input-trace'], 'tuning': ['rclol-core-isolation']})
+        traced = facts(switches={'diagnostic': ['rclol-cpuid-trace'], 'tuning': ['rclol-core-isolation']})
         status, message = doctor.check_switches(traced)
         self.assertEqual(status, 'warn')
-        self.assertIn('/tmp/rclol-input-trace', message)
+        self.assertIn('/tmp/rclol-cpuid-trace', message)
         self.assertNotIn('core-isolation', message)
         tuned = facts(switches={'diagnostic': [], 'tuning': ['rclol-core-isolation']})
         self.assertIn('/tmp/rclol-core-isolation', doctor.check_switches(tuned)[1])
@@ -336,12 +338,13 @@ class HybridAndSwitchTests(unittest.TestCase):
             guest.mkdir(parents=True)
             host = root / 'host-tmp'
             host.mkdir()
-            (guest / 'rclol-input-trace').write_text('')
+            (guest / 'rclol-cpuid-trace').write_text('')
             (guest / 'metal-submit-batch-us').write_text('2000')
+            (guest / 'metal-gpu').write_text('nvidia')
             (guest / 'unrelated').write_text('')
             (host / 'rclol-core-isolation').write_text('')
             self.assertEqual(doctor.active_switches(root / 'prefix', host),
-                             {'diagnostic': ['rclol-input-trace'],
+                             {'diagnostic': ['rclol-cpuid-trace'],
                               'tuning': ['metal-submit-batch-us', 'rclol-core-isolation']})
 
     def test_gather_names_trace_variables_without_values(self):
@@ -350,7 +353,8 @@ class HybridAndSwitchTests(unittest.TestCase):
                    'DARLING_METAL_DEVICE_LOG': '1'}
             data = doctor.gather(prefix=Path(folder), env=env, host_tmp=Path(folder),
                                  which=lambda name: None)
-            self.assertEqual(data['trace_env'], ['DARLING_METAL_DEVICE_LOG', 'RCLOL_INPUT_TRACE'])
+            # DARLING_METAL_DEVICE_LOG is not read by the ecc27af9 Metal, so it is no longer named.
+            self.assertEqual(data['trace_env'], ['RCLOL_INPUT_TRACE'])
             self.assertEqual(doctor.report(data, [])['trace_env'], data['trace_env'])
 
 

@@ -153,8 +153,8 @@ if [ "$profile" = compat ]; then
   *) export DARLING_METAL_GPU_NAME="${DARLING_METAL_GPU_NAME:-$gpu_name}";;
  esac
  case "$gpu_vram" in ''|*[!0-9]*) ;; *) export DARLING_METAL_VRAM_MB="${DARLING_METAL_VRAM_MB:-$gpu_vram}";; esac
- # The kernel patch defaults to unified memory; 0 is the compatibility value.
- export DARLING_METAL_HOST_UNIFIED_MEMORY="${DARLING_METAL_HOST_UNIFIED_MEMORY:-0}"
+ # Upstream Metal always reports unified memory, unless the GPUHasUnifiedMemory key of
+ # org.darlinghq.platform says otherwise; the former DARLING_METAL_HOST_UNIFIED_MEMORY is gone.
  # profile=compat aligns guest cpuid via perf_event_open; Debian and hardened
  # kernels default kernel.perf_event_paranoid > 2 and reject it with EACCES.
  # RCLOL_PERF_EVENT_PARANOID_PATH is a test-only override.
@@ -189,11 +189,8 @@ print(doctor.probe_perf_event_open())' "$runner_dir/doctor.py" 2>/dev/null || tr
    *) echo "WARNING: perf_event_open is refused ($perf_open) although kernel.perf_event_paranoid allows it: a seccomp filter (container or Flatpak sandbox) or a security module blocks it, so profile=compat cpuid alignment will be inactive (see docs/TROUBLESHOOTING.md)" >&2;;
   esac
  fi
-else
- # HOST leaves the Metal name to the real host card and asks it to report the
- # host's memory model. User-supplied DARLING_METAL_* overrides still win.
- export DARLING_METAL_HOST_UNIFIED_MEMORY="${DARLING_METAL_HOST_UNIFIED_MEMORY:-1}"
 fi
+# HOST leaves the Metal name to the real host card. User-supplied DARLING_METAL_* overrides still win.
 
 # Opt-in partial recovery: if Darling is alive but a previous client tree is
 # windowless, stop only that client/CEF tree and reuse the runtime. Never
@@ -337,14 +334,6 @@ python3 "$runner_dir/ensure-darling-root-certificates.py" ||
 unset RCLOL_APP_ARGS RCLOL_APP_ARGS_SLOT RCLOL_APP_ARG2 RCLOL_APP_ARG2_SLOT
 unset RCLOL_APP_ARG3 RCLOL_APP_ARG3_SLOT RCLOL_UX_ARG1 RCLOL_UX_ARG1_SLOT
 unset RCLOL_UX_ARG2 RCLOL_UX_ARG2_SLOT
-# The paired runtime presents completed GPU textures without CPU readback.
-# Explicit 0 or an empty value selects the CPU fallback for diagnostics.
-# Metal values come from tools/system.prop: HOST reports the real host GPU;
-# COMPAT is the default MacBookPro16,1 presentation.
-for option in RCLOL_GPU_DIRECT_PRESENT RCLOL_GPU_DIRECT_ASYNC RCLOL_GPU_DIRECT_VSYNC DARLING_CA_PRESENT_AT_COMMIT DARLING_CA_SKIP_LOCAL_IOSURFACE_RENDER RCLOL_FORWARD_MOUSE_MOVED RCLOL_MOUSE_CONFINEMENT; do
- eval 'value=${'"$option"'-1}'
- case "$value" in 0|'') unset "$option";; *) export "$option=$value";; esac
-done
 prefix=$prefix_dir
 # Resolve the loader before the environment filter replaces PATH with the Mac layout.
 darling_bin=$(command -v darling) || {

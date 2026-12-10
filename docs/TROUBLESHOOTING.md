@@ -33,7 +33,7 @@ unless you pass `--no-redact`. Other log text is copied verbatim, so skim the
 bundle before sharing it.
 
 The doctor also warns about diagnostic switches left on (for example
-`/tmp/rclol-input-trace`, `/tmp/metal-debug-waits` or `RCLOL_*_TRACE`
+`/tmp/rclol-cpuid-trace` or `RCLOL_*_TRACE`
 variables), non-default tuning files, `kernel.perf_event_paranoid > 2`, a
 sandbox that refuses `perf_event_open`, a prefix without its own platform
 identity, an unsigned runtime, and hybrid graphics started without
@@ -1081,7 +1081,7 @@ Compare matches on the same map: Bilgewater runs a few percent below Hexgate.
 
 On Hyprland, also check that direct scanout is off (`hyprctl getoption render:direct_scanout` prints `int: 0`). The first match with it off ran about 16 FPS faster than the previous one on the same build; see the next section.
 
-On the NVIDIA proprietary driver, check the submit worker's kernel time: a thread of the game process spending most of its time in the kernel (`/proc/<pid>/task/<tid>/stat` system time, or `perf trace -s -p <pid>`) points at driver calls. Each `vkQueueSubmit2` and each CPU-side `vkSignalSemaphore` is an RM control ioctl (command `0xc020462a`) that queues on a driver-wide lock. Before 2026-10-18 every command buffer signalled the event loop's wake-up semaphore, ~25 times per frame; with lazy wake-ups (default) and a 5 ms batch window (`/tmp/metal-submit-batch-us` = `5000`, `/tmp/metal-submit-batch-max` = `64`) an RTX 4090 ran at 206–552 FPS against 91–147 FPS with `/tmp/metal-no-lazy-wakeup`, in alternating 20 s phases of one match (the later phases with wake-ups on were capped at 240 FPS) (see [setup](SETUP.md#metal-and-indium-overlays)).
+On the NVIDIA proprietary driver, check the submit worker's kernel time: a thread of the game process spending most of its time in the kernel (`/proc/<pid>/task/<tid>/stat` system time, or `perf trace -s -p <pid>`) points at driver calls. Each `vkQueueSubmit2` and each CPU-side `vkSignalSemaphore` is an RM control ioctl (command `0xc020462a`) that queues on a driver-wide lock. Before 2026-10-18 every command buffer signalled the event loop's wake-up semaphore, ~25 times per frame; with lazy wake-ups (default) and a 5 ms batch window (`/tmp/metal-submit-batch-us` = `5000`, `/tmp/metal-submit-batch-max` = `64`) an RTX 4090 ran at 206–552 FPS against 91–147 FPS with `/tmp/metal-no-lazy-wakeup`, in alternating 20 s phases of one match (the later phases with wake-ups on were capped at 240 FPS) (see [setup](SETUP.md#metal-and-indium-overlays)). That was measured on the pins before ecc27af9; upstream Indium has lazy wake-ups without the switch, and the submit batch is carried as a queue patch, not yet measured on these pins.
 
 The NVIDIA performance figures above were reported on an earlier runtime base;
 they have not been remeasured after integration with current `main`. On `bcb3245` an RTX 5060 Laptop reported ~200–215 FPS in Practice Tool ([#53](https://github.com/lucannez64/darling-lol/issues/53)). On a hybrid laptop, check the GPU mode first: PRIME render offload measured at less than half the frame rate of the MUX's discrete-only mode ([hybrid graphics](#prime-render-offload-halves-the-frame-rate)).
@@ -1122,11 +1122,11 @@ game runs. On a CPU with few cores this competes with the game.
 
 | Variable | Effect |
 |---|---|
-| `RCLOL_CLIENT_REFRESH_HZ=<1-1000>` | display rate the clients pace their display link, GL presenter and Metal presents to. The game ignores it and keeps `RCLOL_REFRESH_HZ`, the display rate the launcher detects. `30` roughly halved the Riot Client's video decode load on a 4-core i5-3470. Unset: the clients use `RCLOL_REFRESH_HZ` too. |
-| `RCLOL_METAL_PRESENT_PACING=0` | turn off the Metal present admission in the clients. With it on (the default), a client that presents faster than the display rate is held to one present per display tick; the first present after an idle period is not delayed. The game is never paced by it. |
+| `RCLOL_CLIENT_REFRESH_HZ=<1-1000>` | display rate the clients pace their display link and Metal drawables to. The game ignores it and keeps `RCLOL_REFRESH_HZ`, the display rate the launcher detects. `30` roughly halved the Riot Client's video decode load on a 4-core i5-3470. Unset: the clients use `RCLOL_REFRESH_HZ` too. |
+| `RCLOL_METAL_PRESENT_PACING=0` | turn off the Metal present admission in the clients. With it on (the default), a client that asks for drawables faster than the display rate gets one per display tick in `nextDrawable`; the first drawable after an idle period is not delayed. The game is never paced by it. |
 
-With `RCLOL_GPU_DIRECT_VSYNC=1` the GL presenter follows the real display and does not
-apply `RCLOL_CLIENT_REFRESH_HZ`.
+OpenGL swaps follow the output's refresh rate (upstream behavior) and do not apply
+`RCLOL_CLIENT_REFRESH_HZ`.
 
 Set either one in the environment of `scripts/run.sh`. If a client window animates
 unevenly or stops updating after this change, try `RCLOL_METAL_PRESENT_PACING=0`
@@ -1149,8 +1149,6 @@ it uses the epoll loop instead.
 | `RCLOL_GAME_PCORE_AFFINITY=1` | keep the League game's threads on the performance cores of a hybrid Intel CPU; the session supervisor pins each game thread when it appears and leaves the clients alone |
 | `DSERVER_CALL_STATS=<file>` | every 5 s, append request counts per call, per thread, and (`kinds:` blocks) per message id, wait type, timer distance and busiest object; costs a few percent of one core and a short stall of the loop per flush, so not for normal play |
 
-AppKit retains the port wait already shipped on main (`RCLOL_APPKIT_PORT_WAIT=0`
-restores polling). Its latency and wake-up probes are described in [testing](TESTING.md).
 
 ## NVIDIA
 
@@ -1164,9 +1162,9 @@ With the window visual and compositor draw buffer fixes (#22) and the RPC socket
 | RTX 5060 Laptop | 615.71.09, open modules | [#53](https://github.com/lucannez64/darling-lol/issues/53) | Practice Tool at ~200–215 FPS on `bcb3245`; MUX set to discrete, PRIME variables set |
 | RTX 5070 | 615.78.08, open modules | [#69](https://github.com/lucannez64/darling-lol/issues/69) | tutorial |
 
-If the game window stays black on NVIDIA, check `metal-device.log` as described in [Check which GPU rendered](#check-which-gpu-rendered).
+If the game window stays black on NVIDIA, check which GPU each side runs on as described in [Check which GPU rendered](#check-which-gpu-rendered).
 
-If a match ends with `NVRM: Xid … 31 … MMU Fault` and 5 s frames ([#252](https://github.com/lucannez64/darling-lol/issues/252)), run one match with `INDIUM_POISON_FREED_MAPPINGS=1 ./scripts/run.sh` (or `darling shell touch /tmp/metal-poison-freed-mappings` before launching; works on AMD too): every resource gets its own allocation, a CPU write to freed Indium memory then crashes at that address instead of passing silently while the address stays reserved, and the guest `/tmp/indium-poison.log` lists each freed mapping with the code that created it, recycled handles, and semaphore destroys deferred because a signal was still pending. The crash is not guaranteed: a freed mapping logged `NOT-reserved` (the reservation failed) is not protected, and only the newest 16384 reservations are kept, so a match without a crash does not rule out a lifetime bug; check the log for `reserved-no-access` versus `NOT-reserved`. It is slower; do not keep it on.
+If a match ends with `NVRM: Xid … 31 … MMU Fault` and 5 s frames ([#252](https://github.com/lucannez64/darling-lol/issues/252)), report it with the kernel log lines. The poison mode below belongs to the pins before ecc27af9 and is not carried on the current ones. On those older pins, run one match with `INDIUM_POISON_FREED_MAPPINGS=1 ./scripts/run.sh` (or `darling shell touch /tmp/metal-poison-freed-mappings` before launching; works on AMD too): every resource gets its own allocation, a CPU write to freed Indium memory then crashes at that address instead of passing silently while the address stays reserved, and the guest `/tmp/indium-poison.log` lists each freed mapping with the code that created it, recycled handles, and semaphore destroys deferred because a signal was still pending. The crash is not guaranteed: a freed mapping logged `NOT-reserved` (the reservation failed) is not protected, and only the newest 16384 reservations are kept, so a match without a crash does not rule out a lifetime bug; check the log for `reserved-no-access` versus `NOT-reserved`. It is slower; do not keep it on.
 
 On an RTX 3060 with driver 615.78.08, a practice game rejected a Metal
 constant vertex layout (`stepFunction=Constant`, `stepRate=0`). Indium now
@@ -1233,40 +1231,26 @@ ls -l /usr/share/vulkan/icd.d/
 vulkaninfo --summary
 ```
 
-The device log is opt-in and append-only. With the game and both clients closed,
-clear the old log and enable logging for one reproduction:
+If Metal picks the wrong device, restrict Vulkan to the intended driver's ICD:
 
 ```sh
-rm -f "${DPREFIX:-$HOME/.darling}/private/tmp/metal-device.log"
-DARLING_METAL_DEVICE_LOG=1 sh scripts/run.sh
-```
-
-After reproducing, inspect the `physical`, `selected` and `presenting` lines
-for the same process ID:
-
-```sh
-grep -E 'physical name|selected name|presenting GL' "${DPREFIX:-$HOME/.darling}/private/tmp/metal-device.log"
-```
-
-If the selected device is wrong, restrict Vulkan to the intended driver's ICD:
-
-```sh
-DARLING_METAL_DEVICE_LOG=1 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json sh scripts/run.sh
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json sh scripts/run.sh
 ```
 
 The filename is distribution and driver specific (`radeon_icd.x86_64.json`,
 `nvidia_icd.json` and `intel_icd.x86_64.json` are common). Choose the JSON for
 the GPU you want, and set this per launch; do not install it globally in a shell
-profile. `VK_ICD_FILENAMES` changes the Vulkan side only. If the log reports
-`MISMATCH`, the presenting OpenGL context is on another GPU; use the PRIME or
-EGL variables in [hybrid graphics](#hybrid-graphics-laptops-amdintel-igpu--nvidia)
-as well. If `physical name` shows `llvmpipe` or another CPU device, select the
-hardware ICD or enable [`/tmp/metal-skip-cpu-devices`](SETUP.md#metal-and-indium-overlays).
+profile. `VK_ICD_FILENAMES` changes the Vulkan side only; the presenting OpenGL
+context can still be on another GPU, so use the PRIME or EGL variables in
+[hybrid graphics](#hybrid-graphics-laptops-amdintel-igpu--nvidia) as well. The
+`PreferredGPU` platform setting ([setup](SETUP.md#metal-and-indium-overlays))
+chooses among the devices the loader lists. If `vulkaninfo --summary` lists only
+`llvmpipe` or another CPU device, install the hardware driver's Vulkan ICD.
 
 This workaround selects an ICD/driver, which can expose several physical GPUs.
 It does not guarantee a particular GPU or a match with the OpenGL presenting
-GPU, and it does not make unsupported Metal features available. Include the `physical`, `selected` and `presenting` lines from
-`metal-device.log` when reporting the failure.
+GPU, and it does not make unsupported Metal features available. Include the
+`vulkaninfo --summary` output when reporting the failure.
 
 ## Hybrid graphics laptops (AMD/Intel iGPU + NVIDIA)
 
@@ -1287,7 +1271,7 @@ __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRA
 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json sh scripts/run.sh
 ```
 
-The guest file `/tmp/metal-gpu` (a device index or part of its name, for example `nvidia`) moves only the Vulkan side. Use it for diagnosis: on its own it splits the two sides across GPUs, and frames cannot be presented.
+The `PreferredGPU` key of the guest's `org.darlinghq.platform` settings (a device index or part of its name, for example `nvidia`; see [setup](SETUP.md#metal-and-indium-overlays)) moves only the Vulkan side, as the former guest file `/tmp/metal-gpu` did. Use it for diagnosis: on its own it splits the two sides across GPUs, and frames cannot be presented.
 
 ### PRIME render offload halves the frame rate
 
@@ -1316,7 +1300,7 @@ swapped in 0.02 ms under PRIME offload on the same machine, so the cost appears 
 is not known yet. The RTX 5060 Laptop result in [#53](https://github.com/lucannez64/darling-lol/issues/53) was also
 taken with the MUX set to discrete.
 
-Measured with Indium's existing diagnostics: `/tmp/metal-debug-waits`, `/tmp/metal-frame-interval-capture` (worker and
+Measured with the Indium diagnostics of the pins before ecc27af9 (not carried on the current pins): `/tmp/metal-debug-waits`, `/tmp/metal-frame-interval-capture` (worker and
 present timestamps in `/tmp/metal-frame-intervals.csv` and `/tmp/metal-present-intervals*.csv`) and the per-1024-frame
 lines of `/tmp/indium-submit-stats.log`, plus the host's `/proc/<pid>/task/<tid>/wchan` sampled about 500 times a second.
 
@@ -1324,11 +1308,18 @@ In discrete-only mode the NVIDIA GPU is the default, so launch without PRIME off
 by default first: with the NVIDIA GPU as default it becomes device 0, and `switcherooctl launch -g 1` then selects the
 integrated GPU, including `VK_LOADER_DRIVERS_SELECT=*intel*`, while `__EGL_VENDOR_LIBRARY_FILENAMES` still forces
 NVIDIA's EGL, which splits Vulkan and OpenGL across GPUs. Pick the device by its `Discrete: yes` line rather than by
-index, or check the result with `DARLING_METAL_DEVICE_LOG=1` as described below.
+index.
 
 ### Check which GPU rendered
 
-With `DARLING_METAL_DEVICE_LOG=1` in the launcher environment, each process that uses Metal appends to guest `/tmp/metal-device.log` (host `~/.darling/private/tmp/metal-device.log`): every Vulkan device the loader reported, the selected one and why, and the renderer of the presenting OpenGL context with both device UUIDs. The log is off by default because the guest can read it and it names the host GPU:
+On the current pins, check the two sides from the host with the same environment as the launcher:
+`vulkaninfo --summary` lists the Vulkan devices in loader order (Metal takes the first one unless
+`PreferredGPU` names another), and `eglinfo -B` shows the OpenGL renderer the presenting context gets. While a
+match runs, `nvidia-smi` or `radeontop` shows which GPU is busy.
+
+The pins before ecc27af9 had an opt-in device log, which upstream Metal does not write and which is not carried
+yet. The rest of this section describes that log so older reports can still be read. With
+`DARLING_METAL_DEVICE_LOG=1` in the launcher environment, each process that used Metal appended to guest `/tmp/metal-device.log` (host `~/.darling/private/tmp/metal-device.log`): every Vulkan device the loader reported, the selected one and why, and the renderer of the presenting OpenGL context with both device UUIDs:
 
 ```
 [MetalDevice] pid=… physical name="NVIDIA GeForce RTX 3060 Laptop GPU" type=discrete vendorID=0x10de … supported=yes
@@ -1369,7 +1360,8 @@ work covers these independent paths:
 - A terminal resize can deliver `SIGWINCH` to a native driver thread without a
   Darling RPC socket. The runtime forwards that resize notification to the guest
   main thread; it keeps the existing handling for other signals and faults.
-- With `RCLOL_GPU_DIRECT_PRESENT=0`, Chromium frames arrive through CPU readback.
+- On the pins before ecc27af9, `RCLOL_GPU_DIRECT_PRESENT=0` made Chromium frames arrive through CPU readback
+  (the variable is gone; upstream CoreAnimation composites the client layers itself).
   The local compositor skips non-Metal trees to avoid covering the live client
   with stale cached textures. Mixed trees still prepare and present Metal layers.
 - NVIDIA timeline waits can wake late after GPU completion. Each device now polls
@@ -1463,28 +1455,13 @@ The cause is unconfirmed, including whether it is related to commit `426fb75`.
 The borderless fullscreen request has been restored separately; retest alignment
 once the game covers the panel.
 
-If it persists, enable the passive input trace before the next manual game launch:
-
-```sh
-darling shell touch /tmp/rclol-input-trace
-```
-
-The flag is checked once per process, so enable it before launching the game.
-During a short manual test, compare clicks near the top, middle and bottom, and
-note the direction and approximate size of the error. Include the in-game
-resolution and window mode, Plasma's scale setting for each monitor, and the
-host output of `xrandr --listmonitors`. Collect the guest log with:
-
-```sh
-darling shell cat /tmp/rclol-input-trace.log > rclol-input-trace.log
-darling shell rm -f /tmp/rclol-input-trace
-```
-
-Removing the flag disables tracing for subsequently started processes. The log
-records motion, warps, pointer-position queries and relative-mode transitions;
-it can establish whether the relative path is active, but cannot by itself
-establish where the game rendered a clicked target. If practical, compare the
-same resolution in a smaller window and in borderless fullscreen.
+If it persists, compare clicks near the top, middle and bottom during a short
+manual test, and note the direction and approximate size of the error. Include
+the in-game resolution and window mode, Plasma's scale setting for each monitor,
+and the host output of `xrandr --listmonitors`. If practical, compare the same
+resolution in a smaller window and in borderless fullscreen. (The passive input
+trace, `/tmp/rclol-input-trace`, belonged to the pins before ecc27af9 and is not
+carried on the current ones.)
 
 ## Cursor stops changing shape in fullscreen
 
