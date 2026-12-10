@@ -14,7 +14,7 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import patch_file, patched_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNEL = 'darling/src/libsystem_kernel/emulation/'
@@ -362,11 +362,18 @@ int main(void) {
         darling = added_lines(patch_file('darling').read_text())
         self.assertNotIn('RCLOL_NIL_STUB_CLASS', darling)
 
-    def test_gamecontroller_stubs_gcmouse_for_1624(self):
-        source = added_lines(patch_section('patches/darling.patch', 'src/frameworks/GameController/src/GameController.m'))
-        self.assertIn('NSString * const GCMouseDidConnectNotification =', source)
-        self.assertIn('NSString * const GCMouseDidDisconnectNotification =', source)
-        self.assertIn('RCLOL_NIL_STUB_CLASS(GCMouse)', source)
+    def test_gamecontroller_defines_gcmouse_for_1624(self):
+        # League 16.24 links GCMouse and its two notifications. Upstream
+        # Darling (ecc27af9) implements the class in GCMouse.m, so the
+        # #430 stubs are no longer carried.
+        source = patched_text('darling', 'src/frameworks/GameController/src/GCMouse.m')
+        self.assertIn('NSString *const GCMouseDidConnectNotification =', source)
+        self.assertIn('NSString *const GCMouseDidDisconnectNotification =', source)
+        self.assertIn('@implementation GCMouse {', source)
+        cmake = patched_text('darling', 'src/frameworks/GameController/CMakeLists.txt')
+        self.assertIn('src/GCMouse.m', cmake)
+        stubs = patched_text('darling', 'src/frameworks/GameController/src/GameController.m')
+        self.assertNotIn('RCLOL_NIL_STUB_CLASS(GCMouse)', stubs)
 
 
 if __name__ == '__main__':

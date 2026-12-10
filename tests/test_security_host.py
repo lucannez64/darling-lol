@@ -11,7 +11,7 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import combined_path, patch_file  # noqa: E402,F401
+from patch_sources import combined_path, patch_file, patched_text  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -70,13 +70,16 @@ class SecurityHostTests(unittest.TestCase):
         # libxml2 built with ICU (Ubuntu 24.04 and derivatives) includes
         # <unicode/ucnv.h> from encoding.h, which defines C++ templates;
         # inside an extern "C" block those fail with "templates must have
-        # C++ linkage". cs_verify.cpp is the only C++ consumer of the header.
-        source = added_file('patches/darlingserver.patch', 'src/cs_verify.cpp')
-        start = source.index('extern "C" {')
-        close = source.index('\n}', start)
-        include = '#include <darlingserver/dc_entitlements.h>'
-        self.assertNotIn(include, source[start:close])
-        self.assertIn(include, source[close:])
+        # C++ linkage". Upstream darlingserver (ecc27af9) replaced
+        # cs_verify.cpp with src/code-signing.cpp, which has no extern "C"
+        # block, and its entitlement header wraps only its own declarations.
+        source = patched_text('darlingserver', 'src/code-signing.cpp')
+        self.assertIn('#include <darlingserver/dc_entitlements.h>', source)
+        self.assertNotIn('extern "C" {', source)
+        header = patched_text('darlingserver', 'include/darlingserver/dc_entitlements.h')
+        includes = re.findall(r'^#include\s*<([^>]+)>', header, re.M)
+        self.assertFalse([name for name in includes if 'libxml' in name], includes)
+        self.assertIn('#ifdef __cplusplus\nextern "C" {', header)
 
     def test_plist_policy(self):
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'libxml-2.0'], text=True).split()

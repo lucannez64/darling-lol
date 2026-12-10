@@ -123,15 +123,32 @@ int main(void) {{
 
     def test_jpeg2000_is_loaded_lazily_through_the_elf_bridge(self):
         icns = patched_lines('Onyx2D/O2ImageSource_ICNS.m')
-        loader = between(icns, 'static const ICNSOpenJPEG *icnsOpenJPEG(void) {', 'state = 1;')
+        loader = between(icns, 'static void icnsLoadOpenJPEG(void) {', 'icnsOpenJPEGLoaded = true;')
         # Non-fatal lookups: a host without OpenJPEG only loses JPEG 2000 icons.
         self.assertIn('_elfcalls->dlopen("libopenjp2.so.7")', loader)
         self.assertIn('_elfcalls->dlsym(library, name)', loader)
         self.assertNotIn('dlopen_fatal', loader)
         self.assertNotIn('dlsym_fatal', loader)
+        # #423: concurrent first callers wait for a table filled in full.
+        self.assertIn('icnsOpenJPEGAPI = api;', icns)
+        lookup = between(icns, 'static const ICNSOpenJPEG *icnsOpenJPEG(void) {', '\n}\n')
+        self.assertIn('pthread_once(&icnsOpenJPEGOnce, icnsLoadOpenJPEG);', lookup)
+        self.assertNotIn('static int state;', icns)
         parse = between(icns, '- (void) parseIcon {', 'switch (type) {')
         self.assertIn('icnsDecodeJPEG2000(icnsOpenJPEG(), _bytes + _position', parse)
         self.assertIn('[self addRGBAImage: pixels width: jp2Width height: jp2Height];', parse)
+
+    def test_jpeg2000_size_is_bounded_before_and_after_decode(self):
+        # #423: the header sizes are checked before decode allocates, and
+        # again after decode, which can expand a palette into new components.
+        icns = patched_lines('Onyx2D/O2ImageSource_ICNS.m')
+        decode = between(icns, 'static uint8_t *icnsDecodeJPEG2000(', '\n}\n')
+        header = decode.index('opj->read_header(')
+        bound = decode.index('component->w > kICNSMaxJPEG2000Edge', header)
+        decoded = decode.index('opj->decode(codec, stream, image)')
+        self.assertLess(bound, decoded)
+        self.assertIn('count = image->numcomps;', decode[decoded:])
+        self.assertIn('w > kICNSMaxJPEG2000Edge', decode[decoded:])
 
     @unittest.skipUnless(shutil.which('cc'), 'C compiler required')
     @unittest.skipUnless(openjpeg_available(), 'libopenjp2.so.7 not installed')

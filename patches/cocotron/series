@@ -2,3 +2,5 @@ pr89-splash-stays-mapped.patch
 pr175-riot-142-remaining.patch
 pr382-darwin-raw-syscall-dispatch.patch
 pr419-icns-jpeg2000.patch
+pr423-jpeg2000-icon-review.patch
+x11-vrr-fullscreen-vsync.patch

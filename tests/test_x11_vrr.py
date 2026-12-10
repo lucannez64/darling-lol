@@ -8,9 +8,11 @@ the same design: -[X11SubWindow sharedCGLWindow] borrows the parent's drawable,
 -[X11Window updateLayerPresentationHints] sets the hints, and
 -[CALayerContext updateDrawable] destroys only the drawables it created. Its
 policy differs: the hints apply to any window that presents a layer tree (not
-only League's), bypass only while the window is fullscreen, and variable
-refresh only while the frames do not wait for the display (displaySyncEnabled
-is NO). These checks compile the upstream methods with inert fixtures.
+only League's) and bypass only while the window is fullscreen. Upstream
+requested variable refresh only while the frames do not wait for the display
+(displaySyncEnabled is NO); the queue patch x11-vrr-fullscreen-vsync also
+requests it for a fullscreen window, so a game with vsync on keeps it as #88
+did. These checks compile the patched methods with inert fixtures.
 """
 from pathlib import Path
 import shutil
@@ -53,6 +55,7 @@ class VrrChecks(unittest.TestCase):
                               ('[self setCardinalHint: "_VARIABLE_REFRESH"\n                       on: ',
                                'setHint("_VARIABLE_REFRESH", '),
                               ('\n                  current: ', ', '),
+                              ('[_cgsWindow toplevelFullscreenRequested];', 'fullscreenRequested;'),
                               ('];', ');'),
                               ('[_cgsWindow toplevelFullscreenRequested]', 'fullscreenRequested'),
                               ('[self updateLayerPresentationHints)', 'hints()'),
@@ -101,13 +104,16 @@ int main() {
  Window w; int a,b;
  w.hints(); assert(props.empty() && changes==0);   // nothing presents: no hint
  assert(w.drawable(&a)==(void*)3);
- w.acquire(&a, YES);   // vsync on, fullscreen: bypass only
- assert(props.count("_NET_WM_BYPASS_COMPOSITOR")==1 && props["_NET_WM_BYPASS_COMPOSITOR"]==1 && !props.count("_VARIABLE_REFRESH"));
+ w.acquire(&a, YES);   // vsync on, fullscreen: bypass and variable refresh (darling-lol)
+ assert(props.count("_NET_WM_BYPASS_COMPOSITOR")==1 && props["_NET_WM_BYPASS_COMPOSITOR"]==1 && props["_VARIABLE_REFRESH"]==1);
  assert(!w.drawable(&b));   // one owner at a time
  w.acquire(&b, NO); assert(w._layerDrawableOwner==&a);
+ w.fullscreenRequested=false; w.hints();   // windowed with vsync on: fixed rate, compositor kept
+ assert(!props.count("_NET_WM_BYPASS_COMPOSITOR") && !props.count("_VARIABLE_REFRESH"));
  w.setSync(&a, NO); assert(props["_VARIABLE_REFRESH"]==1);   // frames no longer wait for the display
  w.setSync(&b, YES); assert(props.count("_VARIABLE_REFRESH"));   // not the owner
  int before=changes; w.hints(); assert(changes==before);   // unchanged hints are not written again
+ w.fullscreenRequested=true; w.hints(); assert(props.count("_NET_WM_BYPASS_COMPOSITOR") && props.count("_VARIABLE_REFRESH"));
  w.fullscreenRequested=false; w.hints(); assert(!props.count("_NET_WM_BYPASS_COMPOSITOR") && props.count("_VARIABLE_REFRESH"));
  w.release(&b); assert(w._layerDrawableOwner==&a);
  w.release(&a); assert(props.empty() && !w._layerDrawableOwner && w.drawable(&b)==(void*)3);

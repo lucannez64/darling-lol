@@ -38,7 +38,7 @@
       "revision": "df012cca6a248c3a2eb6e8f865d85aa92756ecb8",
       "repository": "https://github.com/darlinghq/darling-cocotron.git",
       "series": "patches/cocotron/series",
-      "modified_files": 4,
+      "modified_files": 5,
       "new_files": []
     },
     {
@@ -184,7 +184,7 @@
       "revision": "0b82f1118444fd8327ba4bb61106153dca0aa403",
       "repository": "https://github.com/darlinghq/indium.git",
       "series": "patches/metal--deps--indium/series",
-      "modified_files": 9,
+      "modified_files": 11,
       "new_files": [
         "private-include/indium/completion-spin.private.hpp",
         "private-include/indium/texture-sync.private.hpp"

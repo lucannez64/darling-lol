@@ -324,6 +324,10 @@ python3 "$runner_dir/ensure-darling-service-accounts.py"
 python3 "$runner_dir/ensure-darling-sip.py" "$sip_mode" ||
  echo "Could not set Darling SIP $sip_mode; it keeps its previous setting" >&2
 python3 "$runner_dir/ensure-league-runtime-layout.py"
+# Darling's AppKit leaves Control+C/V/X as Command and pointer confinement to fullscreen game
+# windows off unless the user's org.darlinghq.AppKit domain turns them on.
+python3 "$runner_dir/ensure-appkit-preferences.py" "$guest_home" ||
+ echo 'Could not write the AppKit settings; copy and paste and pointer confinement may be off' >&2
 # Security's system trust domain (SecTrustSettingsCopyCertificates) needs a root keychain and
 # trust record built from the host CA bundle. Only a changed bundle starts Darling; a failure
 # is reported but does not stop the launch.
