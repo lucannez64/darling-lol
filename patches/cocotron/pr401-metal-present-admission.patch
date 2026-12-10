@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 16:38:06 +0100
+Subject: perf(quartzcore): hold a client to one Metal drawable per display
+ tick again
+
+A client whose Metal layer is alone on its window presents through a
+Vulkan swapchain; with display sync off (Chromium paces itself and
+presents without it) that swapchain presents immediately, so the
+client's frame loop free-runs, as it did before #401 (~400 presents/s,
+half a core). Port the #401 admission onto upstream's two presentation
+paths: -nextDrawable claims the next tick and waits for it, so a
+producer gets one drawable per tick and the first after an idle
+period does not wait.
+
+The tick is RCLOL_CLIENT_REFRESH_HZ, else RCLOL_REFRESH_HZ, else 60 Hz;
+the League game is never paced; RCLOL_METAL_PRESENT_PACING=0 turns it
+off. Upstream already paces OpenGL swaps to the output refresh rate and
+composites Metal presents from a 60 Hz timer.
+
+Origin: vendor
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
+index 7da0b5f7de761c7d8d82c90d2a0056a173d71455..aba4fa6678db4e38ad00b29f223358a9c237d5cf 100644
+--- a/QuartzCore/CAMetalLayer.mm
++++ b/QuartzCore/CAMetalLayer.mm
+@@ -38,9 +38,11 @@
+ #endif
+ 
+ #include <algorithm>
++#include <errno.h>
+ #include <mutex>
+ #include <time.h>
+ #include "CAMetalLogLimiter.h"
++#include "CAMetalPresentAdmission.h"
+ 
+ #import "CALayerInternal.h"
+ 
+@@ -712,6 +714,24 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
+ 
+ - (id<CAMetalDrawable>)nextDrawable
+ {
++	// darling-lol #401: a client takes at most one drawable per tick, on both presentation paths
++	// (CAMetalPresentAdmission.h). Waits at most one tick, before any lock is held.
++	const uint64_t admissionNS = rclolMetalPresentIntervalNS();
++	if (admissionNS) {
++		struct timespec now;
++		clock_gettime(CLOCK_MONOTONIC, &now);
++		const uint64_t nowNS = (uint64_t) now.tv_sec * 1000000000ull + (uint64_t) now.tv_nsec;
++		[_drawableCondition lock];
++		const uint64_t dueNS = rclolClaimDrawableTick(&_nextDrawableTickNS, nowNS, admissionNS);
++		[_drawableCondition unlock];
++		if (dueNS > nowNS) {
++			const uint64_t waitNS = dueNS - nowNS;
++			struct timespec wait = { (time_t) (waitNS / 1000000000ull), (long) (waitNS % 1000000000ull) };
++			while (nanosleep(&wait, &wait) != 0 && errno == EINTR) {
++			}
++		}
++	}
++
+ 	if ([self presentsThroughSwapchain]) {
+ 		return [self nextSwapchainDrawable];
+ 	}
+diff --git a/QuartzCore/CAMetalLayerInternal.h b/QuartzCore/CAMetalLayerInternal.h
+index b795beb9ab790924c16f25bedcbd37cbe738fefd..70077b8c846c36f36088c12d79cf68a3f4b202fe 100644
+--- a/QuartzCore/CAMetalLayerInternal.h
++++ b/QuartzCore/CAMetalLayerInternal.h
+@@ -57,6 +57,8 @@ namespace IndiumKit {
+ 	NSCondition* _drawableCondition;
+ 	// YES while the main thread waits for a drawable in -nextDrawable; guarded by _drawableCondition.
+ 	BOOL _mainThreadWaitingForDrawable;
++	// darling-lol #401: the next drawable tick (CAMetalPresentAdmission.h); guarded by _drawableCondition.
++	uint64_t _nextDrawableTickNS;
+ 	std::shared_ptr<CAMetalDrawableActual> _lastPresentedDrawable;
+ 
+ 	GLuint _tex;
+diff --git a/QuartzCore/CAMetalPresentAdmission.h b/QuartzCore/CAMetalPresentAdmission.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1145c9b299ad01c5b88357a30d3cbf2995244b1
+--- /dev/null
++++ b/QuartzCore/CAMetalPresentAdmission.h
+@@ -0,0 +1,78 @@
++#pragma once
++
++/* darling-lol #401: present admission for the clients.
++ *
++ * On a Mac a presented drawable reaches the display at the next refresh, and that cadence throttles a Metal
++ * app's frame loop: Chromium derives its BeginFrame pacing from it. Here a client whose layer presents through
++ * a Vulkan swapchain with display sync off presents immediately, so it free-runs (measured ~400 presents/s and
++ * half a core in the Riot Client's compositor before #401). A client gets at most one drawable per tick:
++ * -nextDrawable claims the next tick and waits for it; the first call after an idle period does not wait.
++ *
++ * The tick is RCLOL_CLIENT_REFRESH_HZ when set, else RCLOL_REFRESH_HZ (the launcher sets the display rate),
++ * else 60 Hz. The League game process is never paced by it; RCLOL_METAL_PRESENT_PACING=0 turns it off for
++ * every process. */
++
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#define RCLOL_LEAGUE_GAME_DIR "/Game/LeagueOfLegends.app/Contents/MacOS/"
++
++/* This process's tick period in nanoseconds, or 0 when it is not paced. Resolved once. */
++static inline uint64_t rclolMetalPresentIntervalNS(void)
++{
++	static int resolved; /* 0 unknown, 1 not paced, 2 paced */
++	static uint64_t interval;
++	if (!resolved) {
++		int paced = 1;
++		char buffer[512];
++		long length = 0;
++		int fd = open("/proc/self/cmdline", O_RDONLY);
++		if (fd >= 0) {
++			length = read(fd, buffer, sizeof(buffer) - 1);
++			close(fd);
++		}
++		if (length > 0) {
++			buffer[length] = 0;
++			/* the buffer's first string is argv[0]; strstr stops at its NUL */
++			if (strstr(buffer, RCLOL_LEAGUE_GAME_DIR))
++				paced = 0;
++		}
++		const char *pacing = getenv("RCLOL_METAL_PRESENT_PACING");
++		if (pacing && pacing[0] == '0' && !pacing[1])
++			paced = 0;
++		if (paced) {
++			/* the clients' own rate first, then the session's display rate */
++			static const char *const names[2] = { "RCLOL_CLIENT_REFRESH_HZ", "RCLOL_REFRESH_HZ" };
++			long rate = 0;
++			for (int i = 0; i < 2 && !rate; i++) {
++				const char *hz = getenv(names[i]);
++				rate = hz ? strtol(hz, NULL, 10) : 0;
++				if (rate <= 0 || rate > 1000)
++					rate = 0;
++			}
++			interval = 1000000000ull / (uint64_t) (rate ? rate : 60);
++		}
++		resolved = paced ? 2 : 1;
++	}
++	return resolved == 2 ? interval : 0;
++}
++
++/* Claims the tick for one drawable and returns when the caller may take it (nowNS: at once). *nextTickNS is the
++ * layer's next free tick (0 before the first drawable). A call with no tick ahead of it runs now and arms the next
++ * one; a call before the pending tick takes that tick and arms the one after it, so a steady producer gets one
++ * drawable per tick and two callers never share one. A caller a whole tick late counts from now. */
++static inline uint64_t rclolClaimDrawableTick(uint64_t *nextTickNS, uint64_t nowNS, uint64_t intervalNS)
++{
++	if (!intervalNS)
++		return nowNS;
++	if (*nextTickNS <= nowNS) {
++		*nextTickNS = nowNS + intervalNS;
++		return nowNS;
++	}
++	uint64_t due = *nextTickNS;
++	*nextTickNS = due + intervalNS;
++	return due;
++}

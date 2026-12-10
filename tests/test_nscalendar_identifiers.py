@@ -1,15 +1,18 @@
 """Source-level checks for the NSCalendarIdentifier constants.
 
 Foundation code compares calendar identifiers with the CoreFoundation values
-(kCFGregorianCalendar is "gregorian"), so the constants the CoreFoundation
-patch defines must hold Apple's string values, not their own names.
+(kCFGregorianCalendar is "gregorian"), so the constants must hold Apple's
+string values, not their own names. #412: upstream darling-corefoundation
+(ecc27af9 gitlink) defines them in NSCalendar.m; this reads it as the
+corefoundation patch leaves it.
 """
 from pathlib import Path
 import re
+import sys
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / 'patches/corefoundation.patch'
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patched_text  # noqa: E402
 
 EXPECTED = {
     'NSCalendarIdentifierGregorian': 'gregorian',
@@ -30,14 +33,14 @@ EXPECTED = {
     'NSCalendarIdentifierRepublicOfChina': 'roc',
 }
 
-ADDED = re.compile(
-    r'^\+\s*(?:FOUNDATION_EXPORT\s+)?const\s+NSCalendarIdentifier\s+'
+DEFINED = re.compile(
+    r'^\s*(?:FOUNDATION_EXPORT\s+)?const\s+NSCalendarIdentifier\s+'
     r'(NSCalendarIdentifier\w+)\s*=\s*@"([^"]*)"\s*;', re.M)
 
 
 class NSCalendarIdentifierTests(unittest.TestCase):
     def setUp(self):
-        self.added = ADDED.findall(PATCH.read_text(encoding='utf-8'))
+        self.added = DEFINED.findall(patched_text('corefoundation', 'NSCalendar.m'))
 
     def test_constants_have_corefoundation_values(self):
         self.assertEqual(dict(self.added), EXPECTED)

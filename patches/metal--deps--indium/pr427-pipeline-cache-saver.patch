@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:54:04 +0100
+Subject: perf(indium): save the pipeline cache from a saver thread every 30 s
+
+A save rewrites the whole cache file, after re-reading and merging what
+is on disk, and it ran every 2 s on the thread that created a pipeline,
+usually the game's render thread, while holding the mutex every other
+pipeline creation takes. On a copy-on-write filesystem each rewrite
+allocates new extents, which measured as bursts of writes and stalls in
+a match (darling-lol #427, on the previous Indium cache).
+
+noteChanged() now only marks the cache. A saver thread per persistent
+cache writes it every 30 s, or as soon as 512 pipelines are pending. The
+thread is stopped and joined before the cache is destroyed and before
+the exit flush, which still write what is left. A save whose lock or
+write fails keeps the cache dirty, so the next interval tries again.
+
+Origin: other, darling-lol pull request #427 (merged as a329d8a59f92)
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/private-include/indium/pipeline-cache.private.hpp b/private-include/indium/pipeline-cache.private.hpp
+index e9e58bc56b05cdb2145313c2c86f0546fe538181..96485d9aafe2966b580e9c87273d8b9ed33898a2 100644
+--- a/private-include/indium/pipeline-cache.private.hpp
++++ b/private-include/indium/pipeline-cache.private.hpp
+@@ -2,10 +2,13 @@
+ #pragma once
+ 
+ #include <array>
++#include <atomic>
+ #include <chrono>
++#include <condition_variable>
+ #include <cstdint>
+ #include <mutex>
+ #include <string>
++#include <thread>
+ #include <vector>
+ #include <vulkan/vulkan.h>
+ 
+@@ -61,8 +64,9 @@ namespace Indium {
+ 		VkPipelineCache handle() const { return _cache; };
+ 
+ 		/**
+-		 * Pipelines were added to the cache. The file is written at most every couple of seconds, from the
+-		 * calling thread, and again when the cache is destroyed or the process exits.
++		 * Pipelines were added to the cache. This only marks the cache: a saver thread of the cache writes
++		 * the file every 30 seconds, or sooner once 512 pipelines are pending, and the file is written again
++		 * when the cache is destroyed or the process exits. The calling thread never writes the file.
+ 		 */
+ 		void noteChanged();
+ 
+@@ -71,6 +75,11 @@ namespace Indium {
+ 		 */
+ 		bool save();
+ 
++		/**
++		 * Stops and joins the saver thread. Safe to call more than once and from more than one thread.
++		 */
++		void stopSaver();
++
+ 		/**
+ 		 * What every cache of this process loaded and wrote, for the statistics line (INDIUM_CACHE_STATS).
+ 		 */
+@@ -123,7 +132,15 @@ namespace Indium {
+ 		size_t _loadedBytes = 0;
+ 
+ 		std::mutex _mutex;
+-		bool _dirty = false;
++		// Set without _mutex, so a pipeline creation never waits behind a write in progress.
++		std::atomic<bool> _dirty {false};
++		std::atomic<uint32_t> _pendingPipelines {0};
++
++		std::thread _saver;
++		std::mutex _saverMutex;
++		std::condition_variable _saverCv;
++		bool _saverStop = false;
++		bool _saveRequested = false;
+ 		bool _housekeepingDone = false;
+ 		Sha256Digest _diskDigest {};  // of the blob the file held when last read or written
+ 		bool _haveDiskDigest = false;
+@@ -133,5 +150,7 @@ namespace Indium {
+ 		bool getData(VkPipelineCache cache, std::vector<uint8_t>& blob);
+ 		bool saveLocked();
+ 		void removeStaleFiles();
++		void startSaver();
++		void requestSave();
+ 	};
+ };
+diff --git a/src/indium/pipeline-cache.cpp b/src/indium/pipeline-cache.cpp
+index d2219a8ac60b82238d9df1e585137f6597571093..19e3717d8972081e3400a7715e49d88c88b25991 100644
+--- a/src/indium/pipeline-cache.cpp
++++ b/src/indium/pipeline-cache.cpp
+@@ -10,6 +10,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <system_error>
+ 
+ #include <dirent.h>
+ #include <fcntl.h>
+@@ -27,7 +28,12 @@ namespace {
+ constexpr char fileMagic[8] = { 'I', 'N', 'D', 'P', 'C', 'v', '1', '\0' };
+ constexpr size_t wrapperSize = 96;
+ constexpr size_t vulkanHeaderSize = 16 + VK_UUID_SIZE;
+-constexpr auto saveInterval = std::chrono::seconds(2);
++// A save rewrites the whole file (tens of megabytes once a game has been played a while) and first
++// re-reads and merges what is on disk. On a copy-on-write filesystem every rewrite allocates new
++// extents, so a short interval turned pipeline churn into bursts of writes and stalls in a match.
++constexpr auto saveInterval = std::chrono::seconds(30);
++// Pending pipelines that make the saver write before the interval is over.
++constexpr uint32_t saveBatch = 512;
+ constexpr time_t staleTemporaryAge = 60 * 60;
+ constexpr time_t staleCacheAge = 30 * 24 * 60 * 60;
+ 
+@@ -58,6 +64,8 @@ std::vector<Indium::PipelineCache*>& registry() {
+ void flushAll() {
+ 	std::scoped_lock lock(registryMutex());
+ 	for (auto cache: registry()) {
++		// no saver may call into the driver once the process is tearing it down
++		cache->stopSaver();
+ 		cache->save();
+ 	}
+ }
+@@ -240,12 +248,17 @@ Indium::PipelineCache::PipelineCache(VkDevice device, const PipelineCacheIdentit
+ 
+ 	if (persistent()) {
+ 		registerCache(this);
++		if (_cache) {
++			startSaver();
++		}
+ 	}
+ };
+ 
+ Indium::PipelineCache::~PipelineCache() {
+ 	if (persistent()) {
++		// unregistered first, so the exit flush cannot reach a cache being destroyed
+ 		unregisterCache(this);
++		stopSaver();
+ 		save();
+ 	}
+ 	if (_cache) {
+@@ -291,11 +304,12 @@ bool Indium::PipelineCache::getData(VkPipelineCache cache, std::vector<uint8_t>&
+ 	return false;
+ };
+ 
++// The thread that creates a pipeline is often a game's render thread, so it only marks the cache. The
++// saver writes the file on its interval, or sooner when many pipelines are pending.
+ void Indium::PipelineCache::noteChanged() {
+-	std::scoped_lock lock(_mutex);
+-	_dirty = true;
+-	if (persistent() && std::chrono::steady_clock::now() - _lastSave >= saveInterval) {
+-		saveLocked();
++	_dirty.store(true, std::memory_order_release);
++	if (persistent() && _pendingPipelines.fetch_add(1, std::memory_order_relaxed) + 1 >= saveBatch) {
++		requestSave();
+ 	}
+ };
+ 
+@@ -304,15 +318,60 @@ bool Indium::PipelineCache::save() {
+ 	return saveLocked();
+ };
+ 
++void Indium::PipelineCache::startSaver() {
++	try {
++		_saver = std::thread([this]() {
++			std::unique_lock<std::mutex> lock(_saverMutex);
++			for (;;) {
++				// wake on the interval, on a request from noteChanged(), or to stop
++				_saverCv.wait_for(lock, saveInterval, [this]() { return _saverStop || _saveRequested; });
++				if (_saverStop) {
++					return;
++				}
++				_saveRequested = false;
++				lock.unlock();
++				save();
++				lock.lock();
++			}
++		});
++	} catch (const std::system_error&) {
++		// without a saver the file is still written when the cache is destroyed and at exit
++	}
++};
++
++void Indium::PipelineCache::requestSave() {
++	{
++		std::scoped_lock lock(_saverMutex);
++		_saveRequested = true;
++	}
++	_saverCv.notify_all();
++};
++
++void Indium::PipelineCache::stopSaver() {
++	std::thread saver;
++	{
++		std::scoped_lock lock(_saverMutex);
++		_saverStop = true;
++		// taken out under the lock, so only one caller joins it
++		saver = std::move(_saver);
++	}
++	_saverCv.notify_all();
++	if (saver.joinable()) {
++		saver.join();
++	}
++};
++
+ bool Indium::PipelineCache::saveLocked() {
+-	if (!_dirty || !persistent() || !_cache) {
++	if (!persistent() || !_cache || !_dirty.exchange(false, std::memory_order_acq_rel)) {
+ 		return false;
+ 	}
+-	_dirty = false;
++	_pendingPipelines.store(0, std::memory_order_relaxed);
+ 	_lastSave = std::chrono::steady_clock::now();
+ 
+ 	int lockFd = open((_path + ".lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+ 	if (lockFd < 0) {
++		// a write that could not happen is tried again on the next interval
++		_dirty.store(true, std::memory_order_release);
+ 		return false;
+ 	}
+ 	while (flock(lockFd, LOCK_EX) != 0 && errno == EINTR) {
+@@ -345,6 +404,7 @@ bool Indium::PipelineCache::saveLocked() {
+ 		auto bytes = encodeFile(_identity, blob.data(), blob.size());
+ 
+ 		if (!writeFileAtomically(_path, bytes.data(), bytes.size())) {
++			_dirty.store(true, std::memory_order_release);
+ 			break;
+ 		}
+ 		_diskDigest = Sha256::of(blob.data(), blob.size());

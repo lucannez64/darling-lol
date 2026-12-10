@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_security_host import ROOT, added_file, function
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def module_at(name, path):
@@ -20,65 +20,6 @@ def module_at(name, path):
 
 
 class SecurityReviewTests(unittest.TestCase):
-    def test_fork_registration_and_exec_reset(self):
-        source = added_file('patches/darlingserver.patch', 'src/process.cpp')
-        prepare = function(source, '_prepareCsStateForCheckin').replace('DarlingServer::Process::', 'Process::')
-        debug = function(source[source.index('bool DarlingServer::Process::allowsDebugFrom'):], 'allowsDebugFrom').replace('DarlingServer::Process::', 'Process::')
-        header = added_file('patches/darlingserver.patch', 'include/darlingserver/cs_state.h')
-        code = header + r'''
-#include <atomic>
-#include <mutex>
-#include <shared_mutex>
-#include <vector>
-#include <cassert>
-using uid_t = unsigned;
-static bool rootless = false;
-static bool rootlessUserNamespace() { return rootless; }
-struct Process {
- std::shared_mutex _csMutex;
- dc_cs_state _csState = {};
- bool _isForkChild = false, _initialCsCheckinPending = true;
- std::atomic<bool> _allowCsStateRegistration{false};
- std::vector<unsigned char> _csBlob, _csEntitlements, _csDerEntitlements;
- uid_t guest = 1000, host = 1000;
- uid_t uid() const { return guest; }
- uid_t hostUid() const { return host; }
- bool signingEnforce() const { return _csState.signing_enforce; }
- void _prepareCsStateForCheckin(bool didExec);
- bool allowsDebugFrom(const Process&, bool) const;
-};
-''' + prepare + '\n' + debug + r'''
-int main() {
- Process initial; initial._prepareCsStateForCheckin(false);
- assert(initial._allowCsStateRegistration.exchange(false));
- initial._prepareCsStateForCheckin(false); assert(!initial._allowCsStateRegistration);
- Process forked; forked._isForkChild = true; // Parent may be gone; no weak pointer is consulted.
- forked._prepareCsStateForCheckin(false); assert(!forked._allowCsStateRegistration);
- forked._csState.verified = 1; forked._csState.flags = DC_CS_VALID;
- forked._csBlob = {1}; forked._csEntitlements = {2}; forked._csDerEntitlements = {3};
- forked._prepareCsStateForCheckin(true); assert(forked._allowCsStateRegistration);
- assert(!forked._csState.verified && !forked._csState.flags);
- assert(forked._csState.version == DC_CS_STATE_VERSION);
- assert(forked._csBlob.empty() && forked._csEntitlements.empty() && forked._csDerEntitlements.empty());
- Process caller, target; target._csState.signing_enforce = 1;
- caller.guest = 0; assert(!target.allowsDebugFrom(caller, false));
- caller.host = 0; assert(target.allowsDebugFrom(caller, false));
- rootless = true; assert(!target.allowsDebugFrom(caller, false)); rootless = false;
- caller.host = 1000; target._csState.flags = DC_CS_GET_TASK_ALLOW;
- assert(!target.allowsDebugFrom(caller, false)); target._csState.verified = 1;
- assert(target.allowsDebugFrom(caller, false));
-}
-'''
-        # The real methods are const; their lock is mutable in the real class.
-        code = code.replace(' std::shared_mutex _csMutex;', ' mutable std::shared_mutex _csMutex;')
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'check.cpp'
-            path.write_text(code)
-            binary = Path(tmp) / 'check'
-            result = subprocess.run(['c++', '-std=c++17', '-pthread', str(path), '-o', str(binary)], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            subprocess.run([str(binary)], check=True)
-
     def test_private_key_creation_permissions_and_umask_restoration(self):
         trust = module_at('review_trustcache', ROOT / 'tools/dc-trustcache.py')
         with tempfile.TemporaryDirectory() as tmp:

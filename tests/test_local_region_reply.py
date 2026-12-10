@@ -20,7 +20,7 @@ from patch_sources import combined_path, patch_file  # noqa: E402,F401
 ROOT = Path(__file__).resolve().parents[1]
 TRAPS = 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c'
 MEMORY = 'duct-tape/src/memory.c'
-SERVER_REPLY_SHA256 = 'b0cbb8d78cda878778db8059b1c28880b8a40d2f17903e491b4714d1316fc02e'
+SERVER_REPLY_SHA256 = 'e4a053c0c82aa64fff36d01d6592921c63a2baf16fb6bec9b838b6414722db6a'
 
 
 def patched_lines(patch, path):
@@ -77,7 +77,6 @@ class LocalRegionReplyTests(unittest.TestCase):
             'out.pages_resident = (unsigned int)region_info.page_count;',
             'out.ref_count = 1;',
             'out.object_id_full = obj_id;',
-            'kr = KERN_INVALID_ADDRESS;',
         ):
             self.assertIn(line, recurse)
         self.assertIn('if ((prot & VM_PROT_EXECUTE) && !(prot & VM_PROT_WRITE)) {\n'

@@ -20,34 +20,24 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+import test_runtime_compatibility as sources  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[1]
-PATCH = patch_file('xnu')
 EMU = 'darling/src/libsystem_kernel/emulation/'
 GETDIRENTRIES = EMU + 'src/xnu_syscall/bsd/impl/dirent/getdirentries.c'
 
 
-def new_side(path):
-    """Context and added lines of `path`'s section in the xnu patch."""
-    sections = PATCH.read_text().split('diff --git ')
-    matches = [s for s in sections if s.startswith(f'a/{path} b/{path}\n')]
-    if len(matches) != 1:
-        raise AssertionError(f'expected one {path} section in the patch, found {len(matches)}')
-    return '\n'.join(line[1:] for line in matches[0].splitlines()
-                     if line[:1] in (' ', '+') and not line.startswith('+++'))
+class _Needs:
+    def skipTest(self, reason):
+        raise unittest.SkipTest(reason)
 
 
 def getdirentries_source():
     """Both converters, from the ALIGN macro to the end of the file.
 
-    The file's section is spliced with whole-file context
-    (`patchkit.py resplice --context 200`), so its new side is the complete
-    file; the Darwin-only dirent64 declaration is dropped.
+    #412: upstream xnu c1100e96 carries the converters and the seek-back, so this
+    reads the patched file; the Darwin-only dirent64 declaration is dropped.
     """
-    if f'+++ b/{GETDIRENTRIES}\n@@ -1,' not in PATCH.read_text():
-        raise AssertionError(f'{GETDIRENTRIES} must be one whole-file hunk; resplice it with --context 200')
-    source = new_side(GETDIRENTRIES)
+    source = sources.CompatibilityChecks.patched(_Needs(), 'xnu', GETDIRENTRIES)
     source = source[source.index('#define ALIGN('):]
     return source.replace('struct dirent64 __DARWIN_STRUCT_DIRENTRY;', '')
 
@@ -263,7 +253,7 @@ class GetdirentriesTests(unittest.TestCase):
         self.assertIn('failures=0', out, out)
 
     def test_proc_enumeration_buffer_holds_a_longest_record(self):
-        text = new_side(EMU + 'src/xnu_syscall/bsd/helper/misc/sysctl_proc.c')
+        text = sources.CompatibilityChecks.patched(_Needs(), 'xnu', EMU + 'src/xnu_syscall/bsd/helper/misc/sysctl_proc.c')
         self.assertIn('char dents[1024];', text)
 
 

@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:07:24 +0100
+Subject: feat(launcher): refresh the prefix's account files when the container
+ starts
+
+writeAccountFiles writes passwd, master.passwd and group in the macOS layout
+only for a new prefix, so a prefix made by an older Darling keeps "Darling
+User", /bin/bash and the Linux groups, and a changed full name never reaches
+it. Rewrite the three files in the same layout every time the container
+starts, keeping the service accounts ('_' names, such as _trustd) already in
+them, and replace a file only when its content changes, atomically. A file
+that is not a regular file (a link to the host's database) is left alone, and
+a file too large to read whole is not rewritten from part of it.
+
+darling-lol carried this before the ecc27af9 rebase.
+
+Origin: darling-lol tests/test_guest_account.py
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/src/startup/darling.c b/src/startup/darling.c
+index c0c34990955198f5e431ac92b629113c61b7f4da..73b0168a9affa6421b64af943e0875c36015aa1a 100644
+--- a/src/startup/darling.c
++++ b/src/startup/darling.c
+@@ -606,6 +606,7 @@ int main(int argc, char ** argv)
+ 		restoreRootIds();
+ 		
+ 		setupWorkdir();
++		refreshAccountFiles();
+ 		pidInit = spawnInitProcess();
+ 		putInitPid(pidInit);
+ 		
+@@ -2283,6 +2284,151 @@ void writeAccountFiles(void)
+ 	restoreRootIds();
+ }
+ 
++// Replace `path` with `content` unless it already holds exactly that, so a
++// running guest never reads a half-written file.
++static int writeFileIfChanged(const char* path, const char* content)
++{
++	size_t len = strlen(content);
++	char existing[8192];
++	char tmp[4096];
++	FILE* file = fopen(path, "r");
++
++	if (file)
++	{
++		size_t got = fread(existing, 1, sizeof(existing), file);
++		fclose(file);
++		if (got == len && memcmp(existing, content, len) == 0)
++			return 0;
++	}
++
++	snprintf(tmp, sizeof(tmp), "%s.darling-tmp", path);
++	file = fopen(tmp, "w");
++	if (!file)
++		return -1;
++	if (fwrite(content, 1, len, file) != len || fclose(file) != 0)
++	{
++		unlink(tmp);
++		return -1;
++	}
++	if (rename(tmp, path) != 0)
++	{
++		unlink(tmp);
++		return -1;
++	}
++	return 0;
++}
++
++// darling-lol: carry the service accounts of the file at `path` over into
++// `content`. trustd's launchd job runs as _trustd (see systemAccounts): a
++// rewrite that drops the record leaves trustd unable to start, and a client's
++// first certificate check then waits for it forever. A service account is a
++// complete line whose name starts with '_' (the macOS convention) and that
++// `content` does not define itself.
++// Returns 0, or -1 when the result does not fit in `len` bytes or the file is
++// too large to read whole: the caller then leaves the file as it is, because a
++// rewrite from a partial read would drop the records that were not read.
++static int keepServiceAccounts(char* content, size_t len, const char* path)
++{
++	char existing[8192];
++	size_t used = strlen(content);
++	size_t got;
++	bool whole;
++	FILE* file = fopen(path, "r");
++
++	if (!file)
++		return 0;
++	got = fread(existing, 1, sizeof(existing) - 1, file);
++	whole = !ferror(file) && fgetc(file) == EOF;
++	fclose(file);
++	if (!whole)
++		return -1;
++	existing[got] = '\0';
++
++	for (const char* line = existing; *line; )
++	{
++		const char* end = strchr(line, '\n');
++		const char* colon;
++		size_t size;
++		bool defined = false;
++
++		// A cut or unterminated last line is not a record to keep.
++		if (!end)
++			break;
++		size = (size_t) (end - line) + 1;
++		colon = memchr(line, ':', size);
++
++		if (line[0] == '_' && colon)
++		{
++			// The name with its ':' must not start a line of `content`.
++			size_t name = (size_t) (colon - line) + 1;
++
++			for (const char* have = content; *have && !defined; )
++			{
++				const char* next = strchr(have, '\n');
++
++				defined = strncmp(have, line, name) == 0;
++				if (!next)
++					break;
++				have = next + 1;
++			}
++			if (!defined)
++			{
++				if (used + size >= len)
++					return -1;
++				memcpy(content + used, line, size);
++				used += size;
++				content[used] = '\0';
++			}
++		}
++		line = end + 1;
++	}
++	return 0;
++}
++
++// darling-lol: rewrite the prefix's passwd, master.passwd and group in the
++// layout writeAccountFiles gives a new prefix every time the container starts,
++// so that a prefix made by an older Darling (a placeholder full name, /bin/bash,
++// the Linux groups) or before a change of the user's full name follows. Service
++// accounts already in a file stay in it. A file that is not a regular file (a
++// link to the host's database in an older prefix) is never changed.
++void refreshAccountFiles(void)
++{
++	static const struct { const char* path; int kind; } files[] = {
++		{ "/private/etc/passwd", 0 },
++		{ "/private/etc/master.passwd", 1 },
++		{ "/private/etc/group", 2 },
++	};
++	struct passwd* pw = getpwuid(g_originalUid);
++	char content[8192];
++	char path[4096];
++
++	if (!pw)
++	{
++		fprintf(stderr, "Failed to find Linux /etc/passwd entry for current user\n");
++		return;
++	}
++
++	useInvokingIds();
++
++	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
++	{
++		struct stat st;
++		int n = files[i].kind == 2
++			? formatGroup(content, sizeof(content), pw, g_originalGid)
++			: formatPasswd(content, sizeof(content), pw, g_originalUid, g_originalGid, files[i].kind);
++
++		snprintf(path, sizeof(path), "%s%s", prefix, files[i].path);
++		if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode))
++			continue;
++		if (n < 0 || (size_t) n >= sizeof(content) ||
++			keepServiceAccounts(content, sizeof(content), path) != 0 ||
++			writeFileIfChanged(path, content) != 0)
++			fprintf(stderr, "Failed to write %s within the prefix\n", files[i].path);
++	}
++
++	restoreRootIds();
++}
++
+ void setupPrefix()
+ {
+ 	char path[4096];
+diff --git a/src/startup/darling.h b/src/startup/darling.h
+index 2e9e2052725dad00d0fe9140365458f2c53f714e..9a18b8eeab67e45f51134894329debad662007d6 100644
+--- a/src/startup/darling.h
++++ b/src/startup/darling.h
+@@ -73,6 +73,7 @@ void darlingPreInit(void);
+ void checkPrefixOwner(void);
+ void ensureSystemAccounts(void);
+ void writeAccountFiles(void);
++void refreshAccountFiles(void);
+ void ensureZoneinfoLink(void);
+ void ensureGlobalPreferences(void);
+ void ensureSharedTmpModes(void);

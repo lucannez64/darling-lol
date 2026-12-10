@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:22:21 +0100
+Subject: xnu: non-Ethernet link entries carry no link-layer address
+
+XNU's NET_RT_IFLIST gives lo0 and other non-Ethernet links sdl_alen 0;
+upstream reports a six-byte address for every interface.
+
+Origin: other, darling-lol pull request #201 (merged as 4dbce1d9351e)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c
+index 27e48b4b96c581a0a80cecf9800c5210b82a3973..cb885623eafa31a4e45176304ffda3e0bb391e35 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c
+@@ -321,6 +321,9 @@ static int do_iflist(void* old, unsigned long* oldlen, int modern, unsigned int
+             else if (tmp.lifr_hwaddr.sa_family == 512) // ARPHRD_PPP
+                 dl->sdl_type = IFT_PPP;
+ 			memcpy(LLADDR(dl), tmp.lifr_hwaddr.sa_data, MAC_LENGTH);
++            // XNU gives lo0 and other non-Ethernet links no link-layer address.
++            if (dl->sdl_type != IFT_ETHER)
++                dl->sdl_alen = 0;
+ 
+             struct linux_ifreq mtu_request = {0};
+             memcpy(mtu_request.lifr_name, curr->lifr_name, LINUX_IFNAMSIZ);

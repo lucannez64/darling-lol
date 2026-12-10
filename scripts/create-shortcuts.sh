@@ -577,7 +577,6 @@ show_flag_reference() {
   printf '  RCLOL_HIDE_LEAGUE_SPLASH=1        Hide the splash window that can appear over the client\n'
   printf '  RCLOL_CLIENT_IN_GAME_TRICKS=1     Close or hide the client automatically during a match\n'
   printf '  RCLOL_WAYLAND=1                   Experimental: native Wayland for the game and client windows\n'
-  printf '  RCLOL_WAYLAND=game                Experimental: native Wayland for the game window only\n'
   printf '  RCLOL_CLOSE_CLIENT_IN_GAME=1      Close the League client during a match (low-level)\n'
   printf '  RCLOL_HIDE_CLIENT_IN_GAME=1       Hide the League client during a match (low-level)\n'
   printf '  RCLOL_HIDE_RIOT_CLIENT_IN_GAME=1  Hide the Riot Client during a match\n'
@@ -596,6 +595,7 @@ show_flag_reference() {
   printf '  RCLOL_PLATFORM_PROFILE=host       Override the platform identity profile (host|compat)\n'
   printf '  RCLOL_REGION=CODE                 Server region for the launch, for example BR\n'
   printf '  RCLOL_LOCALE=CODE                 Client language for the launch, for example pt_BR\n'
+  printf '  RCLOL_SCROLL_SPEED=N              Lines one mouse wheel notch scrolls, 1 to 20 (default: 3)\n'
   printf '  RCLOL_GAME_PCORE_AFFINITY=1       Keep the League game threads on the performance cores of a hybrid Intel CPU%s\n' \
     "$pcore_recommended"
   printf '  DSERVER_PCORE_AFFINITY=1          Keep the server threads on the performance cores of a hybrid Intel CPU%s\n' \

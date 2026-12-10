@@ -8,17 +8,17 @@ Origin: other, darling-lol pull request #382 (merged as 550a97169d58)
 Forwarded: no
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 70479c53280051697b5eec8ad2a202521a742398..fd56ec936a63aec8bb0658d94d1a535c1f67340c 100644
+index 1abad757bff601425e3691a73c514cdba5f04171..95b7187a540b1e13c9c44fa756cb2190e5ad2a25 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -44,6 +44,7 @@ set(iokitd_sources
+@@ -61,6 +61,7 @@ set(iokitd_sources
  	src/IODTNVRAM.mm
  	src/IOGraphicsAccelerator.mm
  	src/IOEthernetInterface.mm
 +	src/IOUSBHostDevice.mm
  	src/IOPMrootDomain.mm
- 	src/IOInterestNotification.mm
- 	src/LogindSleep.c
+ 	src/HostBus.c
+ 	src/HostPowerInhibit.c
 diff --git a/src/HostUSBDevices.h b/src/HostUSBDevices.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..e1c555518b0b3282afc2c65f06f3c26dfd787bf7
@@ -261,17 +261,20 @@ index 0000000000000000000000000000000000000000..e1c555518b0b3282afc2c65f06f3c26d
 +
 +#endif
 diff --git a/src/IOPlatformExpertDevice.mm b/src/IOPlatformExpertDevice.mm
-index a7c8d95a4112866ce700425d25b6fa7b20780940..132d48ad68ea7fcf4a361004aedd2033d50cd38c 100644
+index 945197a9d884f86ac96bb86a41913c8b806296e4..e4899c168158df6527cf98ee54049fb68acc89d7 100644
 --- a/src/IOPlatformExpertDevice.mm
 +++ b/src/IOPlatformExpertDevice.mm
-@@ -114,6 +114,7 @@ NSDictionary* IOPlatformExpertDevice::getProperties()
- 		@"manufacturer": dataForString(@"Apple Inc."),
- 		@"model": dataForString(@"MacBookPro16,1"),
- 		@"product-name": dataForString(@"MacBookPro16,1"),
-+		@"compatible": dataForString(@"MacBookPro16,1"),
- 		@"board-id": dataForString(@"Mac-E1008331FDC96864"),
- 	}];
+@@ -69,7 +69,10 @@ static NSDictionary* platformProperties()
+ 	// the model is what sysctl hw.model reports, as on macOS
+ 	std::string model = sysctlString("hw.model");
+ 	if (!model.empty())
++	{
+ 		properties[@"model"] = deviceTreeString(model.c_str());
++		properties[@"compatible"] = deviceTreeString(model.c_str());
++	}
  
+ 	// the platform UUID is what gethostuuid() reports, as on macOS
+ 	uuid_t uuid;
 diff --git a/src/IOUSBHostDevice.h b/src/IOUSBHostDevice.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..6eebbfa927bf4fa07f967f3752bd75ad2ff5f6c1
@@ -430,7 +433,7 @@ index 6c87959ebbc0aaec1ae8d7ea70c2e7aa8511a7ec..4c945a3bdcbcf286fc646e26b2ef1ac8
  }
  
 diff --git a/src/ServiceRegistry.mm b/src/ServiceRegistry.mm
-index 7a190c324d6503afcb1813a88ba8f195e0d77caa..bff63948c72f4357b4144ab016ab42485c58fe07 100644
+index ea87b95b835c26859d6f8e4adb9d6c9d3f79f7bc..196c5f1443622a16ad1f2a5c762c7f5ad772ac0c 100644
 --- a/src/ServiceRegistry.mm
 +++ b/src/ServiceRegistry.mm
 @@ -19,6 +19,7 @@
@@ -441,28 +444,22 @@ index 7a190c324d6503afcb1813a88ba8f195e0d77caa..bff63948c72f4357b4144ab016ab4248
  #include <IOKit/IOCFUnserialize.h>
  #include <CoreFoundation/CFString.h>
  #include <IOKit/IOReturn.h>
-@@ -197,9 +198,13 @@ kern_return_t is_io_service_add_notification_bin_64
- 		NSDictionary* criteria = unserializeMatching("io_service_add_notification_bin_64", matching, matchingCnt);
- 		IOIterator* iterator;
+@@ -435,6 +436,10 @@ kern_return_t is_io_service_add_notification_bin_64
+ 		return kIOReturnBadArgument;
+ 	}
  
--		// The registry is fixed once iokitd has started, so no service is ever published or
--		// terminated later. The notification object is the iterator of the services that match
--		// now (as in IOKit for the publish/matched types); termination types start out empty.
-+		// Host USB devices are discovered lazily and may not have been published
-+		// when iokitd first came up, so refresh them before taking the snapshot a
-+		// subscriber receives. This makes a subscriber that registers before the
-+		// host sysfs was visible still see the devices in its initial iterator.
-+		// Delivery remains snapshot-based (as in IOKit for the publish/matched
-+		// types); termination types start out empty.
-+		IOUSBHostDevice::refreshRegistration(ServiceRegistry::instance());
- 		if (!strcmp(notification_type, "IOServicePublish") ||
- 			!strcmp(notification_type, "IOServiceFirstMatch") ||
- 			!strcmp(notification_type, "IOServiceMatched"))
++	// Host USB devices are discovered lazily and may not have been published
++	// when iokitd first came up, so refresh them before taking the snapshot a
++	// subscriber receives.
++	IOUSBHostDevice::refreshRegistration(ServiceRegistry::instance());
+ 	return iokitAddServiceNotification(notification_type, matching, matchingCnt, wake_port,
+ 		reference, referenceCnt * sizeof(io_user_reference_t), true, notification);
+ }
 diff --git a/src/main.mm b/src/main.mm
-index d2d7ead2df0c69ff0916ae9e3b18b9b07db36318..365f19319e060dab79af5be33a9489fea6e20f16 100644
+index 775d9adc1bb3f804874ba23b166b314c76d0a275..e4c92c5fe11f621298197d124066d91d78f5f00d 100644
 --- a/src/main.mm
 +++ b/src/main.mm
-@@ -34,6 +34,7 @@
+@@ -39,6 +39,7 @@
  #include "IOSurfaceRoot.h"
  #include "IOGraphicsAccelerator.h"
  #include "IOEthernetInterface.h"
@@ -470,15 +467,15 @@ index d2d7ead2df0c69ff0916ae9e3b18b9b07db36318..365f19319e060dab79af5be33a9489fe
  #include "IOPlatformExpertDevice.h"
  #include "IODTNVRAM.h"
  #include "IOPMrootDomain.h"
-@@ -47,6 +48,7 @@ static const char* SERVICE_NAME = "org.darlinghq.iokitd";
- mach_port_t g_masterPort, g_deathPort, g_powerManagementPort;
+@@ -54,6 +55,7 @@ static const char* SERVICE_NAME = "org.darlinghq.iokitd";
+ mach_port_t g_masterPort, g_powerManagementPort;
  
  static void discoverAllDevices();
 +static void scheduleUsbRediscovery(dispatch_queue_t queue);
- static boolean_t iokitSaveAuditTrail(mach_msg_header_t *message, mach_msg_header_t *reply);
  
  int main(int argc, const char** argv)
-@@ -83,6 +85,13 @@ int main(int argc, const char** argv)
+ {
+@@ -90,6 +92,13 @@ int main(int argc, const char** argv)
  
  	dispatch_queue_t queue = dispatch_get_main_queue();
  
@@ -492,8 +489,8 @@ index d2d7ead2df0c69ff0916ae9e3b18b9b07db36318..365f19319e060dab79af5be33a9489fe
  	////////////////////////////////
  	// IOKit main port            //
  	////////////////////////////////
-@@ -147,6 +156,29 @@ static boolean_t iokitSaveAuditTrail(mach_msg_header_t *message, mach_msg_header
- 	return iokit_server(message, reply);
+@@ -132,6 +141,28 @@ int main(int argc, const char** argv)
+ 	return 0;
  }
  
 +static void scheduleUsbRediscovery(dispatch_queue_t queue)
@@ -518,15 +515,14 @@ index d2d7ead2df0c69ff0916ae9e3b18b9b07db36318..365f19319e060dab79af5be33a9489fe
 +	});
 +	dispatch_resume(timer);
 +}
-+
  static void discoverAllDevices()
  {
  	ServiceRegistry* registry = ServiceRegistry::instance();
-@@ -157,6 +189,7 @@ static void discoverAllDevices()
- 	IODTNVRAM::registerSelf(registry);
+@@ -149,6 +180,7 @@ static void discoverAllDevices()
+ 	// so real host GPU IDs are not duplicated or leaked under profile=compat).
  	IOGraphicsAccelerator::registerSelf(registry);
  	IOEthernetInterface::registerSelf(registry);
 +	IOUSBHostDevice::registerSelf(registry);
+ 	DarlingGPURegistry::registerSelf(registry);
+ 	IOBlockStorageDriver::registerSelf(registry);
  	IOSurfaceRoot::registerSelf(registry);
- 	IOPMrootDomain::registerSelf(registry);
- }

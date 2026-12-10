@@ -49,7 +49,7 @@ index da60c8bc..043d41c0 100644
  		  kSecCSReportProgress
  		| kSecCSCheckAllArchitectures
 diff --git a/OSX/libsecurity_codesigning/lib/StaticCode.cpp b/OSX/libsecurity_codesigning/lib/StaticCode.cpp
-index 0c4be9d3..0a3c75d9 100644
+index bb29bae1..0a3c75d9 100644
 --- a/OSX/libsecurity_codesigning/lib/StaticCode.cpp
 +++ b/OSX/libsecurity_codesigning/lib/StaticCode.cpp
 @@ -1247,7 +1247,11 @@ void SecStaticCode::validateExecutable()
@@ -64,21 +64,6 @@ index 0c4be9d3..0a3c75d9 100644
  			if (Universal *fat = mRep->mainExecutableImage())
  				fd.seek(fat->archOffset());
  			size_t pageSize = cd->pageSize ? (1 << cd->pageSize) : 0;
-@@ -1328,8 +1332,14 @@ void SecStaticCode::validateResources(SecCSFlags flags)
- 				itemIsOnRootFS, skipRootVolumeExceptions, useRootFSPolicy, itemMightUseXattrFiles, skipXattrFiles);
- 
- 		if (mLimitedAsync == NULL) {
-+#ifdef DARLING
-+			// Darling cannot query disk media through Apple's I/O registry.
-+			// Use the existing serial resource validator without that SSD hint.
-+			bool runMultiThreaded = false;
-+#else
- 			bool runMultiThreaded = ((flags & kSecCSSingleThreaded) == kSecCSSingleThreaded) ? false :
- 					(diskRep()->fd().mediumType() == kIOPropertyMediumTypeSolidStateKey);
-+#endif
- 			mLimitedAsync = new LimitedAsync(runMultiThreaded);
- 		}
- 
 diff --git a/OSX/libsecurity_codesigning/lib/notarization.cpp b/OSX/libsecurity_codesigning/lib/notarization.cpp
 index 6587dccd..a453767e 100644
 --- a/OSX/libsecurity_codesigning/lib/notarization.cpp
@@ -166,72 +151,6 @@ index 00000000..e4c04257
 +}
 +
 +#endif
-diff --git a/OSX/libsecurity_codesigning/lib/reqparser.cpp b/OSX/libsecurity_codesigning/lib/reqparser.cpp
-index e3657a19..26b8838a 100644
---- a/OSX/libsecurity_codesigning/lib/reqparser.cpp
-+++ b/OSX/libsecurity_codesigning/lib/reqparser.cpp
-@@ -51,6 +51,12 @@ ModuleNexus<PluginHost> plugin;
- //
- PluginHost::PluginHost()
- {
-+#ifdef DARLING
-+	// Darling links the genuine requirement parser into Security itself rather
-+	// than shipping Apple's separate csparser.bundle.
-+	antlr = findAntlrPlugin();
-+	CODESIGN_LOAD_ANTLR();
-+#else
- 	if (CFBundleRef securityFramework = CFBundleGetBundleWithIdentifier(CFSTR("com.apple.security")))
- 		if (CFRef<CFURLRef> plugins = CFBundleCopyBuiltInPlugInsURL(securityFramework))
- 			if (CFRef<CFURLRef> pluginURL = makeCFURL("csparser.bundle", true, plugins)) {
-@@ -64,6 +70,7 @@ PluginHost::PluginHost()
- 	// can't load plugin - fail
-     Syslog::warning("code signing problem: unable to load csparser plug-in");
- 	MacOSError::throwMe(errSecCSInternalError);
-+#endif
- }
- 
- 
-diff --git a/OSX/sec/Security/SecExports.exp-in b/OSX/sec/Security/SecExports.exp-in
-index 116367d..c022218 100644
---- a/OSX/sec/Security/SecExports.exp-in
-+++ b/OSX/sec/Security/SecExports.exp-in
-@@ -245,6 +245,7 @@ _SecTrustEvaluateWithError
- _SecTrustFlushResponseCache
- _SecTrustGetAssetVersionNumber
- _SecTrustGetCertificateAtIndex
-+_SecTrustCopyCertificateChain
- _SecTrustGetCertificateCount
- _SecTrustGetDetails
- _SecTrustGetKeychainsAllowed
-diff --git a/OSX/sec/Security/SecTrust.c b/OSX/sec/Security/SecTrust.c
-index ee5aea2..d8495bc 100644
---- a/OSX/sec/Security/SecTrust.c
-+++ b/OSX/sec/Security/SecTrust.c
-@@ -1918,6 +1918,24 @@ SecCertificateRef SecTrustGetCertificateAtIndex(SecTrustRef trust,
-     return cert;
- }
- 
-+/* darling-lol: macOS 12 API linked by the current Riot Client. Returns the
-+ * evaluated chain, leaf first, or NULL when evaluation produced none, as Apple's
-+ * does (unlike SecTrustGetCertificateAtIndex, it does not fall back to the
-+ * leaf). */
-+CFArrayRef SecTrustCopyCertificateChain(SecTrustRef trust) {
-+    if (!trust) {
-+        return NULL;
-+    }
-+    SecTrustEvaluateIfNecessary(trust);
-+    __block CFArrayRef chain = NULL;
-+    dispatch_sync(trust->_trustQueue, ^{
-+        if (trust->_chain) {
-+            chain = CFArrayCreateCopy(NULL, trust->_chain);
-+        }
-+    });
-+    return chain;
-+}
-+
- CFDictionaryRef SecTrustCopyInfo(SecTrustRef trust) {
-     if (!trust) {
-         return NULL;
 diff --git a/securityd/CMakeLists.txt b/securityd/CMakeLists.txt
 index 32d90f4d..cec9f05d 100644
 --- a/securityd/CMakeLists.txt
@@ -248,141 +167,6 @@ index 32d90f4d..cec9f05d 100644
  )
  make_fat(securityd_exe)
  
-diff --git a/trust/trustd/CMakeLists.txt b/trust/trustd/CMakeLists.txt
-index c2a70718..2bccd840 100644
---- a/trust/trustd/CMakeLists.txt
-+++ b/trust/trustd/CMakeLists.txt
-@@ -41,6 +41,14 @@ add_lib_ios_shim(libtrustd
- 		LIBTRUSTD=1
- )
- 
-+# Apple's trustd sources are written for ARC (e.g. assign-by-default properties
-+# would otherwise dangle). Without it the library's object ownership is wrong.
-+target_compile_options(libtrustd PRIVATE
-+	$<$<COMPILE_LANGUAGE:C>:-fobjc-arc>
-+)
-+# these use Foundation/MobileAsset APIs Darling lacks, which ARC refuses to compile; they stay as they were
-+set_source_files_properties(OTATrustUtilities.m SecRevocationNetworking.m trustdFileLocations.m PROPERTIES COMPILE_OPTIONS -fno-objc-arc)
-+
- add_darling_executable(trustd
- 	../../OSX/sec/ipc/server_entitlement_helpers.c
- 	trustd.c
-@@ -79,3 +87,27 @@ target_link_libraries(trustd
- install(TARGETS trustd DESTINATION libexec/darling/usr/libexec)
- install(FILES macOS/com.apple.trustd.plist DESTINATION libexec/darling/System/Library/LaunchDaemons)
- install(FILES macOS/com.apple.trustd.agent.plist DESTINATION libexec/darling/System/Library/LaunchAgents)
-+
-+add_darling_executable(trustdFileHelper
-+	trustdFileHelper/main.m
-+	trustdFileHelper/trustdFileHelper.m
-+)
-+target_compile_options(trustdFileHelper PRIVATE
-+	-fobjc-arc
-+	-DDARLING
-+)
-+target_compile_definitions(trustdFileHelper PRIVATE
-+	LIBTRUSTD
-+	SECITEM_SHIM_OSX=1
-+	SEC_IOS_ON_OSX=1
-+)
-+target_link_libraries(trustdFileHelper
-+	libtrustd
-+	utilities
-+	Security
-+	CoreFoundation
-+	Foundation
-+	objc
-+	system
-+)
-+install(TARGETS trustdFileHelper DESTINATION libexec/darling/usr/libexec)
-diff --git a/trust/trustd/SecRevocationNetworking.m b/trust/trustd/SecRevocationNetworking.m
-index 0f61efd0..1d0c6364 100644
---- a/trust/trustd/SecRevocationNetworking.m
-+++ b/trust/trustd/SecRevocationNetworking.m
-@@ -358,6 +358,11 @@ static ValidUpdateRequest *request = nil;
- }
- 
- - (BOOL) scheduleUpdateFromServer:(NSString *)server forVersion:(NSUInteger)version withQueue:(dispatch_queue_t)updateQueue {
-+    if (!TrustURLSessionsAvailable()) {
-+        // no URL session support on this platform; keep the built-in database
-+        secnotice("validupdate", "no URL session support, skipping update");
-+        return NO;
-+    }
-     if (!server) {
-         secnotice("validupdate", "invalid update request");
-         return NO;
-diff --git a/trust/trustd/TrustURLSessionCache.h b/trust/trustd/TrustURLSessionCache.h
-index 988d6eb3..9d151ea1 100644
---- a/trust/trustd/TrustURLSessionCache.h
-+++ b/trust/trustd/TrustURLSessionCache.h
-@@ -30,6 +30,10 @@
- 
- extern const NSString *TrustdUserAgent;
- 
-+// darling-lol: whether this platform's Foundation can create the URL sessions
-+// trustd's network fetches (OCSP, CRL, CA issuers, database updates) need.
-+bool TrustURLSessionsAvailable(void);
-+
- @interface TrustURLSessionCache : NSObject
- - (instancetype)initWithDelegate:(TrustURLSessionDelegate *)delegate;
- - (NSURLSession *)sessionForAuditToken:(NSData *)auditToken;
-diff --git a/trust/trustd/TrustURLSessionCache.m b/trust/trustd/TrustURLSessionCache.m
-index b4dd9ba7..d4b9aeb4 100644
---- a/trust/trustd/TrustURLSessionCache.m
-+++ b/trust/trustd/TrustURLSessionCache.m
-@@ -44,6 +44,15 @@ static NSTimeInterval TrustURLSessionGetResourceTimeout(void) {
- @property NSMutableArray <NSData *>* _clientLRUList;
- @end
- 
-+bool TrustURLSessionsAvailable(void)
-+{
-+    // Darling's Foundation has no working NSURLSession yet: the configuration
-+    // class cannot even be messaged from trustd (ephemeral sessions are
-+    // unrecognized, and class introspection aborts in the runtime). Report
-+    // network fetches as unavailable until that exists.
-+    return false;
-+}
-+
- @implementation TrustURLSessionCache
- 
- - (instancetype)initWithDelegate:(TrustURLSessionDelegate *)delegate
-@@ -58,6 +67,11 @@ static NSTimeInterval TrustURLSessionGetResourceTimeout(void) {
- 
- - (NSURLSession *)createSessionForAuditToken:(NSData *)auditToken
- {
-+    if (!TrustURLSessionsAvailable()) {
-+        // network fetches (OCSP, CRL, CA issuers) are unavailable; callers
-+        // treat a nil session like an unreachable server
-+        return nil;
-+    }
-     NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-     config.timeoutIntervalForResource = TrustURLSessionGetResourceTimeout();
-     config.HTTPAdditionalHeaders = @{@"User-Agent" : TrustdUserAgent};
-@@ -82,6 +96,9 @@ static NSTimeInterval TrustURLSessionGetResourceTimeout(void) {
-         }
-         /* Cache miss: create new session */
-         result = [self createSessionForAuditToken:auditToken];
-+        if (result == nil) {
-+            return nil;
-+        }
-         [self._clientLRUList insertObject:auditToken atIndex:0];
-         [self._clientSessionMap setObject:result forKey:auditToken];
-         secdebug("http", "creating session for %@", auditToken);
-diff --git a/trust/trustd/TrustURLSessionDelegate.m b/trust/trustd/TrustURLSessionDelegate.m
-index 06c5d4aa..9f24ea91 100644
---- a/trust/trustd/TrustURLSessionDelegate.m
-+++ b/trust/trustd/TrustURLSessionDelegate.m
-@@ -283,6 +283,10 @@ NSString *kSecTrustRequestHeaderUUID = @"X-Apple-Request-UUID";
- }
- 
- - (BOOL)fetchNext:(NSURLSession *)session context:(TrustURLSessionContext *)context {
-+    if (session == nil) {
-+        secnotice("http", "no URL session available, skipping network fetch");
-+        return true;
-+    }
-     if (context.numTasks >= MAX_TASKS) {
-         secnotice("http", "Too many fetch %@ requests for this cert", [self class]);
-         return true;
 diff --git a/trust/trustd/macOS/com.apple.trustd.plist b/trust/trustd/macOS/com.apple.trustd.plist
 index b3780e3c..71e089a4 100644
 --- a/trust/trustd/macOS/com.apple.trustd.plist
@@ -398,72 +182,11 @@ index b3780e3c..71e089a4 100644
  	<true/>
  	<key>EnableTransactions</key>
  	<true/>
-diff --git a/trust/trustd/trustdFileHelper/main.m b/trust/trustd/trustdFileHelper/main.m
-index f6d166e2..fb7ae819 100644
---- a/trust/trustd/trustdFileHelper/main.m
-+++ b/trust/trustd/trustdFileHelper/main.m
-@@ -12,10 +12,13 @@
- 
- #import <xpc/private.h>
- #import <xpc/xpc.h>
-+#if !defined(__DARLING__) && !defined(DARLING)
- #import <xpc/activity_private.h>
-+#endif
- 
- #import <dirhelper_priv.h>
- #include <sandbox.h>
-+#include <sys/stat.h>
- #include <utilities/SecCFWrappers.h>
- #include <utilities/SecFileLocations.h>
- 
 diff --git a/OSX/CMakeLists.txt b/OSX/CMakeLists.txt
-index 6d257de..4b5a105 100644
+index 23a0c3b8..ef94b263 100644
 --- a/OSX/CMakeLists.txt
 +++ b/OSX/CMakeLists.txt
-@@ -55,6 +55,22 @@ endforeach()
- 
- set(EXP_IN_FLAGS "${EXP_IN_FLAGS} ${CMAKE_C_FLAGS}")
- 
-+# darling-lol: every file Security.exp-in pulls in, directly or through SecExports.exp-in
-+# and SOSViews.exp-in. Listing only the top file left the generated .exp stale on
-+# incremental builds, so newly exported symbols (for example
-+# _SecTrustCopyCertificateChain from SecExports.exp-in) were dropped at link time.
-+set(SECURITY_EXP_IN_DEPENDS
-+	${CMAKE_CURRENT_SOURCE_DIR}/../Security.exp-in
-+	${CMAKE_CURRENT_SOURCE_DIR}/../CSSMOID.exp-in
-+	${CMAKE_CURRENT_SOURCE_DIR}/sec/Security/SecExports.exp-in
-+	${CMAKE_CURRENT_SOURCE_DIR}/sec/Security/SecPolicy.list
-+	${CMAKE_CURRENT_SOURCE_DIR}/sec/Security/SecPolicyChecks.list
-+	${CMAKE_CURRENT_SOURCE_DIR}/sec/Security/SecAccessControlExports.exp-in
-+	${CMAKE_CURRENT_SOURCE_DIR}/../keychain/SecureObjectSync/SOSExports.exp-in
-+	${CMAKE_CURRENT_SOURCE_DIR}/../keychain/SecureObjectSync/SOSViews.exp-in
-+	${CMAKE_CURRENT_SOURCE_DIR}/../keychain/SecureObjectSync/ViewList.list
-+)
-+
- separate_arguments(EXP_IN_FLAGS)
- 
- set(EXP_IN_FLAGS ${EXP_IN_FLAGS} ${DirOpts})
-@@ -67,8 +83,7 @@ if (BUILD_TARGET_64BIT)
- 		OUTPUT
- 			${CMAKE_CURRENT_BINARY_DIR}/Security.${APPLE_ARCH_64BIT}.exp
- 		DEPENDS
--			${CMAKE_CURRENT_SOURCE_DIR}/../Security.exp-in
--			${CMAKE_CURRENT_SOURCE_DIR}/../CSSMOID.exp-in
-+			${SECURITY_EXP_IN_DEPENDS}
- 		COMMAND
- 			${CMAKE_C_COMPILER} -E -Xpreprocessor -P -x objective-c -target ${APPLE_TARGET_TRIPLET_64BIT} ${EXP_IN_FLAGS} ${CMAKE_CURRENT_SOURCE_DIR}/../Security.exp-in -o ${CMAKE_CURRENT_BINARY_DIR}/Security.${APPLE_ARCH_64BIT}.exp
- 	)
-@@ -108,8 +123,7 @@ if (BUILD_TARGET_32BIT)
- 		OUTPUT
- 			${CMAKE_CURRENT_BINARY_DIR}/Security.${APPLE_ARCH_32BIT}.exp
- 		DEPENDS
--			${CMAKE_CURRENT_SOURCE_DIR}/../Security.exp-in
--			${CMAKE_CURRENT_SOURCE_DIR}/../CSSMOID.exp-in
-+			${SECURITY_EXP_IN_DEPENDS}
- 		COMMAND
- 			${CMAKE_C_COMPILER} -E -Xpreprocessor -P -x objective-c -target ${APPLE_TARGET_TRIPLET_32BIT} ${EXP_IN_FLAGS} ${CMAKE_CURRENT_SOURCE_DIR}/../Security.exp-in -o ${CMAKE_CURRENT_BINARY_DIR}/Security.${APPLE_ARCH_32BIT}.exp
- 	)
-@@ -141,12 +155,17 @@ generate_sdk_framework(Security
+@@ -143,12 +143,17 @@ generate_sdk_framework(Security
      HEADER "../darling/include/macOS/Security"
  )
  
@@ -481,7 +204,7 @@ index 6d257de..4b5a105 100644
  		sec/Security/SecFramework.c
  		sec/Security/SecSharedCredential.c
  		# sec/Security/SecSharedCredential.m
-@@ -251,6 +270,7 @@ add_separated_framework(Security
+@@ -253,6 +258,7 @@ add_separated_framework(Security
  		LocalAuthentication # instead of coreauthd_client
  
  		coretls
@@ -489,32 +212,8 @@ index 6d257de..4b5a105 100644
  		#coretls_cfhelpers # must be added as a circular library
  
  		#ctkclient_sep
-@@ -312,6 +332,11 @@ if (BUILD_TARGET_64BIT)
- 		-Wl,-exported_symbols_list,${CMAKE_CURRENT_BINARY_DIR}/Security.${APPLE_ARCH_64BIT}.exp
- 	)
- 
-+	# darling-lol: add_dependencies only orders the build; relink when the list changes.
-+	set_property(TARGET Security_${APPLE_ARCH_64BIT}_firstpass Security_${APPLE_ARCH_64BIT}
-+		APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/Security.${APPLE_ARCH_64BIT}.exp
-+	)
-+
- 	target_link_options(Security_${APPLE_ARCH_64BIT} PRIVATE
- 		-Wl,-dead_strip
- 		-Wl,-exported_symbols_list,${CMAKE_CURRENT_BINARY_DIR}/Security.${APPLE_ARCH_64BIT}.exp
-@@ -332,6 +357,11 @@ if (BUILD_TARGET_32BIT)
- 		-Wl,-exported_symbols_list,${CMAKE_CURRENT_BINARY_DIR}/Security.${APPLE_ARCH_32BIT}.exp
- 	)
- 
-+	# darling-lol: add_dependencies only orders the build; relink when the list changes.
-+	set_property(TARGET Security_${APPLE_ARCH_32BIT}_firstpass Security_${APPLE_ARCH_32BIT}
-+		APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/Security.${APPLE_ARCH_32BIT}.exp
-+	)
-+
- 	target_link_options(Security_${APPLE_ARCH_32BIT} PRIVATE
- 		-Wl,-dead_strip
- 		-Wl,-exported_symbols_list,${CMAKE_CURRENT_BINARY_DIR}/Security.${APPLE_ARCH_32BIT}.exp
 diff --git a/OSX/libsecurity_keychain/lib/SecItem.cpp b/OSX/libsecurity_keychain/lib/SecItem.cpp
-index e5b078a..4611f88 100644
+index e5b078ad..4611f888 100644
 --- a/OSX/libsecurity_keychain/lib/SecItem.cpp
 +++ b/OSX/libsecurity_keychain/lib/SecItem.cpp
 @@ -58,6 +58,9 @@
@@ -572,7 +271,7 @@ index e5b078a..4611f88 100644
      os_activity_scope(activity);
      os_release(activity);
 diff --git a/OSX/sec/Security/SecECKey.m b/OSX/sec/Security/SecECKey.m
-index 5b343f6..19c246e 100644
+index d24799a6..9cbe93db 100644
 --- a/OSX/sec/Security/SecECKey.m
 +++ b/OSX/sec/Security/SecECKey.m
 @@ -50,6 +50,9 @@
@@ -645,7 +344,7 @@ index 5b343f6..19c246e 100644
 +            break;
 +        }
 +#endif
-         if (!ccec_generate_key_fips(cp, ccrng_seckey, fullkey))
+         if (!ccec_generate_key(cp, ccrng_seckey, fullkey))
              err = errSecSuccess;
          break;
 @@ -511,7 +547,20 @@ static CFTypeRef SecECPrivateKeyCopyOperationResult(SecKeyRef key, SecKeyOperati
@@ -671,7 +370,7 @@ index 5b343f6..19c246e 100644
                      require_action_quiet(err == 0, out, (CFReleaseNull(result),
                                                           SecError(errSecParam, error, CFSTR("%@: X962 signing failed (ccerr %d)"),
 diff --git a/OSX/sec/Security/SecKey.m b/OSX/sec/Security/SecKey.m
-index 723a8bb7..4b896f43 100644
+index 75faa16e..0c80aa45 100644
 --- a/OSX/sec/Security/SecKey.m
 +++ b/OSX/sec/Security/SecKey.m
 @@ -70,6 +70,9 @@
@@ -1262,7 +961,7 @@ index 00000000..e7d8b928
 +}
 diff --git a/OSX/sec/Security/DarlingP256.h b/OSX/sec/Security/DarlingP256.h
 new file mode 100644
-index 0000000..bd23052
+index 00000000..bd23052a
 --- /dev/null
 +++ b/OSX/sec/Security/DarlingP256.h
 @@ -0,0 +1,18 @@
@@ -1286,7 +985,7 @@ index 0000000..bd23052
 +#endif
 diff --git a/OSX/sec/Security/DarlingP256.c b/OSX/sec/Security/DarlingP256.c
 new file mode 100644
-index 0000000..5d587e1
+index 00000000..5d587e1c
 --- /dev/null
 +++ b/OSX/sec/Security/DarlingP256.c
 @@ -0,0 +1,134 @@

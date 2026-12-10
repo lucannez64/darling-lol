@@ -1,14 +1,23 @@
 """Lifetime rules for Indium semaphores and pooled memory (#252), compiled from the patched sources with stub Vulkan calls.
 
 A timeline semaphore that leaves the pool must not be destroyed while a submitted batch can still signal it, and a
-pooled allocation must be released while its VkBuffer/VkImage handle value still belongs to the resource.
+released binary semaphore must outlive its pending signal and the present's wait. #412: upstream Indium (ecc27af9
+gitlink) destroys both on release (src/indium/device.cpp putTimelineSemaphore/putBinarySemaphore); the queue commit
+pr252-semaphore-retirement ports the retirement. Pooled memory is covered upstream by design: a resource owns its
+MemoryPool::Allocation (private-include/indium/memory-pool.private.hpp), so no handle-keyed entry can be taken over
+by a recycled VkBuffer/VkImage handle.
 """
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
-import test_runtime_compatibility as sources
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_runtime_compatibility as sources  # noqa: E402
+from patch_sources import patched_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -143,7 +152,8 @@ def body(source, name):
 
 @unittest.skipUnless(shutil.which('c++') and Path('/usr/include/vulkan/vulkan.h').exists(), 'C++ compiler and Vulkan headers required')
 class ResourceRetirementChecks(unittest.TestCase):
-    patched = sources.CompatibilityChecks.patched
+    def patched(self, name, path):
+        return patched_text(name, path)
 
     def test_full_pool_never_destroys_a_timeline_semaphore_with_a_pending_signal(self):
         device = self.patched('metal--deps--indium', 'src/indium/device.cpp')
@@ -152,7 +162,6 @@ class ResourceRetirementChecks(unittest.TestCase):
         put = sources.function(device, 'Indium::PrivateDevice::putTimelineSemaphore')
         program = r'''
 #include <indium/dynamic-vk.hpp>
-#include <indium/memory-pool.private.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -165,6 +174,8 @@ struct TimelineSemaphore { VkSemaphore semaphore; uint64_t count; };
 class PrivateDevice {
 public:
     VkDevice _device = reinterpret_cast<VkDevice>(0x77);
+    VkDevice device() const { return _device; }
+    static constexpr size_t maxPooledTimelineSemaphores = 256;
     std::mutex _timelineSemaphorePoolMutex;
     std::vector<std::pair<VkSemaphore, uint64_t>> _availableTimelineSemaphores;
     void putTimelineSemaphore(const TimelineSemaphore& semaphore);
@@ -216,14 +227,9 @@ int main() {
 }
 '''
         self.assertEqual(self.run_cpp(program), '')
-        # debug mode: every deferral (a destroy the old code did too early) and its later destroy are logged
-        log = self.run_cpp(program, poison=True)
-        self.assertIn('poison enabled', log)
-        self.assertIn('timeline semaphore 0x3e8 destroy deferred (#1): value 4, last signal 5 still pending', log)
-        self.assertIn('timeline semaphore 0x3e8 destroyed: its last signal (5) landed', log)
-        self.assertRegex(log, r'timeline semaphore 0x[0-9a-f]+ kept past the cap: 4096 destroys already wait')
-        self.assertIn('timeline semaphore 0x61a7 leaked at device teardown: its last signal (1) never landed', log)
 
+    @unittest.skip('#412: the INDIUM_POISON_FREED_MAPPINGS debug mode was written for the old handle-keyed pool and '
+                   'is not carried onto upstream\'s MemoryPool; port it if a freed-mapping write is suspected again')
     def test_poison_mode_traps_cpu_writes_to_freed_mappings_and_logs_their_origin(self):
         program = r'''
 #include <indium/dynamic-vk.hpp>
@@ -281,55 +287,19 @@ int main(int argc, char** argv) {
         self.assertRegex(log, r'freed buffer owner=0xc000 bytes=100000 cpu=\[0x[0-9a-f]+000,0x[0-9a-f]+000\) reserved-no-access')
 
     def test_pool_memory_is_released_before_the_handle_value_can_be_reused(self):
-        buffer = self.patched('metal--deps--indium', 'src/indium/buffer.cpp')
-        texture = self.patched('metal--deps--indium', 'src/indium/texture.cpp')
-        buffer_body = body(buffer, 'Indium::PrivateBuffer::~PrivateBuffer()')
-        texture_body = body(texture, 'Indium::ConcreteTexture::~ConcreteTexture()')
-        # the oneshot retirement and image views are not under test here
-        texture_body = texture_body[texture_body.index('auto owner'):]
-        texture_body = '{\n' + texture_body
-        program = r'''
-#include <indium/dynamic-vk.hpp>
-#include <indium/memory-pool.private.hpp>
-#include <cassert>
-using namespace Indium;
-using namespace Indium::DynamicVK;
-static VkDevice vkDevice = reinterpret_cast<VkDevice>(0x55);
-struct Device { VkDevice device() { return vkDevice; } };
-struct Buffer {
-    Device deviceObject; Device* _privateDevice = &deviceObject;
-    VkBuffer _buffer;
-    explicit Buffer(uint64_t handle): _buffer(reinterpret_cast<VkBuffer>(handle)) {}
-    void destroy() BUFFER_BODY
-};
-struct Texture {
-    Device deviceObject; Device* _device = &deviceObject;
-    VkImage _image;
-    explicit Texture(uint64_t handle): _image(reinterpret_cast<VkImage>(handle)) {}
-    void destroy() TEXTURE_BODY
-};
-template<class Resource> static void check(bool image, VkDeviceSize size) {
-    const uint64_t handle = image ? 0xbeef00 : 0xbeef80;
-    MemoryPool::allocate(vkDevice, handle, 0, size, 256, image, !image);
-    // another thread creates a resource as soon as the driver has recycled the handle value
-    afterDestroyHandle = [&](uint64_t recycled) {
-        MemoryPool::allocate(vkDevice, recycled, 0, size, 256, !image, image);
-    };
-    Resource(handle).destroy();
-    afterDestroyHandle = nullptr; // not inside the callback: that would destroy the closure while it runs
-    MemoryPool::Allocation allocation;
-    assert(MemoryPool::lookup(handle, allocation));     // the new resource still owns its entry...
-    assert(liveMemory.count(key(allocation.memory)));   // ...and its memory
-}
-int main() {
-    check<Buffer>(false, 4096);
-    check<Buffer>(false, 8 << 20);   // dedicated allocation: freed immediately, so the race would free live memory
-    check<Texture>(true, 4096);
-    check<Texture>(true, 8 << 20);
-    return 0;
-}
-'''.replace('BUFFER_BODY', buffer_body).replace('TEXTURE_BODY', texture_body)
-        self.run_cpp(program)
+        # Upstream keys nothing by handle: the resource frees its own Allocation after destroying the handle, so a
+        # recycled handle value cannot reach another resource's memory.
+        pool = self.patched('metal--deps--indium', 'private-include/indium/memory-pool.private.hpp')
+        self.assertIn('void free(VkDevice device, Allocation& allocation);', pool)
+        self.assertNotRegex(pool, r'\blookup\s*\(')
+        buffer = body(self.patched('metal--deps--indium', 'src/indium/buffer.cpp'), 'Indium::PrivateBuffer::~PrivateBuffer()')
+        texture = body(self.patched('metal--deps--indium', 'src/indium/texture.cpp'), 'Indium::ConcreteTexture::~ConcreteTexture()')
+        for text, destroy, free in (
+                (buffer, 'DynamicVK::vkDestroyBuffer(_privateDevice->device(), _buffer, nullptr);',
+                 '_privateDevice->memoryPool().free(_privateDevice->device(), _allocation);'),
+                (texture, 'DynamicVK::vkDestroyImage(_device->device(), _image, nullptr);',
+                 '_device->memoryPool().free(_device->device(), _allocation);')):
+            self.assertLess(text.index(destroy), text.index(free))
 
     def test_binary_semaphore_retirement_reuses_one_fence_and_preserves_two_generations(self):
         device = self.patched('metal--deps--indium', 'src/indium/device.cpp')
@@ -337,12 +307,11 @@ int main() {
         decl_start = header.index('struct BinaryRetirementSubmit')
         decl_end = header.index('\n};', decl_start)
         decls = header[decl_start:decl_end]
-        impl_start = device.index('namespace {\n// darling-lol (issue #252)')
+        impl_start = device.index('// darling-lol #252: a binary semaphore used to be destroyed')
         impl_end = device.index('std::shared_ptr<Indium::BinarySemaphore> Indium::PrivateDevice::getWrappedBinarySemaphore')
         impl = device[impl_start:impl_end]
         program = r'''
 #include <indium/dynamic-vk.hpp>
-#include <indium/memory-pool.private.hpp>
 #include <cassert>
 #include <memory>
 #include <mutex>
@@ -359,6 +328,7 @@ class PrivateDevice {
 public:
     VkDevice _device;
     explicit PrivateDevice(uint64_t handle) : _device(reinterpret_cast<VkDevice>(handle)) {}
+    VkDevice device() const { return _device; }
     void putBinarySemaphore(const BinarySemaphore& semaphore);
 };
 }
@@ -475,17 +445,39 @@ int main() {
 '''
         self.assertEqual(self.run_cpp(program), '')
 
-    def test_presenting_commit_merges_submit_batch_and_gates_persistent_semaphore(self):
-        tex = self.patched('metal--deps--indium', 'src/indium/texture.cpp')
+    def test_only_presentable_textures_get_a_presentation_semaphore(self):
+        # upstream 12aaa65: a semaphore nobody waits on would stay signaled
+        submission = sources.function(self.patched('metal--deps--indium', 'src/indium/command-buffer.cpp'),
+                                      'Indium::PrivateCommandBuffer::prepareSubmission')
+        self.assertRegex(submission, r'if \(privateTexture->isPresentable\(\)\) \{\s*sema = _privateDevice->getWrappedBinarySemaphore\(')
+
+    def test_released_semaphores_are_retired_by_the_submissions(self):
         cmdbuf = self.patched('metal--deps--indium', 'src/indium/command-buffer.cpp')
-        acquire = body(tex, 'Indium::PrivateTexture::acquirePresentationSemaphore()')
-        self.assertIn('_device->getWrappedBinarySemaphore(needsExportablePresentationSemaphore())', acquire)
-        commit = body(cmdbuf, 'void Indium::PrivateCommandBuffer::commit()')
-        self.assertIn('!_drawablesToPresent.empty()\n\t\t\t\t? privateTexture->acquirePresentationSemaphore()\n\t\t\t\t: _privateDevice->getWrappedBinarySemaphore(privateTexture->needsExportablePresentationSemaphore())', commit)
-        batch_branch = commit.split('if (Indium::submitBatchEnabled()) {', 1)[1].split('\n\t} else {', 1)[0]
-        self.assertIn('appendSubmitBatchItemLocked(_privateDevice, _commandBuffer, frameSample, waitInfos, signalInfos)', batch_branch)
-        self.assertIn('flushSubmitBatchLocked(presenting)', batch_branch)
-        self.assertNotIn('DynamicVK::vkQueueSubmit2', batch_branch)
+        submit = sources.function(cmdbuf, 'Indium::PrivateCommandBuffer::submitReady')
+        self.assertIn('vkQueueSubmit2(_privateDevice->graphicsQueue(), infos.size(), infos.data(), retirement.fence)', submit)
+        self.assertLess(submit.index('struct RetiredBinarySemaphores'), submit.index('std::unique_lock lock(_mutex);'))
+        self.assertIn('Indium::noteBinarySemaphoreWaited(extraWaitSema->semaphore);', cmdbuf)
+        layer = self.patched('metal--deps--indium', 'src/indium-kit/layer.cpp')
+        self.assertLess(layer.index('Indium::noteBinarySemaphoreSignalPending(binarySemaphore->semaphore);'),
+                        layer.index('_acquiredSemaphore = std::move(binarySemaphore);'))
+        self.assertIn('Indium::noteBinarySemaphoreWaited(_acquireSemaphore->semaphore);', layer)
+        device = self.patched('metal--deps--indium', 'src/indium/device.cpp')
+        teardown = device[device.index('Indium::PrivateDevice::~PrivateDevice() {'):]
+        teardown = teardown[:teardown.index('DynamicVK::vkDestroyDevice')]
+        self.assertIn('destroyRetiringBinarySemaphores(_device, _graphicsQueue);', teardown)
+        self.assertIn('destroyRetiringTimelines(_device);', teardown)
+        for name in ('Indium::PrivateDevice::putTimelineSemaphore', 'Indium::PrivateDevice::putBinarySemaphore'):
+            self.assertNotRegex(sources.function(device, name), r'DynamicVK::vkDestroySemaphore\(')
+
+    def test_the_submit_batch_carries_the_retirement_fence(self):
+        # the old persistent presentation semaphore is upstream's presentable-only semaphore (test above); the batch
+        # itself is tested in tests/test_indium_submit_batch.py
+        batch = self.patched('metal--deps--indium', 'src/indium/submit-batch.cpp')
+        flush = sources.function(batch, 'Indium::SubmitBatcher::flushLocked')
+        self.assertLess(flush.index('beginBinaryRetirementSubmit(_device.device())'),
+                        flush.index('vkQueueSubmit2(_device.graphicsQueue(), infos.size(), infos.data(), retirement.fence)'))
+        self.assertIn('finishBinaryRetirementSubmit(_device.device(), _device.graphicsQueue(), retirement, '
+                      'result == VK_SUCCESS);', flush)
 
     def run_cpp(self, text, poison=False):
         """Compile and run; returns the debug log (empty without `poison`)."""

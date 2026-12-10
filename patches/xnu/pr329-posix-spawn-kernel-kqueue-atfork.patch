@@ -7,10 +7,10 @@ Origin: other, darling-lol pull request #329 (merged as 64cd4d85bd68)
 Forwarded: no
 
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
-index dd675730eb79e9440e380bdf2655de40b69c840c..b76039135cc8786fa5ad1b6d37b192987a00fdf4 100644
+index 41be0ded10d15ca388f27319b47de6d0daf449d7..9b3686e62cddc79bea88244b34e8cbdfedebc642 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
-@@ -70,6 +70,16 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
+@@ -76,6 +76,16 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
  		close_internal(pipe[0]);
  
  		_libkernel_functions->posix_spawn_child();

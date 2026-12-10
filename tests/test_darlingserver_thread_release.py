@@ -13,7 +13,7 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import combined_path, patch_file  # noqa: E402,F401
+from patch_sources import combined_path, patch_file, patched_text  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,24 +31,28 @@ def patched_function(patch, path, name):
 
 
 class CheckoutReleasesThreadTests(unittest.TestCase):
+    # #412: upstream darlingserver aca01f82 releases the dying thread's call itself
+    # (Call::Checkout::processCall deactivates it, resets _thread, then replies). The queue
+    # (rclol-checkout-deactivate-guard) keeps the pre-#412 guard against a mismatched call.
     def setUp(self):
-        self.checkout = patched_function('patches/darlingserver.patch', 'src/call.cpp',
-                                         'Call::Checkout::processCall')
+        source = patched_text('darlingserver', 'src/call.cpp')
+        match = re.search(r'^void DarlingServer::Call::Checkout::processCall\(\) \{[\s\S]*?^\};', source, re.M)
+        self.checkout = match.group()
 
     def test_dead_thread_call_is_deactivated_after_the_direct_reply(self):
         body = self.checkout
-        reply = body.index('_sendReply(code);')
-        deactivate = body.index('deactivateCall(')
-        self.assertLess(body.index('_thread.reset();'), reply)
-        self.assertGreater(deactivate, reply, 'deactivate only after the reply was sent')
-        # Only the thread that notifyDead() marked dead, and only while this call is its active one.
-        self.assertRegex(body, r'notifyDead\(\);\s*\n\s*exitingThread = thread;')
-        self.assertIn('exitingThread->activeCall().get() == this', body)
+        died = body.index('if (threadDied) {')
+        reply = body.index('_sendReply(code);', died)
+        self.assertLess(body.index('deactivateCall(self);', died), reply)
+        self.assertLess(body.index('_thread.reset();', died), reply)
+        # Only the thread that notifyDead() marked dead.
+        self.assertRegex(body, r'thread->notifyDead\(\);\s*\n\s*threadDied = true;')
 
     def test_exec_checkout_keeps_its_thread(self):
         # An exec checkout keeps the thread running in the new image; nothing to release.
-        # The patch only carries the hunks around the change, so check the one assignment.
-        self.assertEqual(len(re.findall(r'exitingThread = ', self.checkout)), 1)
+        self.assertEqual(len(re.findall(r'threadDied = true;', self.checkout)), 1)
+        exec_branch = self.checkout[:self.checkout.index('} else {\n\t\t\t\tthread->notifyDead();')]
+        self.assertNotIn('threadDied', exec_branch.split('bool threadDied = false;', 1)[1])
 
     def test_mismatched_call_does_not_take_the_server_down(self):
         # _deactivateCallLocked throws when the thread was interrupted for a signal

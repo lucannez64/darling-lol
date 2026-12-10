@@ -1,5 +1,5 @@
 diff --git a/CFError.c b/CFError.c
-index 91b5a2b..0f7b4eb 100644
+index b8464c2..dc957e3 100644
 --- a/CFError.c
 +++ b/CFError.c
 @@ -30,6 +30,7 @@
@@ -10,7 +10,7 @@ index 91b5a2b..0f7b4eb 100644
  #if DEPLOYMENT_TARGET_MACOSX || DEPLOYMENT_TARGET_EMBEDDED
  #include <mach/mach_error.h>
  #endif
-@@ -380,6 +381,19 @@ CFDictionaryRef CFErrorCopyUserInfo(CFErrorRef err) {
+@@ -400,6 +401,19 @@ CFDictionaryRef CFErrorCopyUserInfo(CFErrorRef err) {
  }
  
  CFStringRef CFErrorCopyDescription(CFErrorRef err) {
@@ -30,7 +30,7 @@ index 91b5a2b..0f7b4eb 100644
      if (CF_IS_OBJC(CFErrorGetTypeID(), err)) {  // Since we have to return a retained result, we need to treat the toll-free bridging specially
          CFStringRef desc = (CFStringRef) CF_OBJC_CALLV((NSError *)err, localizedDescription);
          return desc ? (CFStringRef)CFRetain(desc) : NULL;    // !!! It really should never return nil.
-@@ -389,6 +403,19 @@ CFStringRef CFErrorCopyDescription(CFErrorRef err) {
+@@ -409,6 +423,19 @@ CFStringRef CFErrorCopyDescription(CFErrorRef err) {
  }
  
  CFStringRef CFErrorCopyFailureReason(CFErrorRef err) {
@@ -50,7 +50,7 @@ index 91b5a2b..0f7b4eb 100644
      if (CF_IS_OBJC(CFErrorGetTypeID(), err)) {  // Since we have to return a retained result, we need to treat the toll-free bridging specially
          CFStringRef str = (CFStringRef) CF_OBJC_CALLV((NSError *)err, localizedFailureReason);
          return str ? (CFStringRef)CFRetain(str) : NULL;    // It's possible for localizedFailureReason to return nil
-@@ -398,6 +425,19 @@ CFStringRef CFErrorCopyFailureReason(CFErrorRef err) {
+@@ -418,6 +445,19 @@ CFStringRef CFErrorCopyFailureReason(CFErrorRef err) {
  }
  
  CFStringRef CFErrorCopyRecoverySuggestion(CFErrorRef err) {
@@ -70,126 +70,8 @@ index 91b5a2b..0f7b4eb 100644
      if (CF_IS_OBJC(CFErrorGetTypeID(), err)) {  // Since we have to return a retained result, we need to treat the toll-free bridging specially
          CFStringRef str = (CFStringRef) CF_OBJC_CALLV((NSError *)err, localizedRecoverySuggestion);
          return str ? (CFStringRef)CFRetain(str) : NULL;    // It's possible for localizedRecoverySuggestion to return nil
-diff --git a/CFForwardingPrep.S b/CFForwardingPrep.S
-index a399c43..7f01ce8 100644
---- a/CFForwardingPrep.S
-+++ b/CFForwardingPrep.S
-@@ -216,26 +216,42 @@ __CF_forwarding_prep_1:
-     movq %rsp, %rbp
-     .cfi_def_cfa_register rbp
- 
--    // Copy args from regs into a stack var
--    subq   $0xd0, %rsp
--    movq   %rax, 0xb0(%rsp)
--    movapd %xmm7, 0xa0(%rsp)
--    movapd %xmm6, 0x90(%rsp)
--    movapd %xmm5, 0x80(%rsp)
--    movapd %xmm4, 0x70(%rsp)
--    movapd %xmm3, 0x60(%rsp)
--    movapd %xmm2, 0x50(%rsp)
--    movapd %xmm1, 0x40(%rsp)
-+    // Copy args from regs into a stack var.
-+    // darling-lol: NSMethodSignature lays the frame out as a 0xe0 block whose
-+    // stack arguments start at +0xe0 (0xd0 here, then the saved rbp and the
-+    // return address), so that block must end right at rbp. The return
-+    // storage goes below it: it used to sit at 0xc0-0xef and its xmm slots
-+    // overwrote the saved rbp and the return address.
-+    //   0x00-0x3f  return storage (rax, rdx, xmm0, xmm1)
-+    //   0x40-0x10f the 0xe0 frame handed to ____forwarding___
-+    subq   $0x110, %rsp
-+    movq   %rax, 0xf0(%rsp)
-+    movapd %xmm7, 0xe0(%rsp)
-+    movapd %xmm6, 0xd0(%rsp)
-+    movapd %xmm5, 0xc0(%rsp)
-+    movapd %xmm4, 0xb0(%rsp)
-+    movapd %xmm3, 0xa0(%rsp)
-+    movapd %xmm2, 0x90(%rsp)
-+    movapd %xmm1, 0x80(%rsp)
-+    movapd %xmm0, 0x70(%rsp)
-+    movq   %r9, 0x68(%rsp)
-+    movq   %r8, 0x60(%rsp)
-+    movq   %rcx, 0x58(%rsp)
-+    movq   %rdx, 0x50(%rsp)
-+    movq   %rsi, 0x48(%rsp)
-+    movq   %rdi, 0x40(%rsp)
-+
-+    // darling-lol: clear the return storage first, as the i386 path does. A
-+    // -forwardInvocation: that sets no return value (Darling's "v@:" stubs)
-+    // then returns nil/0 instead of whatever was on the stack.
-+    xorps  %xmm0, %xmm0
-+    movapd %xmm0, (%rsp)
-+    movapd %xmm0, 0x10(%rsp)
-+    movapd %xmm0, 0x20(%rsp)
-     movapd %xmm0, 0x30(%rsp)
--    movq   %r9, 0x28(%rsp)
--    movq   %r8, 0x20(%rsp)
--    movq   %rcx, 0x18(%rsp)
--    movq   %rdx, 0x10(%rsp)
--    movq   %rsi, 8(%rsp)
--    movq   %rdi, (%rsp)
- 
--    movq   %rsp, %rdi
--    leaq   0xc0(%rsp), %rsi
-+    leaq   0x40(%rsp), %rdi
-+    movq   %rsp, %rsi
-     call   ____forwarding___ // call through
- 
-     cmpq   $0, %rax          // check for forwarding completion
-@@ -246,10 +262,10 @@ __CF_forwarding_prep_1:
-     // and jump back to our caller
- 
-     // here's how we get the return values (see NSInvoke-x86.S)
--    movq   0xc0(%rsp), %rax
--    movq   0xc8(%rsp), %rdx
--    movapd 0xd0(%rsp), %xmm0
--    movapd 0xe0(%rsp), %xmm1
-+    movq   (%rsp), %rax
-+    movq   0x8(%rsp), %rdx
-+    movapd 0x10(%rsp), %xmm0
-+    movapd 0x20(%rsp), %xmm1
- 
-     movq   %rbp, %rsp
-     pop    %rbp
-@@ -259,21 +275,22 @@ __CF_forwarding_prep_1:
- Lfail:
-     // if we got a non-nil value, it's our forwarding target
-     movq   %rax, %rdi
--    movq   0x80(%rsp), %rax
--    movapd 0xa0(%rsp), %xmm7
--    movapd 0x90(%rsp), %xmm6
--    movapd 0x80(%rsp), %xmm5
--    movapd 0x70(%rsp), %xmm4
--    movapd 0x60(%rsp), %xmm3
--    movapd 0x50(%rsp), %xmm2
--    movapd 0x40(%rsp), %xmm1
--    movapd 0x30(%rsp), %xmm0
--    movq   0x28(%rsp), %r9
--    movq   0x20(%rsp), %r8
--    movq   0x18(%rsp), %rcx
--    movq   0x10(%rsp), %rdx
--    movq   8(%rsp), %rsi
--    // movq   (%rsp), %rdi // self overwritten
-+    // darling-lol: rax was saved at 0xf0; this used to reload xmm5's slot.
-+    movq   0xf0(%rsp), %rax
-+    movapd 0xe0(%rsp), %xmm7
-+    movapd 0xd0(%rsp), %xmm6
-+    movapd 0xc0(%rsp), %xmm5
-+    movapd 0xb0(%rsp), %xmm4
-+    movapd 0xa0(%rsp), %xmm3
-+    movapd 0x90(%rsp), %xmm2
-+    movapd 0x80(%rsp), %xmm1
-+    movapd 0x70(%rsp), %xmm0
-+    movq   0x68(%rsp), %r9
-+    movq   0x60(%rsp), %r8
-+    movq   0x58(%rsp), %rcx
-+    movq   0x50(%rsp), %rdx
-+    movq   0x48(%rsp), %rsi
-+    // movq   0x40(%rsp), %rdi // self overwritten
- 
-     movq   %rbp, %rsp
-     pop    %rbp
 diff --git a/CFRunLoop.c b/CFRunLoop.c
-index e932ea5..4cebd91 100644
+index 3fcdf19..bb91829 100644
 --- a/CFRunLoop.c
 +++ b/CFRunLoop.c
 @@ -27,6 +27,7 @@
@@ -200,9 +82,9 @@ index e932ea5..4cebd91 100644
  #include <CoreFoundation/CFSet.h>
  #include <CoreFoundation/CFBag.h>
  #include <CoreFoundation/CFNumber.h>
-@@ -38,6 +39,14 @@
- #include <pthread.h>
+@@ -40,6 +41,14 @@
  #include <dispatch/dispatch.h>
+ #endif
  
 +/* Opt-in bounded idle waits while investigating lost Mach run-loop wakeups.
 + * Read configuration at load time, never from syscall wrappers. */
@@ -215,7 +97,7 @@ index e932ea5..4cebd91 100644
  
  #if DEPLOYMENT_TARGET_WINDOWS
  #include <typeinfo.h>
-@@ -2209,6 +2218,8 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
+@@ -2245,6 +2254,8 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
  #define TIMEOUT_INFINITY (~(mach_msg_timeout_t)0)
  
  static Boolean __CFRunLoopServiceMachPort(mach_port_name_t port, mach_msg_header_t **buffer, size_t buffer_size, mach_port_t *livePort, mach_msg_timeout_t timeout, voucher_mach_msg_state_t *voucherState, voucher_t *voucherCopy) {
@@ -224,7 +106,7 @@ index e932ea5..4cebd91 100644
      Boolean originalBuffer = true;
      kern_return_t ret = KERN_SUCCESS;
      for (;;) {		/* In that sleep of death what nightmares may come ... */
-@@ -2417,6 +2428,11 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
+@@ -2482,6 +2493,11 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
  
          Boolean poll = sourceHandledThisLoop || (0ULL == timeout_context->termTSR);
  
@@ -236,25 +118,25 @@ index e932ea5..4cebd91 100644
          if (MACH_PORT_NULL != dispatchPort && !didDispatchPortLastTime) {
  #if DEPLOYMENT_TARGET_MACOSX || DEPLOYMENT_TARGET_EMBEDDED || DEPLOYMENT_TARGET_EMBEDDED_MINI
              msg = (mach_msg_header_t *)msg_buffer;
-@@ -2440,7 +2456,7 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
+@@ -2505,7 +2521,7 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
          // iteration, as this mode could be run re-entrantly and we don't
          // want these ports to get serviced.
  
 -        __CFPortSetInsert(dispatchPort, waitSet);
 +        if (!darlingSkipDispatchSet) __CFPortSetInsert(dispatchPort, waitSet);
-         
- 	__CFRunLoopModeUnlock(rlm);
- 	__CFRunLoopUnlock(rl);
-@@ -2500,7 +2516,7 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
+ #if DARLING_NO_LIBDISPATCH
+         if (MACH_PORT_NULL != timeoutPort) __CFPortSetInsert(timeoutPort, waitSet);
+ #endif
+@@ -2568,7 +2584,7 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
          // want these ports to get serviced. Also, we don't want them left
          // in there if this function returns.
  
 -        __CFPortSetRemove(dispatchPort, waitSet);
 +        if (!darlingSkipDispatchSet) __CFPortSetRemove(dispatchPort, waitSet);
-         
-         __CFRunLoopSetIgnoreWakeUps(rl);
- 
-@@ -2550,7 +2566,11 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
+ #if DARLING_NO_LIBDISPATCH
+         if (MACH_PORT_NULL != timeoutPort) __CFPortSetRemove(timeoutPort, waitSet);
+ #endif
+@@ -2621,7 +2637,11 @@ static int32_t __CFRunLoopRun(CFRunLoopRef rl, CFRunLoopModeRef rlm, CFTimeInter
  #endif
          if (MACH_PORT_NULL == livePort) {
              CFRUNLOOP_WAKEUP_FOR_NOTHING();
@@ -267,7 +149,7 @@ index e932ea5..4cebd91 100644
          } else if (livePort == rl->_wakeUpPort) {
              CFRUNLOOP_WAKEUP_FOR_WAKEUP();
              // do nothing on Mac OS
-@@ -2710,6 +2730,24 @@ CFAbsoluteTime CFRunLoopGetNextTimerFireDate(CFRunLoopRef rl, CFStringRef modeNa
+@@ -2795,6 +2815,24 @@ CFAbsoluteTime CFRunLoopGetNextTimerFireDate(CFRunLoopRef rl, CFStringRef modeNa
      return at;
  }
  
@@ -292,7 +174,7 @@ index e932ea5..4cebd91 100644
  Boolean CFRunLoopIsWaiting(CFRunLoopRef rl) {
      CHECK_FOR_FORK();
      return __CFRunLoopIsSleeping(rl);
-@@ -2719,21 +2757,46 @@ void CFRunLoopWakeUp(CFRunLoopRef rl) {
+@@ -2804,10 +2842,31 @@ void CFRunLoopWakeUp(CFRunLoopRef rl) {
      CHECK_FOR_FORK();
      // This lock is crucial to ignorable wakeups, do not remove it.
      __CFRunLoopLock(rl);
@@ -324,60 +206,7 @@ index e932ea5..4cebd91 100644
  #if DEPLOYMENT_TARGET_MACOSX || DEPLOYMENT_TARGET_EMBEDDED || DEPLOYMENT_TARGET_EMBEDDED_MINI
      kern_return_t ret;
      /* We unconditionally try to send the message, since we don't want
-      * to lose a wakeup, but the send may fail if there is already a
-      * wakeup pending, since the queue length is 1. */
--    ret = __CFSendTrivialMachMessage(rl->_wakeUpPort, 0, MACH_SEND_TIMEOUT, 0);
-+    /* darling-lol: the send is a darlingserver round trip (~50 us); do it after dropping the run loop lock so other
-+     * threads (including the run loop's own thread) do not block on the lock for the duration of the RPC. */
-+    mach_port_t wakePort = rl->_wakeUpPort;
-+    __CFRunLoopUnlock(rl);
-+    ret = __CFSendTrivialMachMessage(wakePort, 0, MACH_SEND_TIMEOUT, 0);
-     if (ret != MACH_MSG_SUCCESS && ret != MACH_SEND_TIMED_OUT) CRASH("*** Unable to send message to wake up port. (%d) ***", ret);
- #elif DEPLOYMENT_TARGET_WINDOWS
-     SetEvent(rl->_wakeUpPort);
--#endif
-     __CFRunLoopUnlock(rl);
-+#endif
- }
- 
- void CFRunLoopStop(CFRunLoopRef rl) {
-@@ -2828,6 +2891,10 @@ void CFRunLoopPerformBlock(CFRunLoopRef rl, CFTypeRef mode, void (^block)(void))
- 
- Boolean CFRunLoopContainsSource(CFRunLoopRef rl, CFRunLoopSourceRef rls, CFStringRef modeName) {
-     CHECK_FOR_FORK();
-+#ifdef DARLING
-+    /* See CFRunLoopAddSource: NULL sources are never contained. */
-+    if (NULL == rls) return false;
-+#endif
-     CFRunLoopModeRef rlm;
-     Boolean hasValue = false;
-     __CFRunLoopLock(rl);
-@@ -2849,6 +2916,13 @@ Boolean CFRunLoopContainsSource(CFRunLoopRef rl, CFRunLoopSourceRef rls, CFStrin
- void CFRunLoopAddSource(CFRunLoopRef rl, CFRunLoopSourceRef rls, CFStringRef modeName) {	/* DOES CALLOUT */
-     CHECK_FOR_FORK();
-     if (__CFRunLoopIsDeallocating(rl)) return;
-+#ifdef DARLING
-+    /* Darling's IOKit has no iokitd, so notification-port lookups can
-+     * legitimately yield NULL where Apple always returns a port.
-+     * Ignore NULL sources instead of crashing (matches the fail-soft
-+     * guards in IOKitUser). */
-+    if (NULL == rls) return;
-+#endif
-     if (!__CFIsValid(rls)) return;
-     Boolean doVer0Callout = false;
-     __CFRunLoopLock(rl);
-@@ -2910,6 +2984,10 @@ void CFRunLoopAddSource(CFRunLoopRef rl, CFRunLoopSourceRef rls, CFStringRef mod
- 
- void CFRunLoopRemoveSource(CFRunLoopRef rl, CFRunLoopSourceRef rls, CFStringRef modeName) {	/* DOES CALLOUT */
-     CHECK_FOR_FORK();
-+#ifdef DARLING
-+    /* See CFRunLoopAddSource: ignore NULL sources. */
-+    if (NULL == rls) return;
-+#endif
-     Boolean doVer0Callout = false, doRLSRelease = false;
-     __CFRunLoopLock(rl);
-     if (modeName == kCFRunLoopCommonModes) {
-@@ -3432,6 +3510,12 @@ void CFRunLoopSourceSignal(CFRunLoopSourceRef rls) {
+@@ -3568,6 +3627,12 @@ void CFRunLoopSourceSignal(CFRunLoopSourceRef rls) {
  	__CFRunLoopSourceSetSignaled(rls);
      }
      __CFRunLoopSourceUnlock(rls);
@@ -390,537 +219,8 @@ index e932ea5..4cebd91 100644
  }
  
  Boolean CFRunLoopSourceIsSignalled(CFRunLoopSourceRef rls) {
-@@ -3966,4 +4050,3 @@ void CFRunLoopTimerSetTolerance(CFRunLoopTimerRef rlt, CFTimeInterval tolerance)
+@@ -4110,4 +4175,3 @@ void CFRunLoopTimerSetTolerance(CFRunLoopTimerRef rlt, CFTimeInterval tolerance)
      }
  #endif
  }
 -
-diff --git a/CFRuntime.c b/CFRuntime.c
-index 6b55812..e22d651 100644
---- a/CFRuntime.c
-+++ b/CFRuntime.c
-@@ -138,6 +138,15 @@ extern void __HALT(void);
- 
- static CFTypeID __kCFNotATypeTypeID = _kCFRuntimeNotATypeID;
- id __NSDictionary0__, __NSArray0__;
-+/* Empty literal expressions use the address of these objects, not a load
-+ * from an object-pointer variable. Match the constant collection layouts. */
-+extern char __NSConstantArrayClass __asm__("_OBJC_CLASS_$_NSConstantArray");
-+extern char __NSConstantDictionaryClass __asm__("_OBJC_CLASS_$_NSConstantDictionary");
-+const struct { const void *isa; uintptr_t count; const void *objects; }
-+    __NSArray0__struct = { &__NSConstantArrayClass, 0, NULL };
-+const struct { const void *isa; uintptr_t hashOptions; uintptr_t count;
-+               const void *keys; const void *objects; }
-+    __NSDictionary0__struct = { &__NSConstantDictionaryClass, 0, 0, NULL, NULL };
- 
- #if !defined (__cplusplus)
- static const CFRuntimeClass __CFNotATypeClass = {
-diff --git a/CFString.c b/CFString.c
-index 162403a..b9ad8a0 100644
---- a/CFString.c
-+++ b/CFString.c
-@@ -6572,3 +6572,24 @@ void CFShowStr(CFStringRef str) {
- #undef HANGUL_TCOUNT
- #undef HANGUL_NCOUNT
- 
-+
-+/* Darling has no locale hyphenation dictionaries. Advertise that capability
-+ * truthfully instead of leaving the macOS APIs absent (which aborts callers
-+ * at lazy symbol binding). Ordinary line wrapping remains available. */
-+Boolean CFStringIsHyphenationAvailableForLocale(CFLocaleRef locale) {
-+    (void)locale;
-+    return false;
-+}
-+
-+CFIndex CFStringGetHyphenationLocationBeforeIndex(CFStringRef string,
-+        CFIndex location, CFRange limitRange, CFOptionFlags options,
-+        CFLocaleRef locale, UTF32Char *character) {
-+    (void)string;
-+    (void)location;
-+    (void)limitRange;
-+    (void)options;
-+    (void)locale;
-+    if (character != NULL)
-+        *character = 0;
-+    return kCFNotFound;
-+}
-diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 27864ad..e5cf047 100644
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -123,6 +123,7 @@ set(cf_sources
- 	NSCache.m
- 	NSCalendar.m
- 	NSCFType.m
-+	NSConstantCollections.m
- 	NSConstantString.m
- 	NSData.m
- 	NSDateComponents.m
-diff --git a/NSArray.m b/NSArray.m
-index 30ac9df..3111ad1 100644
---- a/NSArray.m
-+++ b/NSArray.m
-@@ -1232,6 +1232,15 @@ SINGLETON_RR()
-     return success;
- }
- 
-+- (BOOL)writeToURL:(NSURL *)url error:(NSError **)error
-+{
-+    BOOL success = [self writeToURL:url atomically:YES];
-+    if (!success && error != NULL) {
-+        *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil];
-+    }
-+    return success;
-+}
-+
- - (void)makeObjectsPerformSelector:(SEL)sel
- {
-     [self makeObjectsPerformSelector:sel withObject:nil];
-@@ -1730,7 +1739,7 @@ SINGLETON_RR()
- + (instancetype)arrayWithContentsOfURL:(NSURL *)url error:(NSError**)error
- {
-     NSArray* tmp = [self arrayWithContentsOfURL:url];
--    if (tmp == nil) {
-+    if (tmp == nil && error != NULL) {
-         *error = [NSError errorWithDomain:@"NSArrayErrorDomain" code:-1 userInfo:nil];
-     }
-     return tmp;
-diff --git a/NSConstantCollections.m b/NSConstantCollections.m
-new file mode 100644
-index 0000000..cebac5a
---- /dev/null
-+++ b/NSConstantCollections.m
-@@ -0,0 +1,171 @@
-+//
-+//  NSConstantCollections.m
-+//  CoreFoundation
-+//
-+//  The collection literals clang emits when it knows their contents at compile
-+//  time. When a translation unit is built for a macOS 11 or newer runtime,
-+//  clang turns `@[a, b]` into a statically allocated struct whose first word is
-+//  the class and whose remaining words are the count and the object pointers,
-+//  and it binds that class to NSConstantArray. An empty `@[]` is a reference to
-+//  the object __NSArray0__struct instead. Dictionaries work the same
-+//  way with NSConstantDictionary and __NSDictionary0__struct.
-+//
-+//  Darling only provided __NSArray0__ / __NSDictionary0__, so an application
-+//  built with such a compiler failed to bind at launch:
-+//
-+//      dyld: Symbol not found: _OBJC_CLASS_$_NSConstantIntegerNumber
-+//      dyld: Symbol not found: ___NSArray0__struct
-+//
-+//  The instance layouts below are exactly the ones clang emits (see
-+//  CGObjCMac.cpp, GenerateConstantNSArray / GenerateConstantNSDictionary):
-+//
-+//      struct { Class isa; NSUInteger count; id const *objects; }
-+//      struct { Class isa; NSUInteger hashOptions; NSUInteger count;
-+//               id const *keys; id const *objects; }
-+//
-+//  The instances live in the calling image's read-only data, are never
-+//  deallocated and can be retained from anywhere, so the memory-management
-+//  methods are no-ops and copying returns the same object.
-+
-+#import <Foundation/NSArray.h>
-+#import <Foundation/NSDictionary.h>
-+#import <Foundation/NSEnumerator.h>
-+#import <Foundation/NSException.h>
-+#import <Foundation/NSObjCRuntime.h>
-+
-+#import "NSObjectInternal.h"
-+
-+@interface NSConstantArray : NSArray {
-+    NSUInteger _count;
-+    id const *_objects;
-+}
-+@end
-+
-+@interface NSConstantDictionary : NSDictionary {
-+    NSUInteger _hashOptions;
-+    NSUInteger _count;
-+    id const *_keys;
-+    id const *_objects;
-+}
-+@end
-+
-+@implementation NSConstantArray
-+
-+- (NSUInteger)count
-+{
-+    return _count;
-+}
-+
-+- (id)objectAtIndex:(NSUInteger)idx
-+{
-+    if (idx >= _count)
-+    {
-+        [NSException raise:NSRangeException
-+                    format:@"index %lu beyond bounds of constant array (count %lu)",
-+                           (unsigned long)idx, (unsigned long)_count];
-+    }
-+    return _objects[idx];
-+}
-+
-+- (void)getObjects:(id __unsafe_unretained [])objects range:(NSRange)range
-+{
-+    if (range.location > _count || range.length > _count - range.location)
-+    {
-+        [NSException raise:NSRangeException
-+                    format:@"range {%lu, %lu} beyond bounds of constant array (count %lu)",
-+                           (unsigned long)range.location, (unsigned long)range.length,
-+                           (unsigned long)_count];
-+    }
-+    for (NSUInteger i = 0; i < range.length; ++i)
-+    {
-+        objects[i] = _objects[range.location + i];
-+    }
-+}
-+
-+- (id)copyWithZone:(NSZone *)zone
-+{
-+    return self;
-+}
-+
-+- (id)retain
-+{
-+    return self;
-+}
-+
-+- (oneway void)release
-+{
-+}
-+
-+- (id)autorelease
-+{
-+    return self;
-+}
-+
-+- (NSUInteger)retainCount
-+{
-+    return NSUIntegerMax;
-+}
-+
-+- (void)dealloc
-+{
-+}
-+
-+@end
-+
-+@implementation NSConstantDictionary
-+
-+- (NSUInteger)count
-+{
-+    return _count;
-+}
-+
-+- (id)objectForKey:(id)key
-+{
-+    if (key == nil)
-+    {
-+        return nil;
-+    }
-+    for (NSUInteger i = 0; i < _count; ++i)
-+    {
-+        if (_keys[i] == key || [_keys[i] isEqual:key])
-+        {
-+            return _objects[i];
-+        }
-+    }
-+    return nil;
-+}
-+
-+- (NSEnumerator *)keyEnumerator
-+{
-+    return [[[[NSArray alloc] initWithObjects:_keys count:_count] autorelease] objectEnumerator];
-+}
-+
-+- (id)copyWithZone:(NSZone *)zone
-+{
-+    return self;
-+}
-+
-+- (id)retain
-+{
-+    return self;
-+}
-+
-+- (oneway void)release
-+{
-+}
-+
-+- (id)autorelease
-+{
-+    return self;
-+}
-+
-+- (NSUInteger)retainCount
-+{
-+    return NSUIntegerMax;
-+}
-+
-+- (void)dealloc
-+{
-+}
-+
-+@end
-diff --git a/NSDictionary.m b/NSDictionary.m
-index a3da56a..64caf09 100644
---- a/NSDictionary.m
-+++ b/NSDictionary.m
-@@ -509,7 +509,7 @@ SINGLETON_RR()
-     // TODO: we should actually pass along any error we get to the user so they have more info
-     // this is just a quick and dirty implementation
-     NSDictionary* tmp = [self dictionaryWithContentsOfURL:url];
--    if (tmp == nil) {
-+    if (tmp == nil && error != NULL) {
-         *error = [NSError errorWithDomain:@"NSDictionaryErrorDomain" code:-1 userInfo:nil];
-     }
-     return tmp;
-@@ -732,7 +732,7 @@ SINGLETON_RR()
- - (id)initWithContentsOfURL:(NSURL *)url error:(NSError **)error
- {
-     NSDictionary* tmp = [self initWithContentsOfURL:url];
--    if (tmp == nil) {
-+    if (tmp == nil && error != NULL) {
-         *error = [NSError errorWithDomain:@"NSDictionaryErrorDomain" code:-1 userInfo:nil];
-     }
-     return tmp;
-@@ -986,6 +986,15 @@ static NSString *_getDescription(id obj, id locale, int level)
-     return success;
- }
- 
-+- (BOOL)writeToURL:(NSURL *)url error:(NSError **)error
-+{
-+    BOOL success = [self writeToURL:url atomically:YES];
-+    if (!success && error != NULL) {
-+        *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil];
-+    }
-+    return success;
-+}
-+
- - (NSArray *)keysSortedByValueUsingSelector:(SEL)comparator
- {
-     return [[self allKeys] sortedArrayUsingComparator:^NSComparisonResult(id obj1, id obj2) {
-diff --git a/NSNumber.m b/NSNumber.m
-index 7f15af6..f7d35ca 100644
---- a/NSNumber.m
-+++ b/NSNumber.m
-@@ -16,6 +16,82 @@ CF_EXPORT CFNumberType _CFNumberGetType(CFNumberRef num);
- CF_EXPORT CFNumberType _CFNumberGetType2(CFNumberRef number);
- CF_EXPORT CFStringRef __CFNumberCreateFormattingDescription(CFAllocatorRef allocator, CFTypeRef cf, CFDictionaryRef formatOptions);
- 
-+/* CFNumberCompare reads the CFNumber header of its arguments. A constant number
-+ * literal (Foundation's NSConstantIntegerNumber and friends) is an ordinary
-+ * NSNumber subclass with a plain object header, so hand those comparisons to the
-+ * NSNumber accessors instead of letting `__NSCFNumber -compare:` treat it as a
-+ * CFNumber. Without this, comparing a created number against a literal reported
-+ * an arbitrary order, so `[@42 isEqual:@42]` from either side was false. */
-+static BOOL _NSTypeIsFloating(const char *type)
-+{
-+    return type != NULL && (*type == _C_FLT || *type == _C_DBL);
-+}
-+
-+static BOOL _NSTypeIsUnsigned(const char *type)
-+{
-+    switch (type ? *type : '\0')
-+    {
-+        case _C_UCHR:
-+        case _C_USHT:
-+        case _C_UINT:
-+        case _C_ULNG:
-+        case _C_ULNG_LNG:
-+            return YES;
-+        default:
-+            return NO;
-+    }
-+}
-+
-+static NSComparisonResult _NSCompareNonCFNumber(id self, id other)
-+{
-+    const char *type = [self objCType];
-+    const char *otherType = [other objCType];
-+
-+    if (_NSTypeIsFloating(type) || _NSTypeIsFloating(otherType))
-+    {
-+        double value = [self doubleValue];
-+        double otherValue = [other doubleValue];
-+        if (value != value || otherValue != otherValue)
-+        {
-+            /* Match CFNumberCompare: NaN equals NaN and orders below every
-+             * non-negative number (above negatives). */
-+            if (value != value && otherValue != otherValue) return NSOrderedSame;
-+            if (value != value) return __builtin_signbit(otherValue) ? NSOrderedDescending : NSOrderedAscending;
-+            return __builtin_signbit(value) ? NSOrderedAscending : NSOrderedDescending;
-+        }
-+        if (value < otherValue) return NSOrderedAscending;
-+        if (value > otherValue) return NSOrderedDescending;
-+        return NSOrderedSame;
-+    }
-+    if (_NSTypeIsUnsigned(type) && _NSTypeIsUnsigned(otherType))
-+    {
-+        unsigned long long value = [self unsignedLongLongValue];
-+        unsigned long long otherValue = [other unsignedLongLongValue];
-+        if (value < otherValue) return NSOrderedAscending;
-+        if (value > otherValue) return NSOrderedDescending;
-+        return NSOrderedSame;
-+    }
-+    if (_NSTypeIsUnsigned(type) != _NSTypeIsUnsigned(otherType))
-+    {
-+        BOOL selfUnsigned = _NSTypeIsUnsigned(type);
-+        id signedNumber = selfUnsigned ? other : self;
-+        if ([signedNumber longLongValue] < 0)
-+            return selfUnsigned ? NSOrderedDescending : NSOrderedAscending;
-+        unsigned long long value = [self unsignedLongLongValue];
-+        unsigned long long otherValue = [other unsignedLongLongValue];
-+        if (value < otherValue) return NSOrderedAscending;
-+        if (value > otherValue) return NSOrderedDescending;
-+        return NSOrderedSame;
-+    }
-+
-+    /* Both remaining operands are signed. */
-+    long long value = [self longLongValue];
-+    long long otherValue = [other longLongValue];
-+    if (value < otherValue) return NSOrderedAscending;
-+    if (value > otherValue) return NSOrderedDescending;
-+    return NSOrderedSame;
-+}
-+
- CF_PRIVATE
- @interface __NSCFNumber : __NSCFType
- @end
-@@ -39,12 +107,28 @@ CF_PRIVATE
-         @throw [NSException exceptionWithName:NSInvalidArgumentException reason:@"nil argument" userInfo:nil];
-         return NSOrderedSame;
-     }
-+    if (!_CFIsCFObject(other))
-+    {
-+        return _NSCompareNonCFNumber(self, other);
-+    }
-     return (NSComparisonResult)CFNumberCompare((CFNumberRef)self, (CFNumberRef)other, NULL);
- }
- 
- - (NSComparisonResult)_reverseCompare:(id)other
- {
--    CFComparisonResult result = CFNumberCompare((CFNumberRef)self, (CFNumberRef)other, NULL);
-+    CFComparisonResult result;
-+    if (!_CFIsCFObject(other))
-+    {
-+        switch (_NSCompareNonCFNumber(self, other)) {
-+            case NSOrderedAscending:
-+                return NSOrderedDescending;
-+            case NSOrderedDescending:
-+                return NSOrderedAscending;
-+            default:
-+                return NSOrderedSame;
-+        }
-+    }
-+    result = CFNumberCompare((CFNumberRef)self, (CFNumberRef)other, NULL);
-     switch (result) {
-         case kCFCompareLessThan:
-             return NSOrderedDescending;
-@@ -388,6 +472,14 @@ CF_PRIVATE
-     {
-         return NSOrderedAscending;
-     }
-+    else if (!_CFIsCFObject(other))
-+    {
-+        double value = self == (id)kCFBooleanTrue ? 1.0 : 0.0;
-+        double otherValue = [other doubleValue];
-+        if (value < otherValue) return NSOrderedDescending;
-+        if (value > otherValue) return NSOrderedAscending;
-+        return NSOrderedSame;
-+    }
-     else
-     {
-         CFComparisonResult result = CFNumberCompare((CFNumberRef)self, (CFNumberRef)other, NULL);
-@@ -401,6 +493,7 @@ CF_PRIVATE
-                 return NSOrderedSame;
-         }
-     }
-+    return NSOrderedSame;
- }
- 
- - (BOOL)_getValue:(void *)val forType:(CFNumberType)type
-diff --git a/NSURL.m b/NSURL.m
-index 1a020de..28f08b2 100644
---- a/NSURL.m
-+++ b/NSURL.m
-@@ -43,6 +43,7 @@ NSString *const NSURLLinkCountKey = @"NSURLLinkCountKey";
- NSString *const NSURLParentDirectoryURLKey = @"NSURLParentDirectoryURLKey";
- NSString *const NSURLVolumeURLKey = @"NSURLVolumeURLKey";
- NSString *const NSURLTypeIdentifierKey = @"NSURLTypeIdentifierKey";
-+NSString *const NSURLContentTypeKey = @"NSURLContentTypeKey";
- NSString *const NSURLLocalizedTypeDescriptionKey = @"NSURLLocalizedTypeDescriptionKey";
- NSString *const NSURLLabelNumberKey = @"NSURLLabelNumberKey";
- NSString *const NSURLLabelColorKey = @"NSURLLabelColorKey";
-@@ -1117,3 +1118,28 @@ Boolean CFURLResourceIsReachable(CFURLRef url, CFErrorRef *error)
- }
- 
- @end
-+
-+/* darling-lol: file security accessors linked by the current Riot Client's
-+ * updater (ShipIt). Darling creates no CFFileSecurity objects, so there is never
-+ * a mode to read and no change is applied. */
-+#import <CoreFoundation/CFFileSecurity.h>
-+
-+Boolean CFFileSecurityGetMode(CFFileSecurityRef fileSec, mode_t *mode)
-+{
-+    return false;
-+}
-+
-+Boolean CFFileSecuritySetMode(CFFileSecurityRef fileSec, mode_t mode)
-+{
-+    return false;
-+}
-+
-+Boolean CFFileSecuritySetOwner(CFFileSecurityRef fileSec, uid_t owner)
-+{
-+    return false;
-+}
-+
-+Boolean CFFileSecuritySetGroup(CFFileSecurityRef fileSec, gid_t group)
-+{
-+    return false;
-+}
-diff --git a/NSCalendar.m b/NSCalendar.m
-index 24ea539..03c6276 100644
---- a/NSCalendar.m
-+++ b/NSCalendar.m
-@@ -15,22 +15,22 @@ extern CFDateRef CFCalendarCopyGregorianStartDate(CFCalendarRef calendar);
- extern Boolean _CFCalendarDecomposeAbsoluteTimeV(CFCalendarRef calendar, CFAbsoluteTime at, const char *componentDesc, int **componentVector, int count);
- extern Boolean _CFCalendarGetComponentDifferenceV(CFCalendarRef calendar, CFAbsoluteTime startingAT, CFAbsoluteTime resultAT, CFOptionFlags options, const char *componentDesc, int **vector, int count);
- 
--const NSCalendarIdentifier NSCalendarIdentifierGregorian = @"NSCalendarIdentifierGregorian";
--const NSCalendarIdentifier NSCalendarIdentifierISO8601 = @"NSCalendarIdentifierISO8601";
--const NSCalendarIdentifier NSCalendarIdentifierBuddhist = @"NSCalendarIdentifierBuddhist";
--const NSCalendarIdentifier NSCalendarIdentifierChinese = @"NSCalendarIdentifierChinese";
--const NSCalendarIdentifier NSCalendarIdentifierCoptic = @"NSCalendarIdentifierCoptic";
--const NSCalendarIdentifier NSCalendarIdentifierEthiopicAmeteAlem = @"NSCalendarIdentifierEthiopicAmeteAlem";
--const NSCalendarIdentifier NSCalendarIdentifierEthiopicAmeteMihret = @"NSCalendarIdentifierEthiopicAmeteMihret";
--const NSCalendarIdentifier NSCalendarIdentifierHebrew = @"NSCalendarIdentifierHebrew";
--const NSCalendarIdentifier NSCalendarIdentifierIndian = @"NSCalendarIdentifierIndian";
--const NSCalendarIdentifier NSCalendarIdentifierIslamic = @"NSCalendarIdentifierIslamic";
--const NSCalendarIdentifier NSCalendarIdentifierIslamicCivil = @"NSCalendarIdentifierIslamicCivil";
--const NSCalendarIdentifier NSCalendarIdentifierIslamicTabular = @"NSCalendarIdentifierIslamicTabular";
--const NSCalendarIdentifier NSCalendarIdentifierIslamicUmmAlQura = @"NSCalendarIdentifierIslamicUmmAlQura";
--const NSCalendarIdentifier NSCalendarIdentifierJapanese = @"NSCalendarIdentifierJapanese";
--const NSCalendarIdentifier NSCalendarIdentifierPersian = @"NSCalendarIdentifierPersian";
--const NSCalendarIdentifier NSCalendarIdentifierRepublicOfChina = @"NSCalendarIdentifierRepublicOfChina";
-+const NSCalendarIdentifier NSCalendarIdentifierGregorian = @"gregorian";
-+const NSCalendarIdentifier NSCalendarIdentifierISO8601 = @"iso8601";
-+const NSCalendarIdentifier NSCalendarIdentifierBuddhist = @"buddhist";
-+const NSCalendarIdentifier NSCalendarIdentifierChinese = @"chinese";
-+const NSCalendarIdentifier NSCalendarIdentifierCoptic = @"coptic";
-+const NSCalendarIdentifier NSCalendarIdentifierEthiopicAmeteAlem = @"ethiopic-amete-alem";
-+const NSCalendarIdentifier NSCalendarIdentifierEthiopicAmeteMihret = @"ethiopic";
-+const NSCalendarIdentifier NSCalendarIdentifierHebrew = @"hebrew";
-+const NSCalendarIdentifier NSCalendarIdentifierIndian = @"indian";
-+const NSCalendarIdentifier NSCalendarIdentifierIslamic = @"islamic";
-+const NSCalendarIdentifier NSCalendarIdentifierIslamicCivil = @"islamic-civil";
-+const NSCalendarIdentifier NSCalendarIdentifierIslamicTabular = @"islamic-tbla";
-+const NSCalendarIdentifier NSCalendarIdentifierIslamicUmmAlQura = @"islamic-umalqura";
-+const NSCalendarIdentifier NSCalendarIdentifierJapanese = @"japanese";
-+const NSCalendarIdentifier NSCalendarIdentifierPersian = @"persian";
-+const NSCalendarIdentifier NSCalendarIdentifierRepublicOfChina = @"roc";
- 
- 
- @implementation NSCalendar

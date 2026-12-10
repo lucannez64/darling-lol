@@ -1,382 +1,46 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
-Date: Wed, 11 Nov 2026 19:38:05 +0100
-Subject: fix(compat): Riot Client 142 stops crashing on click, paste and GPU
- startup (rest of #157)
+Date: Mon, 7 Dec 2026 17:12:48 +0100
+Subject: fix(appkit): hand Chromium views a tool tip rect owner
+
+Each tool tip rect is also registered through
+-addTrackingRect:owner:userData:assumeInside: when the view class overrides
+it, with a shared owner whose mouseEntered: and mouseExited: show and hide the
+tool tip, as macOS's tool tip manager does. Chromium captures that owner and
+drives its tool tips through it whenever the text changes; without it they
+stayed up until the pointer left the whole web view. Removing a tool tip
+also calls -removeTrackingRect: with the returned tag, so the view drops the
+owner and its user data before the area is released.
+
+Ported from darling-lol's Riot Client 142 work onto upstream's integer tool
+tip tags; upstream already dismisses the tool tip of a removed area.
 
 Origin: other, darling-lol pull request #175 (merged as 19a4fc17c802)
 Forwarded: no
 
-diff --git a/AppKit/MacWorkspace.m b/AppKit/MacWorkspace.m
-index d566b946edff7fa1fe248b7504df50229252e807..abd7971d446c8110d38bc3cf3b4647fb43753115 100644
---- a/AppKit/MacWorkspace.m
-+++ b/AppKit/MacWorkspace.m
-@@ -126,6 +126,19 @@
-     return LSOpenCFURLRef((CFURLRef) url, NULL) == noErr;
- }
- 
-+// darling-lol: Electron asks which application opens a URL (the Riot Client
-+// does after sign-in); Launch Services knows the default handler.
-+- (NSURL *) URLForApplicationToOpenURL: (NSURL *) url {
-+    if (url == nil)
-+        return nil;
-+    return [(NSURL *) LSCopyDefaultApplicationURLForURL((CFURLRef) url, kLSRolesAll, NULL) autorelease];
-+}
-+
-+- (NSArray<NSURL *> *) URLsForApplicationsToOpenURL: (NSURL *) url {
-+    NSURL *application = [self URLForApplicationToOpenURL: url];
-+    return application ? [NSArray arrayWithObject: application] : [NSArray array];
-+}
-+
- - (BOOL) selectFile: (NSString *) path
-         inFileViewerRootedAtPath: (NSString *) rootedAtPath
- {
-diff --git a/AppKit/NSAppearance.m b/AppKit/NSAppearance.m
-index 8a012925e699876ebec7d83059ba4b1c8099d18f..ed2a77c62375cee487d0098cd76cf60324e7f840 100644
---- a/AppKit/NSAppearance.m
-+++ b/AppKit/NSAppearance.m
-@@ -18,7 +18,12 @@
- */
- 
- #import <AppKit/NSAppearance.h>
-+#import <AppKit/NSApplication.h>
-+#import <AppKit/NSView.h>
-+#import <AppKit/NSWindow.h>
-+#import <Foundation/NSSet.h>
- #import <objc/runtime.h>
-+#include <pthread.h>
- 
- NSString *const NSAppearanceNameAqua = @"NSAppearanceNameAqua";
- NSString *const NSAppearanceNameDarkAqua = @"NSAppearanceNameDarkAqua";
-@@ -42,7 +47,17 @@ NSString *const NSAppearanceNameControlStrip =
-         @"NSAppearanceNameControlStrip"; // Undocumented
- 
- static char NSAppearanceNameKey;
--static __thread NSAppearance *sCurrentDrawingAppearance;
-+static pthread_key_t currentAppearanceKey;
-+static pthread_once_t currentAppearanceOnce = PTHREAD_ONCE_INIT;
-+static int currentAppearanceKeyError;
-+
-+static void releaseThreadAppearance(void *value) {
-+    [(NSAppearance *)value release];
-+}
-+
-+static void createCurrentAppearanceKey(void) {
-+    currentAppearanceKeyError = pthread_key_create(&currentAppearanceKey, releaseThreadAppearance);
-+}
- 
- @implementation NSAppearance
- 
-@@ -68,16 +83,41 @@ static __thread NSAppearance *sCurrentDrawingAppearance;
- }
- 
- + (NSAppearance *) currentDrawingAppearance {
--    return sCurrentDrawingAppearance;
-+    pthread_once(&currentAppearanceOnce, createCurrentAppearanceKey);
-+    return currentAppearanceKeyError == 0 ? pthread_getspecific(currentAppearanceKey) : nil;
-+}
-+
-+/* darling-lol: the appearance set for the current thread, else the
-+ * application's. Darling draws Aqua. */
-++ (NSAppearance *) currentAppearance {
-+    return [self currentDrawingAppearance] ?: [NSApp effectiveAppearance];
-+}
-+
-++ (void) setCurrentAppearance: (NSAppearance *) appearance {
-+    pthread_once(&currentAppearanceOnce, createCurrentAppearanceKey);
-+    if (currentAppearanceKeyError != 0)
-+        return;
-+    NSAppearance *previous = pthread_getspecific(currentAppearanceKey);
-+    NSAppearance *next = [appearance retain];
-+    if (pthread_setspecific(currentAppearanceKey, next) != 0) {
-+        [next release];
-+        return;
-+    }
-+    [previous release];
-+}
-+
-+- (BOOL) allowsVibrancy {
-+    return NO;
- }
- 
- - (void) performAsCurrentDrawingAppearance: (void (^)(void)) block {
--    NSAppearance *previous = sCurrentDrawingAppearance;
--    sCurrentDrawingAppearance = self;
-+    NSAppearance *previous = [[NSAppearance currentDrawingAppearance] retain];
-+    [NSAppearance setCurrentAppearance: self];
-     @try {
-         block();
-     } @finally {
--        sCurrentDrawingAppearance = previous;
-+        [NSAppearance setCurrentAppearance: previous];
-+        [previous release];
-     }
- }
- 
-@@ -96,3 +136,33 @@ static __thread NSAppearance *sCurrentDrawingAppearance;
- }
- 
- @end
-+
-+/* darling-lol: Chromium observes effectiveAppearance with KVO; it changes
-+ * with appearance. NSView had no effectiveAppearance yet. */
-+@implementation NSApplication (DarlingAppearanceKVO)
-+
-++ (NSSet *) keyPathsForValuesAffectingEffectiveAppearance {
-+    return [NSSet setWithObject: @"appearance"];
-+}
-+
-+@end
-+
-+@implementation NSWindow (DarlingAppearanceKVO)
-+
-++ (NSSet *) keyPathsForValuesAffectingEffectiveAppearance {
-+    return [NSSet setWithObject: @"appearance"];
-+}
-+
-+@end
-+
-+@implementation NSView (DarlingAppearance)
-+
-+- (NSAppearance *) effectiveAppearance {
-+    return [self appearance] ?: [[self window] effectiveAppearance] ?: [NSApp effectiveAppearance];
-+}
-+
-++ (NSSet *) keyPathsForValuesAffectingEffectiveAppearance {
-+    return [NSSet setWithObject: @"appearance"];
-+}
-+
-+@end
-diff --git a/AppKit/NSApplication.m b/AppKit/NSApplication.m
-index 99b50924ab7bd9f3960809e3d2cde7f3766e2e27..d249f7110c1a41921c70963b3f13f7f10870e189 100644
---- a/AppKit/NSApplication.m
-+++ b/AppKit/NSApplication.m
-@@ -1033,6 +1033,16 @@ NSApplication *NSApp = nil;
-     NSUnimplementedMethod();
- }
- 
-+// darling-lol: cooperative activation (macOS 14). The window server cannot
-+// hand activation to another application, so there is nothing to yield.
-+- (void) yieldActivationToApplicationWithBundleIdentifier: (NSString *) bundleIdentifier {
-+    (void) bundleIdentifier;
-+}
-+
-+- (void) yieldActivationToApplication: (NSRunningApplication *) application {
-+    (void) application;
-+}
-+
- - (NSWindow *) modalWindow {
-     return [[_modalStack lastObject] modalWindow];
- }
-diff --git a/AppKit/NSColor.subproj/NSColor.m b/AppKit/NSColor.subproj/NSColor.m
-index a30139618d5383280433081a1d0ab2f3f41a5d92..2b5818484503c20bc535cd9f6c7739657d66f4c6 100644
---- a/AppKit/NSColor.subproj/NSColor.m
-+++ b/AppKit/NSColor.subproj/NSColor.m
-@@ -481,6 +481,97 @@ NSNotificationName const NSSystemColorsDidChangeNotification = @"NSSystemColorsD
-     return [NSColor colorWithCatalogName: @"System" colorName: @"linkColor"];
- }
- 
-+/* darling-lol: system and semantic colors the current Riot Client's Electron
-+ * reads for its theme. They are not in the System color list, so use the light
-+ * (Aqua) values. */
-++ (NSColor *) systemRedColor {
-+    return [NSColor colorWithCalibratedRed: 1.0 green: 0.231 blue: 0.188 alpha: 1];
-+}
-+
-++ (NSColor *) systemOrangeColor {
-+    return [NSColor colorWithCalibratedRed: 1.0 green: 0.584 blue: 0.0 alpha: 1];
-+}
-+
-++ (NSColor *) systemYellowColor {
-+    return [NSColor colorWithCalibratedRed: 1.0 green: 0.8 blue: 0.0 alpha: 1];
-+}
-+
-++ (NSColor *) systemGreenColor {
-+    return [NSColor colorWithCalibratedRed: 0.157 green: 0.804 blue: 0.255 alpha: 1];
-+}
-+
-++ (NSColor *) systemMintColor {
-+    return [NSColor colorWithCalibratedRed: 0.0 green: 0.78 blue: 0.745 alpha: 1];
-+}
-+
-++ (NSColor *) systemTealColor {
-+    return [NSColor colorWithCalibratedRed: 0.349 green: 0.678 blue: 0.769 alpha: 1];
-+}
-+
-++ (NSColor *) systemCyanColor {
-+    return [NSColor colorWithCalibratedRed: 0.333 green: 0.745 blue: 0.941 alpha: 1];
-+}
-+
-++ (NSColor *) systemBlueColor {
-+    return [NSColor colorWithCalibratedRed: 0.0 green: 0.478 blue: 1.0 alpha: 1];
-+}
-+
-++ (NSColor *) systemIndigoColor {
-+    return [NSColor colorWithCalibratedRed: 0.345 green: 0.337 blue: 0.839 alpha: 1];
-+}
-+
-++ (NSColor *) systemPurpleColor {
-+    return [NSColor colorWithCalibratedRed: 0.686 green: 0.322 blue: 0.871 alpha: 1];
-+}
-+
-++ (NSColor *) systemPinkColor {
-+    return [NSColor colorWithCalibratedRed: 1.0 green: 0.176 blue: 0.333 alpha: 1];
-+}
-+
-++ (NSColor *) systemBrownColor {
-+    return [NSColor colorWithCalibratedRed: 0.635 green: 0.518 blue: 0.369 alpha: 1];
-+}
-+
-++ (NSColor *) systemGrayColor {
-+    return [NSColor colorWithCalibratedRed: 0.557 green: 0.557 blue: 0.576 alpha: 1];
-+}
-+
-++ (NSColor *) secondaryLabelColor {
-+    return [NSColor colorWithCalibratedRed: 0 green: 0 blue: 0 alpha: 0.5];
-+}
-+
-++ (NSColor *) tertiaryLabelColor {
-+    return [NSColor colorWithCalibratedRed: 0 green: 0 blue: 0 alpha: 0.26];
-+}
-+
-++ (NSColor *) quaternaryLabelColor {
-+    return [NSColor colorWithCalibratedRed: 0 green: 0 blue: 0 alpha: 0.1];
-+}
-+
-++ (NSColor *) placeholderTextColor {
-+    return [NSColor colorWithCalibratedRed: 0 green: 0 blue: 0 alpha: 0.25];
-+}
-+
-++ (NSColor *) separatorColor {
-+    return [NSColor colorWithCalibratedRed: 0 green: 0 blue: 0 alpha: 0.1];
-+}
-+
-++ (NSColor *) findHighlightColor {
-+    return [NSColor colorWithCalibratedRed: 1.0 green: 1.0 blue: 0.0 alpha: 1];
-+}
-+
-++ (NSColor *) underPageBackgroundColor {
-+    return [NSColor colorWithCalibratedRed: 0.588 green: 0.588 blue: 0.588 alpha: 1];
-+}
-+
-++ (NSColor *) windowFrameTextColor {
-+    return [NSColor colorWithCalibratedRed: 0 green: 0 blue: 0 alpha: 0.85];
-+}
-+
-++ (NSColor *) scrubberTexturedBackgroundColor {
-+    return [NSColor colorWithCalibratedRed: 0.2 green: 0.2 blue: 0.2 alpha: 1];
-+}
-+
- + (NSColor *) selectedContentBackgroundColor {
-     return [NSColor colorWithCatalogName: @"System"
-                                colorName: @"selectedContentBackgroundColor"];
-diff --git a/AppKit/NSResponder.m b/AppKit/NSResponder.m
-index 3f6e4146bb7036441c4ce2127f8beb39aa54ddff..7a18ff4b9e28fbc9fe6a3f34c231f9b9bbdd5c01 100644
---- a/AppKit/NSResponder.m
-+++ b/AppKit/NSResponder.m
-@@ -292,6 +292,10 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
-     [_nextResponder performSelector: _cmd withObject: event];
- }
- 
-+- (void) smartMagnifyWithEvent: (NSEvent *) event {
-+    [_nextResponder performSelector: _cmd withObject: event];
-+}
-+
- - (void) beginGestureWithEvent: (NSEvent *) event {
-     [_nextResponder performSelector: _cmd withObject: event];
- }
-@@ -304,6 +308,10 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
-     [_nextResponder performSelector: _cmd withObject: event];
- }
- 
-+- (void) quickLookWithEvent: (NSEvent *) event {
-+    [_nextResponder performSelector: _cmd withObject: event];
-+}
-+
- - (void) mouseUp: (NSEvent *) event {
-     [_nextResponder performSelector: _cmd withObject: event];
- }
-diff --git a/AppKit/NSRunningApplication.m b/AppKit/NSRunningApplication.m
-index 2a7d078a5c724aa807dbba20b4e6c6416e4f1800..de49da90ecc8094d6290f45e8d6d2eb0e72ecf9f 100644
---- a/AppKit/NSRunningApplication.m
-+++ b/AppKit/NSRunningApplication.m
-@@ -37,6 +37,10 @@
-     return [[[self alloc] initWithProcessIdentifier: processIdentifier] autorelease];
- }
- 
-++ (NSRunningApplication *) currentApplication {
-+    return [self runningApplicationWithProcessIdentifier: getpid()];
-+}
-+
- - (pid_t) processIdentifier {
-     return _processIdentifier;
- }
-diff --git a/AppKit/NSScreen.m b/AppKit/NSScreen.m
-index 8471f6e7ac06ec04c5c99eabe1fc3314e156562b..465a8c6b154fa331d4082e6963f6423f5db95b6f 100644
---- a/AppKit/NSScreen.m
-+++ b/AppKit/NSScreen.m
-@@ -135,6 +135,39 @@ NSNotificationName const NSScreenColorSpaceDidChangeNotification = @"NSScreenCol
-     return @{ @"NSScreenNumber": [NSNumber numberWithUnsignedInt: 1] };
- }
- 
-+/* darling-lol: display properties the current Riot Client's Electron reads
-+ * (ui/display). Screens here are SDR, have no notch or safe-area insets, and
-+ * refresh at the rate of the current display mode. */
-+- (NSEdgeInsets) safeAreaInsets {
-+    return NSEdgeInsetsMake(0, 0, 0, 0);
-+}
-+
-+- (NSRect) auxiliaryTopLeftArea {
-+    return NSZeroRect;
-+}
-+
-+- (NSRect) auxiliaryTopRightArea {
-+    return NSZeroRect;
-+}
-+
-+- (NSInteger) maximumFramesPerSecond {
-+    double rate = 0;
-+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(_directDisplayID != 0 ? _directDisplayID : CGMainDisplayID());
-+    if (mode != NULL) {
-+        rate = CGDisplayModeGetRefreshRate(mode);
-+        CGDisplayModeRelease(mode);
-+    }
-+    return rate >= 1.0 ? (NSInteger) (rate + 0.5) : 60;
-+}
-+
-+- (NSTimeInterval) displayUpdateGranularity {
-+    return 0.0;
-+}
-+
-+- (NSTimeInterval) lastDisplayUpdateTimestamp {
-+    return 0.0;
-+}
-+
- @end
- 
- @implementation NSScreen (Darling)
 diff --git a/AppKit/NSView.m b/AppKit/NSView.m
-index 305b604d925de17a6fce3b87b13c068d99ca7492..9c57d7d97595ad29f2b3716c0d65fb4725886e33 100644
+index 145226e2627d10bfa674d5ece32e4d528995d278..40f56d2d478f5b1edc9046d8a3a387c4aae794d5 100644
 --- a/AppKit/NSView.m
 +++ b/AppKit/NSView.m
-@@ -37,6 +37,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+@@ -39,6 +39,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
  #import <AppKit/NSRaise.h>
  #import <AppKit/NSScrollView.h>
- #import <AppKit/NSTrackingArea.h>
+ #import <AppKit/NSText.h>
 +#import <AppKit/NSToolTipWindow.h>
+ #import <AppKit/NSTrackingArea.h>
+ #import <AppKit/NSAnimatorProxy.h>
  #import <AppKit/NSView.h>
- #import <AppKit/NSViewBackingLayer.h>
- #import <AppKit/NSWindow-Private.h>
-@@ -75,6 +76,84 @@ const NSViewFullScreenModeOptionKey NSFullScreenModeApplicationPresentationOptio
- - (void) _darlingSetFrame: (NSRect) frame;
+@@ -227,6 +228,94 @@ static void postViewMovedInWindow(NSView *view) {
+ }
  @end
  
 +/* darling-lol: AppKit registers each tool tip rect through
 + * -addTrackingRect:owner:userData:assumeInside: with its tool tip manager as
 + * the owner. Chromium overrides that method to capture the owner, then shows
 + * and hides its tool tip itself by sending the owner mouseEntered: and
-+ * mouseExited: whenever the text changes. Without an owner its tool tips only
-+ * went away when the pointer left the whole web view. */
++ * mouseExited: whenever the text changes; it forgets the owner when AppKit
++ * removes the rect through -removeTrackingRect:. Without an owner its tool
++ * tips only went away when the pointer left the whole web view. */
 +@interface NSToolTipRectOwner : NSObject
 ++ (NSToolTipRectOwner *) sharedOwner;
 +@end
@@ -390,457 +54,119 @@ index 305b604d925de17a6fce3b87b13c068d99ca7492..9c57d7d97595ad29f2b3716c0d65fb47
 +    return owner;
 +}
 +
-+- (void) _hideToolTip {
-+    NSToolTipWindow *toolTipWindow = [NSToolTipWindow sharedToolTipWindow];
-+
-+    [NSObject cancelPreviousPerformRequestsWithTarget: toolTipWindow
-+                                             selector: @selector(orderFront:)
-+                                               object: nil];
-+    [toolTipWindow orderOut: nil];
-+    [toolTipWindow _setTrackingArea: nil];
-+}
-+
++// The event's user data is the tool tip area AppKit passed with the owner.
 +- (void) mouseEntered: (NSEvent *) event {
 +    NSTrackingArea *area = (NSTrackingArea *) [event userData];
++    NSToolTipWindow *toolTipWindow = [NSToolTipWindow sharedToolTipWindow];
 +    NSView *view = [area _view];
++    NSWindow *window = [view window];
 +    id owner = [area owner];
 +    NSString *toolTip = nil;
 +
-+    [self _hideToolTip];
-+    if (area == nil || view == nil)
++    [toolTipWindow _dismiss];
++    if (window == nil)
 +        return;
 +
 +    if ([owner respondsToSelector: @selector(view:stringForToolTip:point:userData:)]) {
-+        NSPoint point = [view convertPoint: [[view window] mouseLocationOutsideOfEventStream]
-+                                  fromView: nil];
-+        toolTip = [owner view: view
-+             stringForToolTip: area
-+                        point: point
-+                     userData: [area userInfo]];
++        NSPoint point = [view convertPoint: [window mouseLocationOutsideOfEventStream] fromView: nil];
++        toolTip = [owner view: view stringForToolTip: [area _tag] point: point userData: [area userInfo]];
 +    } else {
 +        toolTip = [owner description];
 +    }
 +    if ([toolTip length] == 0)
 +        return;
 +
-+    NSToolTipWindow *toolTipWindow = [NSToolTipWindow sharedToolTipWindow];
 +    NSTimeInterval delay = (NSTimeInterval) [[NSUserDefaults standardUserDefaults]
 +                                   integerForKey: @"NSInitialToolTipDelay"] / 1000.;
-+
 +    [toolTipWindow setToolTip: toolTip];
-+    [toolTipWindow _setTrackingArea: area];
++    [toolTipWindow _setTrackingArea: area inWindow: window];
 +    [toolTipWindow performSelector: @selector(orderFront:)
 +                        withObject: nil
 +                        afterDelay: delay > 0. ? delay : 2.];
 +}
 +
 +- (void) mouseExited: (NSEvent *) event {
-+    (void) event;
-+    [self _hideToolTip];
++    NSToolTipWindow *toolTipWindow = [NSToolTipWindow _existingSharedToolTipWindow];
++
++    if ([toolTipWindow _trackingArea] == (NSTrackingArea *) [event userData])
++        [toolTipWindow _dismiss];
 +}
 +
 +@end
 +
-+/* A removed tool tip rect cannot report the pointer leaving it any more. */
-+static void hideToolTipOfArea(NSTrackingArea *area) {
-+    NSToolTipWindow *toolTipWindow = [NSToolTipWindow sharedToolTipWindow];
++static char toolTipRectTagKey;
 +
-+    if ([toolTipWindow _trackingArea] == area)
-+        [[NSToolTipRectOwner sharedOwner] _hideToolTip];
++// A view class that overrides -addTrackingRect:owner:userData:assumeInside:
++// is handed each tool tip rect with its owner, as macOS does.
++static void registerToolTipRect(NSView *view, NSTrackingArea *area) {
++    SEL trackingRect = @selector(addTrackingRect:owner:userData:assumeInside:);
++
++    if ([[view class] instanceMethodForSelector: trackingRect] == [NSView instanceMethodForSelector: trackingRect])
++        return;
++    NSTrackingRectTag tag = [view addTrackingRect: [area rect]
++                                            owner: [NSToolTipRectOwner sharedOwner]
++                                         userData: area
++                                     assumeInside: NO];
++    objc_setAssociatedObject(area, &toolTipRectTagKey, [NSNumber numberWithInteger: tag],
++                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++// A removed tool tip rect is removed from the view that captured it, so it
++// never sends the owner an event for a released area.
++static void unregisterToolTipRect(NSView *view, NSTrackingArea *area) {
++    NSNumber *tag = objc_getAssociatedObject(area, &toolTipRectTagKey);
++
++    if (tag == nil)
++        return;
++    objc_setAssociatedObject(area, &toolTipRectTagKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    [view removeTrackingRect: [tag integerValue]];
 +}
 +
  @implementation NSView
  
- @synthesize identifier = _identifier;
-@@ -1074,6 +1153,19 @@ static inline void buildTransformsIfNeeded(NSView *self) {
-                       point2.y - point1.y);
- }
- 
-+// darling-lol: struct-returning methods Electron sends; a missing one crashes
-+// in Darling's forwarding, which has no stret path. The backing scale is 1.
-+- (NSRect) backingAlignedRect: (NSRect) rect options: (NSAlignmentOptions) options {
-+    (void) options;
-+    return [self centerScanRect: rect];
-+}
-+
-+- (NSRect) accessibilityFrame {
-+    NSRect rect = [self convertRect: [self bounds] toView: nil];
-+    NSWindow *window = [self window];
-+    return window ? [window convertRectToScreen: rect] : rect;
-+}
-+
- - (NSRect) centerScanRect: (NSRect) rect {
-     CGFloat minx = floor(NSMinX(rect) + 0.5);
-     CGFloat miny = floor(NSMinY(rect) + 0.5);
-@@ -1426,10 +1518,19 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ // QUIRK: a new view needs its constraints updated and needs layout, so the first layout pass over it calls
+@@ -2461,6 +2550,7 @@ static int setWindowDepth;
+     [area release];
  
      [self _trackingAreasChanged];
++    registerToolTipRect(self, area);
  
-+    SEL trackingRect = @selector(addTrackingRect:owner:userData:assumeInside:);
-+    if ([[self class] instanceMethodForSelector: trackingRect] !=
-+        [NSView instanceMethodForSelector: trackingRect])
-+        [self addTrackingRect: rect
-+                        owner: [NSToolTipRectOwner sharedOwner]
-+                     userData: area
-+                 assumeInside: NO];
-+
-     return area;
+     return tag;
+ }
+@@ -2483,18 +2573,35 @@ static int setWindowDepth;
  }
  
  - (void) removeToolTip: (NSToolTipTag) tag {
-+    hideToolTipOfArea(tag);
-     [self removeTrackingArea: tag];
++    NSTrackingArea *removed = nil;
++
++    for (NSTrackingArea *area in NS_EXTRA(NSView, self)->_trackingAreas) {
++        if ([area _isToolTip] && [area _isFromTagAPI] && [area _tag] == tag) {
++            removed = [[area retain] autorelease];
++            break;
++        }
++    }
+     [self _removeAreaWithTag: tag];
++    if (removed != nil)
++        unregisterToolTipRect(self, removed);
  }
  
-@@ -1437,8 +1538,11 @@ static inline void buildTransformsIfNeeded(NSView *self) {
-     NSInteger count = [_trackingAreas count];
+ - (void) removeAllToolTips {
+     NSInteger count = [NS_EXTRA(NSView, self)->_trackingAreas count];
++    NSMutableArray *removed = [NSMutableArray array];
  
      while (--count >= 0) {
--        if ([[_trackingAreas objectAtIndex: count] _isToolTip] == YES)
-+        NSTrackingArea *area = [_trackingAreas objectAtIndex: count];
+-        if ([[NS_EXTRA(NSView, self)->_trackingAreas objectAtIndex: count] _isToolTip] == YES)
++        NSTrackingArea *area = [NS_EXTRA(NSView, self)->_trackingAreas objectAtIndex: count];
++
 +        if ([area _isToolTip] == YES) {
-+            hideToolTipOfArea(area);
-             [_trackingAreas removeObjectAtIndex: count];
++            [removed addObject: area];
+             [NS_EXTRA(NSView, self)->_trackingAreas removeObjectAtIndex: count];
 +        }
      }
  
      [self _trackingAreasChanged];
-diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
-index 50c46e0923b845b41e579ddac82f4988a3f8f5d9..8869df17e0bdfcacc0c9806aaa850f2e2ffa49dc 100644
---- a/AppKit/NSWindow.m
-+++ b/AppKit/NSWindow.m
-@@ -678,6 +678,40 @@ static BOOL _allowsAutomaticWindowTabbing;
-     return _frame;
++    for (NSTrackingArea *area in removed)
++        unregisterToolTipRect(self, area);
  }
  
-+// darling-lol: struct-returning methods Electron sends on mouse events. A
-+// missing one crashes in Darling's forwarding, which has no stret path. The
-+// backing scale is 1, so aligning rounds each edge to a whole pixel, and the
-+// content layout rect is the area below the title bar and toolbar, in window
-+// coordinates.
-+- (NSRect) backingAlignedRect: (NSRect) rect options: (NSAlignmentOptions) options {
-+    (void) options;
-+    CGFloat minx = floor(NSMinX(rect) + 0.5);
-+    CGFloat miny = floor(NSMinY(rect) + 0.5);
-+    CGFloat maxx = floor(NSMaxX(rect) + 0.5);
-+    CGFloat maxy = floor(NSMaxY(rect) + 0.5);
-+
-+    return NSMakeRect(minx, miny, maxx - minx, maxy - miny);
-+}
-+
-+- (NSRect) accessibilityFrame {
-+    return _frame;
-+}
-+
-+// darling-lol: private AppKit method. Electron asks it on a mouse down in a
-+// frameless window and drags the window when the answer is -1 (no resize
-+// edge); there is no edge resizing here.
-+- (NSInteger) _resizeDirectionForMouseLocation: (NSPoint) location {
-+    (void) location;
-+    return -1;
-+}
-+
-+- (NSRect) contentLayoutRect {
-+    NSRect result = [self contentRectForFrameRect: _frame];
-+    result.origin.x -= _frame.origin.x;
-+    result.origin.y -= _frame.origin.y;
-+    return result;
-+}
-+
- - (NSWindowStyleMask) styleMask {
-     return _styleMask;
- }
-diff --git a/AppKit/NSWorkspace.m b/AppKit/NSWorkspace.m
-index e0af4f3106c259ae8caf13a5e65363a6a74a1251..fa49e33a1777aba8146fdb20bb85f9a4776265aa 100644
---- a/AppKit/NSWorkspace.m
-+++ b/AppKit/NSWorkspace.m
-@@ -392,6 +392,24 @@ NSNotificationName NSWorkspaceWillUnmountNotification = @"NSWorkspaceWillUnmount
-     return nil;
- }
- 
-+/* darling-lol: accessibility settings Chromium reads and observes with KVO.
-+ * Darling has no assistive technologies or display accommodations. */
-+- (BOOL) isVoiceOverEnabled {
-+    return NO;
-+}
-+
-+- (BOOL) isSwitchControlEnabled {
-+    return NO;
-+}
-+
-+- (BOOL) switchControlEnabled {
-+    return NO;
-+}
-+
-+- (BOOL) accessibilityDisplayShouldInvertColors {
-+    return NO;
-+}
-+
- @end
- 
- @implementation NSWorkspace (CocotronAdditions)
-diff --git a/AppKit/include/AppKit/NSAppearance.h b/AppKit/include/AppKit/NSAppearance.h
-index 204b9bf7fb6eeb09fdf6e3f16e0b7bf60dc041d8..24f5d61fd702bb5da3605e6697fbfffd1dc35280 100644
---- a/AppKit/include/AppKit/NSAppearance.h
-+++ b/AppKit/include/AppKit/NSAppearance.h
-@@ -40,6 +40,10 @@ APPKIT_EXPORT NSString *const NSAppearanceNameControlStrip; // Undocumented
- @interface NSAppearance : NSObject <NSSecureCoding>
- 
- + (NSAppearance *) appearanceNamed: (NSAppearanceName) name;
-++ (NSAppearance *) currentAppearance;
-++ (void) setCurrentAppearance: (NSAppearance *) appearance;
-+
-+@property (readonly) BOOL allowsVibrancy;
- 
- - (NSAppearanceName) name;
- 
-diff --git a/AppKit/include/AppKit/NSApplication.h b/AppKit/include/AppKit/NSApplication.h
-index 32b972117ed30064a59fd9960da5816076539d55..c455d736a87865e5a35eb61856633062d74701ca 100644
---- a/AppKit/include/AppKit/NSApplication.h
-+++ b/AppKit/include/AppKit/NSApplication.h
-@@ -218,6 +218,7 @@ typedef NS_OPTIONS(NSUInteger, NSApplicationPresentationOptions) {
- - (void) updateWindows;
- 
- - (void) activateIgnoringOtherApps: (BOOL) flag;
-+- (void) yieldActivationToApplicationWithBundleIdentifier: (NSString *) bundleIdentifier;
- - (void) deactivate;
- 
- - (NSWindow *) modalWindow;
-diff --git a/AppKit/include/AppKit/NSResponder.h b/AppKit/include/AppKit/NSResponder.h
-index 54e0d9a44538285fd25312448a80c61a843c455d..e4214da539836833c1803626f92ad99eb19fce21 100644
---- a/AppKit/include/AppKit/NSResponder.h
-+++ b/AppKit/include/AppKit/NSResponder.h
-@@ -64,6 +64,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
- 
- - (void) cursorUpdate: (NSEvent *) event;
- - (void) scrollWheel: (NSEvent *) event;
-+- (void) smartMagnifyWithEvent: (NSEvent *) event;
-+- (void) quickLookWithEvent: (NSEvent *) event;
- 
- - (void) mouseUp: (NSEvent *) event;
- - (void) mouseDown: (NSEvent *) event;
-diff --git a/AppKit/include/AppKit/NSRunningApplication.h b/AppKit/include/AppKit/NSRunningApplication.h
-index d8bb21cc35e5b6538e94135a6c3dfe685770448f..9a1586ee368c9ffbef63fff870a9154bb36ca190 100644
---- a/AppKit/include/AppKit/NSRunningApplication.h
-+++ b/AppKit/include/AppKit/NSRunningApplication.h
-@@ -33,6 +33,7 @@ typedef enum {
- 
- + (NSArray<NSRunningApplication *> *) runningApplicationsWithBundleIdentifier: (NSString *) bundleIdentifier;
- + (NSRunningApplication *) runningApplicationWithProcessIdentifier: (pid_t) processIdentifier;
-++ (NSRunningApplication *) currentApplication;
- - (pid_t) processIdentifier;
- - (BOOL) isTerminated;
- - (BOOL) activateWithOptions: (NSUInteger) options;
-diff --git a/AppKit/include/AppKit/NSView.h b/AppKit/include/AppKit/NSView.h
-index 581991d156cabf6abefff0df71caa39d219f47f6..dc6faecbe131be6ec79a31f8a4631e740d542063 100644
---- a/AppKit/include/AppKit/NSView.h
-+++ b/AppKit/include/AppKit/NSView.h
-@@ -236,6 +236,7 @@ APPKIT_EXPORT const NSViewFullScreenModeOptionKey NSFullScreenModeApplicationPre
- - (NSRect) convertRect: (NSRect) rect fromView: (NSView *) viewOrNil;
- - (NSRect) convertRect: (NSRect) rect toView: (NSView *) viewOrNil;
- - (NSRect) centerScanRect: (NSRect) rect;
-+- (NSRect) backingAlignedRect: (NSRect) rect options: (NSAlignmentOptions) options;
- 
- - (void) setFrame: (NSRect) frame;
- - (void) setFrameSize: (NSSize) size;
-diff --git a/AppKit/include/AppKit/NSWindow.h b/AppKit/include/AppKit/NSWindow.h
-index c6e86596a601154c9c338401e13607b93a4eecef..1cadc5f4ffa8c4e09fbbb1036067e77dcbfa31e3 100644
---- a/AppKit/include/AppKit/NSWindow.h
-+++ b/AppKit/include/AppKit/NSWindow.h
-@@ -312,6 +312,8 @@ APPKIT_EXPORT const NSNotificationName NSWindowDidExposeNotification;
- - (NSWindowLevel) level;
- @property(readonly) NSRect frame;
- - (NSRect) frame;
-+@property(readonly) NSRect contentLayoutRect;
-+- (NSRect) backingAlignedRect: (NSRect) rect options: (NSAlignmentOptions) options;
- - (NSWindowStyleMask) styleMask;
- - (NSBackingStoreType) backingType;
- - (NSWindowBackingLocation) preferredBackingLocation;
-diff --git a/AppKit/include/AppKit/NSWorkspace.h b/AppKit/include/AppKit/NSWorkspace.h
-index 372b5c3ab29b67750631f7919d1a1f8343be7f72..2f8743565e7e107afcd0f21b54e92e7f3b9eda2e 100644
---- a/AppKit/include/AppKit/NSWorkspace.h
-+++ b/AppKit/include/AppKit/NSWorkspace.h
-@@ -137,6 +137,8 @@ typedef NSUInteger NSWorkspaceIconCreationOptions;
- - (NSURL *) URLForApplicationWithBundleIdentifier:
-         (NSString *) bundleIdentifier;
- - (NSString *) fullPathForApplication: (NSString *) appName;
-+- (NSURL *) URLForApplicationToOpenURL: (NSURL *) url;
-+- (NSArray<NSURL *> *) URLsForApplicationsToOpenURL: (NSURL *) url;
- 
- @end
- 
-diff --git a/CoreGraphics/CGColorSpace.m b/CoreGraphics/CGColorSpace.m
-index fd97b1cdaff4338ebaecdcb272f8d641d59678ac..cc36b1cb444af810c5085024f17f0b31d1b93c88 100644
---- a/CoreGraphics/CGColorSpace.m
-+++ b/CoreGraphics/CGColorSpace.m
-@@ -113,10 +113,114 @@ CGColorSpaceRef CGColorSpaceCreateICCBased(size_t nComponents, const CGFloat *ra
-     }
- }
- 
-+/* darling-lol: there is no ICC profile store, so RGB spaces report a minimal
-+ * ICC v4 sRGB profile (D50-adapted primaries, parametric sRGB curves), which
-+ * is what -[NSScreen colorSpace] stands for. Chromium's GPU process crashes
-+ * when the sRGB space has no ICC data. */
-+static void iccPut32(uint8_t *p, uint32_t value) {
-+    p[0] = value >> 24;
-+    p[1] = value >> 16;
-+    p[2] = value >> 8;
-+    p[3] = value;
-+}
-+
-+static uint32_t iccFixed(double value) {
-+    return (uint32_t)(int32_t)(value * 65536.0 + (value < 0 ? -0.5 : 0.5));
-+}
-+
-+static uint32_t iccSig(const char *sig) {
-+    return ((uint32_t)sig[0] << 24) | ((uint32_t)sig[1] << 16) |
-+           ((uint32_t)sig[2] << 8) | (uint32_t)sig[3];
-+}
-+
-+static CFDataRef createSRGBProfileData(void) {
-+    enum {
-+        tagCount = 8,
-+        tagTableEnd = 128 + 4 + tagCount * 12,
-+        descOffset = tagTableEnd,
-+        descSize = 28 + 8,
-+        wtptOffset = descOffset + descSize,
-+        xyzSize = 20,
-+        rXYZOffset = wtptOffset + xyzSize,
-+        gXYZOffset = rXYZOffset + xyzSize,
-+        bXYZOffset = gXYZOffset + xyzSize,
-+        trcOffset = bXYZOffset + xyzSize,
-+        trcSize = 32,
-+        profileSize = trcOffset + trcSize,
-+    };
-+    static const struct {
-+        const char *sig;
-+        uint32_t offset, size;
-+    } tags[tagCount] = {
-+        { "desc", descOffset, descSize },
-+        { "wtpt", wtptOffset, xyzSize },
-+        { "rXYZ", rXYZOffset, xyzSize },
-+        { "gXYZ", gXYZOffset, xyzSize },
-+        { "bXYZ", bXYZOffset, xyzSize },
-+        { "rTRC", trcOffset, trcSize },
-+        { "gTRC", trcOffset, trcSize },
-+        { "bTRC", trcOffset, trcSize },
-+    };
-+    static const double xyz[4][3] = {
-+        { 0.9642, 1.0, 0.8249 },
-+        { 0.436065674, 0.222488403, 0.013916016 },
-+        { 0.385147095, 0.716873169, 0.097076416 },
-+        { 0.143066406, 0.060607910, 0.714096069 },
-+    };
-+    static const double trc[5] = { 2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045 };
-+    static const char name[] = "sRGB";
-+    uint8_t data[profileSize] = { 0 };
-+    int i, j;
-+
-+    iccPut32(data, profileSize);
-+    iccPut32(data + 8, 0x04300000);
-+    iccPut32(data + 12, iccSig("mntr"));
-+    iccPut32(data + 16, iccSig("RGB "));
-+    iccPut32(data + 20, iccSig("XYZ "));
-+    iccPut32(data + 36, iccSig("acsp"));
-+    iccPut32(data + 40, iccSig("APPL"));
-+    for (j = 0; j < 3; j++)
-+        iccPut32(data + 68 + j * 4, iccFixed(xyz[0][j]));
-+
-+    iccPut32(data + 128, tagCount);
-+    for (i = 0; i < tagCount; i++) {
-+        iccPut32(data + 132 + i * 12, iccSig(tags[i].sig));
-+        iccPut32(data + 136 + i * 12, tags[i].offset);
-+        iccPut32(data + 140 + i * 12, tags[i].size);
-+    }
-+
-+    iccPut32(data + descOffset, iccSig("mluc"));
-+    iccPut32(data + descOffset + 8, 1);
-+    iccPut32(data + descOffset + 12, 12);
-+    iccPut32(data + descOffset + 16, iccSig("enUS"));
-+    iccPut32(data + descOffset + 20, (sizeof(name) - 1) * 2);
-+    iccPut32(data + descOffset + 24, 28);
-+    for (i = 0; name[i] != '\0'; i++)
-+        data[descOffset + 28 + i * 2 + 1] = name[i];
-+
-+    for (i = 0; i < 4; i++) {
-+        uint8_t *tag = data + wtptOffset + i * xyzSize;
-+        iccPut32(tag, iccSig("XYZ "));
-+        for (j = 0; j < 3; j++)
-+            iccPut32(tag + 8 + j * 4, iccFixed(xyz[i][j]));
-+    }
-+
-+    iccPut32(data + trcOffset, iccSig("para"));
-+    iccPut32(data + trcOffset + 8, 3 << 16);
-+    for (i = 0; i < 5; i++)
-+        iccPut32(data + trcOffset + 12 + i * 4, iccFixed(trc[i]));
-+
-+    return CFDataCreate(NULL, data, sizeof(data));
-+}
-+
- CFDataRef CGColorSpaceCopyICCData(CGColorSpaceRef self) {
--    /* No ICC profile store in Darling yet; callers (e.g. Chromium display
--     * setup) treat NULL as "use default sRGB", consistent with what
--     * -[NSScreen colorSpace] reports. */
--    (void)self;
--    return NULL;
-+    static CFDataRef sRGBProfile;
-+    static dispatch_once_t once;
-+
-+    if (self == NULL || CGColorSpaceGetModel(self) != kCGColorSpaceModelRGB)
-+        return NULL;
-+    dispatch_once(&once, ^{
-+        sRGBProfile = createSRGBProfileData();
-+    });
-+    return sRGBProfile ? CFRetain(sRGBProfile) : NULL;
- }
-diff --git a/Onyx2D/O2ColorSpace.m b/Onyx2D/O2ColorSpace.m
-index 6efc1ca0baf4b06903a3aad2d7ffb1770eff352d..315f9ab5088bb1e1dcc3a1f55b5d334fb1cf9c57 100644
---- a/Onyx2D/O2ColorSpace.m
-+++ b/Onyx2D/O2ColorSpace.m
-@@ -144,6 +144,46 @@ O2ColorSpaceRef O2ColorSpaceCreateWithName(CFStringRef name) {
-         cs->_name = kO2ColorSpaceDisplayP3;
-         return cs;
-     }
-+    /* darling-lol: there is no color management, so the other RGB and gray
-+     * spaces are device spaces (Chromium creates colors in ExtendedSRGB and
-+     * crashes on a NULL space). */
-+    static const CFStringRef rgbNames[] = {
-+        CFSTR("kCGColorSpaceGenericRGB"),
-+        CFSTR("kCGColorSpaceGenericRGBLinear"),
-+        CFSTR("kCGColorSpaceAdobeRGB1998"),
-+        CFSTR("kCGColorSpaceExtendedSRGB"),
-+        CFSTR("kCGColorSpaceLinearSRGB"),
-+        CFSTR("kCGColorSpaceExtendedLinearSRGB"),
-+        CFSTR("kCGColorSpaceDCIP3"),
-+        CFSTR("kCGColorSpaceITUR_709"),
-+        CFSTR("kCGColorSpaceITUR_2020"),
-+        CFSTR("kCGColorSpaceITUR_2100_HLG"),
-+        CFSTR("kCGColorSpaceITUR_2100_PQ"),
-+        CFSTR("kCGColorSpaceExtendedLinearITUR_2020"),
-+        CFSTR("kCGColorSpaceROMMRGB"),
-+        CFSTR("kCGColorSpaceACESCGLinear"),
-+    };
-+    static const CFStringRef grayNames[] = {
-+        CFSTR("kCGColorSpaceGenericGray"),
-+        CFSTR("kCGColorSpaceGenericGrayGamma2_2"),
-+        CFSTR("kCGColorSpaceExtendedGray"),
-+        CFSTR("kCGColorSpaceLinearGray"),
-+        CFSTR("kCGColorSpaceExtendedLinearGray"),
-+    };
-+    for (size_t i = 0; i < sizeof(rgbNames) / sizeof(rgbNames[0]); i++) {
-+        if (CFStringCompare(name, rgbNames[i], 0) == kCFCompareEqualTo) {
-+            O2ColorSpaceRef cs = [[O2ColorSpace alloc] initWithDeviceRGB];
-+            cs->_name = rgbNames[i];
-+            return cs;
-+        }
-+    }
-+    for (size_t i = 0; i < sizeof(grayNames) / sizeof(grayNames[0]); i++) {
-+        if (CFStringCompare(name, grayNames[i], 0) == kCFCompareEqualTo) {
-+            O2ColorSpaceRef cs = [[O2ColorSpace alloc] initWithDeviceGray];
-+            cs->_name = grayNames[i];
-+            return cs;
-+        }
-+    }
-     printf("unknown color space name\n");
-     CFShow(name);
-     return NULL;
+ - (void) addCursorRect: (NSRect) rect cursor: (NSCursor *) cursor {

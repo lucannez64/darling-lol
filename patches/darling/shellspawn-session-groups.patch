@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:07:24 +0100
+Subject: fix(shellspawn): give a session the user's groups from the guest
+ database
+
+A shell or program that shellspawn starts kept the supplementary groups of
+the Linux account. Before dropping root, set the user's groups from the
+guest's group database (getgrouplist on the user's name and primary
+group), as login and loginwindow do with initgroups on macOS: id -G then
+lists staff, admin and the other groups the prefix's group file gives the
+first account.
+
+darling-lol carried this before the ecc27af9 rebase.
+
+Origin: darling-lol tests/test_guest_account.py
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/src/shellspawn/shellspawn.c b/src/shellspawn/shellspawn.c
+index 92904b2c723bc7edfca9ba8cb1b2c0ae45dcf7bf..0a57fd55e9c5b20b726ca2d647094b0b365eb92c 100644
+--- a/src/shellspawn/shellspawn.c
++++ b/src/shellspawn/shellspawn.c
+@@ -34,6 +34,7 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ #include <sys/ioctl.h>
+ #include <signal.h>
+ #include <pwd.h>
++#include <grp.h>
+ #include <limits.h>
+ #include "shellspawn.h"
+ #include "shellspawn-fds.h"
+@@ -50,6 +51,35 @@ void setupSocket(void);
+ int listenForConnections(void);
+ void spawnShell(int fd);
+ 
++// darling-lol: give the session the user's supplementary groups from the
++// guest's group database, as login and loginwindow do (initgroups) on macOS.
++// Without this the guest saw the Linux account's groups.
++static void setupSessionGroups(uid_t uid, gid_t gid)
++{
++	struct passwd* pw = getpwuid(uid);
++	int found[NGROUPS_MAX];
++	gid_t groups[NGROUPS_MAX];
++	int count = NGROUPS_MAX;
++	int unique = 0;
++
++	if (!pw)
++		return;
++	// -1 means more groups than fit: keep the first NGROUPS_MAX, as XNU does.
++	if (getgrouplist(pw->pw_name, (int) gid, found, &count) < 0 || count > NGROUPS_MAX)
++		count = NGROUPS_MAX;
++
++	for (int i = 0; i < count; i++)
++	{
++		bool seen = false;
++		for (int j = 0; j < unique; j++)
++			seen |= groups[j] == (gid_t) found[i];
++		if (!seen)
++			groups[unique++] = (gid_t) found[i];
++	}
++	if (unique > 0)
++		setgroups(unique, groups);
++}
++
+ // The host session's variables that the launcher passes with every command (see
+ // launcher-env.c). This service inherited the ones of whichever launcher started the
+ // container; a later command from a session that has none of them, or other values, must not
+@@ -351,6 +381,8 @@ void spawnShell(int fd)
+ 					break;
+ 				}
+ 
++				// Groups first: they need the root credentials setuid drops.
++				setupSessionGroups(ids[0], ids[1]);
+ 				setuid(ids[0]);
+ 				setgid(ids[1]);
+ 				free(param);

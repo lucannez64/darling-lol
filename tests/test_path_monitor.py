@@ -5,15 +5,20 @@ with every nw_path_monitor_* entry point stubbed it logged
 'nw_path_monitor_create_failed'. The monitor now delivers the current path once
 on its queue and honours cancel.
 
-These checks read the patch (CI cannot run Darling).
+These checks read the source (CI cannot run Darling). #412: upstream libnetwork
+carries this monitor, so darling-lol no longer patches it; the files are read at
+the submodule revision the pinned Darling superproject records.
 """
 import json
 from pathlib import Path
 import re
+import sys
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patched_text  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
-PATCH = 'patches/libnetwork.patch'
 IMPLEMENTED = ('nw_path_monitor_create', 'nw_path_monitor_create_with_type',
                'nw_path_monitor_prohibit_interface_type', 'nw_path_monitor_set_queue',
                'nw_path_monitor_set_update_handler', 'nw_path_monitor_set_cancel_handler',
@@ -22,19 +27,9 @@ IMPLEMENTED = ('nw_path_monitor_create', 'nw_path_monitor_create_with_type',
                'nw_path_enumerate_interfaces', 'nw_path_is_equal')
 
 
-def section(path):
-    sections = (ROOT / PATCH).read_text().split('diff --git ')
-    return next(s for s in sections if s.startswith('a/' + path + ' b/'))
-
-
 def added(path):
-    return '\n'.join(line[1:] for line in section(path).splitlines()
-                     if line.startswith('+') and not line.startswith('+++'))
-
-
-def removed(path):
-    return '\n'.join(line[1:] for line in section(path).splitlines()
-                     if line.startswith('-') and not line.startswith('---'))
+    """`path` as built (the whole upstream file)."""
+    return patched_text('libnetwork', path)
 
 
 def body(source, signature):
@@ -43,7 +38,10 @@ def body(source, signature):
 
 class PathMonitorTests(unittest.TestCase):
     def setUp(self):
-        self.header = added('include/nw/path.h')
+        # Upstream decorates the prototypes with nullability/availability macros (include/nw/base.h);
+        # compare the C signatures without them.
+        self.header = re.sub(r'[ \t]*\bNW_(?:RETURNS_RETAINED|NON_NULL|NULLABLE|AVAILABLE_\w+)\b', '',
+                             added('include/nw/path.h'))
         self.source = added('src/nw/path.m')
 
     def test_stubs_are_replaced_under_the_same_symbol_names(self):
@@ -53,9 +51,6 @@ class PathMonitorTests(unittest.TestCase):
                 self.assertNotIn(f'void* {name}(void);', self.header)
                 self.assertRegex(self.header, rf'\b{name}\(')
                 self.assertRegex(self.source, rf'(?m)^[\w ]+[ *]{name}\([^;]*\) \{{$')
-        # A stub is only removed when it is implemented, or was never upstream.
-        gone = set(re.findall(r'DARLING_NW_STUB\((\w+)\);', removed('src/nw/path.m')))
-        self.assertLessEqual(gone, set(IMPLEMENTED))
 
     def test_signatures_and_constants_match_network_framework(self):
         for prototype in (
@@ -114,11 +109,10 @@ class PathMonitorTests(unittest.TestCase):
         self.assertEqual(cancel.count('cancel_handler();'), 1)
         self.assertIn('cancel_handler();', cancel.split('dispatch_async(queue, ^{', 1)[1].split('} else {', 1)[0])
 
-    def test_manifest_counts_the_patched_files(self):
+    def test_darling_lol_no_longer_patches_libnetwork(self):
         manifest = json.loads((ROOT / 'upstream/manifest.json').read_text())
-        component = next(c for c in manifest['components'] if c.get('patch') == PATCH)
-        files = set(re.findall(r'^diff --git \w/(\S+) ', (ROOT / PATCH).read_text(), re.M))
-        self.assertEqual(component['modified_files'], len(files - set(component['new_files'])))
+        self.assertFalse(any(c.get('path', '').endswith('/libnetwork') for c in manifest['components']))
+        self.assertFalse((ROOT / 'patches/libnetwork.patch').exists())
 
 
 if __name__ == '__main__':

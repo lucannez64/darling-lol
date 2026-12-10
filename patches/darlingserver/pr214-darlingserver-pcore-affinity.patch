@@ -7,12 +7,12 @@ Origin: other, darling-lol pull request #214 (merged as fe9f50270682)
 Forwarded: no
 
 diff --git a/src/darlingserver.cpp b/src/darlingserver.cpp
-index 54c42aad977e2deea54896f47f36774cddf78e79..74252c8302e84ca0c90fffb4a42c94eb391ebf35 100644
+index 468284d23616e0f9e3bf10e6339b66834abd1cc3..8225138ad91e176f5de89069a45c2837f140d183 100644
 --- a/src/darlingserver.cpp
 +++ b/src/darlingserver.cpp
-@@ -536,6 +536,74 @@ static void handle_sigterm_diagnostic(int signum, siginfo_t* info, void* uctx) {
- 	/* keep running: the goal is to survive teardown races and name the sender */
+@@ -1126,6 +1126,73 @@ static void handle_sigusr1(int signum) {
  };
+ #endif
  
 +/* darling-lol: on hybrid Intel CPUs the scheduler tends to place the server's
 + * short, frequent bursts on efficiency cores, where every call takes longer.
@@ -81,16 +81,15 @@ index 54c42aad977e2deea54896f47f36774cddf78e79..74252c8302e84ca0c90fffb4a42c94eb
 +	}
 +	fprintf(stderr, "darlingserver: pinned server threads to performance cores %s\n", list);
 +};
-+
  int main(int argc, char** argv) {
  	const char* prefix = NULL;
  	uid_t originalUID = -1;
-@@ -822,6 +890,8 @@ int main(int argc, char** argv) {
- 	if (getenv("RCLOL_DEBUG_ATTACH")) {
- 		prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
- 	}
+@@ -1486,6 +1553,8 @@ int main(int argc, char** argv) {
+ 
+ 	// our IDs no longer change, so the credentials sent with every message can be cached
+ 	DarlingServer::Message::initializeServerCredentials();
 +	// launchd is forked above; the server's threads are created from here on
 +	pinToPerformanceCoresIfRequested();
- 	auto server = new DarlingServer::Server(prefix);
  
- 	// tell the child to go ahead; the socket has been created
+ 	// create the server
+ 	auto server = new DarlingServer::Server(prefix);

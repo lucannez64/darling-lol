@@ -29,6 +29,11 @@ class HostDNSChecks(unittest.TestCase):
         header = self.root / 'darling/emulation/linux_premigration/vchroot_expand.h'
         header.parent.mkdir(parents=True)
         header.write_text(self.patched('xnu', path + 'include/linux_premigration/vchroot_expand.h'))
+        # #412: upstream xnu 31198b9c matches names through name_equivalence.c (APFS-style folding)
+        for name in ('name_equivalence.h', 'unicode_decomposition.h'):
+            (self.root / name).write_text(self.patched('xnu', path + 'src/linux_premigration/' + name))
+        equivalence = self.root / 'name_equivalence.c'
+        equivalence.write_text(self.patched('xnu', path + 'src/linux_premigration/name_equivalence.c'))
         # Use upstream's Linux TEST mode, replacing only its CLI and RPC setup.
         fixture = r'''
 #define _GNU_SOURCE
@@ -65,7 +70,7 @@ int main(int argc, const char **argv) {
         file = self.root / 'check.c'
         file.write_text(fixture)
         self.binary = self.root / 'check'
-        result = subprocess.run(['cc', '-std=gnu11', '-I', str(self.root), str(file),
+        result = subprocess.run(['cc', '-std=gnu11', '-I', str(self.root), str(file), str(equivalence),
                                  '-o', str(self.binary)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -111,7 +116,7 @@ int main(int argc, const char **argv) {
     @unittest.skipUnless(shutil.which('cmake'), 'CMake required')
     def test_base_install_replaces_google_file_with_host_link(self):
         cmake = self.patched('darling', 'CMakeLists.txt')
-        start = cmake.index('# Follow the host resolver')
+        start = cmake.index("# Follow the host's resolver")  # upstream darling ecc27af9 wording
         end = cmake.index('\n', cmake.index('InstallSymlink(', start))
         macro = self.patched('darling', 'cmake/InstallSymlink.cmake')
         project = self.root / 'project'

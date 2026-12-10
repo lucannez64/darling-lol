@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 15:49:54 +0100
+Subject: fix(compat): align mldr commpage CPU counts, capabilities, cpufamily,
+ cache line size and memsize with i7-9750H
+
+Origin: other, darling-lol pull requests #260, #296, #350
+Forwarded: not-needed
+
+diff --git a/src/startup/mldr/commpage-cpu-caps.h b/src/startup/mldr/commpage-cpu-caps.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fff29a2a48a9094b4e0fcc204caec715c6e07492
+--- /dev/null
++++ b/src/startup/mldr/commpage-cpu-caps.h
+@@ -0,0 +1,43 @@
++#ifndef MLDR_COMMPAGE_CPU_CAPS_H
++#define MLDR_COMMPAGE_CPU_CAPS_H
++#include <stdint.h>
++
++/* hw.cpufamily from the leaf 1 signature: cpuid_set_cpufamily() in xnu's
++ * osfmk/i386/cpuid.c. 0 is CPUFAMILY_UNKNOWN. */
++static inline uint32_t commpage_cpufamily(uint32_t signature)
++{
++    uint32_t family = (signature >> 8) & 0xf;
++    uint32_t model = ((signature >> 4) & 0xf) | ((signature >> 12) & 0xf0);
++
++    if (family != 6)
++        return 0;
++    switch (model) {
++    case 0x17: return UINT32_C(0x78ea4fbc); /* Penryn */
++    case 0x1a: case 0x1e: case 0x1f: case 0x2e: return UINT32_C(0x6b5a4cd2); /* Nehalem */
++    case 0x25: case 0x2c: case 0x2f: return UINT32_C(0x573b5eec); /* Westmere */
++    case 0x2a: case 0x2d: return UINT32_C(0x5490b78c); /* Sandy Bridge */
++    case 0x3a: case 0x3e: return UINT32_C(0x1f65e835); /* Ivy Bridge */
++    case 0x3c: case 0x3f: case 0x45: case 0x46: return UINT32_C(0x10b282dc); /* Haswell */
++    case 0x3d: case 0x47: return UINT32_C(0x582ed09c); /* Broadwell */
++    case 0x4e: case 0x5e: case 0x55: return UINT32_C(0x37fc219f); /* Skylake */
++    case 0x8e: case 0x9e: return UINT32_C(0x0f817246); /* Kaby Lake, Coffee Lake */
++    case 0x7e: case 0x7d: case 0x9f: return UINT32_C(0x38435547); /* Ice Lake */
++    default: return 0;
++    }
++}
++
++/* The CLFLUSH line size of leaf 1 EBX, in bytes, as one of the sizes xnu's
++ * capability word can name; 64 when the CPU gives another. */
++static inline uint16_t commpage_cache_linesize(uint32_t ebx1)
++{
++    uint16_t size = (uint16_t)(((ebx1 >> 8) & 0xff) * 8);
++
++    return (size == 32 || size == 128) ? size : 64;
++}
++
++/* The matching capability bit: xnu derives the commpage's line size from it. */
++static inline uint64_t commpage_cache_linesize_cap(uint16_t size)
++{
++    return size == 32 ? kCache32 : size == 128 ? kCache128 : kCache64;
++}
++#endif
+diff --git a/src/startup/mldr/commpage.c b/src/startup/mldr/commpage.c
+index 39ef188917afc2dad424432eec17b7919389dec1..dc720a10a020986bc50a2110d0e9c39a8d673151 100644
+--- a/src/startup/mldr/commpage.c
++++ b/src/startup/mldr/commpage.c
+@@ -6,7 +6,14 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #if defined(__x86_64__)
++#include <cpuid.h>
+ #include "cpu_caps_x86.h"
++#include "commpage-cpu-caps.h"
++#endif
++
++/* darling-lol: the A/B opt-out flag (host path); host checks override it. */
++#ifndef RCLOL_FIXED_CPU_FLAG
++#define RCLOL_FIXED_CPU_FLAG "/tmp/rclol-fixed-cpu-count"
+ #endif
+ #include <unistd.h>
+ #include <sys/sysinfo.h>
+@@ -130,6 +137,20 @@ void commpage_setup_arch(bool _64bit, bool emulated_x86)
+ 	logcpus = (uint8_t*)CGET(_COMM_PAGE_LOGICAL_CPUS);
+ 	*physcpus = *logcpus = *ncpus;
+ 
++	// darling-lol: profile=compat presents a MacBookPro16,1 with an i7-9750H
++	// (6 cores / 12 threads, xnu common/cpu_identity.c).
++	const char* profile = getenv("RCLOL_PLATFORM_PROFILE");
++	const bool compat_profile = profile != NULL && strcmp(profile, "compat") == 0;
++	if (access(RCLOL_FIXED_CPU_FLAG, F_OK) == 0)
++	{
++		*ncpus = *nactivecpus = *logcpus = *physcpus = 8;
++	}
++	else if (compat_profile)
++	{
++		*ncpus = *nactivecpus = *logcpus = 12;
++		*physcpus = 6;
++	}
++
+ 	// I'm not sure if Linux has separate page sizes for kernel and user space.
+ 	// Apple's code uses left shift logical (1 << user_page_shift) to get the page size value.
+ 	// Since it's very unlikely that the page size won't be a power of 2, we can use __builtin_ctzl()
+@@ -167,6 +188,26 @@ void commpage_setup_arch(bool _64bit, bool emulated_x86)
+ 		// The CPU count is a field of the x86 capabilities (_NumCPUs() reads it there), and the byte
+ 		// _COMM_PAGE_NCPUS names is part of that word, so the word must carry it.
+ 		my_caps |= ((uint64_t)(*ncpus) << kNumCPUsShift) & kNumCPUs;
++
++		// darling-lol: xnu also publishes the cache line size, as a capability bit
++		// and in bytes, and hw.cpufamily. Under profile=compat they are the
++		// i7-9750H's (signature 0x906ea).
++		{
++			unsigned int signature = 0, ebx1 = 0, c, d;
++			uint16_t linesize;
++
++			if (__get_cpuid_max(0, NULL) >= 1)
++				__cpuid_count(1, 0, signature, ebx1, c, d);
++			if (compat_profile)
++			{
++				signature = 0x000906eau;
++				ebx1 = 8u << 8;
++			}
++			linesize = commpage_cache_linesize(ebx1);
++			my_caps |= commpage_cache_linesize_cap(linesize);
++			*(uint16_t*)CGET(_COMM_PAGE_CACHE_LINESIZE) = linesize;
++			*(uint32_t*)CGET(_COMM_PAGE_CPUFAMILY) = commpage_cpufamily(signature);
++		}
+ #endif
+ 	}
+ 	if (*ncpus == 1)
+@@ -179,6 +220,28 @@ void commpage_setup_arch(bool _64bit, bool emulated_x86)
+ 	{
+ 		uint64_t* memsize = (uint64_t*)CGET(_COMM_PAGE_MEMORY_SIZE);
+ 		*memsize = si.totalram * si.mem_unit;
++
++		// darling-lol: the profile's memory size, as hw.memsize reports it.
++		const char* memory = getenv("RCLOL_MEMORY_BYTES");
++		if (compat_profile && memory != NULL)
++		{
++			unsigned long long bytes = 0;
++			const char* p = memory;
++			for (; *p >= '0' && *p <= '9'; ++p)
++			{
++				unsigned long long digit = (unsigned long long)(*p - '0');
++				if (bytes > (~0ULL - digit) / 10)
++				{
++					bytes = 0;
++					break;
++				}
++				bytes = bytes * 10 + digit;
++			}
++			if (*p != '\0')
++				bytes = 0;
++			if (bytes != 0)
++				*memsize = bytes;
++		}
+ 	}
+ 
+ 	// The commpage is only written here; guest code only reads it. Darling
+@@ -233,6 +296,14 @@ uint64_t get_cpu_caps(void)
+ 		struct x86_cpu_features features;
+ 
+ 		x86_cpu_features_read(&features);
++		const char* profile = getenv("RCLOL_PLATFORM_PROFILE");
++		if (profile != NULL && strcmp(profile, "compat") == 0)
++		{
++			// darling-lol: mask host features to the i7-9750H (Coffee Lake) capability set.
++			features.leaf1_ecx &= 0x7ffafbbfu;
++			features.leaf1_edx &= 0xbfebfbffu;
++			features.leaf7_ebx &= 0x000c432cu; // no HLE or RTM: a real i7-9750H has neither
++		}
+ 		caps = x86_cpu_caps_decode(&features);
+ 	}
+ #endif /* __aarch64__ */

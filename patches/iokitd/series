@@ -1,11 +1,4 @@
-publish-portable-darling-runtime-patch-snapshot.patch
-request-the-x11-egl-platform-in-iokitd.patch
-implement-iokit-system-sleep-and-wake-notificati.patch
-implement-legacy-iokit-power-assertions-with-hos.patch
-pr43-test-batch-2.patch
 pr47-pr41-deferred.patch
-pr152-mint-review-integration.patch
-pr197-iokitd-identity-salt.patch
 pr264-iokitd-patch.patch
 pr278-compat-host-splits.patch
 pr281-apu-dgpu-split-31.patch

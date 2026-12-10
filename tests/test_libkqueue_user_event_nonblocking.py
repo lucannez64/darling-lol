@@ -9,21 +9,19 @@ eventfd is now nonblocking, and a copyout that finds it already lowered drops
 the event. Port of upstream darling-libkqueue 9f762df.
 """
 from pathlib import Path
+import sys
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / 'patches/libkqueue.patch'
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patched_text  # noqa: E402
+
 USER_C = 'src/linux/user.c'
 
 
 def new_side(path):
-    """Context and added lines of `path`'s section in the libkqueue patch."""
-    sections = PATCH.read_text().split('diff --git ')
-    matches = [s for s in sections if s.startswith(f'a/{path} b/{path}\n')]
-    if len(matches) != 1:
-        raise AssertionError(f'expected one {path} section in the patch, found {len(matches)}')
-    return '\n'.join(line[1:] for line in matches[0].splitlines()
-                     if line[:1] in (' ', '+') and not line.startswith('+++'))
+    """`path` as built. #412: upstream carries this libkqueue change, so darling-lol no longer patches it
+    and the file is read at the submodule revision the pinned Darling superproject records."""
+    return patched_text('libkqueue', path)
 
 
 class UserEventNonblockingTests(unittest.TestCase):

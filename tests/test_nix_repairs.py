@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import patch_file, patched_text, upstream_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -35,16 +35,14 @@ def init(repo):
     git(repo, 'config', 'user.email', 'fixture@example.invalid')
 
 
+SHUTDOWN = 'tools/shutdown-user.sh'
+
+
 def shutdown_patch():
+    # #412: the darling queue is a series; this is the combined diff's section for the script
     return 'diff --git a/tools/shutdown-user.sh b/tools/shutdown-user.sh\n' + (
         patch_file('darling')).read_text().split(
         'diff --git a/tools/shutdown-user.sh b/tools/shutdown-user.sh\n', 1)[1].split('\ndiff --git ', 1)[0] + '\n'
-
-
-def patch_base(patch):
-    lines = patch.splitlines()
-    start = next(i for i, line in enumerate(lines) if line.startswith('@@')) + 1
-    return '\n'.join(line[1:] for line in lines[start:] if line.startswith((' ', '-'))) + '\n'
 
 
 class PrepareTests(unittest.TestCase):
@@ -72,7 +70,7 @@ class PrepareTests(unittest.TestCase):
     def test_prepare_twice_and_check_only_preserves_all_files(self):
         patch = shutdown_patch()
         (self.source / 'tools').mkdir()
-        (self.source / 'tools/shutdown-user.sh').write_text(patch_base(patch))
+        (self.source / SHUTDOWN).write_text(upstream_text('darling', SHUTDOWN))
         git(self.source, 'add', '.')
         git(self.source, 'commit', '-m', 'base')
         rev = git(self.source, 'rev-parse', 'HEAD')
@@ -159,10 +157,8 @@ class PrepareTests(unittest.TestCase):
             (root / 'scripts').mkdir()
             helper = root / 'scripts/nix-idle.py'
             helper.write_text('import os, sys\nprint(os.environ["DPREFIX"])\nsys.exit(int(os.environ["TEST_EXIT"]))\n')
-            patch = shutdown_patch().splitlines()
-            start = next(i for i, line in enumerate(patch) if line.startswith('@@')) + 1
             script = root / 'shutdown.sh'
-            script.write_text('\n'.join(line[1:] for line in patch[start:] if line.startswith((' ', '+'))) + '\n')
+            script.write_text(patched_text('darling', SHUTDOWN))
             bin_dir = root / 'bin'
             bin_dir.mkdir()
             # These commands must never be reached by rootless preparation.
@@ -178,30 +174,17 @@ class PrepareTests(unittest.TestCase):
             env['TEST_EXIT'] = '23'
             self.assertEqual(run('sh', str(script), env=env).returncode, 23)
 
-    def test_cctools_patch_is_maintained_and_repeatable(self):
-        component = next(c for c in json.loads((ROOT / 'upstream/manifest.json').read_text())['components']
-                         if c['path'] == 'src/external/cctools-port')
-        patch = (ROOT / component['patch']).read_text()
-        # Reconstruct exactly the base of each maintained hunk in a local repo.
-        for section in patch.split('diff --git ')[1:]:
-            lines = section.splitlines()
-            path = lines[0].split(' b/')[1]
-            header = next(i for i, line in enumerate(lines) if line.startswith('@@'))
-            # Header hunk starts at line six; use a neutral prefix of that length.
-            start = int(lines[header].split('-')[1].split(',')[0])
-            base = ['/* untouched */\n'] * (start - 1)
-            base += [line[1:] + '\n' if line else '\n' for line in lines[header + 1:] if not line or line.startswith((' ', '-'))]
-            target = self.source / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(''.join(base))
-        git(self.source, 'add', '.')
-        git(self.source, 'commit', '-m', 'cctools')
-        rev = git(self.source, 'rev-parse', 'HEAD')
-        (self.project / 'patches/cctools-port.patch').write_text(patch)
-        self.manifest(rev, [{'path': '.', 'revision': rev, 'patch': 'patches/cctools-port.patch'}])
-        for check in [False, False, True]:
-            result = self.prepare(check)
-            self.assertEqual(result.returncode, 0, result.stderr)
+    def test_cctools_strl_declarations_build_on_glibc_2_38(self):
+        # #412: darling-lol's cctools-port patch is gone. Upstream cctools-port 538a299 (the ecc27af9 gitlink)
+        # skips its own strlcpy/strlcat declarations where glibc >= 2.38 declares them, which the patch did.
+        # Repeatable prepare runs are covered by the darling.patch and series tests above.
+        self.assertFalse(any(c['path'] == 'src/external/cctools-port'
+                             for c in json.loads((ROOT / 'upstream/manifest.json').read_text())['components']))
+        for name in ('strlcpy', 'strlcat'):
+            header = patched_text('cctools-port', f'cctools/ld64/src/3rd/{name}.h')
+            guard = header.index('__GLIBC_MINOR__ >= 38')
+            self.assertLess(guard, header.index(f'size_t {name}(char *dst, const char *src, size_t siz);'))
+            self.assertIn('#include <string.h>', header)
 
     def test_fetch_pin_older_than_advanced_remote_and_failed_retry(self):
         (self.source / 'file').write_text('pinned')

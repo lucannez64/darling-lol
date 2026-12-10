@@ -15,7 +15,7 @@ import test_runtime_compatibility as compat
 function = compat.function
 
 TABLE = 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c'
-PROC_INFO = 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c'
+PROCESS = 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/'
 
 STUBS = r'''
 #include <assert.h>
@@ -80,13 +80,16 @@ static dtape_task_t* lookup(int id, bool nsid, bool retain) {
 	refs++;
 	return &tasks[id];
 }
-static dtape_task_t* cur(void) { return current; }
-static bool task_allows_debug(void* c, void* t, bool name_only) {
-	(void) c; (void) t; last_name_only = name_only; return allows_debug;
+static task_t current_task(void) { return &current->xnu_task; }
+static dtape_task_t* dtape_task_for_xnu_task(task_t t) { return (dtape_task_t*) t; }
+typedef enum { dtape_task_port_flavor_control, dtape_task_port_flavor_read,
+	dtape_task_port_flavor_inspect, dtape_task_port_flavor_name } dtape_task_port_flavor_t;
+static bool task_port_allowed(void* c, void* t, dtape_task_port_flavor_t flavor) {
+	(void) c; (void) t; last_name_only = flavor == dtape_task_port_flavor_inspect; return allows_debug;
 }
-struct dtape_hooks { dtape_task_t* (*task_lookup)(int, bool, bool); dtape_task_t* (*current_task)(void);
-	bool (*task_allows_debug)(void*, void*, bool); };
-static struct dtape_hooks hooks = { lookup, cur, task_allows_debug };
+struct dtape_hooks { dtape_task_t* (*task_lookup)(int, bool, bool);
+	bool (*task_port_allowed)(void*, void*, dtape_task_port_flavor_t); };
+static struct dtape_hooks hooks = { lookup, task_port_allowed };
 static struct dtape_hooks* dtape_hooks = &hooks;
 '''
 
@@ -151,33 +154,23 @@ class TaskReadForPidTests(unittest.TestCase):
         self.run_c(STUBS + body + DRIVER)
 
     def test_syscall_table_and_errno_conversion(self):
+        # #412: upstream xnu 31198b9c has both syscalls in impl/process/; the server's errno
+        # (BSD numbering) comes back negated, and a negative RPC code is an internal failure.
         table = self.patched('xnu', TABLE)
         self.assertIn('[538] = sys_task_inspect_for_pid,', table)
         self.assertIn('[539] = sys_task_read_for_pid,', table)
-
-        proc_info = self.patched('xnu', PROC_INFO)
-        helper = function(proc_info, 'task_flavor_for_pid_result')
-        self.run_c('''
-#include <assert.h>
-static long errno_linux_to_bsd(long code) { return code - 1000; }
-''' + helper + '''
-int main(void) {
-	assert(task_flavor_for_pid_result(0) == 0);
-	assert(task_flavor_for_pid_result(1) == -1);
-	assert(task_flavor_for_pid_result(3) == -3);
-	assert(task_flavor_for_pid_result(-5) == -1005);
-	return 0;
-}
-''')
         for name in ('task_read_for_pid', 'task_inspect_for_pid'):
-            impl = function(proc_info, 'sys_' + name)
+            impl = function(self.patched('xnu', PROCESS + name + '.c'), 'sys_' + name)
             self.assertIn(f'dserver_rpc_{name}(target_tport, pid, t)', impl)
+            self.assertIn('return -code;', impl)
 
-    def test_rpc_calls_are_appended(self):
+    def test_rpc_calls_exist(self):
+        # #412: upstream darlingserver carries both calls and owns their numbers.
         rpc = self.patched('darlingserver', 'scripts/generate-rpc-wrappers.py')
         calls = rpc.split('\ncalls = [', 1)[1].split('\n]\n', 1)[0]
         names = re.findall(r"^\t\('(\w+)',", calls, re.M)
-        self.assertEqual(names[-3:], ['process_uidgid', 'task_read_for_pid', 'task_inspect_for_pid'])
+        for name in ('task_read_for_pid', 'task_inspect_for_pid'):
+            self.assertEqual(names.count(name), 1)
         for name in ('task_read_for_pid', 'task_inspect_for_pid'):
             entry = calls.split(f"\t('{name}', [", 1)[1].split('\n\n', 1)[0]
             self.assertIn('XNU_TRAP_NO_DTAPE_DEF', entry)

@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:57:28 +0100
+Subject: perf(AudioToolbox): open the FFmpeg wrappers on the first codec
+ conversion
+
+Every process that loads AudioToolbox, most of them only for AudioUnit or
+AUHAL output, mapped the four /usr/lib/native FFmpeg wrappers at startup.
+The constructors of these optional wrappers open the host FFmpeg libraries
+and all their dependencies.
+
+AudioToolbox no longer links them. The first AudioConverter that needs a
+codec opens libavutil, libavcodec and libswresample RTLD_LOCAL, checks each
+wrapper's availability function and resolves every function into one
+table; FFmpeg calls go through that table. A failed attempt releases its
+handles and the next conversion retries; PCM conversions never load FFmpeg.
+
+darling-lol carried this before the ecc27af9 rebase.
+
+Origin: darling-lol tests/test_audiotoolbox_lazy_ffmpeg.py
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp b/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp
+index 1227ec00e682e2c00d1e0146fe08f42b14bcb7f9..4895f999024bac699fc8f1e5711480d1fabccdf1 100644
+--- a/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp
++++ b/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp
+@@ -25,7 +25,10 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ #include <cstring>
+ #include <cassert>
+ #include <iostream>
++#include <atomic>
++#include <mutex>
+ #include <sstream>
++#include <dlfcn.h>
+ #include "stub.h"
+ #include "../FFmpegAvailability.h"
+ 
+@@ -37,6 +40,207 @@ extern "C" {
+ 
+ static constexpr int ENCODER_FRAME_SAMPLES = 1024;
+ 
++// darling-lol: AudioToolbox does not link the FFmpeg wrappers. Every process that loads AudioToolbox, most of
++// them only for AudioUnit/AUHAL output, used to map the four /usr/lib/native FFmpeg wrappers at startup, and
++// the constructors of these optional wrappers open the host FFmpeg libraries with all their dependencies. The
++// wrappers are opened here instead, RTLD_LOCAL, on the first AudioConverter that needs a codec.
++namespace {
++struct FfmpegApi {
++	decltype(&::av_strerror) av_strerror = nullptr;
++	decltype(&::av_log_set_level) av_log_set_level = nullptr;
++	decltype(&::av_samples_get_buffer_size) av_samples_get_buffer_size = nullptr;
++	decltype(&::av_samples_alloc) av_samples_alloc = nullptr;
++	decltype(&::av_get_bytes_per_sample) av_get_bytes_per_sample = nullptr;
++	decltype(&::av_malloc) av_malloc = nullptr;
++	decltype(&::av_mallocz) av_mallocz = nullptr;
++	decltype(&::av_free) av_free = nullptr;
++	decltype(&::av_freep) av_freep = nullptr;
++	decltype(&::av_opt_set_int) av_opt_set_int = nullptr;
++#if LIBAVCODEC_VERSION_MAJOR >= 61
++	decltype(&::av_channel_layout_default) av_channel_layout_default = nullptr;
++	decltype(&::av_channel_layout_copy) av_channel_layout_copy = nullptr;
++	decltype(&::av_opt_set_chlayout) av_opt_set_chlayout = nullptr;
++#endif
++#ifdef HAVE_AV_FRAME_ALLOC
++	decltype(&::av_frame_alloc) av_frame_alloc = nullptr;
++	decltype(&::av_frame_free) av_frame_free = nullptr;
++	decltype(&::av_frame_unref) av_frame_unref = nullptr;
++#else
++	decltype(&::avcodec_alloc_frame) avcodec_alloc_frame = nullptr;
++	decltype(&::avcodec_free_frame) avcodec_free_frame = nullptr;
++	decltype(&::avcodec_get_frame_defaults) avcodec_get_frame_defaults = nullptr;
++#endif
++	decltype(&::avcodec_find_decoder) avcodec_find_decoder = nullptr;
++	decltype(&::avcodec_find_encoder) avcodec_find_encoder = nullptr;
++	decltype(&::avcodec_alloc_context3) avcodec_alloc_context3 = nullptr;
++	decltype(&::avcodec_free_context) avcodec_free_context = nullptr;
++	decltype(&::avcodec_open2) avcodec_open2 = nullptr;
++	decltype(&::avcodec_flush_buffers) avcodec_flush_buffers = nullptr;
++	decltype(&::avcodec_fill_audio_frame) avcodec_fill_audio_frame = nullptr;
++	decltype(&::avcodec_send_packet) avcodec_send_packet = nullptr;
++	decltype(&::avcodec_receive_frame) avcodec_receive_frame = nullptr;
++	decltype(&::avcodec_send_frame) avcodec_send_frame = nullptr;
++	decltype(&::avcodec_receive_packet) avcodec_receive_packet = nullptr;
++	decltype(&::av_init_packet) av_init_packet = nullptr;
++	decltype(&::av_packet_unref) av_packet_unref = nullptr;
++	decltype(&::swr_alloc) swr_alloc = nullptr;
++	decltype(&::swr_init) swr_init = nullptr;
++	decltype(&::swr_free) swr_free = nullptr;
++	decltype(&::swr_convert) swr_convert = nullptr;
++	decltype(&::swr_get_out_samples) swr_get_out_samples = nullptr;
++};
++
++/* g_ff is written once, under g_ff_mutex, before g_ff_ready is released; it is
++ * read only after an acquire load of g_ff_ready returned true. */
++FfmpegApi g_ff;
++std::atomic<bool> g_ff_ready{false};
++std::mutex g_ff_mutex;
++
++void closeFfmpegHandles(void* h_util, void* h_codec, void* h_swr)
++{
++	if (h_swr)
++		dlclose(h_swr);
++	if (h_codec)
++		dlclose(h_codec);
++	if (h_util)
++		dlclose(h_util);
++}
++
++template <typename Fn>
++bool loadFfmpegSym(void* handle, const char* name, Fn& out)
++{
++	out = reinterpret_cast<Fn>(dlsym(handle, name));
++	return out != nullptr;
++}
++
++// An optional wrapper loads without its host library and says so through its availability function.
++bool ffmpegHostLibraryLoaded(void* handle, const char* availability)
++{
++	int (*available)(void) = nullptr;
++	return loadFfmpegSym(handle, availability, available) && available();
++}
++
++/* The table is published only when every wrapper loaded its host library and
++ * every symbol resolves; a failed attempt releases its handles and leaves the
++ * next AudioConverter::create() free to retry. */
++bool ensureFfmpeg()
++{
++	if (g_ff_ready.load(std::memory_order_acquire))
++		return true;
++	std::lock_guard<std::mutex> guard(g_ff_mutex);
++	if (g_ff_ready.load(std::memory_order_relaxed))
++		return true;
++
++	void* h_util = dlopen("/usr/lib/native/libavutil.dylib", RTLD_NOW | RTLD_LOCAL);
++	void* h_codec = dlopen("/usr/lib/native/libavcodec.dylib", RTLD_NOW | RTLD_LOCAL);
++	void* h_swr = dlopen("/usr/lib/native/libswresample.dylib", RTLD_NOW | RTLD_LOCAL);
++	if (!h_util || !h_codec || !h_swr
++		|| !ffmpegHostLibraryLoaded(h_util, "darling_avutil_available")
++		|| !ffmpegHostLibraryLoaded(h_codec, "darling_avcodec_available")
++		|| !ffmpegHostLibraryLoaded(h_swr, "darling_swresample_available")) {
++		closeFfmpegHandles(h_util, h_codec, h_swr);
++		return false;
++	}
++	FfmpegApi api;
++	bool ok = true;
++	ok &= loadFfmpegSym(h_util, "av_strerror", api.av_strerror);
++	ok &= loadFfmpegSym(h_util, "av_log_set_level", api.av_log_set_level);
++	ok &= loadFfmpegSym(h_util, "av_samples_get_buffer_size", api.av_samples_get_buffer_size);
++	ok &= loadFfmpegSym(h_util, "av_samples_alloc", api.av_samples_alloc);
++	ok &= loadFfmpegSym(h_util, "av_get_bytes_per_sample", api.av_get_bytes_per_sample);
++	ok &= loadFfmpegSym(h_util, "av_malloc", api.av_malloc);
++	ok &= loadFfmpegSym(h_util, "av_mallocz", api.av_mallocz);
++	ok &= loadFfmpegSym(h_util, "av_free", api.av_free);
++	ok &= loadFfmpegSym(h_util, "av_freep", api.av_freep);
++	ok &= loadFfmpegSym(h_util, "av_opt_set_int", api.av_opt_set_int);
++#if LIBAVCODEC_VERSION_MAJOR >= 61
++	ok &= loadFfmpegSym(h_util, "av_channel_layout_default", api.av_channel_layout_default);
++	ok &= loadFfmpegSym(h_util, "av_channel_layout_copy", api.av_channel_layout_copy);
++	ok &= loadFfmpegSym(h_util, "av_opt_set_chlayout", api.av_opt_set_chlayout);
++#endif
++#ifdef HAVE_AV_FRAME_ALLOC
++	ok &= loadFfmpegSym(h_util, "av_frame_alloc", api.av_frame_alloc);
++	ok &= loadFfmpegSym(h_util, "av_frame_free", api.av_frame_free);
++	ok &= loadFfmpegSym(h_util, "av_frame_unref", api.av_frame_unref);
++#else
++	ok &= loadFfmpegSym(h_codec, "avcodec_alloc_frame", api.avcodec_alloc_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_free_frame", api.avcodec_free_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_get_frame_defaults", api.avcodec_get_frame_defaults);
++#endif
++	ok &= loadFfmpegSym(h_codec, "avcodec_find_decoder", api.avcodec_find_decoder);
++	ok &= loadFfmpegSym(h_codec, "avcodec_find_encoder", api.avcodec_find_encoder);
++	ok &= loadFfmpegSym(h_codec, "avcodec_alloc_context3", api.avcodec_alloc_context3);
++	ok &= loadFfmpegSym(h_codec, "avcodec_free_context", api.avcodec_free_context);
++	ok &= loadFfmpegSym(h_codec, "avcodec_open2", api.avcodec_open2);
++	ok &= loadFfmpegSym(h_codec, "avcodec_flush_buffers", api.avcodec_flush_buffers);
++	ok &= loadFfmpegSym(h_codec, "avcodec_fill_audio_frame", api.avcodec_fill_audio_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_send_packet", api.avcodec_send_packet);
++	ok &= loadFfmpegSym(h_codec, "avcodec_receive_frame", api.avcodec_receive_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_send_frame", api.avcodec_send_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_receive_packet", api.avcodec_receive_packet);
++	ok &= loadFfmpegSym(h_codec, "av_init_packet", api.av_init_packet);
++	ok &= loadFfmpegSym(h_codec, "av_packet_unref", api.av_packet_unref);
++	ok &= loadFfmpegSym(h_swr, "swr_alloc", api.swr_alloc);
++	ok &= loadFfmpegSym(h_swr, "swr_init", api.swr_init);
++	ok &= loadFfmpegSym(h_swr, "swr_free", api.swr_free);
++	ok &= loadFfmpegSym(h_swr, "swr_convert", api.swr_convert);
++	ok &= loadFfmpegSym(h_swr, "swr_get_out_samples", api.swr_get_out_samples);
++	if (!ok) {
++		closeFfmpegHandles(h_util, h_codec, h_swr);
++		return false;
++	}
++	// FFmpeg reports damaged or unknown media on stderr; a library reports it in its results only
++	// (FFmpegAvailability.h does the same for the frameworks that link FFmpeg).
++	api.av_log_set_level(AV_LOG_QUIET);
++	g_ff = api;
++	g_ff_ready.store(true, std::memory_order_release);
++	return true;
++}
++} // namespace
++
++// Every FFmpeg call below goes through the table that ensureFfmpeg() loaded.
++#define av_strerror g_ff.av_strerror
++#define av_samples_get_buffer_size g_ff.av_samples_get_buffer_size
++#define av_samples_alloc g_ff.av_samples_alloc
++#define av_get_bytes_per_sample g_ff.av_get_bytes_per_sample
++#define av_malloc g_ff.av_malloc
++#define av_mallocz g_ff.av_mallocz
++#define av_free g_ff.av_free
++#define av_freep g_ff.av_freep
++#define av_opt_set_int g_ff.av_opt_set_int
++#if LIBAVCODEC_VERSION_MAJOR >= 61
++#define av_channel_layout_default g_ff.av_channel_layout_default
++#define av_channel_layout_copy g_ff.av_channel_layout_copy
++#define av_opt_set_chlayout g_ff.av_opt_set_chlayout
++#endif
++#ifdef HAVE_AV_FRAME_ALLOC
++#define av_frame_alloc g_ff.av_frame_alloc
++#define av_frame_free g_ff.av_frame_free
++#define av_frame_unref g_ff.av_frame_unref
++#else
++#define avcodec_alloc_frame g_ff.avcodec_alloc_frame
++#define avcodec_free_frame g_ff.avcodec_free_frame
++#define avcodec_get_frame_defaults g_ff.avcodec_get_frame_defaults
++#endif
++#define avcodec_find_decoder g_ff.avcodec_find_decoder
++#define avcodec_find_encoder g_ff.avcodec_find_encoder
++#define avcodec_alloc_context3 g_ff.avcodec_alloc_context3
++#define avcodec_free_context g_ff.avcodec_free_context
++#define avcodec_open2 g_ff.avcodec_open2
++#define avcodec_flush_buffers g_ff.avcodec_flush_buffers
++#define avcodec_fill_audio_frame g_ff.avcodec_fill_audio_frame
++#define avcodec_send_packet g_ff.avcodec_send_packet
++#define avcodec_receive_frame g_ff.avcodec_receive_frame
++#define avcodec_send_frame g_ff.avcodec_send_frame
++#define avcodec_receive_packet g_ff.avcodec_receive_packet
++#define av_init_packet g_ff.av_init_packet
++#define av_packet_unref g_ff.av_packet_unref
++#define swr_alloc g_ff.swr_alloc
++#define swr_init g_ff.swr_init
++#define swr_free g_ff.swr_free
++#define swr_convert g_ff.swr_convert
++#define swr_get_out_samples g_ff.swr_get_out_samples
++
+ // http://blinkingblip.wordpress.com/
+ 
+ static void throwFFMPEGError(int errnum, const char* function)
+@@ -226,7 +430,7 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
+ 	}
+ 
+ 	// Compressed formats are converted through FFmpeg
+-	if (!ffmpegCodecsAvailable())
++	if (!ensureFfmpeg())
+ 		return kAudioConverterErr_FormatNotSupported;
+ 
+ 	// TODO: non-interleaved audio
+diff --git a/src/CoreAudio/AudioToolbox/CMakeLists.txt b/src/CoreAudio/AudioToolbox/CMakeLists.txt
+index 89eaf51f1348f379cbeb53a13d3e1a57fb858c98..7f02f4e62d7840f65bc112250cc07dcb1af7f5e5 100644
+--- a/src/CoreAudio/AudioToolbox/CMakeLists.txt
++++ b/src/CoreAudio/AudioToolbox/CMakeLists.txt
+@@ -59,10 +59,7 @@ add_framework(AudioToolbox
+ 		Foundation
+ 		CoreServices
+ 		objc
+-		avformat
+-		swresample
+-		avcodec
+-		avutil
++		# darling-lol: no FFmpeg wrappers; AudioConverterImpl.cpp opens them on first use
+ )
+ 
+ add_framework(AudioUnit

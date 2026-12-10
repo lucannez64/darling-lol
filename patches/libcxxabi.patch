@@ -1,8 +1,8 @@
 diff --git a/src/private_typeinfo.cpp b/src/private_typeinfo.cpp
-index 86e187f..11db349 100644
+index 9dba91e..1598ea6 100644
 --- a/src/private_typeinfo.cpp
 +++ b/src/private_typeinfo.cpp
-@@ -53,12 +53,20 @@ static inline
+@@ -67,12 +67,20 @@ static inline
  bool
  is_equal(const std::type_info* x, const std::type_info* y, bool use_strcmp)
  {

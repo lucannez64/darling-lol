@@ -174,11 +174,11 @@ class ComposeTests(unittest.TestCase):
 
 class ManifestTests(unittest.TestCase):
     def test_single_patch_components_read_their_file(self):
-        component = {'path': 'src/external/dyld', 'patch': 'patches/dyld.patch'}
-        self.assertEqual(patchseries.component_name(component), 'dyld')
-        self.assertEqual(patchseries.combined_path(component), 'patches/dyld.patch')
+        component = {'path': 'src/external/curl', 'patch': 'patches/curl.patch'}
+        self.assertEqual(patchseries.component_name(component), 'curl')
+        self.assertEqual(patchseries.combined_path(component), 'patches/curl.patch')
         self.assertEqual(patchseries.component_patch_text(component),
-                         (ROOT / 'patches/dyld.patch').read_text())
+                         (ROOT / 'patches/curl.patch').read_text())
 
     def test_series_components_keep_the_combined_name(self):
         component = {'path': '.', 'series': 'patches/darling/series'}
@@ -186,8 +186,8 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(patchseries.combined_path(component), 'patches/darling.patch')
 
     def test_patch_text_finds_every_manifest_component(self):
-        self.assertEqual(patchseries.patch_text('dyld.patch'), (ROOT / 'patches/dyld.patch').read_text())
-        self.assertEqual(patchseries.patch_text('patches/dyld.patch'), patchseries.patch_text('dyld'))
+        self.assertEqual(patchseries.patch_text('curl.patch'), (ROOT / 'patches/curl.patch').read_text())
+        self.assertEqual(patchseries.patch_text('patches/curl.patch'), patchseries.patch_text('curl'))
 
 
 if __name__ == '__main__':

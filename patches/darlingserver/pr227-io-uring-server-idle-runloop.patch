@@ -7,12 +7,12 @@ Origin: other, darling-lol pull request #227 (merged as c22173535b29)
 Forwarded: no
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 008ff0f407780b378ef877b1f9ca2d4d1694be23..44647c094ec911c7db4cc9beb02147f3693021b9 100644
+index 46d81e47978870e62dcd0146b47baa1e92e1ade9..4c40e6fa291b33507dbdb122209a447d66760847 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -69,6 +69,37 @@ else()
- 	)
- endif()
+@@ -84,6 +84,37 @@ check_cxx_source_compiles("
+ int main() { return 0; }
+ " DSERVER_BIONIC)
  
 +# darling-lol: run the message loop on io_uring when the target's kernel headers provide what it uses. The server
 +# talks to the kernel directly (no liburing), and at runtime falls back to the epoll loop when the running kernel
@@ -48,19 +48,19 @@ index 008ff0f407780b378ef877b1f9ca2d4d1694be23..44647c094ec911c7db4cc9beb02147f3
  add_subdirectory(duct-tape)
  
  set(DARLINGSERVER_INIT_PROCESS "/sbin/launchd" CACHE STRING "The init process darlingserver should execute (default is \"/sbin/launchd\")")
-@@ -127,6 +158,7 @@ add_executable(darlingserver
- 	src/stack-pool.cpp
- 	src/cs_verify.cpp
- 	src/trustcache.cpp
+@@ -141,6 +172,7 @@ add_executable(darlingserver
+ 	src/trust-store.cpp
+ 	src/prefix-setup.cpp
+ 	src/run-mode.cpp
 +	src/uring.cpp
  )
  
  add_dependencies(darlingserver
 diff --git a/internal-include/darlingserver/message.hpp b/internal-include/darlingserver/message.hpp
-index fd46ab8120f48d650e5634c6f427bae2b4ff5596..eba72a107a535aad3b42835f9aa45ecb7f8ea7c6 100644
+index 50e7fc42fc07ff9619041fd959939ad8097cb23d..3795bf5b4de90914b1c9b54c314698c83e70ccdd 100644
 --- a/internal-include/darlingserver/message.hpp
 +++ b/internal-include/darlingserver/message.hpp
-@@ -191,6 +191,10 @@ namespace DarlingServer {
+@@ -195,6 +195,10 @@ namespace DarlingServer {
  		 */
  		void pushAndSend(Message&& message, int socket);
  
@@ -72,7 +72,7 @@ index fd46ab8120f48d650e5634c6f427bae2b4ff5596..eba72a107a535aad3b42835f9aa45ecb
  
  		bool sendMany(int socket);
 diff --git a/internal-include/darlingserver/server.hpp b/internal-include/darlingserver/server.hpp
-index 5f0e621e5e7a16259be939620a0cbbc2e8de9119..162af90202686fba81144472001d3bf80448a9ba 100644
+index 2c1e2cba383cd28e20a1291a02abc31901ccd9e2..2d0f40ff7adc9e51c2c28547353c867b94fce4bf 100644
 --- a/internal-include/darlingserver/server.hpp
 +++ b/internal-include/darlingserver/server.hpp
 @@ -30,6 +30,11 @@
@@ -129,11 +129,11 @@ index 5f0e621e5e7a16259be939620a0cbbc2e8de9119..162af90202686fba81144472001d3bf8
 +		void _ringPass(const bool* completed = nullptr);
 +		bool _runQueued();
 +
-+		void _handleEpollEvents(struct epoll_event* events, int count, bool& wakeupArmed, bool& wakeupFired);
++		void _handleEpollEvents(struct epoll_event* events, int count);
  		bool _canRead = false;
  		bool _canWrite = true;
- 		/* darling-lol: producers send their own replies (see sendMessage) unless
-@@ -84,6 +126,13 @@ namespace DarlingServer {
+ 		int _wakeupFD;
+@@ -98,6 +140,13 @@ namespace DarlingServer {
  		void removeMonitor(std::shared_ptr<Monitor> monitor);
  
  		void sendMessage(Message&& message);
@@ -247,185 +247,11 @@ index 0000000000000000000000000000000000000000..f89dffcbbd08cd15a2c5217982951f85
 +};
 +
 +#endif // _DARLINGSERVER_URING_HPP_
-diff --git a/src/call.cpp b/src/call.cpp
-index 0ff928ace6ab3400ea44e3cac4b5d1d8c31b513d..447ae5326ccf66cd5e22f82b6974d406533e3de1 100644
---- a/src/call.cpp
-+++ b/src/call.cpp
-@@ -107,6 +107,160 @@ static void callStatsRecord(unsigned number, int pid, int tid) {
- 	total = 0;
- };
- 
-+// darling-lol: with DSERVER_CALL_STATS set, also count what each request is about and append it every 5 s as a
-+// `kinds:` block: mach_msg by direction and message id (read from the caller's 24-byte message header), waits by
-+// whether they time out, and the busiest objects per process (a port, semaphore or timer name, or the address of a
-+// mutex, condvar or rwlock). Tab-separated lines: `k count kind`, `tk tid count kind`, `o count object`.
-+template<typename T>
-+static const T* callStatsBody(const dserver_rpc_callhdr_t* header, size_t size) {
-+	return size >= sizeof(T) ? reinterpret_cast<const T*>(header) : nullptr;
-+}
-+
-+// How far away a deadline or timeout is, in coarse buckets ("past" means it was already due).
-+static const char* callStatsDelay(int64_t ns) {
-+	if (ns <= 0) return "past";
-+	if (ns < 100000) return "<0.1ms";
-+	if (ns < 1000000) return "0.1-1ms";
-+	if (ns < 2000000) return "1-2ms";
-+	if (ns < 5000000) return "2-5ms";
-+	if (ns < 17000000) return "5-17ms";
-+	if (ns < 100000000) return "17-100ms";
-+	if (ns < 1000000000) return "0.1-1s";
-+	return ">1s";
-+}
-+
-+static void callKindRecord(const dserver_rpc_callhdr_t* header, size_t size, const std::shared_ptr<DarlingServer::Process>& process) {
-+	static const char* path = getenv("DSERVER_CALL_STATS");
-+	if (!path || !path[0]) {
-+		return;
-+	}
-+	static std::map<std::string, unsigned long> byKind;
-+	static std::map<std::pair<int, std::string>, unsigned long> byThreadKind;
-+	static std::map<std::string, unsigned long> byObject;
-+	static auto last = std::chrono::steady_clock::now();
-+
-+	const char* name = dserver_callnum_to_string(static_cast<dserver_callnum_t>(header->number));
-+	if (strncmp(name, "dserver_callnum_", 16) == 0) {
-+		name += 16;
-+	}
-+	std::string kind = name;
-+	char object[96] = "";
-+	int pid = process ? static_cast<int>(process->nsid()) : header->pid;
-+	auto port = [&](const char* label, unsigned value) {
-+		snprintf(object, sizeof(object), "%d %s %s=%u", pid, name, label, value);
-+	};
-+	auto address = [&](const char* label, uint64_t value) {
-+		snprintf(object, sizeof(object), "%d %s %s=0x%llx", pid, name, label, static_cast<unsigned long long>(value));
-+	};
-+
-+	switch (header->number) {
-+		case dserver_callnum_mach_msg_overwrite:
-+			if (auto call = callStatsBody<dserver_rpc_call_mach_msg_overwrite_t>(header, size)) {
-+				const auto& body = call->body;
-+				if (body.option & 0x1) { // MACH_SEND_MSG
-+					struct { uint32_t bits, size, remote, local, voucher; int32_t id; } msg;
-+					if (process && process->readMemory(body.msg, &msg, sizeof(msg))) {
-+						kind += " send id=" + std::to_string(msg.id);
-+						if (msg.bits & 0x80000000u) { // MACH_MSGH_BITS_COMPLEX
-+							kind += " complex";
-+						}
-+						port("remote", msg.remote);
-+					} else {
-+						kind += " send id=?";
-+					}
-+				}
-+				if (body.option & 0x2) { // MACH_RCV_MSG
-+					if (!(body.option & 0x100)) { // MACH_RCV_TIMEOUT
-+						kind += " rcv";
-+					} else if (!body.timeout) {
-+						kind += " rcv-poll";
-+					} else {
-+						kind += std::string(" rcv-timed ") + callStatsDelay(int64_t(body.timeout) * 1000000); // timeout is in ms
-+					}
-+					if (!object[0]) {
-+						port("rcv", body.rcv_name);
-+					}
-+				}
-+			}
-+			break;
-+#define DSERVER_KIND_NAME(call, field, label) \
-+		case dserver_callnum_##call: \
-+			if (auto c = callStatsBody<dserver_rpc_call_##call##_t>(header, size)) port(label, c->body.field); \
-+			break;
-+#define DSERVER_KIND_ADDRESS(call, field) \
-+		case dserver_callnum_##call: \
-+			if (auto c = callStatsBody<dserver_rpc_call_##call##_t>(header, size)) address(#field, c->body.field); \
-+			break;
-+		DSERVER_KIND_NAME(semaphore_signal, signal_name, "sem")
-+		DSERVER_KIND_NAME(semaphore_signal_all, signal_name, "sem")
-+		DSERVER_KIND_NAME(semaphore_wait, wait_name, "sem")
-+		DSERVER_KIND_NAME(semaphore_wait_signal, wait_name, "sem")
-+		DSERVER_KIND_NAME(semaphore_timedwait, wait_name, "sem")
-+		DSERVER_KIND_NAME(semaphore_timedwait_signal, wait_name, "sem")
-+		case dserver_callnum_mk_timer_arm:
-+			// The deadline is in mach_absolute_time units, which in Darling are CLOCK_MONOTONIC nanoseconds
-+			// (duct-tape/src/timer.c), so the distance to it shows whether timers are armed already due.
-+			if (auto call = callStatsBody<dserver_rpc_call_mk_timer_arm_t>(header, size)) {
-+				struct timespec now;
-+				clock_gettime(CLOCK_MONOTONIC, &now);
-+				int64_t nowNs = int64_t(now.tv_sec) * 1000000000 + now.tv_nsec;
-+				kind += std::string(" due ") + callStatsDelay(int64_t(call->body.expire_time) - nowNs);
-+				port("timer", call->body.name);
-+			}
-+			break;
-+		DSERVER_KIND_NAME(mk_timer_cancel, name, "timer")
-+		DSERVER_KIND_NAME(mk_timer_destroy, name, "timer")
-+		DSERVER_KIND_ADDRESS(psynch_cvbroad, cv)
-+		DSERVER_KIND_ADDRESS(psynch_cvclrprepost, cv)
-+		DSERVER_KIND_ADDRESS(psynch_cvsignal, cv)
-+		DSERVER_KIND_ADDRESS(psynch_mutexdrop, mutex)
-+		DSERVER_KIND_ADDRESS(psynch_mutexwait, mutex)
-+		DSERVER_KIND_ADDRESS(psynch_rw_rdlock, rwlock)
-+		DSERVER_KIND_ADDRESS(psynch_rw_unlock, rwlock)
-+		DSERVER_KIND_ADDRESS(psynch_rw_wrlock, rwlock)
-+#undef DSERVER_KIND_NAME
-+#undef DSERVER_KIND_ADDRESS
-+		case dserver_callnum_psynch_cvwait:
-+			if (auto call = callStatsBody<dserver_rpc_call_psynch_cvwait_t>(header, size)) {
-+				kind += (call->body.sec || call->body.nsec) ? " timed" : " untimed";
-+				address("cv", call->body.cv);
-+			}
-+			break;
-+		default:
-+			break;
-+	}
-+
-+	++byKind[kind];
-+	++byThreadKind[{header->tid, kind}];
-+	if (object[0]) {
-+		++byObject[object];
-+	}
-+
-+	auto now = std::chrono::steady_clock::now();
-+	if (now - last < std::chrono::seconds(5)) {
-+		return;
-+	}
-+	double seconds = std::chrono::duration<double>(now - last).count();
-+	last = now;
-+
-+	if (FILE* file = fopen(path, "a")) {
-+		fprintf(file, "kinds: in %.1fs\n", seconds);
-+		auto top = [&](auto& counts, size_t limit, auto print) {
-+			std::vector<std::pair<unsigned long, typename std::decay_t<decltype(counts)>::key_type>> sorted;
-+			for (auto& [key, count]: counts) sorted.push_back({count, key});
-+			std::sort(sorted.rbegin(), sorted.rend());
-+			for (size_t i = 0; i < sorted.size() && i < limit; ++i) print(sorted[i].first, sorted[i].second);
-+		};
-+		top(byKind, 40, [&](unsigned long n, const std::string& k) { fprintf(file, "  k\t%lu\t%s\n", n, k.c_str()); });
-+		top(byThreadKind, 40, [&](unsigned long n, const std::pair<int, std::string>& k) { fprintf(file, "  tk\t%d\t%lu\t%s\n", k.first, n, k.second.c_str()); });
-+		top(byObject, 24, [&](unsigned long n, const std::string& k) { fprintf(file, "  o\t%lu\t%s\n", n, k.c_str()); });
-+		fclose(file);
-+	}
-+	byKind.clear();
-+	byThreadKind.clear();
-+	byObject.clear();
-+}
-+
- std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Message&& requestMessage) {
- 	if (requestMessage.data().size() < sizeof(dserver_rpc_callhdr_t)) {
- 		throw std::invalid_argument("Message buffer was too small for call header");
-@@ -204,6 +358,8 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
- 		callLog.debug() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from PID " << pidString << ", TID " << tidString << callLog.endLog;
- 	}
- 
-+	callKindRecord(header, requestMessage.data().size(), process);
-+
- 	/* darling-lol M634: rate-limited trace of EVERY call through dserver, to
- 	 * see which RPCs the launcher's blocked service threads are waiting on
- 	 * and whether an S2C/interrupt round-trip is wedged. */
 diff --git a/src/message.cpp b/src/message.cpp
-index a7f5a9450eea3b7fe2478b6a728bfe3bd473805d..224d49efcf6e86f5242d0e527d8b86632f266b45 100644
+index fe4676d7103bd79df515a340a45af33ed1ef674e..9144f0e5b07c3407f8e69331127940a2391c0ab3 100644
 --- a/src/message.cpp
 +++ b/src/message.cpp
-@@ -498,6 +498,14 @@ void DarlingServer::MessageQueue::push(Message&& message) {
+@@ -560,6 +560,14 @@ void DarlingServer::MessageQueue::pushAndSend(Message&& message, int socket) {
  	}
  };
  
@@ -441,10 +267,10 @@ index a7f5a9450eea3b7fe2478b6a728bfe3bd473805d..224d49efcf6e86f5242d0e527d8b8663
  	std::scoped_lock lock(_lock);
  	if (_messages.size() > 0) {
 diff --git a/src/server.cpp b/src/server.cpp
-index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be992e7289c 100644
+index 71117f7d2e54b38b2e3f7617e0619160ca4071bf..45b1719b41af9c4c423829ca5e8b3edcc140af32 100644
 --- a/src/server.cpp
 +++ b/src/server.cpp
-@@ -34,6 +34,8 @@
+@@ -33,6 +33,8 @@
  #include <array>
  #include <darlingserver/registry.hpp>
  #include <sys/eventfd.h>
@@ -453,7 +279,7 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
  #include <darlingserver/duct-tape.h>
  #include <sys/timerfd.h>
  #include <sys/mman.h>
-@@ -543,10 +545,28 @@ struct DTapeHooks {
+@@ -634,10 +636,28 @@ static thread_local bool runningInline = false;
  
  DarlingServer::Server::Server(std::string prefix):
  	_prefix(prefix),
@@ -482,9 +308,9 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
 +		_workQueue = std::make_unique<WorkQueue<std::shared_ptr<Thread>>>(std::bind(&Server::_worker, this, std::placeholders::_1));
 +	}
  
- 	/* darling-lol: producers send their own replies by default; DSERVER_DIRECT_REPLY=0
- 	 * restores the old path (every reply wakes the main loop out of epoll_wait). */
-@@ -589,21 +609,32 @@ DarlingServer::Server::Server(std::string prefix):
+ 	// remove the old socket (if it exists)
+ 	unlink(_socketPath.c_str());
+@@ -678,21 +698,32 @@ DarlingServer::Server::Server(std::string prefix):
  	}
  
  	struct epoll_event settings;
@@ -522,7 +348,7 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
  		// we don't really have to worry about the eventfd overflowing;
  		// if it does, that means the main loop has been waiting a LONG time for the listener socket to become writable again.
  		// in that case, we don't really care if the eventfd is being incremented; we can't send anything anyways.
-@@ -639,9 +670,30 @@ void DarlingServer::Server::start() {
+@@ -803,9 +834,29 @@ void DarlingServer::Server::start() {
  	// force the kernel process to be created now
  	Process::kernelProcess();
  
@@ -549,20 +375,23 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
 +		}
 +	}
 +#endif
-+
- 	// the eventfd is registered armed (EPOLLIN | EPOLLONESHOT) in the constructor
- 	bool wakeupArmed = true;
- 	bool wakeupFired = false;
-@@ -655,7 +707,7 @@ void DarlingServer::Server::start() {
- 				auto call = DarlingServer::Call::callFromMessage(std::move(*msg));
+ 	while (true) {
+ 		if (_canRead) {
+ 			const uint64_t arrivalNs = _spinNs ? monotonicNs() : 0;
+@@ -826,10 +877,10 @@ void DarlingServer::Server::start() {
  				if (call) {
- 					m58wq_log("push", call->thread());
--					_workQueue.push(call->thread());
-+					_workQueue->push(call->thread());
+ 					auto thread = call->thread();
+ 					runningInline = true;
+-					bool ranInline = _workQueue.tryRunInline(thread);
++					bool ranInline = _workQueue->tryRunInline(thread);
+ 					runningInline = false;
+ 					if (!ranInline) {
+-						_workQueue.push(std::move(thread));
++						_workQueue->push(std::move(thread));
+ 					}
  				}
  			}
- 		}
-@@ -701,88 +753,7 @@ void DarlingServer::Server::start() {
+@@ -896,68 +947,7 @@ void DarlingServer::Server::start() {
  			throw std::system_error(errno, std::generic_category(), "Failed to wait on epoll context");
  		}
  
@@ -578,11 +407,10 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
 -					_canWrite = true;
 -				}
 -			} else if (event->data.ptr == &_wakeupFD) {
+-				// one-shot: the kernel disarmed it when it reported the event
+-				_wakeupArmed = false;
 -				// we allow the loop to go back to the top and try to send some messages
 -				// (if _canWrite is true, the eventfd will be reset; otherwise, there's no point in resetting it)
--				// the one-shot registration is now disarmed and the eventfd has a count to reset
--				wakeupArmed = false;
--				wakeupFired = true;
 -			} else if (event->data.ptr == &_timerFD) {
 -				std::unique_lock lock(_timerLock);
 -				uint64_t expirations = 0;
@@ -600,25 +428,6 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
 -					// spurious expiration?
 -					continue;
 -				}
--
--				/* darling-lol M634: the timer is now consumed; drop the stale
--				 * armed-deadline marker so future arms are not skipped. Also
--				 * trace the fire (rate-limited) to diagnose the launch wedge. */
--				if (m634TraceEnabled()) {
--					static std::atomic<unsigned> m634FireCount{0};
--					unsigned seen = m634FireCount.fetch_add(1);
--					if (seen < 80 || seen % 64 == 0) {
--						struct timespec nowTs = {0, 0};
--						clock_gettime(CLOCK_MONOTONIC, &nowTs);
--						uint64_t nowNs = (uint64_t)nowTs.tv_sec * 1000000000ull + nowTs.tv_nsec;
--						fprintf(stderr, "M634FIRE line=%u exp=%llu prevDeadline=%llu now=%llu\n",
--							seen,
--							(unsigned long long)expirations,
--							(unsigned long long)_currentTimerDeadline,
--							(unsigned long long)nowNs);
--					}
--				}
--				_currentTimerDeadline = 0;
 -
 -				// we're done handling the timerfd;
 -				// we don't need to lock anymore (and the following call might need to arm the timer again)
@@ -648,15 +457,15 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
 -				aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
 -			}
 -		}
-+		_handleEpollEvents(events, ret, wakeupArmed, wakeupFired);
++		_handleEpollEvents(events, ret);
  
  		// as our final job on this wakeup, clear the list of monitors waiting to be removed.
  		// this will destroy those references, possibly causing the monitors to be deallocated.
-@@ -804,6 +775,91 @@ void DarlingServer::Server::start() {
+@@ -979,6 +969,71 @@ void DarlingServer::Server::start() {
  	dtape_deinit();
  };
  
-+void DarlingServer::Server::_handleEpollEvents(struct epoll_event* events, int ret, bool& wakeupArmed, bool& wakeupFired) {
++void DarlingServer::Server::_handleEpollEvents(struct epoll_event* events, int ret) {
 +	for (size_t i = 0; i < ret; ++i) {
 +		struct epoll_event* event = &events[i];
 +
@@ -669,11 +478,10 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
 +				_canWrite = true;
 +			}
 +		} else if (event->data.ptr == &_wakeupFD) {
++			// one-shot: the kernel disarmed it when it reported the event
++			_wakeupArmed = false;
 +			// we allow the loop to go back to the top and try to send some messages
 +			// (if _canWrite is true, the eventfd will be reset; otherwise, there's no point in resetting it)
-+			// the one-shot registration is now disarmed and the eventfd has a count to reset
-+			wakeupArmed = false;
-+			wakeupFired = true;
 +		} else if (event->data.ptr == &_timerFD) {
 +			std::unique_lock lock(_timerLock);
 +			uint64_t expirations = 0;
@@ -691,25 +499,6 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
 +				// spurious expiration?
 +				continue;
 +			}
-+
-+			/* darling-lol M634: the timer is now consumed; drop the stale
-+			 * armed-deadline marker so future arms are not skipped. Also
-+			 * trace the fire (rate-limited) to diagnose the launch wedge. */
-+			if (m634TraceEnabled()) {
-+				static std::atomic<unsigned> m634FireCount{0};
-+				unsigned seen = m634FireCount.fetch_add(1);
-+				if (seen < 80 || seen % 64 == 0) {
-+					struct timespec nowTs = {0, 0};
-+					clock_gettime(CLOCK_MONOTONIC, &nowTs);
-+					uint64_t nowNs = (uint64_t)nowTs.tv_sec * 1000000000ull + nowTs.tv_nsec;
-+					fprintf(stderr, "M634FIRE line=%u exp=%llu prevDeadline=%llu now=%llu\n",
-+						seen,
-+						(unsigned long long)expirations,
-+						(unsigned long long)_currentTimerDeadline,
-+						(unsigned long long)nowNs);
-+				}
-+			}
-+			_currentTimerDeadline = 0;
 +
 +			// we're done handling the timerfd;
 +			// we don't need to lock anymore (and the following call might need to arm the timer again)
@@ -744,7 +533,7 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
  void DarlingServer::Server::monitorProcess(std::shared_ptr<Process> process) {
  	// the this-capture here is safe because the Server will always out-live everything else
  	std::weak_ptr<Process> weakProcess = process;
-@@ -837,9 +893,282 @@ void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
+@@ -1011,9 +1066,286 @@ void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
  };
  
  void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
@@ -766,8 +555,8 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
 +
 +bool DarlingServer::Server::runsWorkOnThisThread() const {
 +	return _ring && std::this_thread::get_id() == _loopThread;
-+};
-+
+ };
+ 
 +bool DarlingServer::Server::_runQueued() {
 +	// only what is queued now: a microthread that keeps rescheduling itself must not starve the ring
 +	std::deque<std::shared_ptr<Thread>> batch;
@@ -779,8 +568,8 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
 +		_worker(std::move(thread));
 +	}
 +	return !batch.empty();
- };
- 
++};
++
 +void DarlingServer::Server::runOnePass(const bool* completed) {
 +#if DSERVER_IO_URING
 +	_ringPass(completed);
@@ -958,9 +747,15 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
 +		// keep the socket draining while this call is handled
 +		_ringArmReceive(index);
 +
-+		auto call = DarlingServer::Call::callFromMessage(std::move(message));
++		auto senderPid = message.pid();
++		std::shared_ptr<DarlingServer::Call> call;
++		try {
++			call = DarlingServer::Call::callFromMessage(std::move(message));
++		} catch (const std::exception& e) {
++			serverLog.warning() << "Dropping message from PID " << senderPid << ": " << e.what() << serverLog.endLog;
++			return;
++		}
 +		if (call) {
-+			m58wq_log("push", call->thread());
 +			scheduleThread(call->thread());
 +		}
 +	} else if (tag == ringTagSend) {
@@ -975,13 +770,11 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
 +		if (ret < 0 && errno != EINTR) {
 +			throw std::system_error(errno, std::generic_category(), "Failed to wait on epoll context");
 +		}
-+		bool wakeupArmed = true;
-+		bool wakeupFired = false;
 +		if (ret > 0) {
-+			_handleEpollEvents(events, ret, wakeupArmed, wakeupFired);
++			_handleEpollEvents(events, ret);
 +		}
-+		if (wakeupFired) {
-+			wakeupFired = false;
++		if (!_wakeupArmed) {
++			_wakeupArmed = true;
 +			eventfd_t value;
 +			eventfd_read(_wakeupFD, &value);
 +		}
@@ -1025,25 +818,28 @@ index c1d9b8f25514a49df63b8d6a42176ea8e1b1cbde..315397974e37da6176e2f4ebfb508be9
 +
 +#endif // DSERVER_IO_URING
 +
- void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
- 	bool valid = true;
- 
-@@ -967,7 +1296,9 @@ std::shared_ptr<DarlingServer::FD> DarlingServer::Monitor::fd() const {
+ static void reserveMonitorSlot(std::vector<std::shared_ptr<DarlingServer::Monitor>>& monitors) {
+ 	if (monitors.size() < monitors.capacity()) {
+ 		return;
+@@ -1141,6 +1473,13 @@ std::shared_ptr<DarlingServer::FD> DarlingServer::Monitor::fd() const {
  };
  
  void DarlingServer::Server::sendMessage(Message&& message) {
--	if (!_directReply) {
 +	/* darling-lol: on the io_uring loop thread, replies are queued and sent together at the end of the pass;
 +	 * from any other thread, the outbox callback wakes the loop. */
-+	if (!_directReply || _ring) {
- 		_outbox.push(std::move(message));
- 		return;
- 	}
++	if (_ring) {
++		_outbox.push(std::move(message));
++		return;
++	}
++
+ 	// send it from this thread instead of waking the main loop for it; the main loop is only woken (through the
+ 	// outbox's notification callback) when the socket is full, and then sends the rest once it is writable again
+ 	try {
 diff --git a/src/thread.cpp b/src/thread.cpp
-index 59aa110562eba0bc7a63a9375b15d8bcf287e77b..db35cc79a9ca3966ce33325af6a74488097979c1 100644
+index 38792930b7e8338036497e732169b26b0f81b766..1dccac6f4c9e3d0058e289be4284a5ac9da3525e 100644
 --- a/src/thread.cpp
 +++ b/src/thread.cpp
-@@ -994,6 +994,24 @@ void DarlingServer::Thread::kernelAsync(std::function<void()> fn) {
+@@ -1190,6 +1190,24 @@ void DarlingServer::Thread::kernelAsync(std::function<void()> fn) {
  };
  
  void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
@@ -1255,3 +1051,48 @@ index 0000000000000000000000000000000000000000..3df2f2368a559b029ef6bbfdf76040d3
 +}
 +
 +#endif // DSERVER_IO_URING
+diff --git a/tests/host/kernel_sync_test.cpp b/tests/host/kernel_sync_test.cpp
+index d41681a0b93772a57022213d270e2609012936c3..12ab08d2276a404c1778bfd137b9466185ce8243 100644
+--- a/tests/host/kernel_sync_test.cpp
++++ b/tests/host/kernel_sync_test.cpp
+@@ -8,12 +8,24 @@
+ #include <cstdlib>
+ #include <functional>
+ #include <mutex>
++#include <stdexcept>
+ #include <thread>
+ #include <utility>
+ #include <unistd.h>
+ 
++// darling-lol: kernelSync first asks whether the caller is the io_uring loop. These cases cover the
++// other path, a caller off the loop waiting for the kernel thread.
++#define OFF_LOOP_SERVER \
++	struct Server { \
++		static Server& sharedInstance() { static Server server; return server; } \
++		bool runsWorkOnThisThread() const { return false; } \
++		void runOnePass(const bool*) {} \
++	}; \
++	static thread_local void* currentThreadVar = nullptr;
++
+ namespace NativeCompletion {
+ namespace DarlingServer {
++OFF_LOOP_SERVER
+ struct Thread {
+ 	static void kernelAsync(std::function<void()> function) {
+ 		// Model work that finishes before submission returns. Joining here keeps
+@@ -48,6 +60,7 @@ static std::thread worker;
+ 
+ namespace Types {
+ using ::std::function;
++using ::std::runtime_error;
+ using ::std::unique_lock;
+ class mutex {
+ 	std::mutex native;
+@@ -84,6 +97,7 @@ public:
+ };
+ }
+ namespace DarlingServer {
++OFF_LOOP_SERVER
+ struct Thread {
+ 	static void kernelAsync(std::function<void()> function) {
+ 		worker = std::thread([function = std::move(function)] {

@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:27:35 +0100
+Subject: xnu: hw.optional vector features need their XCR0 state
+
+Our hw sysctl table replaces upstream's, which reads AVX, AVX-512 and MPX
+as 0 when the host kernel did not enable their register state (OSXSAVE,
+then XGETBV). Carry that check into our optional_feature().
+
+Origin: upstream, darling-xnu 31198b9c sysctl_hw.c cpu_feature()
+Forwarded: not-needed
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
+index c4fbb42a534051ab5f5858084f7db0c079d8de7b..34daace432dbb4e4f7f6dc51b5ed86d0bba95c08 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
+@@ -115,8 +115,14 @@ static int compat_optional_feature(unsigned int leaf, int reg, int bit, unsigned
+ 	return (host_word >> bit) & 1;
+ }
+ 
+-/* hw.optional: CPUID leaf, output register (0-3 = eax-edx) and bit */
+-static long optional_feature(void* old, unsigned long* oldlen, unsigned int leaf, int reg, int bit)
++#define XSTATE_AVX 0x06 // SSE and AVX (YMM) state
++#define XSTATE_MPX 0x18 // bound registers and bound config
++#define XSTATE_AVX512 0xe6 // AVX state plus opmask, ZMM_Hi256 and Hi16_ZMM
++
++/* hw.optional: CPUID leaf, output register (0-3 = eax-edx), bit and the XCR0
++ * state the feature needs; as on XNU, a feature whose register state the host
++ * kernel did not enable reads 0. */
++static long optional_feature(void* old, unsigned long* oldlen, unsigned int leaf, int reg, int bit, unsigned int xstate)
+ {
+ 	int value = 0;
+ 
+@@ -130,6 +136,24 @@ static long optional_feature(void* old, unsigned long* oldlen, unsigned int leaf
+ 		*((int*) old) = 0;
+ 		return 0;
+ 	}
++	if (xstate != 0)
++	{
++		unsigned int xcr0_low, xcr0_high;
++
++		// OSXSAVE: the kernel enabled XSAVE, so XGETBV is available.
++		__asm__("cpuid" : "=a" (regs[0]), "=b" (regs[1]), "=c" (regs[2]), "=d" (regs[3]) : "0" (1), "2" (0));
++		if (!(regs[2] & (1u << 27)))
++		{
++			*((int*) old) = 0;
++			return 0;
++		}
++		__asm__("xgetbv" : "=a" (xcr0_low), "=d" (xcr0_high) : "c" (0));
++		if ((xcr0_low & xstate) != xstate)
++		{
++			*((int*) old) = 0;
++			return 0;
++		}
++	}
+ 	__asm__("cpuid" : "=a" (regs[0]), "=b" (regs[1]), "=c" (regs[2]), "=d" (regs[3]) : "0" (leaf), "2" (0));
+ 	if (darling_compat_profile_enabled())
+ 		value = compat_optional_feature(leaf, reg, bit, regs[reg]);
+@@ -140,38 +164,38 @@ static long optional_feature(void* old, unsigned long* oldlen, unsigned int leaf
+ 	return 0;
+ }
+ 
+-#define optional_handler(_name, _leaf, _reg, _bit) \
+-	static sysctl_handler(handle_optional_##_name) { return optional_feature(old, oldlen, _leaf, _reg, _bit); }
+-
+-optional_handler(floatingpoint, 1, 3, 0)
+-optional_handler(mmx, 1, 3, 23)
+-optional_handler(sse, 1, 3, 25)
+-optional_handler(sse2, 1, 3, 26)
+-optional_handler(sse3, 1, 2, 0)
+-optional_handler(supplementalsse3, 1, 2, 9)
+-optional_handler(sse4_1, 1, 2, 19)
+-optional_handler(sse4_2, 1, 2, 20)
+-optional_handler(aes, 1, 2, 25)
+-optional_handler(avx1_0, 1, 2, 28)
+-optional_handler(rdrand, 1, 2, 30)
+-optional_handler(f16c, 1, 2, 29)
+-optional_handler(fma, 1, 2, 12)
+-optional_handler(avx2_0, 7, 1, 5)
+-optional_handler(bmi1, 7, 1, 3)
+-optional_handler(bmi2, 7, 1, 8)
+-optional_handler(avx512f, 7, 1, 16)
+-optional_handler(enfstrg, 7, 1, 9)
+-optional_handler(rtm, 7, 1, 11)
+-optional_handler(hle, 7, 1, 4)
+-optional_handler(adx, 7, 1, 19)
+-optional_handler(mpx, 7, 1, 14)
+-optional_handler(sgx, 7, 1, 2)
+-optional_handler(avx512cd, 7, 1, 28)
+-optional_handler(avx512dq, 7, 1, 17)
+-optional_handler(avx512bw, 7, 1, 30)
+-optional_handler(avx512vl, 7, 1, 31)
+-optional_handler(avx512ifma, 7, 1, 21)
+-optional_handler(avx512vbmi, 7, 2, 1)
++#define optional_handler(_name, _leaf, _reg, _bit, _xstate) \
++	static sysctl_handler(handle_optional_##_name) { return optional_feature(old, oldlen, _leaf, _reg, _bit, _xstate); }
++
++optional_handler(floatingpoint, 1, 3, 0, 0)
++optional_handler(mmx, 1, 3, 23, 0)
++optional_handler(sse, 1, 3, 25, 0)
++optional_handler(sse2, 1, 3, 26, 0)
++optional_handler(sse3, 1, 2, 0, 0)
++optional_handler(supplementalsse3, 1, 2, 9, 0)
++optional_handler(sse4_1, 1, 2, 19, 0)
++optional_handler(sse4_2, 1, 2, 20, 0)
++optional_handler(aes, 1, 2, 25, 0)
++optional_handler(avx1_0, 1, 2, 28, XSTATE_AVX)
++optional_handler(rdrand, 1, 2, 30, 0)
++optional_handler(f16c, 1, 2, 29, XSTATE_AVX)
++optional_handler(fma, 1, 2, 12, XSTATE_AVX)
++optional_handler(avx2_0, 7, 1, 5, XSTATE_AVX)
++optional_handler(bmi1, 7, 1, 3, 0)
++optional_handler(bmi2, 7, 1, 8, 0)
++optional_handler(avx512f, 7, 1, 16, XSTATE_AVX512)
++optional_handler(enfstrg, 7, 1, 9, 0)
++optional_handler(rtm, 7, 1, 11, 0)
++optional_handler(hle, 7, 1, 4, 0)
++optional_handler(adx, 7, 1, 19, 0)
++optional_handler(mpx, 7, 1, 14, XSTATE_MPX)
++optional_handler(sgx, 7, 1, 2, 0)
++optional_handler(avx512cd, 7, 1, 28, XSTATE_AVX512)
++optional_handler(avx512dq, 7, 1, 17, XSTATE_AVX512)
++optional_handler(avx512bw, 7, 1, 30, XSTATE_AVX512)
++optional_handler(avx512vl, 7, 1, 31, XSTATE_AVX512)
++optional_handler(avx512ifma, 7, 1, 21, XSTATE_AVX512)
++optional_handler(avx512vbmi, 7, 2, 1, XSTATE_AVX512)
+ 
+ enum {
+ 	_HW_OPTIONAL = 1100,

@@ -37,9 +37,11 @@ else:
 iridium_flags['CXX_INCLUDES'].insert(0, '-I' + str(llvm_include))
 iridium_flags['CXX_DEFINES'] = [value for value in iridium_flags['CXX_DEFINES'] if not value.startswith('-DHOST_LLVM_LIBNAME=')]
 iridium_flags['CXX_DEFINES'].append('-DHOST_LLVM_LIBNAME="' + str(llvm_library) + '"')
-# The flags file may predate the sources compiled below: hash them now, so cached shaders follow this translator.
-iridium_flags['CXX_DEFINES'] = iridium_identity.replace_definition(
-    iridium_flags['CXX_DEFINES'], root / 'build/darling-src/src/external/metal/deps/indium')
+# The id headers CMake generated may predate the sources compiled below: write them from these sources, ahead of
+# CMake's, so cached shaders follow this translator and record encoder.
+generated = iridium_identity.write_headers(root / 'build/darling-src/src/external/metal/deps/indium',
+                                           root / 'build/riot-indium-generated')
+iridium_flags['CXX_INCLUDES'].insert(0, generated)
 print(f'Iridium LLVM headers: {llvm_include}; library: {llvm_library}', flush=True)
 iridium_link = shlex.split((folder / 'CMakeFiles/iridium.dir/link.txt').read_text())
 for name in ('air', 'dynamic-llvm', 'iridium', 'spirv'):
@@ -58,6 +60,7 @@ for line in (folder / 'CMakeFiles/indium.dir/flags.make').read_text().splitlines
         key, value = line.split(' = ', 1)
         flags[key] = shlex.split(value)
 flags['CXX_INCLUDES'] = current_includes(flags['CXX_INCLUDES'])
+flags['CXX_INCLUDES'].insert(0, generated)
 link = shlex.split((folder / 'CMakeFiles/indium.dir/link.txt').read_text())
 # Rebuild every object: private encoder layouts are shared with command-buffer factories.
 indium_names = [Path(arg).name.removesuffix('.cpp.o') for arg in link

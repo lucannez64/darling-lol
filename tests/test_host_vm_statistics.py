@@ -62,8 +62,12 @@ class HostVmStatisticsTests(unittest.TestCase):
         self.run_c(MACH_TYPES + r'''
 static const char *fixture;
 static long offset;
+#define LINUX_O_RDONLY 0
+#define LINUX_O_CLOEXEC 02000000
+#define _SC_PAGESIZE 30
+static long sysconf(int name) { assert(name == _SC_PAGESIZE); return PAGE_SIZE; }
 static int open(const char *path, int flags) {
-    assert(strcmp(path, "/proc/meminfo") == 0 && flags == 0);
+    assert(strcmp(path, "/proc/meminfo") == 0 && flags == (LINUX_O_RDONLY | LINUX_O_CLOEXEC));
     offset = 0;
     return fixture ? 7 : -1;
 }

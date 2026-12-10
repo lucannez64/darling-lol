@@ -8,21 +8,19 @@ finds nothing expired drops the event. Port of upstream darling-libkqueue
 b0c901f.
 """
 from pathlib import Path
+import sys
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / 'patches/libkqueue.patch'
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patched_text  # noqa: E402
+
 TIMER_C = 'src/linux/timer.c'
 
 
 def new_side(path):
-    """Context and added lines of `path`'s section in the libkqueue patch."""
-    sections = PATCH.read_text().split('diff --git ')
-    matches = [s for s in sections if s.startswith(f'a/{path} b/{path}\n')]
-    if len(matches) != 1:
-        raise AssertionError(f'expected one {path} section in the patch, found {len(matches)}')
-    return '\n'.join(line[1:] for line in matches[0].splitlines()
-                     if line[:1] in (' ', '+') and not line.startswith('+++'))
+    """`path` as built. #412: upstream carries this libkqueue change, so darling-lol no longer patches it
+    and the file is read at the submodule revision the pinned Darling superproject records."""
+    return patched_text('libkqueue', path)
 
 
 class TimerNonblockingTests(unittest.TestCase):
@@ -30,8 +28,9 @@ class TimerNonblockingTests(unittest.TestCase):
         self.text = new_side(TIMER_C)
 
     def test_timerfd_is_created_nonblocking(self):
-        self.assertIn('tfd = timerfd_create(LINUX_CLOCK_MONOTONIC, TFD_NONBLOCK);', self.text)
-        self.assertNotIn('timerfd_create(LINUX_CLOCK_MONOTONIC, 0);', self.text)
+        # Upstream later picks the clock per timer (timer_linux_clock); the descriptor stays nonblocking.
+        self.assertRegex(self.text, r'tfd = timerfd_create\([^;]*, TFD_NONBLOCK\);')
+        self.assertNotRegex(self.text, r'timerfd_create\([^;]*, 0\);')
 
     def test_copyout_drops_an_expiration_another_thread_consumed(self):
         start = self.text.index('n = read(src->data.pfd, &expired, sizeof(expired));')

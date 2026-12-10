@@ -108,7 +108,7 @@ FLAGS = (
     ("RCLOL_HIDE_CLIENT_IN_GAME", "`0`", "low-level hide helper"),
     ("RCLOL_HIDE_RIOT_CLIENT_IN_GAME", "`0`", "also hide the Riot Client with the close helper"),
     ("RCLOL_HIDE_LEAGUE_SPLASH", "`0`", "hide the 512x216 splash window"),
-    ("RCLOL_WAYLAND", "`0`", "`1`: experimental native Wayland for the game, League client and Riot Client windows; `game`: game window only"),
+    ("RCLOL_WAYLAND", "`0`", "`1`: experimental native Wayland (Darling's backend) for every guest window"),
     ("RCLOL_DISCORD_RPC", "`1`", "`0` removes the Discord IPC links"),
     ("RCLOL_DISCORD_PID_RELAY", "`1`", "`0` links straight to Discord instead of the host-PID relay"),
     ("RCLOL_DISCORD_GAME_ACTIVITY", "`1`", "`0`: the relay no longer shows \"Playing League of Legends\" while the game runs"),

@@ -110,8 +110,8 @@ with open({str(log)!r}, "a") as output:
         assert probe < roots, "runtime ownership was captured after certificate startup"
         maintenance = [r for r in records if r["command"] == "python3"]
         assert [Path(r["args"][0]).name for r in maintenance] == [
-            "runtime_paths.py", "ensure-darling-runtime.py", "ensure-darling-service-accounts.py", "ensure-league-runtime-layout.py",
-            "ensure-darling-root-certificates.py",
+            "runtime_paths.py", "ensure-darling-runtime.py", "ensure-darling-service-accounts.py", "ensure-darling-sip.py", "ensure-league-runtime-layout.py",
+            "ensure-appkit-preferences.py", "ensure-darling-root-certificates.py",
         ], "unexpected automatic helper"
         launches = [r for r in records if r["command"] == "darling"]
         assert len(launches) == 1, "unexpected launch count"

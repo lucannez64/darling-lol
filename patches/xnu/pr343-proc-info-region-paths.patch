@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:16:47 +0100
+Subject: xnu: proc_pidinfo region paths as XNU reports them
+
+Restore the proc_info.c parts of darling-lol's proc_pidinfo fixes that the
+upstream versions lack:
+- PROC_PIDREGIONPATHINFO and PROC_PIDREGIONPATH answer the region that
+  contains the address or else the next one, zero the reply, unexpand the
+  smaps path out of the prefix (no /Volumes/SystemRoot host paths) and return
+  the struct size; PROC_PIDREGIONPATH no longer returns strlen() of the path;
+- PROC_PIDREGIONPATHINFO2 skips shared anonymous memory that Linux names
+  after a pseudo file (/dev/zero, SysV shm, memfd);
+- the smaps path copy is bounded by MAXPATHLEN;
+- PROC_PIDTASKINFO reports the resident size in bytes, not pages.
+
+Origin: other, darling-lol pull requests #343 (merged as ecfc02e), #382 (merged as 550a971)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+index 85a4d53620ae7ac9a169c19f540a3a48bc1be21b..fbd6758954adde715a1d4bbfba6242d425b77a65 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+@@ -588,6 +588,55 @@ static long _proc_pidinfo_regionpath_setup(int32_t pid, struct rdline_buffer* bu
+ 	return fd;
+ };
+ 
++static void unexpand_smaps_path(char* path, __SIZE_TYPE__ path_size)
++{
++	struct vchroot_unexpand_args uargs;
++	__SIZE_TYPE__ len;
++
++	if (!path || path_size == 0)
++		return;
++	if (path[0] != '/') {
++		path[0] = '\0';
++		return;
++	}
++
++	len = strlen(path);
++	if (len >= sizeof(uargs.path))
++		len = sizeof(uargs.path) - 1;
++	memcpy(uargs.path, path, len);
++	uargs.path[len] = '\0';
++
++	if (vchroot_unexpand(&uargs) == 0) {
++		strncpy(path, uargs.path, path_size - 1);
++		path[path_size - 1] = '\0';
++	} else {
++		path[0] = '\0';
++	}
++}
++
++// Linux names shared anonymous memory after a pseudo file: MAP_SHARED|MAP_ANONYMOUS
++// shows up as "/dev/zero (deleted)", SysV shm as "/SYSV<key> (deleted)" and memfd as
++// "/memfd:<name> (deleted)". None is vnode-backed on macOS, so PROC_PIDREGIONPATHINFO2
++// must skip them. Real deleted files stay eligible.
++static bool smaps_path_is_shared_anon(const char* path)
++{
++	static const char deleted[] = " (deleted)";
++	__SIZE_TYPE__ len = strlen(path);
++	__SIZE_TYPE__ dlen = sizeof(deleted) - 1;
++
++	if (len == 9 && strncmp(path, "/dev/zero", 9) == 0)
++		return true;
++	if (len < dlen || strncmp(path + len - dlen, deleted, dlen) != 0)
++		return false;
++	if (len == 9 + dlen && strncmp(path, "/dev/zero", 9) == 0)
++		return true;
++	if (strncmp(path, "/SYSV", 5) == 0)
++		return true;
++	if (strncmp(path, "/memfd:", 7) == 0)
++		return true;
++	return false;
++}
++
+ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize, bool only_vnodes)
+ {
+ 	struct rdline_buffer buf;
+@@ -598,66 +647,60 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
+ 
+ 	if (!buffer)
+ 		return -EFAULT;
+-	if (bufsize < sizeof(my_rpi))
++	if (bufsize < (int32_t) sizeof(my_rpi))
+ 		return -ENOMEM;
+ 
++	memset(&my_rpi, 0, sizeof(my_rpi));
++
+ 	fd = _proc_pidinfo_regionpath_setup(pid, &buf);
+ 	if (fd < 0)
+ 		return fd;
+ 
+ 	while ((line = _readline(fd, &buf)) != NULL)
+ 	{
+-		if (!foundRegion)
++		if (parse_smaps_firstline(
++			line,
++			&my_rpi.prp_prinfo.pri_address,
++			&my_rpi.prp_prinfo.pri_size,
++			&my_rpi.prp_prinfo.pri_protection,
++			&my_rpi.prp_prinfo.pri_share_mode,
++			&my_rpi.prp_prinfo.pri_offset,
++			&my_rpi.prp_vip.vip_vi.vi_stat.vst_dev,
++			&my_rpi.prp_vip.vip_vi.vi_stat.vst_ino,
++			my_rpi.prp_vip.vip_path
++		))
+ 		{
+-			// Searching for matching memory region.
+-			// This call returns true if we see the start of another mapping.
+-			if (parse_smaps_firstline(
+-				line,
+-				&my_rpi.prp_prinfo.pri_address,
+-				&my_rpi.prp_prinfo.pri_size,
+-				&my_rpi.prp_prinfo.pri_protection,
+-				&my_rpi.prp_prinfo.pri_share_mode,
+-				&my_rpi.prp_prinfo.pri_offset,
+-				&my_rpi.prp_vip.vip_vi.vi_stat.vst_dev,
+-				&my_rpi.prp_vip.vip_vi.vi_stat.vst_ino,
+-				my_rpi.prp_vip.vip_path
+-			))
++			if ((my_rpi.prp_prinfo.pri_address + my_rpi.prp_prinfo.pri_size) > arg)
+ 			{
+ 				if (only_vnodes)
+ 				{
+-					// PROC_PIDREGIONPATHINFO2 answers the first region backed by a vnode (one that has
+-					// a path) that ends above the address: the one containing it, or else the next one.
+-					if (arg < (my_rpi.prp_prinfo.pri_address + my_rpi.prp_prinfo.pri_size) && my_rpi.prp_vip.vip_path[0] == '/')
+-						foundRegion = true;
+-				}
+-				else if (arg >= my_rpi.prp_prinfo.pri_address && arg < (my_rpi.prp_prinfo.pri_address + my_rpi.prp_prinfo.pri_size))
+-				{
+-					foundRegion = true;
++					if (my_rpi.prp_vip.vip_path[0] != '/' || smaps_path_is_shared_anon(my_rpi.prp_vip.vip_path))
++					{
++						memset(&my_rpi, 0, sizeof(my_rpi));
++						continue;
++					}
++					unexpand_smaps_path(my_rpi.prp_vip.vip_path, sizeof(my_rpi.prp_vip.vip_path));
++					if (my_rpi.prp_vip.vip_path[0] == '\0')
++					{
++						memset(&my_rpi, 0, sizeof(my_rpi));
++						continue;
++					}
+ 				}
++				foundRegion = true;
++				break;
+ 			}
+ 		}
+-		else
+-		{
+-			// TODO: Parse additional information (e.g. RSS)
+-		}
+ 	}
+ 	close_internal(fd);
+ 
+-	if (my_rpi.prp_vip.vip_path[0])
+-	{
+-		// TODO: Provide information in struct vinfo_stat
+-	}
+-
+-	if (!foundRegion && only_vnodes)
+-	{
+-		// Darwin answers EINVAL when no vnode-backed region ends above the address
+-		// (observed on macOS 26.7.3 and 10.14.4); PROC_PIDREGIONPATHINFO keeps ESRCH.
+-		return -EINVAL;
+-	}
++	if (!foundRegion)
++		return only_vnodes ? -EINVAL : -ESRCH;
+ 
++	if (!only_vnodes)
++		unexpand_smaps_path(my_rpi.prp_vip.vip_path, sizeof(my_rpi.prp_vip.vip_path));
++	my_rpi.prp_prinfo.pri_max_protection = my_rpi.prp_prinfo.pri_protection;
+ 	memcpy(buffer, &my_rpi, sizeof(my_rpi));
+-	// proc_pidinfo returns the number of bytes it filled in
+-	return foundRegion ? (long) sizeof(my_rpi) : -ESRCH;
++	return sizeof(my_rpi);
+ }
+ 
+ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, int32_t buffer_size) {
+@@ -674,9 +717,11 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
+ 
+ 	if (!buffer)
+ 		return -EFAULT;
+-	if (buffer_size < sizeof(my_rp))
++	if (buffer_size < (int32_t) sizeof(my_rp))
+ 		return -ENOMEM;
+ 
++	memset(&my_rp, 0, sizeof(my_rp));
++
+ 	fd = _proc_pidinfo_regionpath_setup(pid, &readline_buffer);
+ 	if (fd < 0)
+ 		return fd;
+@@ -693,7 +738,7 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
+ 			NULL,
+ 			my_rp.prpo_path
+ 		)) {
+-			if (arg >= my_rp.prpo_addr && arg < (my_rp.prpo_addr + my_rp.prpo_regionlength)) {
++			if ((my_rp.prpo_addr + my_rp.prpo_regionlength) > arg) {
+ 				found = true;
+ 				break;
+ 			}
+@@ -702,8 +747,12 @@ static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, in
+ 
+ 	close_internal(fd);
+ 
++	if (!found)
++		return -ESRCH;
++
++	unexpand_smaps_path(my_rp.prpo_path, sizeof(my_rp.prpo_path));
+ 	memcpy(buffer, &my_rp, sizeof(my_rp));
+-	return found ? strlen(my_rp.prpo_path) : -EINVAL;
++	return sizeof(my_rp);
+ };
+ 
+ // Parses line such as:
+@@ -791,8 +840,15 @@ static bool parse_smaps_firstline(
+ 	// Read file name (may be empty)
+ 	while (*p == ' ')
+ 		p++;
+-	if (*p && vip_path) // Is file name present? (and the caller wants it)
+-		strcpy(vip_path, p);
++	if (vip_path) {
++		// a path longer than the buffer is cut, never written past it
++		if (*p) {
++			strncpy(vip_path, p, MAXPATHLEN - 1);
++			vip_path[MAXPATHLEN - 1] = '\0';
++		} else {
++			vip_path[0] = '\0';
++		}
++	}
+ 
+ 	return true;
+ }
+@@ -1643,8 +1699,13 @@ static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t bufsize)
+ 	READELEM();
+ 	uint64_t rss = __simple_atoi(elem, NULL);
+ 
++	long page_size = native_sysconf(LINUX_SC_PAGESIZE);
++	if (page_size <= 0)
++		page_size = 4096;
++
+ 	ti->pti_virtual_size = vsize;
+-	ti->pti_resident_size = rss;
++	// /proc/<pid>/stat gives the resident set in pages; XNU reports bytes
++	ti->pti_resident_size = rss * page_size;
+ 	ti->pti_total_user = utime;
+ 	ti->pti_total_system = stime;
+ 	// ti->pti_threads_user

@@ -21,7 +21,7 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import combined_path, patch_file  # noqa: E402,F401
+from patch_sources import combined_path, patch_file, patched_text  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 PATCH = 'patches/iokitd.patch'
@@ -90,33 +90,43 @@ class IokitGpuRegistryTests(unittest.TestCase):
             self.assertIn(token, source)
 
     def test_registry_ids_are_derived_identically_in_metal(self):
-        mine = registry_function(added_lines(IDS))
-        theirs = registry_function(added_lines(METAL_INFO, 'patches/metal.patch'))
+        mine = registry_function(patched_text('iokitd', IDS))
+        theirs = registry_function(patched_text('metal', METAL_INFO))
         self.assertEqual(mine, theirs)
-        device = added_lines('src/Metal/MTLDevice.mm', 'patches/metal.patch')
-        self.assertIn('- (uint64_t)registryID { return _registryID; }', device)
-        self.assertIn('MTLDeviceInfo::registryIdFor(priv->properties().vendorID, '
-                      'priv->properties().deviceID)', device)
+        device = patched_text('metal', 'src/Metal/MTLDevice.mm')
+        start = device.index('- (uint64_t)registryID\n')
+        method = device[start:device.index('\n}\n', start)]
+        # A card with PCI IDs gets the ID iokitd pinned for it; upstream's
+        # UUID-derived ID published into DarlingGPURegistry is only the
+        # fallback for a device without them.
+        pinned = method.index('return MTLDeviceInfo::registryIdFor(vendorID, deviceID);')
+        self.assertLess(pinned, method.index('MTLDeviceInfo::registryIDFromUUID('))
+        self.assertIn('if (vendorID != 0 || deviceID != 0) {', method[:pinned])
         # The single shared constant is gone: a fixed ID can only name one card.
-        self.assertNotIn('kIOGraphicsAcceleratorRegistryID', added_lines('src/IOGraphicsAccelerator.h'))
+        self.assertNotIn('kIOGraphicsAcceleratorRegistryID',
+                         patched_text('iokitd', 'src/IOGraphicsAccelerator.h'))
 
     def test_integrated_rule_is_identical_in_metal(self):
         def rule(source):
             start = source.index('bool presentedAsIntegrated(')
             end = source.index('\n}\n', start)
             return ' '.join(source[start:end].split())
-        self.assertEqual(rule(added_lines(IDS)), rule(added_lines(METAL_INFO, 'patches/metal.patch')))
-        device = added_lines('src/Metal/MTLDevice.mm', 'patches/metal.patch')
-        self.assertIn('MTLDeviceInfo::macGpuName(priv->properties().vendorID, '
-                      'priv->properties().deviceID, cards)', device)
+        self.assertEqual(rule(patched_text('iokitd', IDS)),
+                         rule(patched_text('metal', METAL_INFO)))
+        device = patched_text('metal', 'src/Metal/MTLDevice.mm')
+        self.assertIn('MTLDeviceInfo::macGpuName(_device->vendorID(), _device->deviceID(), cards)',
+                      device)
         self.assertIn('presented_as_integrated "$card" && vendor=8086', PROFILER.read_text())
 
     def test_id_matching_uses_the_entry_id(self):
-        service = added_lines('src/IOService.mm')
+        # Upstream iokitd matches IORegistryEntryIDMatching on the entry ID
+        # itself (IOService.mm at the pinned revision), skipping a value
+        # that is not a number, as the kernel's matching does.
+        service = patched_text('iokitd', 'src/IOService.mm')
         self.assertIn('kIORegistryEntryIDKey', service)
         branch = service.split('kIORegistryEntryIDKey', 1)[1].split('if ([ourProp', 1)[0]
-        self.assertIn('isKindOfClass: [NSNumber class]', branch)
-        self.assertIn('[expectedValue unsignedLongLongValue] != id()', branch)
+        self.assertIn('CFGetTypeID(expectedValue) == CFNumberGetTypeID()', branch)
+        self.assertIn('uint64_t(wanted) != id()', branch)
 
     def test_pinned_ids_are_exclusive(self):
         entry = added_lines('src/IORegistryEntry.h') + added_lines('src/IORegistryEntry.mm')
@@ -186,8 +196,8 @@ class IokitGpuIdsTests(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.root = Path(self.folder.name)
-        (self.root / 'IOGraphicsAcceleratorIds.h').write_text(added_lines(IDS))
-        (self.root / 'MTLDeviceInfo.h').write_text(added_lines(METAL_INFO, 'patches/metal.patch'))
+        (self.root / 'IOGraphicsAcceleratorIds.h').write_text(patched_text('iokitd', IDS))
+        (self.root / 'MTLDeviceInfo.h').write_text(patched_text('metal', METAL_INFO))
         self.source = self.root / 'check.cc'
         self.source.write_text(r'''
 #include <cstdio>

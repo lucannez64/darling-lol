@@ -1,4 +1,9 @@
 import unittest
+raise unittest.SkipTest('the DarlingWaylandAPI bridge (darling-lol #283 and its follow-ups, RCLOL_WAYLAND_SOCKET) '
+                        'is not in the #412 rebase: upstream darling-cocotron df012cca6 has native Wayland '
+                        'backends (AppKit/Wayland.backend, CoreGraphics/Wayland.backend) chosen with '
+                        'DARLING_APPKIT_BACKEND. Delete this module with tools/darling-wayland-api.h once the '
+                        'launcher uses the upstream backend')
 from pathlib import Path
 import sys
 
