@@ -64,8 +64,9 @@ class WaylandGameWindow(HostEnvFixture):
     ASSIGNMENTS = launcher_text('  XMODIFIERS=', '  "$darling_bin" "$A"')
     GUEST_PATH = '/.darling/guest'
     SEEN = 'printf "%s\\n" "${RCLOL_WAYLAND_SOCKET-unset}" "${DARLING_WAYLAND_LIBRARY-unset}" ' \
-           '"${RCLOL_WAYLAND_ACTIVATION_TOKEN-unset}" "${RCLOL_WAYLAND_SCOPE-unset}"'
-    OFF = ['unset', 'unset', 'unset', 'unset']
+           '"${RCLOL_WAYLAND_ACTIVATION_TOKEN-unset}" "${RCLOL_WAYLAND_SCOPE-unset}" ' \
+           '"${RCLOL_WAYLAND_WINDOW_LOCK-unset}"'
+    OFF = ['unset', 'unset', 'unset', 'unset', 'unset']
 
     def setUp(self):
         super().setUp()
@@ -108,7 +109,8 @@ class WaylandGameWindow(HostEnvFixture):
         socket_path = self.listen(self.runtime / 'wayland-1')
         values, stderr = self.launch(RCLOL_WAYLAND='game', WAYLAND_DISPLAY='wayland-1',
                                      XDG_RUNTIME_DIR=str(self.runtime), XDG_ACTIVATION_TOKEN='token-1')
-        self.assertEqual(values, [socket_path, self.GUEST_PATH + '/libDarlingWayland.dylib', 'token-1', 'game'])
+        self.assertEqual(values, [socket_path, self.GUEST_PATH + '/libDarlingWayland.dylib', 'token-1', 'game',
+                                  'unset'])
         self.assertEqual(stderr, 'wayland: experimental native Wayland for the game window '
                                  '(socket %s)\n' % socket_path)
         self.assertNotIn('token-1', stderr)
@@ -117,11 +119,16 @@ class WaylandGameWindow(HostEnvFixture):
         socket_path = self.listen(self.runtime / 'wayland-1')
         values, stderr = self.launch(RCLOL_WAYLAND='1', WAYLAND_DISPLAY='wayland-1',
                                      XDG_RUNTIME_DIR=str(self.runtime), XDG_ACTIVATION_TOKEN='token-1')
-        self.assertEqual(values, [socket_path, self.GUEST_PATH + '/libDarlingWayland.dylib', 'token-1', 'all'])
+        self.assertEqual(values[:4], [socket_path, self.GUEST_PATH + '/libDarlingWayland.dylib', 'token-1', 'all'])
         self.assertEqual(stderr, 'wayland: experimental native Wayland for the game and client windows '
-                                 '(socket %s)\n' % socket_path +
-                         'wayland: the client-window idle stop cannot see Wayland windows; it is off for this session\n')
+                                 '(socket %s)\n' % socket_path)
         self.assertNotIn('token-1', stderr)
+        # The Wayland shim locks this host file while a client window is up (#436).
+        lock = Path(values[4])
+        self.assertEqual(lock.parent, self.runtime)
+        self.assertRegex(lock.name, r'^darling-lol-wayland-windows-\d+\.lock$')
+        self.assertTrue(lock.is_file())
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
 
     def idle_stop_seconds(self, **env):
         """Run only the launcher block; return RCLOL_STOP_AFTER_CLIENT_SECONDS as it leaves the block."""
@@ -135,14 +142,34 @@ class WaylandGameWindow(HostEnvFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
 
-    def test_client_scope_turns_off_the_x11_window_idle_stop(self):
+    def test_client_scope_keeps_the_idle_stop_through_the_window_lock(self):
         self.listen(self.runtime / 'wayland-1')
-        self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='1'), '0')
-        self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='1', RCLOL_STOP_AFTER_CLIENT_SECONDS='90'), '0')
+        # The supervisor sees Wayland client windows through the shim's lock file, so the idle
+        # stop stays on; a closed client used to keep the runtime up until `darling shutdown` (#436).
+        self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='1'), 'unset')
+        self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='1', RCLOL_STOP_AFTER_CLIENT_SECONDS='90'), '90')
         # The game scope keeps client windows on X11, where the supervisor can see them.
         self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='game'), 'unset')
         self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='game', RCLOL_STOP_AFTER_CLIENT_SECONDS='90'), '90')
         self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='0'), 'unset')
+
+    def test_client_scope_without_a_lock_file_turns_off_the_idle_stop(self):
+        # An absolute WAYLAND_DISPLAY works without XDG_RUNTIME_DIR, but then there is nowhere for the lock.
+        socket_path = self.listen(self.runtime / 'wayland-1')
+        script = Path(self.tmp.name) / 'wayland no lock.sh'
+        script.write_text('set -eu\nguest_path=' + self.GUEST_PATH + '\n' + self.BLOCK +
+                          'printf "%s|%s\\n" "${RCLOL_STOP_AFTER_CLIENT_SECONDS-unset}" "$wayland_window_lock"\n')
+        result = subprocess.run([SH, str(script)], env={'PATH': str(self.bin), 'HOME': str(self.home),
+                                                        'RCLOL_WAYLAND': '1', 'WAYLAND_DISPLAY': socket_path},
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '0|')
+        self.assertIn('wayland: no window lock file in XDG_RUNTIME_DIR; the client-window idle stop is off',
+                      result.stderr)
+
+    def test_supervisor_gets_the_same_window_lock(self):
+        supervisor = launcher_text('exec python3 "$runner_dir/session-supervisor.py"', ' -- \\\n')
+        self.assertIn('${wayland_window_lock:+--wayland-window-lock "$wayland_window_lock"}', supervisor)
 
     def test_flag_game_passes_scope_game_with_the_game_only_line(self):
         socket_path = self.listen(self.runtime / 'wayland-1')
