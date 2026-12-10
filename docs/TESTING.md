@@ -689,8 +689,6 @@ After preparing the sources and configuring/building Darling, run:
 ```sh
 python3 scripts/prepare.py --check-only
 python3 tools/check-x11-display-geometry.py
-cc -std=c11 -Wall -Wextra -Werror tools/test-x11-relative-mouse.c -o build/test-x11-relative-mouse
-build/test-x11-relative-mouse
 ```
 
 The native probe requires the existing per-user AppKit and CoreGraphics overlays
