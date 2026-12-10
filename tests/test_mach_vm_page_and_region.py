@@ -336,7 +336,8 @@ static int copyoutmap(vm_map_t map, const void* from, mach_vm_address_t to, vm_s
     return 0;
 }
 
-static bool region_at_or_above(vm_map_t map, mach_vm_address_t address, dtape_memory_region_info_t* region_info) {
+// Only upstream mach_vm_region_recurse calls it, which needs the prepared sources.
+__attribute__((unused)) static bool region_at_or_above(vm_map_t map, mach_vm_address_t address, dtape_memory_region_info_t* region_info) {
     return dtape_hooks->task_get_memory_region_info(map->dtape_task->context, address, region_info);
 }
 '''
