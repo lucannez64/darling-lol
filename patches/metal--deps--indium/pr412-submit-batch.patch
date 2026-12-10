@@ -1,0 +1,544 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 16:35:12 +0100
+Subject: perf(indium): batch command buffer submissions across command buffers
+ again
+
+On the NVIDIA proprietary driver every vkQueueSubmit2 is a kernel round
+trip; a client that commits many small command buffers per frame spent
+most of its submission time there (#299). The old batch lived in the
+committing thread; upstream now submits from per-queue submission
+threads, so the batch moves to the device (SubmitBatcher), guarded by
+graphicsQueueMutex like every queue call:
+
+- A command buffer joins the batch only when it is fully submittable and
+  presents nothing, signals no presentation semaphore and no event;
+  every other one submits the batch first, then itself, as before.
+- The batch is submitted when full (/tmp/metal-submit-batch-max, 1-256,
+  default 16), after the window (/tmp/metal-submit-batch-us, 500-100000
+  us, default 500), when a thread waits for a command buffer, and before
+  every other submission, present or device idle wait.
+- /tmp/metal-no-submit-batch turns it off; the batch carries the #252
+  retirement fence; the device submits what is left at teardown.
+
+Origin: vendor
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3ab6ddc16ad256046c573e58b2560855e63a7d4f..375071626eff4eae6d4e68821c30d99a3e7dbc32 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -84,6 +84,7 @@ set(indium_sources
+ 	src/indium/texture.cpp
+ 	src/indium/visibility-results.cpp
+ 	src/indium/texture-upload.cpp
++	src/indium/submit-batch.cpp
+ 	src/indium/translation-cache.cpp
+ 	src/indium/translation-record.cpp
+ 	src/indium/translation-store.cpp
+diff --git a/private-include/indium/device.private.hpp b/private-include/indium/device.private.hpp
+index f419aaf4e8d4ef243d3d24450a2705dd4f74c261..9746eca1f45152a3bd521e3b838b49dd2b66e03f 100644
+--- a/private-include/indium/device.private.hpp
++++ b/private-include/indium/device.private.hpp
+@@ -20,6 +20,7 @@
+ #include <optional>
+ #include <unordered_map>
+ #include <indium/texture-upload.private.hpp>
++#include <indium/submit-batch.private.hpp>
+ #include <indium/pipeline-cache.private.hpp>
+ #include <indium/pipeline-timing.private.hpp>
+ #include <indium/shader-capabilities.private.hpp>
+@@ -437,6 +438,12 @@ namespace Indium {
+ 		 */
+ 		TextureUploader& textureUploader() { return _textureUploader; }
+ 
++		/**
++		 * darling-lol: the command buffer submissions waiting to reach `graphicsQueue()` together (see SubmitBatcher).
++		 * Everything else submitted to or presented on that queue calls `flushLocked()` on it first.
++		 */
++		SubmitBatcher& submitBatcher() { return _submitBatcher; }
++
+ 		/**
+ 		 * The pipeline cache every Vulkan pipeline of this device is created with. It is persisted in the
+ 		 * user's cache directory (see PipelineCache), or kept in memory if that is not possible.
+@@ -465,6 +472,8 @@ namespace Indium {
+ 		static constexpr size_t maxPooledTimelineSemaphores = 256;
+ 		std::mutex _timelineSemaphorePoolMutex;
+ 		std::vector<std::pair<VkSemaphore, uint64_t>> _availableTimelineSemaphores;
++		// darling-lol: last, like the members above it
++		SubmitBatcher _submitBatcher { *this };
+ 	};
+ 
+ 	// darling-lol #252: a binary semaphore (swapchain acquire or presentation) is not destroyed when its last reference
+diff --git a/private-include/indium/submit-batch.private.hpp b/private-include/indium/submit-batch.private.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..14afbc4947d475f88e9417184650bab38b13ff3a
+--- /dev/null
++++ b/private-include/indium/submit-batch.private.hpp
+@@ -0,0 +1,123 @@
++#pragma once
++
++// darling-lol: cross-command-buffer submit batching (issue #299, ported onto the per-queue submission threads, #412)
++
++#include <vulkan/vulkan.h>
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#ifndef INDIUM_SUBMIT_BATCH_SETTINGS_DIR
++#define INDIUM_SUBMIT_BATCH_SETTINGS_DIR "/tmp"
++#endif
++
++namespace Indium {
++	class PrivateDevice;
++
++	/**
++	 * One queue submission of a command buffer, kept until the batch it joined is submitted.
++	 */
++	struct PendingSubmit {
++		std::vector<VkCommandBufferSubmitInfo> commandBuffers;
++		std::vector<VkSemaphoreSubmitInfo> waits;
++		std::vector<VkSemaphoreSubmitInfo> signals;
++	};
++
++	/**
++	 * Collects the submissions of committed command buffers, across every command queue of a device, and hands
++	 * them to `graphicsQueue()` together in one vkQueueSubmit2.
++	 *
++	 * On the NVIDIA proprietary driver every vkQueueSubmit2 is a kernel round trip of its own; a client that commits
++	 * many small command buffers per frame spends most of its submission time there. Each submission keeps its own
++	 * waits and signals and the order inside one call is the queue order, so batching changes when the GPU learns of
++	 * the work, never in which order it runs it.
++	 *
++	 * Everything that reaches `graphicsQueue()` some other way (an upload, a readback, a swapchain present, a wait for
++	 * the device to idle) calls `flushLocked()` first, so the queue order stays the order of the calls. A batch is
++	 * submitted when it reaches the size limit, when it has waited for the batch window, when a thread waits on the
++	 * CPU for a command buffer (`WaitScope`), and before any submission that presents or signals something the host
++	 * or another queue observes (the caller flushes and submits that one itself).
++	 *
++	 * Settings, read from guest files every 256 batched submissions:
++	 * - `/tmp/metal-submit-batch-us`: batch window in microseconds, 500 to 100000, default 500;
++	 * - `/tmp/metal-submit-batch-max`: command buffer submissions per batch, 1 to 256, default 16;
++	 * - `/tmp/metal-no-submit-batch`: present to turn batching off (re-checked every 512 commits).
++	 */
++	class SubmitBatcher {
++	public:
++		explicit SubmitBatcher(PrivateDevice& device);
++		~SubmitBatcher();
++
++		SubmitBatcher(const SubmitBatcher&) = delete;
++		SubmitBatcher& operator=(const SubmitBatcher&) = delete;
++
++		/** Whether command buffers are batched at all; `/tmp/metal-no-submit-batch` turns it off. */
++		static bool enabled();
++
++		/**
++		 * Takes `submits` into the batch. Caller holds graphicsQueueMutex(). The batch is submitted at once when it is
++		 * full or a thread is waiting for a command buffer, otherwise when the window ends.
++		 */
++		void appendLocked(std::vector<PendingSubmit>&& submits);
++
++		/** Submits the pending batch, if any. Caller holds graphicsQueueMutex(). */
++		void flushLocked();
++
++		/**
++		 * Binary semaphores the submissions retired (see beginBinaryRetirementSubmit), to be destroyed once
++		 * graphicsQueueMutex() is released. Caller holds graphicsQueueMutex().
++		 */
++		std::vector<VkSemaphore> takeRetiredLocked();
++
++		/** Stops the window timer and submits what is pending; the device calls it before it is torn down. */
++		void shutdown();
++
++		/**
++		 * Held by a thread that waits on the CPU for GPU work: what is pending is submitted at once, and so is
++		 * everything batched while the scope lives.
++		 */
++		class WaitScope {
++		public:
++			explicit WaitScope(SubmitBatcher& batcher);
++			~WaitScope();
++			WaitScope(const WaitScope&) = delete;
++			WaitScope& operator=(const WaitScope&) = delete;
++		private:
++			SubmitBatcher& _batcher;
++		};
++
++		struct Settings {
++			std::atomic<long> windowMicroseconds { 500 };
++			std::atomic<long> maxSubmits { 16 };
++		};
++		/** The live settings; re-read from their files every 256 calls. */
++		static Settings& settings();
++		/** A setting file's number clamped to [low, high], or `fallback` when the file is missing or not a number. */
++		static long readSetting(const char* path, long fallback, long low, long high);
++
++	private:
++		void startTimerLocked();
++		void runTimer();
++
++		PrivateDevice& _device;
++
++		// guarded by the device's graphicsQueueMutex()
++		std::vector<PendingSubmit> _pending;
++		std::chrono::steady_clock::time_point _pendingSince;
++		std::vector<VkSemaphore> _retired;
++
++		std::atomic<int> _cpuWaiters { 0 };
++
++		// the window timer; `_timerMutex` is taken after graphicsQueueMutex(), never the other way around
++		std::mutex _timerMutex;
++		std::condition_variable _timerWake;
++		std::thread _timer;
++		bool _timerArmed = false;
++		bool _timerStop = false;
++	};
++};
+diff --git a/src/indium-kit/layer.cpp b/src/indium-kit/layer.cpp
+index 542604a7e17ac10fea695065ea4d5f818757ca60..056fcfcf252fff9fa84c3c5e6e3de0fdfc1b58ed 100644
+--- a/src/indium-kit/layer.cpp
++++ b/src/indium-kit/layer.cpp
+@@ -108,6 +108,7 @@ IndiumKit::SwapchainState::~SwapchainState() {
+ 	if (swapchain != VK_NULL_HANDLE) {
+ 		// queues are externally synchronized, and vkDeviceWaitIdle touches all of them
+ 		std::lock_guard queueLock(device->graphicsQueueMutex());
++		device->submitBatcher().flushLocked(); // darling-lol: idle means the batched work too
+ 		DynamicVK::vkDeviceWaitIdle(device->device());
+ 	}
+ 
+@@ -295,6 +296,7 @@ void IndiumKit::PrivateDrawable::present() {
+ 		submit.pSignalSemaphoreInfos = signals;
+ 		{
+ 			std::lock_guard queueLock(privateDevice->graphicsQueueMutex());
++			privateDevice->submitBatcher().flushLocked(); // darling-lol: keep the queue order of the calls
+ 			DynamicVK::vkQueueSubmit2(privateDevice->graphicsQueue(), 1, &submit, VK_NULL_HANDLE);
+ 		}
+ 		if (_acquireSemaphore) {
+@@ -334,6 +336,7 @@ void IndiumKit::PrivateDrawable::present() {
+ 		info.pNext = waitForDisplay ? &idInfo : nullptr;
+ 
+ 		std::lock_guard queueLock(privateDevice->graphicsQueueMutex());
++		privateDevice->submitBatcher().flushLocked(); // darling-lol: keep the queue order of the calls
+ 		result = DynamicVK::vkQueuePresentKHR(privateDevice->graphicsQueue(), &info);
+ 	} else if (sema) {
+ 		// The swapchain this image came from has been replaced (the window changed size, or a setting
+@@ -348,6 +351,7 @@ void IndiumKit::PrivateDrawable::present() {
+ 		submit.pWaitDstStageMask = &stage;
+ 
+ 		std::lock_guard queueLock(privateDevice->graphicsQueueMutex());
++		privateDevice->submitBatcher().flushLocked(); // darling-lol: keep the queue order of the calls
+ 		DynamicVK::vkQueueSubmit(privateDevice->graphicsQueue(), 1, &submit, VK_NULL_HANDLE);
+ 	}
+ 
+diff --git a/src/indium/command-buffer.cpp b/src/indium/command-buffer.cpp
+index 666293414a820bc3edc847d61a5ce104ad0a0f98..238fec1c0d0b8ea35448a12c18bf8b1ae47be42a 100644
+--- a/src/indium/command-buffer.cpp
++++ b/src/indium/command-buffer.cpp
+@@ -396,6 +396,38 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
+ 		// before this command buffer's work, so that it sees them.
+ 		_privateDevice->textureUploader().flushLocked();
+ 
++		// darling-lol: the command buffer joins the device's submit batch (see SubmitBatcher) unless what it does is
++		// observed outside the queue right after this call: it presents, signals a presentation semaphore (released to
++		// other users in finishSubmission()) or an event, or only part of it can be submitted now.
++		auto& batcher = _privateDevice->submitBatcher();
++		bool batchable = end == submission.batches.size() && _drawablesToPresent.empty() && Indium::SubmitBatcher::enabled();
++		for (const auto& sema: submission.presentationSemaphores) {
++			batchable = batchable && !sema;
++		}
++		for (size_t i = submission.next; batchable && i < end; ++i) {
++			batchable = submission.batches[i].eventSignals.empty();
++		}
++		if (batchable) {
++			std::vector<Indium::PendingSubmit> submits;
++			submits.reserve(end - submission.next);
++			for (size_t i = submission.next; i < end; ++i) {
++				auto& batch = submission.batches[i];
++				submits.push_back(Indium::PendingSubmit { std::move(batch.commandBuffers), std::move(batch.waits), std::move(batch.signals) });
++			}
++			batcher.appendLocked(std::move(submits));
++			auto batchRetired = batcher.takeRetiredLocked();
++			retired.semaphores.insert(retired.semaphores.end(), batchRetired.begin(), batchRetired.end());
++			submission.next = end;
++		}
++	}
++
++	if (end > submission.next) {
++		// submitted on its own, after everything batched before it
++		auto& batcher = _privateDevice->submitBatcher();
++		batcher.flushLocked();
++		auto batchRetired = batcher.takeRetiredLocked();
++		retired.semaphores.insert(retired.semaphores.end(), batchRetired.begin(), batchRetired.end());
++
+ 		std::vector<VkSubmitInfo2> infos;
+ 		infos.reserve(end - submission.next);
+ 		for (size_t i = submission.next; i < end; ++i) {
+@@ -838,6 +870,9 @@ void Indium::PrivateCommandBuffer::addCompletedHandler(std::function<void(std::s
+ };
+ 
+ void Indium::PrivateCommandBuffer::waitUntilCompleted() {
++	// darling-lol: nothing this thread waits for stays in the submit batch; taken before _mutex, which submitReady()
++	// holds while it takes the queue mutex
++	Indium::SubmitBatcher::WaitScope batchWait(_privateDevice->submitBatcher());
+ 	std::unique_lock lock(_mutex);
+ 
+ 	if (std::this_thread::get_id() != _privateCommandQueue->handlerThreadId()) {
+diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+index b38ae277143541cfc7820af2815e47fd50f69ec5..17fd8d9786b16758021911b1bafca3ce11c7fd51 100644
+--- a/src/indium/device.cpp
++++ b/src/indium/device.cpp
+@@ -866,6 +866,8 @@ void destroyRetiringBinarySemaphores(VkDevice device, VkQueue queue); // with pu
+ }
+ 
+ Indium::PrivateDevice::~PrivateDevice() {
++	// darling-lol: stops the batch timer and submits what is still batched, before anything below retires it
++	_submitBatcher.shutdown();
+ 	if (!_logicalDeviceCreated.load(std::memory_order_acquire)) {
+ 		// nothing was created: render passes and memory blocks only exist once the device does
+ 		return;
+diff --git a/src/indium/submit-batch.cpp b/src/indium/submit-batch.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..36b7bde90f032e91308ab3b9b7c0feaf2e4a6e3d
+--- /dev/null
++++ b/src/indium/submit-batch.cpp
+@@ -0,0 +1,199 @@
++// darling-lol: cross-command-buffer submit batching (see submit-batch.private.hpp)
++
++#include <indium/submit-batch.private.hpp>
++#include <indium/device.private.hpp>
++#include <indium/dynamic-vk.hpp>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <unistd.h>
++
++Indium::SubmitBatcher::SubmitBatcher(PrivateDevice& device):
++	_device(device)
++	{};
++
++Indium::SubmitBatcher::~SubmitBatcher() {
++	// the device calls shutdown() while it still exists; this only makes sure the timer thread is gone
++	{
++		std::scoped_lock lock(_timerMutex);
++		_timerStop = true;
++	}
++	_timerWake.notify_all();
++	if (_timer.joinable()) {
++		_timer.join();
++	}
++};
++
++long Indium::SubmitBatcher::readSetting(const char* path, long fallback, long low, long high) {
++	FILE* file = fopen(path, "r");
++	if (!file) {
++		return fallback;
++	}
++	long value = 0;
++	const bool parsed = fscanf(file, "%ld", &value) == 1;
++	fclose(file);
++	return parsed ? std::clamp(value, low, high) : fallback;
++};
++
++Indium::SubmitBatcher::Settings& Indium::SubmitBatcher::settings() {
++	static auto* current = new Settings;
++	static std::atomic<unsigned> calls { 0 };
++	if (calls.fetch_add(1, std::memory_order_relaxed) % 256 == 0) {
++		current->windowMicroseconds.store(readSetting(INDIUM_SUBMIT_BATCH_SETTINGS_DIR "/metal-submit-batch-us", 500, 500, 100000), std::memory_order_relaxed);
++		current->maxSubmits.store(readSetting(INDIUM_SUBMIT_BATCH_SETTINGS_DIR "/metal-submit-batch-max", 16, 1, 256), std::memory_order_relaxed);
++	}
++	return *current;
++};
++
++bool Indium::SubmitBatcher::enabled() {
++	static std::atomic<bool> on { true };
++	static std::atomic<unsigned> calls { 0 };
++	if (calls.fetch_add(1, std::memory_order_relaxed) % 512 == 0) {
++		on.store(access(INDIUM_SUBMIT_BATCH_SETTINGS_DIR "/metal-no-submit-batch", F_OK) != 0, std::memory_order_relaxed);
++	}
++	return on.load(std::memory_order_relaxed);
++};
++
++void Indium::SubmitBatcher::appendLocked(std::vector<PendingSubmit>&& submits) {
++	if (submits.empty()) {
++		return;
++	}
++	if (_pending.empty()) {
++		_pendingSince = std::chrono::steady_clock::now();
++	}
++	for (auto& submit: submits) {
++		_pending.push_back(std::move(submit));
++	}
++	const auto maxSubmits = static_cast<size_t>(settings().maxSubmits.load(std::memory_order_relaxed));
++	if (_pending.size() >= maxSubmits || _cpuWaiters.load(std::memory_order_acquire) > 0) {
++		flushLocked();
++		return;
++	}
++	startTimerLocked();
++};
++
++void Indium::SubmitBatcher::flushLocked() {
++	if (_pending.empty()) {
++		return;
++	}
++	std::vector<VkSubmitInfo2> infos;
++	infos.reserve(_pending.size());
++	for (const auto& submit: _pending) {
++		VkSubmitInfo2 info {};
++		info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
++		info.commandBufferInfoCount = submit.commandBuffers.size();
++		info.pCommandBufferInfos = submit.commandBuffers.data();
++		info.signalSemaphoreInfoCount = submit.signals.size();
++		info.pSignalSemaphoreInfos = submit.signals.data();
++		info.waitSemaphoreInfoCount = submit.waits.size();
++		info.pWaitSemaphoreInfos = submit.waits.data();
++		infos.push_back(info);
++	}
++	// darling-lol #252: like every command buffer submission, the batch carries the binary semaphore retirement fence
++	auto retirement = beginBinaryRetirementSubmit(_device.device());
++	const VkResult result = DynamicVK::vkQueueSubmit2(_device.graphicsQueue(), infos.size(), infos.data(), retirement.fence);
++	finishBinaryRetirementSubmit(_device.device(), _device.graphicsQueue(), retirement, result == VK_SUCCESS);
++	_retired.insert(_retired.end(), retirement.destroy.begin(), retirement.destroy.end());
++	if (result != VK_SUCCESS) {
++		// an unrecoverable failure, like the command buffer submission's
++		abort();
++	}
++	_pending.clear();
++};
++
++std::vector<VkSemaphore> Indium::SubmitBatcher::takeRetiredLocked() {
++	std::vector<VkSemaphore> retired;
++	retired.swap(_retired);
++	return retired;
++};
++
++void Indium::SubmitBatcher::startTimerLocked() {
++	std::scoped_lock lock(_timerMutex);
++	if (_timerStop) {
++		return;
++	}
++	if (!_timer.joinable()) {
++		_timer = std::thread([this]() { runTimer(); });
++	}
++	_timerArmed = true;
++	_timerWake.notify_one();
++};
++
++void Indium::SubmitBatcher::runTimer() {
++	std::unique_lock lock(_timerMutex);
++	for (;;) {
++		_timerWake.wait(lock, [this]() { return _timerArmed || _timerStop; });
++		if (_timerStop) {
++			return;
++		}
++		_timerArmed = false;
++		const auto window = std::chrono::microseconds(settings().windowMicroseconds.load(std::memory_order_relaxed));
++		if (_timerWake.wait_for(lock, window, [this]() { return _timerStop; })) {
++			return;
++		}
++		lock.unlock();
++
++		std::vector<VkSemaphore> retired;
++		bool early = false;
++		{
++			std::scoped_lock queueLock(_device.graphicsQueueMutex());
++			if (!_pending.empty()) {
++				// a batch that started after the timer was armed gets its own full window
++				if (std::chrono::steady_clock::now() - _pendingSince >= window) {
++					flushLocked();
++				} else {
++					early = true;
++				}
++			}
++			retired = takeRetiredLocked();
++		}
++		if (!retired.empty()) {
++			destroyBinaryRetirementSemaphores(_device.device(), retired);
++		}
++
++		lock.lock();
++		if (early) {
++			_timerArmed = true;
++		}
++	}
++};
++
++void Indium::SubmitBatcher::shutdown() {
++	{
++		std::scoped_lock lock(_timerMutex);
++		_timerStop = true;
++	}
++	_timerWake.notify_all();
++	if (_timer.joinable()) {
++		_timer.join();
++	}
++	std::vector<VkSemaphore> retired;
++	{
++		std::scoped_lock queueLock(_device.graphicsQueueMutex());
++		flushLocked();
++		retired = takeRetiredLocked();
++	}
++	if (!retired.empty()) {
++		destroyBinaryRetirementSemaphores(_device.device(), retired);
++	}
++};
++
++Indium::SubmitBatcher::WaitScope::WaitScope(SubmitBatcher& batcher):
++	_batcher(batcher)
++{
++	_batcher._cpuWaiters.fetch_add(1, std::memory_order_acq_rel);
++	std::vector<VkSemaphore> retired;
++	{
++		std::scoped_lock queueLock(_batcher._device.graphicsQueueMutex());
++		_batcher.flushLocked();
++		retired = _batcher.takeRetiredLocked();
++	}
++	if (!retired.empty()) {
++		destroyBinaryRetirementSemaphores(_batcher._device.device(), retired);
++	}
++};
++
++Indium::SubmitBatcher::WaitScope::~WaitScope() {
++	_batcher._cpuWaiters.fetch_sub(1, std::memory_order_acq_rel);
++};
+diff --git a/src/indium/texture-upload.cpp b/src/indium/texture-upload.cpp
+index 0cf0a6bcfd91e4f810997a34702c9fe345072a95..e56ac748d9f2602a23a785fe977e57da5e421d09 100644
+--- a/src/indium/texture-upload.cpp
++++ b/src/indium/texture-upload.cpp
+@@ -142,6 +142,8 @@ void Indium::TextureUploader::submitPendingLocked() {
+ 	if (_pending.empty()) {
+ 		return;
+ 	}
++	// darling-lol: the uploads come after the command buffers committed before them, which may still be batched
++	_device.submitBatcher().flushLocked();
+ 
+ 	VkDevice device = _device.device();
+ 
+diff --git a/src/indium/texture.cpp b/src/indium/texture.cpp
+index 6032fb9fc6359147b7e26f1cfde2177c899c0245..3bdecab74d0fa05ad745a5bba0bc0c383516f09e 100644
+--- a/src/indium/texture.cpp
++++ b/src/indium/texture.cpp
+@@ -1089,6 +1089,7 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device,
+ 
+ 	{
+ 		std::lock_guard queueLock(_device->graphicsQueueMutex());
++		_device->submitBatcher().flushLocked(); // darling-lol: after the batched command buffers, as committed
+ 		DynamicVK::vkQueueSubmit(_device->graphicsQueue(), 1, &submitInfo, theFence);
+ 	}
+ 	if (DynamicVK::vkWaitForFences(_device->device(), 1, &theFence, VK_TRUE, /* 1s */ 1ull * 1000 * 1000 * 1000) != VK_SUCCESS) {
+@@ -1678,6 +1679,7 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
+ 
+ 	{
+ 		std::lock_guard queueLock(_device->graphicsQueueMutex());
++		_device->submitBatcher().flushLocked(); // darling-lol: after the batched command buffers, as committed
+ 		DynamicVK::vkQueueSubmit(_device->graphicsQueue(), 1, &submitInfo, theFence);
+ 	}
+ 	// the copy comes after the work already submitted on the queue, which may take longer than a second

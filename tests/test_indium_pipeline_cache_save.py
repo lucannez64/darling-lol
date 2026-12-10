@@ -52,8 +52,18 @@ static std::thread::id mainThread;
 static std::atomic<int> readsOnMain {0};
 static std::atomic<int> readsElsewhere {0};
 
+// the first cache made is the live one the test's PipelineCache creates pipelines with
+static VkPipelineCache liveCache = VK_NULL_HANDLE;
+static std::atomic<int> payloadByte {0x5a};
+static std::atomic<bool> failGetData {false};
+static std::atomic<int> merges {0};
+static std::atomic<int> mergesIntoLive {0};
+
 static VKAPI_ATTR VkResult VKAPI_CALL createCache(VkDevice, const VkPipelineCacheCreateInfo*, const VkAllocationCallbacks*, VkPipelineCache* cache) {
 	*cache = reinterpret_cast<VkPipelineCache>(new int(0));
+	if (liveCache == VK_NULL_HANDLE) {
+		liveCache = *cache;
+	}
 	return VK_SUCCESS;
 }
 
@@ -72,13 +82,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL getData(VkDevice, VkPipelineCache, size_t*
 		*size = total;
 		return VK_SUCCESS;
 	}
+	if (failGetData) {
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
+	}
 	if (std::this_thread::get_id() == mainThread) {
 		++readsOnMain;
 	} else {
 		++readsElsewhere;
 	}
 	uint8_t* out = static_cast<uint8_t*>(data);
-	memset(out, 0x5a, total);
+	memset(out, payloadByte, total);
 	uint32_t words[4] = { 16 + VK_UUID_SIZE, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, identity.vendorID, identity.deviceID };
 	memcpy(out, words, sizeof(words));
 	memcpy(out + 16, identity.pipelineCacheUUID.data(), VK_UUID_SIZE);
@@ -86,7 +99,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL getData(VkDevice, VkPipelineCache, size_t*
 	return VK_SUCCESS;
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL mergeCaches(VkDevice, VkPipelineCache, uint32_t, const VkPipelineCache*) {
+// Vulkan: the destination of a merge must be externally synchronized, which the live cache is not.
+static VKAPI_ATTR VkResult VKAPI_CALL mergeCaches(VkDevice, VkPipelineCache destination, uint32_t, const VkPipelineCache*) {
+	++merges;
+	if (destination == liveCache) {
+		++mergesIntoLive;
+	}
 	return VK_SUCCESS;
 }
 
@@ -165,6 +183,35 @@ int main(int argc, char** argv) {
 		if (!cache.save()) {
 			fprintf(stderr, "a failed write lost the pending pipelines\n");
 			return 5;
+		}
+
+		// A failed read of the cache's data keeps it dirty too.
+		cache.noteChanged();
+		failGetData = true;
+		bool readFailed = !cache.save();
+		failGetData = false;
+		if (!readFailed) {
+			fprintf(stderr, "a failed cache read reported a save\n");
+			return 7;
+		}
+		if (!cache.save()) {
+			fprintf(stderr, "a failed cache read lost the pending pipelines\n");
+			return 8;
+		}
+
+		// What another process saved is merged into a copy, never into the live cache.
+		{
+			payloadByte = 0x5b;
+			Indium::PipelineCache other(reinterpret_cast<VkDevice>(1), identity, directory, "cache.indpc");
+			other.noteChanged();
+			other.save();
+			payloadByte = 0x5a;
+		}
+		cache.noteChanged();
+		if (!cache.save() || merges == 0 || mergesIntoLive != 0) {
+			fprintf(stderr, "another process's save was not merged into a copy (merges %d, into the live cache %d)\n",
+			        merges.load(), mergesIntoLive.load());
+			return 9;
 		}
 
 		// What is left is written when the cache goes away, after the saver stopped.

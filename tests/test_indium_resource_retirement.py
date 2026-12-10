@@ -469,19 +469,15 @@ int main() {
         for name in ('Indium::PrivateDevice::putTimelineSemaphore', 'Indium::PrivateDevice::putBinarySemaphore'):
             self.assertNotRegex(sources.function(device, name), r'DynamicVK::vkDestroySemaphore\(')
 
-    @unittest.skip('#412: cross-command-buffer submit batching and the persistent presentation semaphore are not on '
-                   'upstream; porting them needs an FPS comparison on the new submission model (see the ledger)')
-    def test_presenting_commit_merges_submit_batch_and_gates_persistent_semaphore(self):
-        tex = self.patched('metal--deps--indium', 'src/indium/texture.cpp')
-        cmdbuf = self.patched('metal--deps--indium', 'src/indium/command-buffer.cpp')
-        acquire = body(tex, 'Indium::PrivateTexture::acquirePresentationSemaphore()')
-        self.assertIn('_device->getWrappedBinarySemaphore(needsExportablePresentationSemaphore())', acquire)
-        commit = body(cmdbuf, 'void Indium::PrivateCommandBuffer::commit()')
-        self.assertIn('!_drawablesToPresent.empty()\n\t\t\t\t? privateTexture->acquirePresentationSemaphore()\n\t\t\t\t: _privateDevice->getWrappedBinarySemaphore(privateTexture->needsExportablePresentationSemaphore())', commit)
-        batch_branch = commit.split('if (Indium::submitBatchEnabled()) {', 1)[1].split('\n\t} else {', 1)[0]
-        self.assertIn('appendSubmitBatchItemLocked(_privateDevice, _commandBuffer, frameSample, waitInfos, signalInfos)', batch_branch)
-        self.assertIn('flushSubmitBatchLocked(presenting)', batch_branch)
-        self.assertNotIn('DynamicVK::vkQueueSubmit2', batch_branch)
+    def test_the_submit_batch_carries_the_retirement_fence(self):
+        # the old persistent presentation semaphore is upstream's presentable-only semaphore (test above); the batch
+        # itself is tested in tests/test_indium_submit_batch.py
+        batch = self.patched('metal--deps--indium', 'src/indium/submit-batch.cpp')
+        flush = sources.function(batch, 'Indium::SubmitBatcher::flushLocked')
+        self.assertLess(flush.index('beginBinaryRetirementSubmit(_device.device())'),
+                        flush.index('vkQueueSubmit2(_device.graphicsQueue(), infos.size(), infos.data(), retirement.fence)'))
+        self.assertIn('finishBinaryRetirementSubmit(_device.device(), _device.graphicsQueue(), retirement, '
+                      'result == VK_SUCCESS);', flush)
 
     def run_cpp(self, text, poison=False):
         """Compile and run; returns the debug log (empty without `poison`)."""

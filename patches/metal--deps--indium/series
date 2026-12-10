@@ -7,3 +7,5 @@ pr412-air-reflection-key-values.patch
 pr252-semaphore-retirement.patch
 pr412-precommit-once.patch
 pr427-pipeline-cache-saver.patch
+pr412-submit-batch.patch
+pr427-pipeline-cache-merge-copy.patch

@@ -30,38 +30,8 @@ class WakeupChecks(unittest.TestCase):
         fixture = (ROOT / 'tests/fixtures/indium-wakeup.cpp').read_text()
         self.run_cpp(fixture.replace('/* ACTUAL_PATCHED_METHODS */', methods))
 
-    @unittest.skip('#412: the submit batch and its live tuning file are not on upstream; porting them needs an FPS '
-                   'comparison on the new submission model (see the ledger)')
-    def test_live_batch_controls_respect_timer_resolution_and_bounds(self):
-        source = self.patched('metal--deps--indium', 'src/indium/command-buffer.cpp')
-        tuning = source[source.index('long readTuning('):source.index('void startSubmitBatchTimer(')]
-        fixture = r'''
-#include <algorithm>
-#include <atomic>
-#include <cassert>
-#include <cstdio>
-static const char* fixturePath;
-static FILE* test_fopen(const char*, const char* mode) { return ::fopen(fixturePath,mode); }
-#define fopen test_fopen
-''' + tuning + r'''
-#undef fopen
-static void write(const char* text) {
-    FILE* f=fopen(fixturePath,"w"); assert(f); fputs(text,f); fclose(f);
-}
-int main(int argc,char** argv) {
-    assert(argc==2); fixturePath=argv[1];
-    write("100");
-    auto& initial=submitBatchTuning();
-    assert(initial.windowMicroseconds==500 && initial.maxItems==100);
-    write("200000");
-    for(int i=0;i<256;++i) submitBatchTuning();
-    assert(initial.windowMicroseconds==100000 && initial.maxItems==256);
-    write("invalid");
-    for(int i=0;i<256;++i) submitBatchTuning();
-    assert(initial.windowMicroseconds==500 && initial.maxItems==16);
-}
-'''
-        self.run_cpp(fixture, config=True)
+    # The submit batch window and size settings are tested with the batcher itself
+    # (tests/test_indium_submit_batch.py, queue patch pr412-submit-batch).
 
     def run_cpp(self, text, config=False):
         with tempfile.TemporaryDirectory() as folder:

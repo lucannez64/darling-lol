@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 20:21:03 +0100
+Subject: fix(indium): never merge into the live pipeline cache, and retry a
+ failed read
+
+Review of #438: the saver thread merged what other processes saved into
+_cache while render threads create pipelines with it, but the merge
+destination must be externally synchronized. Merge _cache into a cache
+of the file's contents instead and write that. A failed
+vkGetPipelineCacheData now keeps the cache dirty, like a failed write,
+so the pending pipelines are written on the next interval.
+
+Origin: vendor
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/src/indium/pipeline-cache.cpp b/src/indium/pipeline-cache.cpp
+index 19e3717d8972081e3400a7715e49d88c88b25991..7bc19cc87d886b90c08abb098f38a6e89a3f0b08 100644
+--- a/src/indium/pipeline-cache.cpp
++++ b/src/indium/pipeline-cache.cpp
+@@ -380,6 +380,9 @@ bool Indium::PipelineCache::saveLocked() {
+ 	bool written = false;
+ 	do {
+ 		// pick up what other processes saved since this one read the file
++		// darling-lol: merged into a cache of the file's contents, never into _cache: the merge destination must be
++		// externally synchronized, and the render threads create pipelines with _cache while the saver runs.
++		VkPipelineCache merged = VK_NULL_HANDLE;
+ 		std::vector<uint8_t> diskBlob;
+ 		bool rejected = false;
+ 		if (readFile(diskBlob, rejected)) {
+@@ -389,16 +392,28 @@ bool Indium::PipelineCache::saveLocked() {
+ 				info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+ 				info.initialDataSize = diskBlob.size();
+ 				info.pInitialData = diskBlob.data();
+-				VkPipelineCache other = VK_NULL_HANDLE;
+-				if (DynamicVK::vkCreatePipelineCache(_device, &info, nullptr, &other) == VK_SUCCESS) {
+-					DynamicVK::vkMergePipelineCaches(_device, _cache, 1, &other);
+-					DynamicVK::vkDestroyPipelineCache(_device, other, nullptr);
++				VkPipelineCache disk = VK_NULL_HANDLE;
++				if (DynamicVK::vkCreatePipelineCache(_device, &info, nullptr, &disk) == VK_SUCCESS) {
++					if (DynamicVK::vkMergePipelineCaches(_device, disk, 1, &_cache) == VK_SUCCESS) {
++						merged = disk;
++					} else {
++						DynamicVK::vkDestroyPipelineCache(_device, disk, nullptr);
++					}
+ 				}
+ 			}
+ 		}
+ 
+ 		std::vector<uint8_t> blob;
+-		if (!getData(_cache, blob) || blob.size() < vulkanHeaderSize || blob.size() > _maxFileSize) {
++		const bool haveData = getData(merged ? merged : _cache, blob);
++		if (merged) {
++			DynamicVK::vkDestroyPipelineCache(_device, merged, nullptr);
++		}
++		if (!haveData) {
++			// darling-lol: a failed read is tried again on the next interval, like a failed write
++			_dirty.store(true, std::memory_order_release);
++			break;
++		}
++		if (blob.size() < vulkanHeaderSize || blob.size() > _maxFileSize) {
+ 			break;
+ 		}
+ 		auto bytes = encodeFile(_identity, blob.data(), blob.size());
