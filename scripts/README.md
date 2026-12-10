@@ -35,7 +35,7 @@ sources in `tools/` and `scripts/`, never the generated copies.
 |---|---|
 | `validate.py` | Audit tracked source, rendered Python/shell syntax, pinned revisions and patches. |
 | `prepare.py` | Fetch pinned Darling sources and apply patches; `--check-only` validates applicability. |
-| `patchkit.py` | Patch-stack status, hunk/manifest verification, single-file resplice, patch queue (`pq split/import/export`) and overlay install/rollback ledger. |
+| `patchkit.py` | Patch-stack status, hunk/manifest verification, single-file resplice, patch queue (`pq split/import/export/rebase`) and overlay install/rollback ledger. |
 | `configure.py` | Render local paths, region and locale into `build/config.json` and `build/runtime/tools/*`. |
 | `agent-context.py` | Print the `AGENTS.md` index and verify its paths, scripts and launch flags still exist. |
 
@@ -62,6 +62,7 @@ sources in `tools/` and `scripts/`, never the generated copies.
 | `common.py` | `ROOT`, `REGIONS`, `LOCALES` and the config/render helpers used by `configure.py`, `prepare.py` and `validate.py`. |
 | `patchseries.py` | Reads a component's `patch` or `series` and composes a series into its combined diff without the upstream source. |
 | `patchqueue.py` | `patchkit.py pq`: one Git commit per patch on `pq/<name>`; see `docs/PATCH_QUEUE.md`. |
+| `pqrebase.py` | `patchkit.py pq rebase`: replays every queue onto a newer upstream Darling and moves all the pins together, or none; run daily by `.github/workflows/upstream-track.yml`. |
 
 Runtime launch logic, the session supervisor, `exec-guest.py` and the desktop
 entry generator live in `tools/` and are documented in `AGENTS.md` and

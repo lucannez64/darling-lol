@@ -88,8 +88,42 @@ The same steps move a single-patch component: `import` checks the patch out as
 one commit, and `export` without `--convert` writes it back as
 `patches/<name>.patch` in `git diff` form, in the old file order and with the
 sections it wrote wider kept wide.
-darling superproject pin and every component revision still move together (see
-issue #412); do that once every component's queue is rebased.
+
+### Every pin at once: `pq rebase`
+
+```sh
+python3 scripts/patchkit.py pq rebase                    # upstream master
+python3 scripts/patchkit.py pq rebase --darling <commit> --dry-run
+```
+
+`pq rebase` reads, at the given Darling revision, the revision every pinned
+component then records (Indium's comes from Metal's tree), rebuilds each queue
+on its current pin and replays it patch by patch onto the new one with
+`git merge-tree`. A patch upstream already has drops out; a patch that does not
+merge is listed with its files, and the replay goes on so one run shows every
+conflict (a `†` marks one that follows an earlier conflict in the same queue
+and may only depend on it). A component with no patch left is removed from the
+manifest. The pins move only all together, so nothing is written unless every
+component replays cleanly; the exit status is then 0, and 2 on a conflict.
+
+No Darling checkout is needed: each repository in `build/pq-rebase/` holds the
+two pinned commits, fetched shallow, plus the file contents the patches touch.
+A first run against a three-day gap took under a minute and 100 MB.
+
+To fix a conflict, move that one component by hand as above (`pq import`, a
+`git rebase` onto the revision the report names, `pq export --base`) and run
+`pq rebase` again: the components already at their new revision are left as
+they are.
+
+### Tracking upstream every day
+
+`.github/workflows/upstream-track.yml` runs `pq rebase` against upstream
+`master` every day (and on demand, for any branch, tag or commit). When every
+patch replays and `scripts/validate.py` plus the host test suite pass, it
+force-pushes the result to `track/upstream` and keeps one draft pull request up
+to date. When a patch conflicts or a test fails, it updates the open
+"Upstream Darling tracking" issue with the report instead. A small daily gap
+keeps each conflict small; `main` still moves only after a build and a match.
 
 ## Splitting a combined patch
 
