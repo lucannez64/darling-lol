@@ -1,6 +1,6 @@
 # Snapshot status — 2026-10-14
 
-This repository preserves a development runtime, including historical experiments. All 29 patches apply to their pinned revisions and the exported source matches the development tree for the patched files. A fresh checkout/build/install has not been validated end to end on another machine. The normal workflow uses manual client installation and play, without debugger attachment, client API calls or input automation.
+This repository preserves a development runtime, including historical experiments. All 29 patches apply to their pinned revisions and the exported source matches the development tree for the patched files. A fresh checkout/build/install was validated on Omarchy (Arch) on 2026-12-10 (Ryzen 7 1700X, RX 580, commit `152173b`); a played match on that machine is still pending. The normal workflow uses manual client installation and play, without debugger attachment, client API calls or input automation.
 
 ## Game FPS, 2026-10-13/14
 
