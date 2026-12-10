@@ -264,3 +264,15 @@ index 9fc4edf2c2548e98ed3edfb1984a0f55f2d1cebb..38792930b7e8338036497e732169b26b
  
  	if (!self->_didSyscallReturnDuringInterrupt) {
  		if (interrupt.continuation) {
+diff --git a/tests/host/microthread-inc.sh b/tests/host/microthread-inc.sh
+index 93894a5eec4b524bdaa335c4e4f41afbfa84e0e3..36e3a291576986d9b2e6a9017dd035e1030419a1 100755
+--- a/tests/host/microthread-inc.sh
++++ b/tests/host/microthread-inc.sh
+@@ -4,6 +4,7 @@ root=$1
+ out=$2
+ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ awk '
++	/^#if defined\(__x86_64__\) && defined\(__GLIBC__\)/ { on = 1 }
+ 	/^static thread_local .*currentThreadVar =/ { on = 1 }
+ 	/^static DarlingServer::Log threadLog/ { on = 0 }
+ 	on { print }

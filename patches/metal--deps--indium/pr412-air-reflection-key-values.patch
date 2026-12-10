@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:55:46 +0100
+Subject: fix(iridium): a reflection key's value is never read as another key
+
+airArgumentInfo walked the operands of a parameter description one at a
+time, so the value after a recognized key (air.arg_name and the rest) was
+looked at again as a key. A recognized key now consumes its value; standalone
+flags such as air.no_perspective still consume nothing. darling-lol carried
+this in its AIR reflection scan before the ecc27af9 rebase.
+
+Origin: darling-lol tests/test_air_reflection_metadata.py
+Forwarded: no
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/src/iridium/air.cpp b/src/iridium/air.cpp
+index 4143196a239e6379508fdf2b04080bfc65949f03..77c08ad96b9a71606e5356be5045d4c77f5703e2 100644
+--- a/src/iridium/air.cpp
++++ b/src/iridium/air.cpp
+@@ -3627,9 +3627,16 @@ static std::optional<Iridium::ArgumentInfo> airArgumentInfo(LLVMValueRef paramet
+ 			argument.size = integer(value);
+ 		} else if (key == "air.arg_type_align_size") {
+ 			argument.alignment = integer(value);
+-		} else if (key == "air.struct_type_info" && value && !DynamicLLVM::LLVMIsAMDString(value)) {
+-			argument.members = airStructMembers(value);
++		} else if (key == "air.struct_type_info") {
++			if (value && !DynamicLLVM::LLVMIsAMDString(value)) {
++				argument.members = airStructMembers(value);
++			}
++		} else {
++			// a flag such as air.no_perspective stands alone
++			continue;
+ 		}
++		// a recognized key owns the operand after it, so a value that reads like a key is still a value
++		++i;
+ 	}
+ 
+ 	// A vertex attribute is identified by its location; there is no other index to fall back on.

@@ -1,4 +1,12 @@
-"""Exercise the patched presentation policy and CGL call order without a GPU."""
+"""Exercise the patched presentation policy and CGL call order without a GPU.
+
+darling-lol (303db8269, #88) made a Metal layer's displaySyncEnabled choose the
+swap interval of the window that shows it, and kept each CGL context's
+interval to that context. Upstream (darling ecc27af9, darling-cocotron
+df012cca6) does both: CGLSetParameter records the interval per context and
+EGL gets it whenever the context is bound, and CALayerContext's flush sets
+the interval its Metal layers ask for before the swap.
+"""
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,67 +21,90 @@ class MetalVSyncChecks(unittest.TestCase):
 
     def test_explicit_vsync_is_scoped_to_each_cgl_context(self):
         source = self.patched('darling', 'src/frameworks/OpenGL/OpenGL.c')
-        methods = '\n'.join(sources.function(source, name) for name in ('CGLFlushDrawable', 'CGLSetParameter'))
+        # kCGLCPSwapInterval defaults to 0, and binding a context hands EGL that
+        # context's own interval, so another window keeps its default.
+        self.assertIn('static int default_swap_interval = 0;', source)
+        bind = sources.function(source, 'bindCurrentContext')
+        self.assertIn('p_eglSwapInterval(context->egl_display, egl_swap_interval(context));', bind)
+        self.assertLess(bind.index('pthread_setspecific(get_current_context_key(), context);'),
+                        bind.index('p_eglSwapInterval('))
+        methods = sources.function(source, 'egl_swap_interval') + sources.function(source, 'CGLSetParameter')
         fixture = r'''
-#include <cassert>
-#include <cstdio>
-using GLint=int;
-using CGLError=int;
-using CGLContextParameter=int;
-using EGLBoolean=int;
-using EGLDisplay=int;
-constexpr int kCGLNoError=0, kCGLBadContext=1, kCGLBadState=2, kCGLBadAddress=3, kCGLBadValue=4, kCGLBadConnection=5;
-constexpr int kCGLCPSwapInterval=1;
-struct Context { int egl_display=1, egl_surface=1, swap_interval=1, swap_interval_requested=0; };
-using CGLContextObj=Context*;
-static Context* current;
-static int display=1, applied=-1, swapIntervalCalls=0;
-static bool fail=false;
-static int swapInterval(int, int value) { ++swapIntervalCalls; if(fail) return 0; applied=value; return 1; }
-static auto p_eglSwapInterval=swapInterval;
-static int p_eglSwapBuffers(int,int) { return 1; }
-static Context* CGLGetCurrentContext() { return current; }
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+typedef int GLint, CGLError, CGLContextParameter, EGLBoolean, EGLDisplay;
+typedef void *EGLSurface;
+#define EGL_TRUE 1
+#define EGL_NO_SURFACE ((EGLSurface) 0)
+enum { kCGLNoError, kCGLBadContext, kCGLBadAddress, kCGLBadValue };
+enum { kCGLCPSwapInterval = 222, kCGLCPSurfaceOpacity = 236 };
+struct Context { EGLDisplay egl_display; _Atomic(EGLSurface) egl_surface; int paced, swap_interval, surface_opacity, held; };
+typedef struct Context *CGLContextObj;
+static pthread_mutex_t g_bindingMutex = PTHREAD_MUTEX_INITIALIZER;
+static CGLContextObj thread_context;
+static int threadHoldsBinding(CGLContextObj context) { return context == thread_context && context->held; }
+static void remakeWindowSurfaceForOpacity(CGLContextObj context) { (void) context; }
+static int applied = -1, calls = 0, fail = 0;
+static EGLBoolean p_eglSwapInterval(EGLDisplay display, int value) {
+    (void) display; ++calls;
+    if (fail) return 0;
+    applied = value;
+    return 1;
+}
 ''' + methods + r'''
-int main() {
-    Context a, b;
-    current=&a;
-    int interval=1;
-    assert(CGLSetParameter(&a,kCGLCPSwapInterval,&interval)==0 && applied==1);
-    assert(swapIntervalCalls==1);
-    assert(CGLSetParameter(&a,kCGLCPSwapInterval,&interval)==0 && swapIntervalCalls==1);
-    CGLFlushDrawable(&a); assert(applied==1);
-    current=&b;
-    CGLFlushDrawable(&b); assert(applied==0); // Another window retains its default.
-    current=&a;
-    interval=0;
-    assert(CGLSetParameter(&a,kCGLCPSwapInterval,&interval)==0 && applied==0);
-    assert(swapIntervalCalls==3);
-    interval=1;
-    assert(CGLSetParameter(&a,kCGLCPSwapInterval,&interval)==0 && applied==1);
-    assert(swapIntervalCalls==4);
-    assert(CGLSetParameter(&a,kCGLCPSwapInterval,&interval)==0 && swapIntervalCalls==4);
-    current=&b; // EGL applies the interval to the current surface: never skip it for a non-current context.
-    assert(CGLSetParameter(&a,kCGLCPSwapInterval,&interval)==0 && swapIntervalCalls==5);
-    current=&b; fail=true;
-    assert(CGLSetParameter(&b,kCGLCPSwapInterval,&interval)==kCGLBadValue);
-    assert(!b.swap_interval_requested); // Failed requests must not change policy.
-    fail=false; CGLFlushDrawable(&b); assert(applied==0);
-    assert(CGLFlushDrawable(nullptr)==kCGLBadContext);
+int main(void) {
+    struct Context a = {1, (EGLSurface) 1, 0, 0, 1, 1}, b = {1, (EGLSurface) 2, 0, 0, 1, 1};
+    int interval = 1;
+    thread_context = &a;
+    assert(CGLSetParameter(&a, kCGLCPSwapInterval, &interval) == kCGLNoError);
+    assert(applied == 1 && calls == 1 && a.swap_interval == 1);
+    /* A context this thread does not hold gets its interval when it is bound. */
+    assert(CGLSetParameter(&b, kCGLCPSwapInterval, &interval) == kCGLNoError);
+    assert(calls == 1 && b.swap_interval == 1 && egl_swap_interval(&b) == 1);
+    /* A paced context never waits for a frame callback in EGL. */
+    a.paced = 1;
+    assert(CGLSetParameter(&a, kCGLCPSwapInterval, &interval) == kCGLNoError);
+    assert(applied == 0 && a.swap_interval == 1 && egl_swap_interval(&a) == 0);
+    a.paced = 0;
+    /* A refused request leaves the interval as it was. */
+    fail = 1; interval = 0;
+    assert(CGLSetParameter(&a, kCGLCPSwapInterval, &interval) == kCGLBadValue);
+    assert(a.swap_interval == 1);
+    fail = 0;
+    assert(CGLSetParameter(&a, kCGLCPSwapInterval, NULL) == kCGLBadAddress);
+    assert(CGLSetParameter(NULL, kCGLCPSwapInterval, &interval) == kCGLBadContext);
+    return 0;
 }
 '''
-        self.run_cpp(fixture)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path/'check.c').write_text(fixture)
+            result = subprocess.run(['cc', '-std=c11', str(path/'check.c'), '-o', str(path/'check'), '-lpthread'],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            subprocess.run([str(path/'check')], check=True, timeout=10)
 
     def test_nested_layers_toggles_windows_and_context_failures(self):
         source = self.patched('cocotron', 'QuartzCore/CALayerContext.m')
-        policy = sources.function(source, 'metalSwapInterval')
+        policy = sources.function(source, 'metalLayerSwapInterval')
         # Translate only Objective-C message/iteration syntax; compile the actual
         # policy and flush body against inert layer and CGL fixtures.
-        policy = policy.replace('[[layer class] isSubclassOfClass: [CAMetalLayerInternal class]]', 'layer->metal')
-        policy = policy.replace('[(CAMetalLayer *)layer displaySyncEnabled]', 'layer->sync')
-        policy = policy.replace('for (CALayer *child in layer.sublayers)', 'for (CALayer *child : layer->children)')
+        for objc, cpp in (('[layer isKindOfClass: [CAMetalLayer class]]', 'layer->metal'),
+                          ('[(CAMetalLayer *) layer displaySyncEnabled]', 'layer->sync'),
+                          ('for (CALayer *child in layer.sublayers)', 'for (CALayer *child : layer->children)')):
+            self.assertIn(objc, policy)
+            policy = policy.replace(objc, cpp)
         flush = source.split('- (void) flush {', 1)[1].split('\n}\n', 1)[0]
-        try_flush = source.split('- (BOOL) tryFlush {', 1)[1].split('\n}\n', 1)[0]
-        did_swap = source.split('- (BOOL) didSwapRenderFrame: (uint64_t) frame {', 1)[1].split('\n}\n', 1)[0]
+        for objc, cpp in (('[_subwindow requiresMainThreadPresentation] && ![NSThread isMainThread]',
+                           'requiresMainThread && !mainThread'),
+                          ('[_subwindow respondsToSelector: @selector(refreshMillihertz)]\n'
+                           '        ? [_subwindow refreshMillihertz] : 0', 'refreshMillihertz'),
+                          ('[_subwindow flush];', '++subwindowFlushes;')):
+            self.assertIn(objc, flush)
+            flush = flush.replace(objc, cpp)
+        self.assertNotIn('[', flush)
         fixture = r'''
 #include <cassert>
 #include <cstdint>
@@ -83,43 +114,46 @@ constexpr bool YES = true, NO = false;
 using GLint = int;
 using CGLContextObj = int;
 constexpr int kCGLNoError = 0, kCGLCPSwapInterval = 1;
-constexpr int NULL_CONTEXT = 0;
+#include <cstddef>
 struct CALayer { bool metal=false, sync=true; std::vector<CALayer*> children; };
-struct Context { int interval=-2, swaps=0; } contexts[3];
-static int current=2, attached=0;
-static bool fail=false, failSwap=false, skip=false;
+struct Context { int interval=-2, swaps=0; unsigned refresh=0; } contexts[3];
+static int current=2, attached=0, subwindowFlushes=0;
+static bool fail=false, failSwap=false, mainThread=true;
 static int CGLGetCurrentContext() { return current; }
 static int CGLSetCurrentContext(int context) { current=context; return 0; }
-static int CGLContextMakeCurrentAndAttachToWindow(int context, int window) {
+static int CGLContextMakeCurrentAndAttachToWindow(int context, void* window) {
+    assert(window != nullptr);
     if(fail) return 1;
-    current=context; attached=window; return 0;
+    current=context; attached=context; return 0;
 }
 static int CGLSetParameter(int context, int parameter, const int* interval) {
     assert(current==context && attached==context && parameter==kCGLCPSwapInterval);
     contexts[context].interval=*interval; return 0;
 }
+static int CGLSetDrawableRefreshRate(int context, unsigned millihertz) {
+    contexts[context].refresh=millihertz; return 0;
+}
 static int CGLFlushDrawable(int context) {
     assert(current==context && attached==context);
     ++contexts[context].swaps; return failSwap ? 1 : 0;
 }
-static bool skipLocalRender(CALayer*, int) { return skip; }
 '''
         fixture += policy
-        fixture += '\nstruct Window { int _glContext=1, _cglWindow=1, _frame=0; CALayer* _layer;'
-        fixture += '\nuint64_t _renderFrame=1, _readyFrame=1, _swappedFrame=0;'
-        fixture += '\nbool didSwapRenderFrame(uint64_t frame) {' + did_swap + '\n}'
-        fixture += '\nbool tryFlush() {'
-        fixture += try_flush.replace('NULL', 'NULL_CONTEXT').replace('_frame.size', '_frame') + '\n}'
-        fixture += '\nvoid flush() {' + flush.replace('[self tryFlush]', 'tryFlush()') + '\n} };\n'
+        fixture += '\nstruct Window { int _glContext=1; void* _cglWindow=(void*)1; CALayer* _layer; int _swapInterval=-1;'
+        fixture += '\nbool requiresMainThread=false; unsigned refreshMillihertz=144000;'
+        fixture += '\nvoid flush() {' + flush + '\n} };\n'
         fixture += r'''
 int main() {
     CALayer root, container, metal, other;
     metal.metal=other.metal=true;
     root.children={&container}; container.children={&metal};
-    assert(metalSwapInterval(&root)==1);
-    Window a{1,1,0,&root};
-    a.flush(); assert(contexts[1].interval==1 && current==2);
-    assert(a.didSwapRenderFrame(1) && !a.didSwapRenderFrame(0));
+    assert(metalLayerSwapInterval(&root)==1);
+    Window a{1,(void*)1,&root};
+    a.flush(); assert(contexts[1].interval==1 && current==2 && subwindowFlushes==1);
+    assert(contexts[1].refresh==144000);   // paced to the output's refresh rate
+    int swaps=contexts[1].swaps;
+    contexts[1].interval=-3;
+    a.flush(); assert(contexts[1].interval==-3 && contexts[1].swaps==swaps+1); // unchanged: not set again
     metal.sync=false;
     a.flush(); assert(contexts[1].interval==0 && current==2);
     container.children.push_back(&other);
@@ -127,32 +161,24 @@ int main() {
     other.sync=false;
     a.flush(); assert(contexts[1].interval==0);
     CALayer plain;
-    assert(metalSwapInterval(&plain)==-1);
-    Window b{2,2,0,&plain};
-    b.flush(); assert(contexts[2].interval==-2);
+    assert(metalLayerSwapInterval(&plain)==-1);
+    Window b{2,(void*)2,&plain};
+    b.flush(); assert(contexts[2].interval==-2);   // a tree without Metal layers keeps the context's own
     other.sync=true;
     a.flush(); assert(contexts[1].interval==1 && contexts[2].interval==-2);
-    a._cglWindow=0;
-    int swaps=contexts[1].swaps;
+    a._cglWindow=nullptr;
+    swaps=contexts[1].swaps;
     a.flush(); assert(contexts[1].swaps==swaps);
-    a._cglWindow=1; fail=true;
-    a.flush(); assert(contexts[1].swaps==swaps && current==2);
-    fail=false; skip=true;
+    a._cglWindow=(void*)1; fail=true;
     a.flush(); assert(contexts[1].swaps==swaps);
-    skip=false; current=0;
-    a.flush(); assert(current==0);
-    current=1; a.flush(); assert(current==1);
+    fail=false; a.requiresMainThread=true; mainThread=false;
+    a.flush(); assert(contexts[1].swaps==swaps);   // presented only on the thread the backend requires
+    mainThread=true; current=1;
+    a.flush(); assert(current==1 && contexts[1].swaps==swaps+1);
+    int flushes=subwindowFlushes; failSwap=true; current=2;
+    a.flush(); assert(subwindowFlushes==flushes && current==2);   // a failed swap is not shown
     root.children.clear();
-    assert(metalSwapInterval(&root)==-1);
-    a._readyFrame=a._renderFrame=2;
-    failSwap=true; current=2;
-    assert(!a.tryFlush() && !a.didSwapRenderFrame(2) && current==2);
-    failSwap=false;
-    assert(a.tryFlush() && a.didSwapRenderFrame(2) && current==2);
-    a._renderFrame=3; // A stale render must not retire a newer presentation.
-    assert(!a.tryFlush() && !a.didSwapRenderFrame(3) && current==2);
-    a._readyFrame=0;
-    assert(!a.tryFlush() && current==2);
+    assert(metalLayerSwapInterval(&root)==-1);
 }
 '''
         self.run_cpp(fixture)

@@ -1,25 +1,37 @@
-"""Compile the actual event-loop methods against a deterministic Vulkan wait fixture."""
+"""Compile the actual event-loop methods against a deterministic Vulkan wait fixture.
+
+#412: upstream Indium (ecc27af9 gitlink) has the lazy event-loop wakeup darling-lol carried: waitForSemaphore
+counts registrations and signals only when a poller is blocked, and pollEvents announces a blocking wait and
+re-checks the count (src/indium/device.cpp). The /tmp/metal-no-lazy-wakeup A/B switch is not carried.
+"""
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
-import test_runtime_compatibility as sources
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_runtime_compatibility as sources  # noqa: E402
+from patch_sources import patched_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 @unittest.skipUnless(shutil.which('c++'), 'C++ compiler required')
 class WakeupChecks(unittest.TestCase):
-    patched = sources.CompatibilityChecks.patched
+    def patched(self, name, path):
+        return patched_text(name, path)
 
-    def test_registration_interleavings_opt_out_shutdown_and_two_devices(self):
+    def test_registration_interleavings_wakeups_and_two_devices(self):
         source = self.patched('metal--deps--indium', 'src/indium/device.cpp')
         methods = '\n'.join(sources.function(source, 'Indium::PrivateDevice::' + name)
                             for name in ('pollEvents', 'waitForSemaphore', 'wakeupEventLoop'))
         fixture = (ROOT / 'tests/fixtures/indium-wakeup.cpp').read_text()
         self.run_cpp(fixture.replace('/* ACTUAL_PATCHED_METHODS */', methods))
 
+    @unittest.skip('#412: the submit batch and its live tuning file are not on upstream; porting them needs an FPS '
+                   'comparison on the new submission model (see the ledger)')
     def test_live_batch_controls_respect_timer_resolution_and_bounds(self):
         source = self.patched('metal--deps--indium', 'src/indium/command-buffer.cpp')
         tuning = source[source.index('long readTuning('):source.index('void startSubmitBatchTimer(')]

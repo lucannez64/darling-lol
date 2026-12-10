@@ -24,7 +24,7 @@ def added_lines(path):
     patch = patch_file('xnu').read_text()
     section = patch.split(f'diff --git a/{path} b/{path}\n', 1)[1].split('\ndiff --git ', 1)[0]
     return '\n'.join(line[1:] for line in section.splitlines()
-                     if line.startswith('+') and not line.startswith('+++'))
+                     if line.startswith(('+', ' ')) and not line.startswith('+++'))
 
 
 def function(source, signature):
@@ -135,9 +135,9 @@ int main(void)
         added = '\n'.join(line[1:] for line in section.splitlines()
                           if line.startswith('+') and not line.startswith('+++'))
         self.assertIn('strcmp(profile, "compat") == 0', added)
-        self.assertIn('ecx1 &= 0x7ffafbbfu;', added)
-        self.assertIn('edx1 &= 0xbfebfbffu;', added)
-        self.assertIn('ebx7 &= 0x000c432cu;', added)
+        self.assertIn('features.leaf1_ecx &= 0x7ffafbbfu;', added)
+        self.assertIn('features.leaf1_edx &= 0xbfebfbffu;', added)
+        self.assertIn('features.leaf7_ebx &= 0x000c432cu;', added)
 
     @unittest.skipUnless(shutil.which('cc'), 'C compiler required')
     def test_gethostuuid_parses_provisioned_platform_plist_uuid(self):

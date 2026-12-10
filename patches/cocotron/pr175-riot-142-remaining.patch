@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 17:12:48 +0100
+Subject: fix(appkit): hand Chromium views a tool tip rect owner
+
+Each tool tip rect is also registered through
+-addTrackingRect:owner:userData:assumeInside: when the view class overrides
+it, with a shared owner whose mouseEntered: and mouseExited: show and hide the
+tool tip, as macOS's tool tip manager does. Chromium captures that owner and
+drives its tool tips through it whenever the text changes; without it they
+stayed up until the pointer left the whole web view. Removing a tool tip
+also calls -removeTrackingRect: with the returned tag, so the view drops the
+owner and its user data before the area is released.
+
+Ported from darling-lol's Riot Client 142 work onto upstream's integer tool
+tip tags; upstream already dismisses the tool tip of a removed area.
+
+Origin: other, darling-lol pull request #175 (merged as 19a4fc17c802)
+Forwarded: no
+
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index 145226e2627d10bfa674d5ece32e4d528995d278..40f56d2d478f5b1edc9046d8a3a387c4aae794d5 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -39,6 +39,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSRaise.h>
+ #import <AppKit/NSScrollView.h>
+ #import <AppKit/NSText.h>
++#import <AppKit/NSToolTipWindow.h>
+ #import <AppKit/NSTrackingArea.h>
+ #import <AppKit/NSAnimatorProxy.h>
+ #import <AppKit/NSView.h>
+@@ -227,6 +228,94 @@ static void postViewMovedInWindow(NSView *view) {
+ }
+ @end
+ 
++/* darling-lol: AppKit registers each tool tip rect through
++ * -addTrackingRect:owner:userData:assumeInside: with its tool tip manager as
++ * the owner. Chromium overrides that method to capture the owner, then shows
++ * and hides its tool tip itself by sending the owner mouseEntered: and
++ * mouseExited: whenever the text changes; it forgets the owner when AppKit
++ * removes the rect through -removeTrackingRect:. Without an owner its tool
++ * tips only went away when the pointer left the whole web view. */
++@interface NSToolTipRectOwner : NSObject
+++ (NSToolTipRectOwner *) sharedOwner;
++@end
++
++@implementation NSToolTipRectOwner
++
+++ (NSToolTipRectOwner *) sharedOwner {
++    static NSToolTipRectOwner *owner;
++    if (owner == nil)
++        owner = [[NSToolTipRectOwner alloc] init];
++    return owner;
++}
++
++// The event's user data is the tool tip area AppKit passed with the owner.
++- (void) mouseEntered: (NSEvent *) event {
++    NSTrackingArea *area = (NSTrackingArea *) [event userData];
++    NSToolTipWindow *toolTipWindow = [NSToolTipWindow sharedToolTipWindow];
++    NSView *view = [area _view];
++    NSWindow *window = [view window];
++    id owner = [area owner];
++    NSString *toolTip = nil;
++
++    [toolTipWindow _dismiss];
++    if (window == nil)
++        return;
++
++    if ([owner respondsToSelector: @selector(view:stringForToolTip:point:userData:)]) {
++        NSPoint point = [view convertPoint: [window mouseLocationOutsideOfEventStream] fromView: nil];
++        toolTip = [owner view: view stringForToolTip: [area _tag] point: point userData: [area userInfo]];
++    } else {
++        toolTip = [owner description];
++    }
++    if ([toolTip length] == 0)
++        return;
++
++    NSTimeInterval delay = (NSTimeInterval) [[NSUserDefaults standardUserDefaults]
++                                   integerForKey: @"NSInitialToolTipDelay"] / 1000.;
++    [toolTipWindow setToolTip: toolTip];
++    [toolTipWindow _setTrackingArea: area inWindow: window];
++    [toolTipWindow performSelector: @selector(orderFront:)
++                        withObject: nil
++                        afterDelay: delay > 0. ? delay : 2.];
++}
++
++- (void) mouseExited: (NSEvent *) event {
++    NSToolTipWindow *toolTipWindow = [NSToolTipWindow _existingSharedToolTipWindow];
++
++    if ([toolTipWindow _trackingArea] == (NSTrackingArea *) [event userData])
++        [toolTipWindow _dismiss];
++}
++
++@end
++
++static char toolTipRectTagKey;
++
++// A view class that overrides -addTrackingRect:owner:userData:assumeInside:
++// is handed each tool tip rect with its owner, as macOS does.
++static void registerToolTipRect(NSView *view, NSTrackingArea *area) {
++    SEL trackingRect = @selector(addTrackingRect:owner:userData:assumeInside:);
++
++    if ([[view class] instanceMethodForSelector: trackingRect] == [NSView instanceMethodForSelector: trackingRect])
++        return;
++    NSTrackingRectTag tag = [view addTrackingRect: [area rect]
++                                            owner: [NSToolTipRectOwner sharedOwner]
++                                         userData: area
++                                     assumeInside: NO];
++    objc_setAssociatedObject(area, &toolTipRectTagKey, [NSNumber numberWithInteger: tag],
++                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++// A removed tool tip rect is removed from the view that captured it, so it
++// never sends the owner an event for a released area.
++static void unregisterToolTipRect(NSView *view, NSTrackingArea *area) {
++    NSNumber *tag = objc_getAssociatedObject(area, &toolTipRectTagKey);
++
++    if (tag == nil)
++        return;
++    objc_setAssociatedObject(area, &toolTipRectTagKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    [view removeTrackingRect: [tag integerValue]];
++}
++
+ @implementation NSView
+ 
+ // QUIRK: a new view needs its constraints updated and needs layout, so the first layout pass over it calls
+@@ -2461,6 +2550,7 @@ static int setWindowDepth;
+     [area release];
+ 
+     [self _trackingAreasChanged];
++    registerToolTipRect(self, area);
+ 
+     return tag;
+ }
+@@ -2483,18 +2573,35 @@ static int setWindowDepth;
+ }
+ 
+ - (void) removeToolTip: (NSToolTipTag) tag {
++    NSTrackingArea *removed = nil;
++
++    for (NSTrackingArea *area in NS_EXTRA(NSView, self)->_trackingAreas) {
++        if ([area _isToolTip] && [area _isFromTagAPI] && [area _tag] == tag) {
++            removed = [[area retain] autorelease];
++            break;
++        }
++    }
+     [self _removeAreaWithTag: tag];
++    if (removed != nil)
++        unregisterToolTipRect(self, removed);
+ }
+ 
+ - (void) removeAllToolTips {
+     NSInteger count = [NS_EXTRA(NSView, self)->_trackingAreas count];
++    NSMutableArray *removed = [NSMutableArray array];
+ 
+     while (--count >= 0) {
+-        if ([[NS_EXTRA(NSView, self)->_trackingAreas objectAtIndex: count] _isToolTip] == YES)
++        NSTrackingArea *area = [NS_EXTRA(NSView, self)->_trackingAreas objectAtIndex: count];
++
++        if ([area _isToolTip] == YES) {
++            [removed addObject: area];
+             [NS_EXTRA(NSView, self)->_trackingAreas removeObjectAtIndex: count];
++        }
+     }
+ 
+     [self _trackingAreasChanged];
++    for (NSTrackingArea *area in removed)
++        unregisterToolTipRect(self, area);
+ }
+ 
+ - (void) addCursorRect: (NSRect) rect cursor: (NSCursor *) cursor {

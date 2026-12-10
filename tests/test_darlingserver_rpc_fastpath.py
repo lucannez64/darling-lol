@@ -21,48 +21,17 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import patched_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH = patch_file('darlingserver')
-
-
-def patch_section(path):
-    """Raw unified diff section for `path` in darlingserver.patch."""
-    sections = PATCH.read_text().split('diff --git ')
-    matches = [s for s in sections if s.startswith(f'a/{path} b/{path}\n')]
-    if len(matches) != 1:
-        raise AssertionError(f'expected one {path} section in darlingserver.patch, found {len(matches)}')
-    return matches[0]
-
-
 def patched(path):
-    """The hunks of `path` as the patch leaves them (context and added lines)."""
-    return '\n'.join(line[1:] for line in patch_section(path).splitlines()
-                     if line[:1] in (' ', '+') and not line.startswith('+++'))
+    """`path` as built: the pinned upstream file with the darlingserver queue applied (#412)."""
+    return patched_text('darlingserver', path)
 
 
-def patched_hunks(path, header_substring):
-    """Return a list of new-side texts for every hunk whose `@@` header contains `header_substring`."""
-    lines = patch_section(path).splitlines()
-    results = []
-    for idx, line in enumerate(lines):
-        if line.startswith('@@ ') and header_substring in line:
-            out = []
-            for body_line in lines[idx + 1:]:
-                if body_line.startswith('@@ '):
-                    break
-                if body_line[:1] in (' ', '+'):
-                    out.append(body_line[1:])
-            results.append('\n'.join(out))
-    if not results:
-        raise AssertionError(f'hunk {header_substring!r} not found in {path}')
-    return results
-
-
-def patched_hunk(path, header_substring):
-    """Return the new-side lines of the first hunk whose `@@` header contains `header_substring`."""
-    return patched_hunks(path, header_substring)[0]
+def patched_function(path, signature):
+    """The definition in the patched `path` whose header line contains `signature`."""
+    return extract_brace_block(patched(path), r'^[^\n]*' + re.escape(signature) + r'[^\n]*\{')
 
 
 def extract_brace_block(text, anchor_pattern):
@@ -135,142 +104,40 @@ def extract_message_private_header_block():
 
 
 def extract_message_methods_from_patch():
-    """Extract the patched DarlingServer::Message methods directly from darlingserver.patch."""
+    """Extract the DarlingServer::Message methods from the patched src/message.cpp (#412: the
+    whole file, so each method is cut out by its signature)."""
     msg_cpp = patched('src/message.cpp')
 
-    # 1. serverCredentials + outgoingCredentials + initializeServerCredentials
-    cred_ns = msg_cpp[msg_cpp.index('namespace {'):msg_cpp.index('DarlingServer::Address::Address()')]
-
-    # 2. Message::Message(size_t, size_t, ...) from hunks -55 and -83
-    ctor_part1 = patched_hunk('src/message.cpp', 'DarlingServer::Address::setRawSize(size_t newRawSize)')
-    ctor_part1 = ctor_part1[ctor_part1.index('DarlingServer::Message::Message('):]
-    ctor_part1 = ctor_part1[:ctor_part1.rindex('\t\t}\n\t}') + len('\t\t}\n\t}')]
-
-    # The hunk that adds Message(ReceiveTag, ...) whole, then forReceive() and the
-    # head of _initWithOther(). Found by content: where a hunk starts depends on
-    # how the patch series composes (#397), not on what the code is.
-    recv_hunk = next(hunk for hunk in patched_hunks('src/message.cpp', '@@')
-                     if 'DarlingServer::Message::Message(ReceiveTag' in hunk)
-    recv_text = recv_hunk[recv_hunk.index('DarlingServer::Message::Message(ReceiveTag'):]
-
-    # Both constructors end with the same upstream tail; reuse the patch's copy.
-    tail_start = recv_text.index('_header.msg_name = &_socketAddress.raw();')
-    tail_end = recv_text.index('\n};\n', tail_start) + len('\n};\n')
-    ctor_part2_head = recv_text[tail_start:tail_end] + '\n'
-    ctor_full = (
-        ctor_part1
-        + '\n\tif (descriptorSpace > 0) {\n'
-        + '\t\tauto fdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(_controlHeader) + CMSG_SPACE(sizeof(struct ucred)));\n'
-        + '\t\tfdHeader->cmsg_len = CMSG_LEN(sizeof(int) * descriptorSpace);\n'
-        + '\t\tfdHeader->cmsg_level = SOL_SOCKET;\n'
-        + '\t\tfdHeader->cmsg_type = SCM_RIGHTS;\n'
-        + '\t\tfor (size_t i = 0; i < descriptorSpace; ++i) {\n'
-        + '\t\t\tconst int fd = -1;\n'
-        + '\t\t\tmemcpy(CMSG_DATA(fdHeader) + (sizeof(int) * i), &fd, sizeof(int));\n'
-        + '\t\t}\n\t}\n'
-        + ctor_part2_head
+    # the server credentials: cachedCredentials, outgoingCredentials(), initializeServerCredentials()
+    parts = [msg_cpp[msg_cpp.index('static std::optional<struct ucred> cachedCredentials;'):
+                     msg_cpp.index('DarlingServer::Address::Address()')]]
+    signatures = (
+        r'^DarlingServer::Message::Message\(size_t bufferSpace, size_t descriptorSpace, ',
+        r'^DarlingServer::Message::Message\(ReceiveTag, ',
+        r'^DarlingServer::Message DarlingServer::Message::forReceive\(',
+        r'^void DarlingServer::Message::_initWithOther\(',
+        r'^void DarlingServer::Message::_cleanupSelf\(\)',
+        r'^struct cmsghdr\* DarlingServer::Message::_credentialsHeader\(\) \{',
+        r'^const struct cmsghdr\* DarlingServer::Message::_credentialsHeader\(\) const',
+        r'^struct cmsghdr\* DarlingServer::Message::_descriptorHeader\(\) \{',
+        r'^const struct cmsghdr\* DarlingServer::Message::_descriptorHeader\(\) const',
+        r'^size_t DarlingServer::Message::_descriptorSpace\(\) const',
+        r'^DarlingServer::Message::~Message\(\)',
+        r'^DarlingServer::Message::Message\(Message&& other\)',
+        r'^DarlingServer::Message& DarlingServer::Message::operator=\(Message&& other\)',
+        r'^struct msghdr& DarlingServer::Message::rawHeader\(\) \{',
+        r'^const struct msghdr& DarlingServer::Message::rawHeader\(\) const',
+        r'^DarlingServer::MessageDataBuffer& DarlingServer::Message::data\(\) \{',
+        r'^const DarlingServer::MessageDataBuffer& DarlingServer::Message::data\(\) const',
+        r'^const DarlingServer::Address& DarlingServer::Message::address\(\) const',
+        r'^void DarlingServer::Message::setAddress\(const Address& address\)',
+        r'^void DarlingServer::Message::replaceDescriptors\(',
+        r'^bool DarlingServer::Message::copyCredentialsOut\(',
+        r'^void DarlingServer::Message::_ensureCredentialsHeader\(\)',
+        r'^void DarlingServer::Message::_ensureDescriptorHeader\(size_t newSpace\)',
     )
-
-    # 3. Message::Message(ReceiveTag, ...) + Message::forReceive(...) + Message::_initWithOther
-    init_full = (
-        recv_text
-        + '\n\t_dataDescriptor.iov_base = _buffer.data();\n'
-        + '\t_dataDescriptor.iov_len = _buffer.size();\n'
-        + '};\n'
-    )
-
-    # 4. _cleanupSelf
-    cleanup_hunk = patched_hunk('src/message.cpp', 'DarlingServer::Message::_cleanupSelf()')
-    cleanup_body = cleanup_hunk[:cleanup_hunk.index('struct cmsghdr* DarlingServer::Message::_credentialsHeader()')]
-    cleanup_full = (
-        'void DarlingServer::Message::_cleanupSelf() {\n'
-        '\tif (_controlHeader) {\n'
-        '\t\tauto fdHeader = _descriptorHeader();\n'
-        '\t\tif (fdHeader) {\n'
-        '\t\t\tfor (size_t i = 0; i < _descriptorSpace(); ++i) {\n'
-        '\t\t\t\tint fd = -1;\n'
-        '\t\t\t\tmemcpy(&fd, CMSG_DATA(fdHeader) + (sizeof(int) * i), sizeof(int));\n'
-        '\t\t\t\tif (fd != -1) {\n'
-        '\t\t\t\t\tclose(fd);\n'
-        + cleanup_body
-        + '\n'
-    )
-
-    # 5. _credentialsHeader, _descriptorHeader, _descriptorSpace
-    cred_hunk = patched_hunk('src/message.cpp', 'DarlingServer::Message::_credentialsHeader() const')
-    cred_full = (
-        'struct cmsghdr* DarlingServer::Message::_credentialsHeader() {\n'
-        '\treturn const_cast<struct cmsghdr*>(const_cast<const Message*>(this)->_credentialsHeader());\n};\n'
-        'const struct cmsghdr* DarlingServer::Message::_credentialsHeader() const {\n'
-        + cred_hunk
-        + '\n\t\thdr = CMSG_NXTHDR(const_cast<struct msghdr*>(&_header), const_cast<struct cmsghdr*>(hdr));\n'
-        '\t}\n\treturn nullptr;\n};\n'
-    )
-
-    desc_hunk = patched_hunk('src/message.cpp', 'DarlingServer::Message::_descriptorHeader() const')
-    desc_full = (
-        'struct cmsghdr* DarlingServer::Message::_descriptorHeader() {\n'
-        '\treturn const_cast<struct cmsghdr*>(const_cast<const Message*>(this)->_descriptorHeader());\n};\n'
-        'const struct cmsghdr* DarlingServer::Message::_descriptorHeader() const {\n'
-        + desc_hunk
-        + '\n\t\thdr = CMSG_NXTHDR(const_cast<struct msghdr*>(&_header), const_cast<struct cmsghdr*>(hdr));\n'
-        '\t}\n\treturn nullptr;\n};\n'
-    )
-
-    space_hunk = patched_hunk('src/message.cpp', 'DarlingServer::Message::_descriptorSpace() const')
-    space_body = space_hunk[:space_hunk.index('DarlingServer::Message::~Message()')]
-    space_full = (
-        'size_t DarlingServer::Message::_descriptorSpace() const {\n'
-        '\tauto hdr = _descriptorHeader();\n'
-        '\tif (!hdr) {\n'
-        + space_body
-        + '\n'
-    )
-
-    # 6. ~Message, move ctor, operator=, rawHeader, data, address, setAddress
-    dtor_move_hunk = patched_hunk('src/message.cpp', 'DarlingServer::Message::Message(Message&& other)')
-    dtor_move_full = (
-        'DarlingServer::Message::~Message() {\n\t_cleanupSelf();\n};\n'
-        'DarlingServer::Message::Message(Message&& other) {\n\t_initWithOther(std::move(other));\n'
-        + dtor_move_hunk
-        + '\n'
-    )
-    accessors_hunk = patched_hunk('src/message.cpp', 'DarlingServer::Message::rawHeader() const')
-    accessors_full = 'const struct msghdr& DarlingServer::Message::rawHeader() const {\n' + accessors_hunk + '\n'
-
-    # 7. replaceDescriptors + copyCredentialsOut
-    rep_cred_hunk = patched_hunk('src/message.cpp', 'DarlingServer::Message::extractDescriptorAtIndex')
-    rep_cred_hunk = rep_cred_hunk[rep_cred_hunk.index('void DarlingServer::Message::replaceDescriptors'):]
-    rep_cred_full = rep_cred_hunk + '\n\t\treturn false;\n\t}\n};\n'
-
-    # 8. _ensureCredentialsHeader + _ensureDescriptorHeader
-    ensure_cred_hunk = patched_hunk('src/message.cpp', 'DarlingServer::Message::_ensureCredentialsHeader()')
-    ensure_cred_full = (
-        'void DarlingServer::Message::_ensureCredentialsHeader() {\n'
-        '\tif (_credentialsHeader()) {\n\t\treturn;\n\t}\n'
-        + ensure_cred_hunk[:ensure_cred_hunk.index('void DarlingServer::Message::_ensureDescriptorHeader')]
-    )
-    ensure_desc_hunk = patched_hunk('src/message.cpp', 'DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace)')
-    ensure_desc_full = (
-        'void DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace) {\n'
-        '\tif (_descriptorSpace() == newSpace) {\n\t\treturn;\n'
-        + ensure_desc_hunk[:ensure_desc_hunk.index('pid_t DarlingServer::Message::pid() const')]
-    )
-
-    return '\n'.join([
-        cred_ns,
-        ctor_full,
-        init_full,
-        cleanup_full,
-        cred_full,
-        desc_full,
-        space_full,
-        dtor_move_full,
-        accessors_full,
-        rep_cred_full,
-        ensure_cred_full,
-        ensure_desc_full,
-    ])
+    parts += [extract_brace_block(msg_cpp, signature) for signature in signatures]
+    return '\n\n'.join(parts) + '\n'
 
 
 def extract_registry_register_if_absent():
@@ -279,6 +146,13 @@ def extract_registry_register_if_absent():
         reg_hpp,
         r'^\t\ttemplate<class Factory>\s*\n\t\tstd::shared_ptr<Entry> registerIfAbsent\(NSID nsid, Factory&& entryFactory\)\s*\{',
     )
+
+
+def extract_registry_internals():
+    """Upstream's FactoryScope guard and `_publishEntry`, which `registerIfAbsent` calls."""
+    reg_hpp = patched('internal-include/darlingserver/registry.hpp')
+    start = reg_hpp.index('\t\t// sometimes, the factory used with registerIfAbsent')
+    return reg_hpp[start:reg_hpp.index('\tpublic:', start)]
 
 
 def extract_thread_set_address():
@@ -466,7 +340,9 @@ private:
     std::unordered_map<EternalID, std::shared_ptr<Entry>> _emap;
     uint64_t _eternalCounter = 0;
     mutable std::shared_mutex _rwlock;
-    static thread_local bool _registeringWithLockHeld;
+
+/* EXTRACTED Registry FactoryScope and _publishEntry */
+__REGISTRY_INTERNALS__
 
 public:
     using ID = typename Entry::ID;
@@ -477,7 +353,7 @@ __REGISTRY_REGISTER_IF_ABSENT__
 
     std::optional<std::shared_ptr<Entry>> lookupEntryByID(ID id) {
         std::shared_lock lock(_rwlock, std::defer_lock);
-        if (!_registeringWithLockHeld) {
+        if (!_factoryOwnsLock()) {
             lock.lock();
         }
         auto it = _map.find(id);
@@ -489,7 +365,7 @@ __REGISTRY_REGISTER_IF_ABSENT__
 
     std::optional<std::shared_ptr<Entry>> lookupEntryByNSID(NSID nsid) {
         std::shared_lock lock(_rwlock, std::defer_lock);
-        if (!_registeringWithLockHeld) {
+        if (!_factoryOwnsLock()) {
             lock.lock();
         }
         auto it = _nsmap.find(nsid);
@@ -514,7 +390,7 @@ public:
 } // namespace DarlingServer
 
 template<class T>
-thread_local bool DarlingServer::Registry<T>::_registeringWithLockHeld = false;
+thread_local const typename DarlingServer::Registry<T>::FactoryScope* DarlingServer::Registry<T>::_factoryScope = nullptr;
 
 /* EXTRACTED Thread::setAddress */
 __THREAD_SET_ADDRESS__
@@ -718,7 +594,7 @@ static void testRegistryFastPathAndConcurrency() {
         threw = true;
     }
     require(threw, "factory exception swallowed");
-    // Verify _registeringWithLockHeld was reset by RAII guard after exception (lookup still works safely).
+    // Verify the FactoryScope guard was popped after the exception (lookup still works safely).
     require(!reg.lookupEntryByNSID(11).has_value(), "lookup after throwing factory");
 
     // 2. Concurrent registerIfAbsent (hot hits + contended cold misses) & lookupEntryByNSID under TSan/ASan
@@ -1011,13 +887,13 @@ class RpcFastpathSourceTests(unittest.TestCase):
         self.assertNotIn('outgoingCredentials()', for_recv)
         self.assertNotIn('SCM_RIGHTS', for_recv)
 
-        cleanup = patched_hunk('src/message.cpp', 'DarlingServer::Message::_cleanupSelf()')
+        cleanup = patched_function('src/message.cpp', 'DarlingServer::Message::_cleanupSelf()')
         self.assertIn('if (!_usingInlineControl())', cleanup)
 
-        ensure_cred = patched_hunk('src/message.cpp', 'DarlingServer::Message::_ensureCredentialsHeader()')
+        ensure_cred = patched_function('src/message.cpp', 'DarlingServer::Message::_ensureCredentialsHeader()')
         self.assertIn('if (!oldInline)', ensure_cred)
 
-        ensure_desc = patched_hunk('src/message.cpp', 'DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace)')
+        ensure_desc = patched_function('src/message.cpp', 'DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace)')
         self.assertIn('!_usingInlineControl()', ensure_desc)
         self.assertIn('!oldInline', ensure_desc)
 
@@ -1027,7 +903,7 @@ class RpcFastpathSourceTests(unittest.TestCase):
         self.assertIn('_header.msg_control = _controlHeader;', init_other)
         self.assertIn('_header.msg_name = &_socketAddress.raw();', init_other)
         self.assertIn('_header.msg_iov = &_dataDescriptor;', init_other)
-        raw_hdr = patched_hunk('src/message.cpp', 'Message(Message&& other)')
+        raw_hdr = patched_function('src/message.cpp', 'DarlingServer::Message::rawHeader()')
         self.assertIn('_dataDescriptor.iov_base = _buffer.data();', raw_hdr)
 
         op_assign = extract_brace_block(
@@ -1035,8 +911,8 @@ class RpcFastpathSourceTests(unittest.TestCase):
         )
         self.assertIn('if (this == &other)', op_assign)
 
-        cred_hdr = patched_hunk('src/message.cpp', 'DarlingServer::Message::_credentialsHeader() const')
-        desc_hdr = patched_hunk('src/message.cpp', 'DarlingServer::Message::_descriptorHeader() const')
+        cred_hdr = patched_function('src/message.cpp', 'DarlingServer::Message::_credentialsHeader() const')
+        desc_hdr = patched_function('src/message.cpp', 'DarlingServer::Message::_descriptorHeader() const')
         self.assertIn('if (hdr->cmsg_len < sizeof(struct cmsghdr))', cred_hdr)
         self.assertIn('if (hdr->cmsg_len < sizeof(struct cmsghdr))', desc_hdr)
 
@@ -1050,8 +926,8 @@ class RpcFastpathSourceTests(unittest.TestCase):
         self.assertLess(complete.index('slot->data().resize(completion.result);'),
                         complete.index('Message message = std::move(*slot);'))
 
-        recv_many = patched_hunk('src/message.cpp', 'DarlingServer::MessageQueue::receiveMany(int socket)')
-        self.assertIn('_receiveMessages[i].emplace(Message::forReceive());', recv_many)
+        recv_many = patched_function('src/message.cpp', 'DarlingServer::MessageQueue::receiveMany(int socket)')
+        self.assertIn('_receiveSlots[i].emplace(Message::forReceive());', recv_many)
 
     def test_registry_and_thread_address_fast_paths(self):
         self.assertIn('template<class Factory>', self.registry_hpp)
@@ -1064,7 +940,7 @@ class RpcFastpathSourceTests(unittest.TestCase):
         unique_idx = reg_fn.index('std::unique_lock lock(_rwlock);')
         self.assertLess(shared_idx, unique_idx)
         self.assertEqual(reg_fn.count('_nsmap.find(nsid)'), 2)
-        self.assertLess(unique_idx, reg_fn.index('_registeringWithLockHeld'))
+        self.assertLess(unique_idx, reg_fn.index('FactoryScope registration(this);'))
 
         self.assertIn('void setAddress(const Address& address);', self.thread_hpp)
         set_addr = extract_thread_set_address()
@@ -1085,6 +961,7 @@ class RpcFastpathExtractedRuntimeTests(unittest.TestCase):
             HARNESS_CPP
             .replace('__MESSAGE_DATA_BUFFER__', extract_message_data_buffer())
             .replace('__MESSAGE_PRIVATE_FIELDS__', extract_message_private_header_block())
+            .replace('__REGISTRY_INTERNALS__', extract_registry_internals())
             .replace('__REGISTRY_REGISTER_IF_ABSENT__', extract_registry_register_if_absent())
             .replace('__THREAD_SET_ADDRESS__', extract_thread_set_address())
             .replace('__MESSAGE_METHODS__', extract_message_methods_from_patch())

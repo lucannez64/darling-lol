@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:20:35 +0100
+Subject: task: count cross-task task_for_pid in extmod_statistics
+
+XNU's task_for_pid calls extmod_statistics_incr_task_for_pid: a control
+port handed to another task bumps task_for_pid_caller_count on the caller
+and task_for_pid_count on the target, which TASK_EXTMOD_INFO reports.
+
+Origin: other, darling-lol task_extmod_info (pre-#412 darlingserver.patch)
+Forwarded: no
+
+diff --git a/duct-tape/src/task.c b/duct-tape/src/task.c
+index 3bcd4ddf83f9c9009235161b909e6b89a451a903..b19c963619e31888719c4f231eea9de8b50e7473 100644
+--- a/duct-tape/src/task.c
++++ b/duct-tape/src/task.c
+@@ -1164,6 +1164,13 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
+ 		goto out;
+ 	}
+ 
++	// darling-lol: as XNU's task_for_pid (extmod_statistics_incr_task_for_pid), a control port
++	// handed to another task is counted on both sides; TASK_EXTMOD_INFO reports the counts.
++	if (flavor == TASK_FLAVOR_CONTROL && &looked_up_task->xnu_task != current_task()) {
++		current_task()->extmod_statistics.task_for_pid_caller_count++;
++		looked_up_task->xnu_task.extmod_statistics.task_for_pid_count++;
++	}
++
+ 	switch (flavor) {
+ 	case TASK_FLAVOR_NAME:
+ 		right = convert_task_name_to_port(&looked_up_task->xnu_task);

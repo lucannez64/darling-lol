@@ -245,10 +245,6 @@ def runtime_dev_state(runtime):
     return {'kind': 'missing', 'target': ''}
 
 
-# Built by the runtime build when the host Wayland packages exist (docs/SETUP.md).
-WAYLAND_LIBRARY = Path('build/libdarling-wayland.so')
-
-
 def wayland_socket_path(env):
     """The socket rule of tools/run-riot-client.sh: an absolute WAYLAND_DISPLAY, else XDG_RUNTIME_DIR/name."""
     display = env.get('WAYLAND_DISPLAY', '')
@@ -272,11 +268,6 @@ def checkout_file(env, relative, here=None):
     return (roots[0] if roots else here.parent) / relative
 
 
-def wayland_library(env, here=None):
-    """Where the runtime build puts libdarling-wayland.so: the workspace, or the checkout around this file."""
-    return checkout_file(env, WAYLAND_LIBRARY, here)
-
-
 # install-runtime.sh records this stamp only after every overlay was rebuilt, installed and
 # signed. Without it the prefix still holds the overlays of an older update, which is how
 # League 16.23 kept crashing at the loading screen after an interrupted update (issue #417).
@@ -285,14 +276,11 @@ OVERLAY_STAMP = Path('build/runtime/overlay-stamp.json')
 
 def wayland_facts(env):
     socket = wayland_socket_path(env)
-    library = wayland_library(env)
     return {
         'requested': env.get('RCLOL_WAYLAND', ''),
         'session_type': env.get('XDG_SESSION_TYPE', ''),
         'socket': socket,
         'socket_found': bool(socket) and Path(socket).is_socket(),
-        'library': str(library),
-        'library_found': library.is_file(),
     }
 
 
@@ -693,21 +681,22 @@ def check_session(facts):
 
 
 def check_wayland(facts):
-    """Experimental native Wayland game window. Informational: it never fails the doctor."""
+    """Experimental native Wayland windows (Darling's Wayland backend). Informational: it never fails the doctor."""
     wayland = facts.get('wayland') or {}
     requested = wayland.get('requested', '')
     session = (wayland.get('session_type') or '').lower() or 'unknown'
-    if requested not in ('', '0', '1', 'game'):
-        return 'warn', 'RCLOL_WAYLAND=%s is not 0, 1 or game; the launcher treats it as 0' % requested
-    if requested not in ('1', 'game') and session != 'wayland':
-        return 'ok', 'Experimental Wayland game window off (RCLOL_WAYLAND unset, %s session)' % session
+    if requested == 'game':
+        return 'warn', ('RCLOL_WAYLAND=game is no longer supported (the backend is chosen per process); '
+                        'the launcher stays on X11. Use RCLOL_WAYLAND=1 for every window')
+    if requested not in ('', '0', '1'):
+        return 'warn', 'RCLOL_WAYLAND=%s is not 0 or 1; the launcher treats it as 0' % requested
+    if requested != '1' and session != 'wayland':
+        return 'ok', 'Experimental Wayland windows off (RCLOL_WAYLAND unset, %s session)' % session
     socket_state = 'found' if wayland.get('socket_found') else 'missing'
-    library_state = 'found' if wayland.get('library_found') else 'missing'
-    details = ('RCLOL_WAYLAND=%s; %s session; socket %s (%s); library %s (%s)'
-               % (requested or 'unset', session, wayland.get('socket') or 'none', socket_state,
-                  wayland.get('library', ''), library_state))
-    if requested in ('1', 'game') and not (wayland.get('socket_found') and wayland.get('library_found')):
-        return 'warn', details + '; the game stays on X11 until both are present (docs/TROUBLESHOOTING.md)'
+    details = ('RCLOL_WAYLAND=%s; %s session; socket %s (%s)'
+               % (requested or 'unset', session, wayland.get('socket') or 'none', socket_state))
+    if requested == '1' and not wayland.get('socket_found'):
+        return 'warn', details + '; the windows stay on X11 until it is present (docs/TROUBLESHOOTING.md)'
     return 'ok', details
 
 
@@ -904,7 +893,7 @@ CHECKS = (
     ('hybrid', 'Hybrid graphics', check_hybrid),
     ('toolbox_nvidia_egl', 'Toolbox NVIDIA EGL', check_toolbox_nvidia_egl),
     ('session', 'Display session', check_session),
-    ('wayland', 'Experimental Wayland game window', check_wayland),
+    ('wayland', 'Experimental Wayland windows', check_wayland),
     ('hud', 'Overlay layer', check_hud),
     ('switches', 'Diagnostic switches', check_switches),
     ('core', 'Core dumps', check_core_dumps),

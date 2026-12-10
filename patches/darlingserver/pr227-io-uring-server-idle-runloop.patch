@@ -1051,3 +1051,48 @@ index 0000000000000000000000000000000000000000..3df2f2368a559b029ef6bbfdf76040d3
 +}
 +
 +#endif // DSERVER_IO_URING
+diff --git a/tests/host/kernel_sync_test.cpp b/tests/host/kernel_sync_test.cpp
+index d41681a0b93772a57022213d270e2609012936c3..12ab08d2276a404c1778bfd137b9466185ce8243 100644
+--- a/tests/host/kernel_sync_test.cpp
++++ b/tests/host/kernel_sync_test.cpp
+@@ -8,12 +8,24 @@
+ #include <cstdlib>
+ #include <functional>
+ #include <mutex>
++#include <stdexcept>
+ #include <thread>
+ #include <utility>
+ #include <unistd.h>
+ 
++// darling-lol: kernelSync first asks whether the caller is the io_uring loop. These cases cover the
++// other path, a caller off the loop waiting for the kernel thread.
++#define OFF_LOOP_SERVER \
++	struct Server { \
++		static Server& sharedInstance() { static Server server; return server; } \
++		bool runsWorkOnThisThread() const { return false; } \
++		void runOnePass(const bool*) {} \
++	}; \
++	static thread_local void* currentThreadVar = nullptr;
++
+ namespace NativeCompletion {
+ namespace DarlingServer {
++OFF_LOOP_SERVER
+ struct Thread {
+ 	static void kernelAsync(std::function<void()> function) {
+ 		// Model work that finishes before submission returns. Joining here keeps
+@@ -48,6 +60,7 @@ static std::thread worker;
+ 
+ namespace Types {
+ using ::std::function;
++using ::std::runtime_error;
+ using ::std::unique_lock;
+ class mutex {
+ 	std::mutex native;
+@@ -84,6 +97,7 @@ public:
+ };
+ }
+ namespace DarlingServer {
++OFF_LOOP_SERVER
+ struct Thread {
+ 	static void kernelAsync(std::function<void()> function) {
+ 		worker = std::thread([function = std::move(function)] {

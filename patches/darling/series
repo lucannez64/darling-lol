@@ -1,7 +1,15 @@
 compat-mldr-commpage.patch
+pr175-riot-142-remaining.patch
+pr248-egl-no-config-log.patch
 pr356-launchd-checkinstalls.patch
 pr369-launchd-watchpaths.patch
 pr401-client-pacing-present.patch
 pr408-darling-dev-link-404.patch
 pr402-faster-darling-build.patch
-pr430-gamecontroller-gcmouse-stub.patch
+pr218-rpc-socket-abort-reason.patch
+nix-rootless-shutdown-preflight.patch
+audiotoolbox-lazy-ffmpeg.patch
+audiotoolbox-converter-dispose-check.patch
+opengl-deferred-x11-registration.patch
+shellspawn-session-groups.patch
+launcher-refresh-account-files.patch

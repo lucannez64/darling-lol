@@ -1,1 +1,8 @@
+pr29-nvidia-completion-spin.patch
 pr243-base-vertex-1623.patch
+pr332-nvidia-texture-order.patch
+pr229-render-target-shader-read.patch
+pr243-iridium-bool-arith-first-member-gep.patch
+pr412-air-reflection-key-values.patch
+pr252-semaphore-retirement.patch
+pr412-precommit-once.patch

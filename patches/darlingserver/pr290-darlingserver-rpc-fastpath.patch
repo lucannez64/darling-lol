@@ -753,3 +753,41 @@ index 1dccac6f4c9e3d0058e289be4284a5ac9da3525e..57ad04d01e4148eaa4f6a7a6be3dc858
  	std::unique_lock lock(_rwlock);
  	_address = address;
  };
+diff --git a/tests/host/message_recv_reuse_test.cpp b/tests/host/message_recv_reuse_test.cpp
+index 2bc6f7c69d3d56ca974a438daf18f6afe67fd1e9..adda1a328f41429794f4cafb96174da31ae9fae3 100644
+--- a/tests/host/message_recv_reuse_test.cpp
++++ b/tests/host/message_recv_reuse_test.cpp
+@@ -39,6 +39,10 @@ void* operator new(size_t size) {
+ }
+ void operator delete(void* p) noexcept { std::free(p); }
+ void operator delete(void* p, size_t) noexcept { std::free(p); }
++// darling-lol: the Message data buffer is a new[] array; count and fail it the same way
++void* operator new[](size_t size) { return operator new(size); }
++void operator delete[](void* p) noexcept { std::free(p); }
++void operator delete[](void* p, size_t) noexcept { std::free(p); }
+ 
+ static int openFds() {
+ 	int n = 0;
+@@ -192,18 +196,19 @@ int main(int, char** argv) {
+ 
+ #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+ 	{
+-		// the control buffer is allocated with malloc; a failing data buffer must not strand it
++		// the control buffer is allocated with malloc; a failing data buffer must not strand it. darling-lol:
++		// a Message keeps up to 256 bytes and 4 descriptors inline, so ask for more to reach the heap paths
+ 		// (under ASan, mallinfo2 does not see ASan's heap, and LeakSanitizer reports the leak instead)
+ 		auto inUse = []() { return mallinfo2().uordblks; };
+ 		for (int warm = 0; warm < 2; ++warm) {
+-			try { failNext = true; Message m(256, 4); } catch (const std::bad_alloc&) {}
++			try { failNext = true; Message m(4096, 16); } catch (const std::bad_alloc&) {}
+ 		}
+ 		size_t before = inUse();
+ 		int thrown = 0;
+ 		for (int i = 0; i < 100; ++i) {
+ 			try {
+ 				failNext = true;
+-				Message m(256, 4);
++				Message m(4096, 16);
+ 			} catch (const std::bad_alloc&) {
+ 				thrown++;
+ 			}

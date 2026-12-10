@@ -1,8 +1,15 @@
 """#253: CGL must find an X11 window config when EGL has no GLES1 configs.
 
-The host harness compiles the shipped chooseDefaultConfig() against the host
-libEGL and an X11 display, with eglChooseConfig wrapped to act like a Mesa
-built with -Dgles1=disabled. It never starts Darling.
+darling-lol #248 (34e1ffe) retried the default config query with an OpenGL
+window config when EGL had no GLES1 configs. Upstream darling (ecc27af9) asks
+for EGL_OPENGL_BIT in every config query it makes for a window-system display
+(choose_config in src/frameworks/OpenGL/OpenGL.c), so the retry is gone;
+darling-lol keeps the one stderr line that says what the host EGL offers when
+no config fits (pr248-egl-no-config-log).
+
+The host harness compiles the shipped config choice against the host libEGL
+and an X11 display, with eglChooseConfig wrapped to act like a Mesa built
+with -Dgles1=disabled. It never starts Darling.
 """
 import os
 from pathlib import Path
@@ -22,25 +29,30 @@ def source():
 
 
 class EGLConfigFallbackText(unittest.TestCase):
-    def test_every_default_query_goes_through_the_fallback(self):
+    def test_every_window_system_query_asks_for_opengl(self):
         text = source()
-        chooser = runtime.function(text, 'chooseDefaultConfig')
-        outside = text.replace(chooser, '')
-        self.assertNotRegex(outside, r'p_eglChooseConfig\([^;]*\battribute_list\b')
-        for caller in ('ensureDefaultDisplay', 'getCGLDisplay', 'CGLRegisterNativeWaylandDisplay'):
-            self.assertIn('chooseDefaultConfig(', runtime.function(text, caller), caller)
-        # The working path runs the original query first and returns its result.
-        first = chooser.index('p_eglChooseConfig(disp, attribute_list, out, 1, count)')
-        self.assertLess(first, chooser.index('gl_window_attribute_list'))
-        fallback = text[text.index('gl_window_attribute_list[] = {'):]
-        fallback = fallback[:fallback.index('};')]
-        self.assertIn('EGL_SURFACE_TYPE, EGL_WINDOW_BIT', fallback)
-        self.assertIn('EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT', fallback)
+        chooser = runtime.function(text, 'choose_config')
+        tiers = re.findall(r'EGLint const attrs_\w+\[\] = \{(.*?)\};', chooser, re.S)
+        self.assertEqual(len(tiers), 3)
+        for tier in tiers:
+            self.assertIn('EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT', tier)
+            self.assertIn('EGL_SURFACE_TYPE, surface_type', tier)
+        registered = runtime.function(text, 'choose_registered_config')
+        self.assertIn('EGL_WINDOW_BIT | EGL_PBUFFER_BIT', registered)
+        self.assertIn('choose_config(dpy, EGL_WINDOW_BIT, 1,', registered)
+        for caller in ('register_native_display', 'getCGLDisplay'):
+            body = runtime.function(text, caller)
+            self.assertIn('choose_registered_config(', body, caller)
+            failure = body[body.index('choose_registered_config('):]
+            failure = failure[:failure.index('return')]
+            self.assertIn('log_no_egl_config(', failure, caller)
+        table = text[text.index('#define CGL_EGL_FUNCTIONS(X)'):]
+        table = table[:table.index('\n\n')]
         for symbol in ('eglGetConfigs', 'eglQueryString', 'eglGetError'):
-            self.assertIn('dlsym(h, "%s")' % symbol, text)
+            self.assertIn('X(%s)' % symbol, table)
 
     def test_failure_line_names_what_steers_egl(self):
-        log = runtime.function(source(), 'logNoEGLConfig')
+        log = runtime.function(source(), 'log_no_egl_config')
         for needle in ('EGL_VENDOR', 'EGL_VERSION', 'EGL_CLIENT_APIS', 'eglGetConfigs=',
                        'EGL_PLATFORM', '__EGL_VENDOR_LIBRARY_FILENAMES', 'LIBGL_ALWAYS_SOFTWARE',
                        'MESA_LOADER_DRIVER_OVERRIDE', 'DISPLAY'):
@@ -62,8 +74,8 @@ static EGLBoolean (*p_eglGetConfigs)(EGLDisplay, EGLConfig *, EGLint, EGLint *);
 static const char *(*p_eglQueryString)(EGLDisplay, EGLint);
 static EGLint (*p_eglGetError)(void);
 
-/* mode 0: host EGL as is; 1: no GLES1 configs (default RENDERABLE_TYPE
- * matches nothing); 2: no configs match at all. */
+/* mode 0: host EGL as is; 1: no GLES1 configs (a query without
+ * RENDERABLE_TYPE matches nothing); 2: no configs match at all. */
 static int mode;
 static EGLBoolean chooseShim(EGLDisplay d, const EGLint *attrs, EGLConfig *out, EGLint size, EGLint *count) {
     int renderable = 0;
@@ -73,10 +85,10 @@ static EGLBoolean chooseShim(EGLDisplay d, const EGLint *attrs, EGLConfig *out, 
     return eglChooseConfig(d, attrs, out, size, count);
 }
 
-ATTRIBUTE_LIST
 SHIPPED
 
 int main(int argc, char **argv) {
+    (void) argc;
     mode = atoi(argv[1]);
     p_eglChooseConfig = chooseShim;
     p_eglGetConfigAttrib = eglGetConfigAttrib;
@@ -85,22 +97,15 @@ int main(int argc, char **argv) {
     p_eglGetError = eglGetError;
     Display *x = XOpenDisplay(NULL);
     if (!x) return 77;
-    /* Same display call as x11EGLDisplay(). */
-    EGLDisplay d = eglGetPlatformDisplay(0x31D5, x, NULL);
+    /* Same display call as register_native_display() on the X11 platform. */
+    EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_X11_KHR, x, NULL);
     if (d == EGL_NO_DISPLAY || !eglInitialize(d, NULL, NULL)) return 77;
 
-    EGLConfig direct = NULL; EGLint dn = 0;
-    if (mode == 0) {
-        /* The original query needs a GLES1 config, which a -Dgles1=disabled host lacks;
-         * only this scenario depends on it (mode 1 simulates that host). */
-        if (!eglChooseConfig(d, attribute_list, &direct, 1, &dn) || dn < 1) { printf("host has no GLES1 config\n"); return 78; }
-    }
-
-    EGLConfig cfg = NULL; EGLint n = 0;
-    EGLBoolean ok = chooseDefaultConfig(d, &cfg, &n, "harness");
-    if (mode == 2) { printf("result ok=%d n=%d\n", ok, n); return n == 0 ? 0 : 1; }
+    EGLConfig cfg = NULL; int n = 0;
+    EGLBoolean ok = choose_registered_config(d, &cfg, &n);
+    if (!ok) log_no_egl_config(d, "harness");
+    if (mode == 2) { printf("result ok=%d n=%d\n", ok, n); return ok ? 1 : 0; }
     if (!ok || n < 1 || !cfg) { printf("no config\n"); return 1; }
-    if (mode == 0 && direct != cfg) { printf("success path changed\n"); return 1; }
     /* What cocotron does with it: CGLGetWindow + CGLCreateContext + attach. */
     EGLint visual = 0;
     eglGetConfigAttrib(d, cfg, EGL_NATIVE_VISUAL_ID, &visual);
@@ -136,14 +141,11 @@ class EGLConfigFallbackHost(unittest.TestCase):
         if subprocess.run(['pkg-config', '--exists', 'egl', 'x11']).returncode:
             raise unittest.SkipTest('EGL and X11 development files required')
         text = source()
-        attribute_list = re.search(r'static EGLint const attribute_list\[\] = \{.*?\};', text, re.S).group(0)
-        start = text.index('static EGLint const gl_window_attribute_list[]')
-        shipped = text[start:text.index('};', start) + 2] + '\n'
-        for name in ('eglEnvValue', 'logNoEGLConfig', 'chooseDefaultConfig'):
-            shipped += runtime.function(text, name)
+        shipped = ''.join(runtime.function(text, name) for name in (
+            'pick_config', 'choose_config', 'choose_registered_config', 'egl_env_value', 'log_no_egl_config'))
         cls.folder = tempfile.TemporaryDirectory()
         c_file = Path(cls.folder.name) / 'egl_fallback.c'
-        c_file.write_text(HARNESS.replace('ATTRIBUTE_LIST', attribute_list).replace('SHIPPED', shipped))
+        c_file.write_text(HARNESS.replace('SHIPPED', shipped))
         cls.binary = Path(cls.folder.name) / 'egl_fallback'
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'egl', 'x11'], text=True).split()
         subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', str(c_file), '-o', str(cls.binary)] + flags,
@@ -157,12 +159,10 @@ class EGLConfigFallbackHost(unittest.TestCase):
         result = subprocess.run([str(self.binary), str(mode)], capture_output=True, text=True, timeout=60)
         if result.returncode == 77:
             self.skipTest('host EGL X11 display unavailable')
-        if result.returncode == 78:
-            self.skipTest('host EGL has no GLES1 config; the original-success path cannot run here')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
-    def test_working_egl_keeps_the_original_config_silently(self):
+    def test_working_egl_gets_a_window_config_silently(self):
         result = self.run_mode(0)
         self.assertIn('window ok', result.stdout)
         self.assertNotIn('darling-lol EGL', result.stderr)
@@ -170,7 +170,7 @@ class EGLConfigFallbackHost(unittest.TestCase):
     def test_egl_without_gles1_gets_a_window_config(self):
         result = self.run_mode(1)
         self.assertIn('window ok', result.stdout)
-        self.assertEqual(result.stderr.count('using an OpenGL window config'), 1, result.stderr)
+        self.assertNotIn('darling-lol EGL', result.stderr)
 
     def test_no_config_logs_one_diagnostic_line(self):
         result = self.run_mode(2)

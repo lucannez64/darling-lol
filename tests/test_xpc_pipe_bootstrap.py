@@ -1,26 +1,36 @@
-"""Patch regressions for direct launchd pipes and Mach-supplied caller identity."""
+"""Regressions for direct launchd pipes and Mach-supplied caller identity.
+
+#412: upstream libxpc carries this pipe.m work, so darling-lol no longer patches
+it; the checks read src/pipe.m at the submodule revision the pinned Darling
+superproject records.
+"""
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patched_text  # noqa: E402
 
 
 def added_pipe():
-    patch = (ROOT / 'patches/libxpc.patch').read_text()
-    section = patch.split('diff --git a/src/pipe.m b/src/pipe.m\n', 1)[1]
-    section = section.split('\ndiff --git ', 1)[0]
-    return '\n'.join(line[1:] for line in section.splitlines()
-                     if line.startswith('+') and not line.startswith('+++'))
+    return patched_text('libxpc', 'src/pipe.m')
+
+
+def method(code, signature):
+    """An Objective-C method body, from its signature line to the next method."""
+    start = code.index(signature)
+    end = re.search(r'\n[-+] \(', code[start + 1:])
+    return code[start:start + 1 + end.start()] if end else code[start:]
 
 
 class XPCPipeBootstrapTests(unittest.TestCase):
     def test_bootstrap_destination_uses_the_retained_port_without_checkin(self):
         code = added_pipe()
-        branch = re.search(r'if \(MACH_PORT_VALID\(bootstrap_port\) && port == bootstrap_port\) \{(.*?)\n\s*\}',
+        branch = re.search(r'if \(MACH_PORT_VALID\((?:bootstrap_)?port\) && port == bootstrap_port\) \{(.*?return self;)',
                            code, re.S)
         self.assertIsNotNone(branch, 'pipes to launchd must not require a connection CHECKIN')
         direct = branch.group(1)
@@ -41,19 +51,20 @@ class XPCPipeBootstrapTests(unittest.TestCase):
         # The two server receive paths (launchd's routines authenticate every
         # request) attach the token; the routine reply path does not, so
         # Libinfo's OpenDirectory reply check sees the same token as before.
+        # Upstream attaches xpc_mach_msg_audit_token() (src/util.m), and setAssociatedAuditToken
+        # ignores a NULL token (src/dictionary.m), so a message without an audit trailer keeps none.
         code = added_pipe()
-        self.assertEqual(code.count('audit_token_t* token = pipe_audit_token(header);'), 2)
-        self.assertEqual(code.count('[dict setAssociatedAuditToken: token];'), 2)
-        self.assertEqual(len(re.findall(r'if \(token\) \{\s*\[dict setAssociatedAuditToken: token\];',
-                                        code)), 2)
-        self.assertNotRegex(code, r'audit_token_t\* token = pipe_audit_token\(header\);\n'
-                                  r'(?:.*\n){0,5}\s*\*reply = \[dict retain\];')
-        self.assertRegex(code, r'\*incomingMessage = \[dict retain\];')
+        attach = '[dict setAssociatedAuditToken: xpc_mach_msg_audit_token(header)];'
+        self.assertEqual(code.count('setAssociatedAuditToken'), 2)
+        self.assertIn(attach, method(code, '+ (int)receiveWithPort:'))
+        self.assertIn(attach, method(code, '+ (int)tryReceiveWithPort:'))
+        routine = method(code, '- (int)sendMessage: (XPC_CLASS(dictionary)*)contents withSynchronousReply:')
+        self.assertIn('*reply = [dict retain];', routine)
+        self.assertNotIn('setAssociatedAuditToken', routine)
 
     def test_audit_trailer_validation_and_alignment(self):
-        code = added_pipe()
-        helper = re.search(r'static audit_token_t\* pipe_audit_token\([^)]*\) \{.*?\n\}',
-                           code, re.S)
+        helper = re.search(r'audit_token_t\* xpc_mach_msg_audit_token\([^)]*\) \{.*?\n\}',
+                           patched_text('libxpc', 'src/util.m'), re.S)
         self.assertIsNotNone(helper, 'pipe messages must retain their Mach audit trailer')
         compiler = shutil.which('cc')
         if not compiler:
@@ -69,6 +80,7 @@ typedef struct { uint32_t msgh_trailer_type, msgh_trailer_size; } mach_msg_trail
 typedef struct { mach_msg_trailer_t head; audit_token_t msgh_audit; } mach_msg_audit_trailer_t;
 #define MACH_MSG_TRAILER_FORMAT_0 0
 #define round_msg(size) (((size) + 3) & ~3)
+#define pipe_audit_token xpc_mach_msg_audit_token
 /* HELPER */
 int main(void) {
     union { uint64_t alignment; unsigned char bytes[128]; } storage;

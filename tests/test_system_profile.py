@@ -127,7 +127,7 @@ class SystemProfileTests(unittest.TestCase):
                       'printf "profile=%s\\ncpu=%s\\ngpu=%s\\nvram=%s\\nmetal_mac=%s\\nmetal_vram=%s\\nsip=%s\\n" '
                       '"$RCLOL_PLATFORM_PROFILE" "$RCLOL_CPU_BRAND" "$RCLOL_GPU_NAME" '
                       '"$RCLOL_GPU_VRAM_MB" "${DARLING_METAL_MAC_GPU_NAME-}" "${DARLING_METAL_VRAM_MB-}" '
-                      '"${DARLING_SIP_ENFORCE-}"')
+                      '"$sip_mode"')
             result = subprocess.run(['sh', '-c', script, 'sh', str(block)], env=env,
                                     check=True, capture_output=True, text=True)
         return dict(line.split('=', 1) for line in result.stdout.splitlines())
@@ -224,13 +224,15 @@ class SystemProfileTests(unittest.TestCase):
 
     def test_compat_enables_sip_enforcement_by_default_with_opt_out(self):
         compat = self.launcher_handoff('compat')
-        self.assertEqual(compat['sip'], '1')
+        self.assertEqual(compat['sip'], 'on')
         opt_out = self.launcher_handoff('compat', RCLOL_SIP_ENFORCE='0')
-        self.assertEqual(opt_out['sip'], '')
+        self.assertEqual(opt_out['sip'], 'off')
         explicit = self.launcher_handoff('compat', DARLING_SIP_ENFORCE='0')
-        self.assertEqual(explicit['sip'], '0')
+        self.assertEqual(explicit['sip'], 'off')
         host = self.launcher_handoff('host')
-        self.assertEqual(host['sip'], '')
+        self.assertEqual(host['sip'], 'off')
+        forced = self.launcher_handoff('host', DARLING_SIP_ENFORCE='1')
+        self.assertEqual(forced['sip'], 'on')
 
 
 if __name__ == '__main__':

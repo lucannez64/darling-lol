@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:11:52 +0100
+Subject: code signing: keep the verified SuperBlob and hand it out for
+ CS_OPS_BLOB
+
+macOS answers csops(CS_OPS_BLOB) with the signature it loaded. Keep the
+SuperBlob of a verified image and add cs_copy_signature, shaped like
+cs_copy_entitlements, so libsystem_kernel can return it.
+
+Origin: other, darling-lol M3 truthful csops (b80e6ba)
+Forwarded: no
+
+diff --git a/internal-include/darlingserver/code-signing.hpp b/internal-include/darlingserver/code-signing.hpp
+index 5dcccb58b1b2ae1e66126f33f84da4d715ba6aa3..69a08500744318783054d7183e9e88a0309dc487 100644
+--- a/internal-include/darlingserver/code-signing.hpp
++++ b/internal-include/darlingserver/code-signing.hpp
+@@ -47,6 +47,10 @@ namespace DarlingServer {
+ 			std::vector<uint8_t> entitlements;
+ 			std::vector<uint8_t> derEntitlements;
+ 
++			// the SuperBlob (`CSMAGIC_EMBEDDED_SIGNATURE`) of a valid image, as `csops(CS_OPS_BLOB)`
++			// returns it (empty when there is none)
++			std::vector<uint8_t> signature;
++
+ 			// the entitlements set `com.apple.security.cs.disable-library-validation`
+ 			bool disablesLibraryValidation = false;
+ 
+diff --git a/scripts/generate-rpc-wrappers.py b/scripts/generate-rpc-wrappers.py
+index 1cda6011213d8f55eeb363f56b973a71653d0597..80eb2872c69711701a71a3e4876f977464999022 100755
+--- a/scripts/generate-rpc-wrappers.py
++++ b/scripts/generate-rpc-wrappers.py
+@@ -833,6 +833,17 @@ calls = [
+ 		('length', 'uint64_t'),
+ 	]),
+ 
++	# copies the code signature (the SuperBlob) of a process, as `csops(CS_OPS_BLOB)` returns
++	# it; `length` is its full length (0 if there is none). fails with ERANGE, after copying
++	# nothing, when the buffer is too small.
++	('cs_copy_signature', [
++		('pid', 'int32_t'),
++		('buffer', 'void*', 'uint64_t'),
++		('buffer_size', 'uint64_t'),
++	], [
++		('length', 'uint64_t'),
++	]),
++
+ 	# the `csops` operations that change flags; only some flags may be set, and fewer cleared.
+ 	# allowed for the process itself and for root; library validation (CS_REQUIRE_LV and
+ 	# CS_FORCED_LV) only for the process itself. returns the new flags.
+diff --git a/src/call.cpp b/src/call.cpp
+index 9e98708235781b390c46abf74d8fb8505ad9dc91..503c32ffe376dc4cac8aa8fbf50021e5ccfad99a 100644
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -2136,6 +2136,36 @@ void DarlingServer::Call::CsCopyEntitlements::processCall() {
+ 	_sendReply(code, length);
+ };
+ 
++void DarlingServer::Call::CsCopySignature::processCall() {
++	int code = 0;
++	uint64_t length = 0;
++
++	if (auto thread = _thread.lock()) {
++		if (auto process = thread->process()) {
++			std::shared_ptr<Process> target;
++
++			if ((code = lookUpCodeSigningTarget(process, _body.pid, false, target)) == 0) {
++				if (auto image = target->codeSigningImage()) {
++					const auto& blob = image->signature;
++					length = blob.size();
++
++					if (length > _body.buffer_size) {
++						code = -ERANGE;
++					} else if (length > 0 && !process->writeMemory(_body.buffer, blob.data(), blob.size(), &code)) {
++						code = -code;
++					}
++				}
++			}
++		} else {
++			code = -ESRCH;
++		}
++	} else {
++		code = -ESRCH;
++	}
++
++	_sendReply(code, length);
++};
++
+ void DarlingServer::Call::CsUpdateFlags::processCall() {
+ 	int code = 0;
+ 	uint32_t flags = 0;
+diff --git a/src/code-signing.cpp b/src/code-signing.cpp
+index 94e8f6667aefcc66497430c214fcb33a9326f1be..ea670c7d210f62ded8c916a1ebf91127beabbbfc 100644
+--- a/src/code-signing.cpp
++++ b/src/code-signing.cpp
+@@ -486,6 +486,9 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd,
+ 	if (image.der_entitlements) {
+ 		result.derEntitlements.assign(image.der_entitlements, image.der_entitlements + image.der_entitlements_length);
+ 	}
++	// darling-lol: keep the SuperBlob for csops(CS_OPS_BLOB), which macOS answers with the
++	// signature it loaded
++	result.signature.assign(image.signature, image.signature + image.superblob_length);
+ 
+ 	bool isTrusted = trusted && trusted(image.cdhash);
+ 
+diff --git a/tests/host/code_signing_test.cpp b/tests/host/code_signing_test.cpp
+index 3ac0ba54fd8c1b48909df42250a52a5b49e58479..99cc4644bc89608fd0fdfe3bbde80c53e607a9ab 100644
+--- a/tests/host/code_signing_test.cpp
++++ b/tests/host/code_signing_test.cpp
+@@ -135,6 +135,8 @@ static void testFixtures() {
+ 	CHECK(ent.entitlements.size() > 8 && ent.entitlements[0] == 0xfa && ent.entitlements[1] == 0xde && ent.entitlements[2] == 0x71 && ent.entitlements[3] == 0x71, "adhoc-runtime-ent: entitlements blob with its header");
+ 	CHECK(ent.derEntitlements.size() == ent.state.der_entitlements_length, "adhoc-runtime-ent: DER entitlements length");
+ 	CHECK(!ent.disablesLibraryValidation, "adhoc-runtime-ent: disable-library-validation is <false/>");
++	CHECK(ent.signature.size() > 12 && ent.signature[0] == 0xfa && ent.signature[1] == 0xde && ent.signature[2] == 0x0c && ent.signature[3] == 0xc0, "adhoc-runtime-ent: SuperBlob kept for CS_OPS_BLOB");
++	CHECK(ent.signature.size() == ((uint32_t)ent.signature[4] << 24 | (uint32_t)ent.signature[5] << 16 | (uint32_t)ent.signature[6] << 8 | ent.signature[7]), "adhoc-runtime-ent: SuperBlob length is its own");
+ 
+ 	Image cms1 = verifyFixture("cms-signed");
+ 	Image cms2 = verifyFixture("cms-dual");

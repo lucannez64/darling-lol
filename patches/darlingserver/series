@@ -6,3 +6,8 @@ pr290-darlingserver-rpc-fastpath.patch
 pr334-kext-loaded-info-31.patch
 pr337-mach-vm-page-info-region-recurse-31.patch
 pr339-kext-appleimage4-wired-size.patch
+pr393-task-read-inspect-errno.patch
+pr201-vm-stats-meminfo.patch
+rclol-cs-copy-signature.patch
+rclol-extmod-task-for-pid.patch
+rclol-checkout-deactivate-guard.patch

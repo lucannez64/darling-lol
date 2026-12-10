@@ -182,6 +182,10 @@ int main(void) {
 }
 ''')
 
+    # #412: upstream Darling (ecc27af9 gitlink) writes the files in this layout only for a new prefix
+    # (writeAccountFiles, createFile) and later only appends missing system accounts (ensureSystemAccounts).
+    # The darling queue refreshes them at every container start (launcher-refresh-account-files) and gives
+    # shellspawn sessions the guest groups (shellspawn-session-groups).
     def test_files_are_refreshed_when_the_container_starts(self):
         source = self.source()
         setup = function(source, 'setupPrefix')
@@ -190,14 +194,18 @@ int main(void) {
 
         main = function(source, 'main')
         start = main.index('if (pidInit == 0)')
-        self.assertLess(start, main.index('writeAccountFiles();'))
-        self.assertLess(main.index('writeAccountFiles();'), main.index('spawnInitProcess();'))
+        self.assertLess(main.index('ensureSystemAccounts();'), start)
+        self.assertLess(start, main.index('refreshAccountFiles();'))
+        self.assertLess(main.index('refreshAccountFiles();'), main.index('spawnInitProcess();'))
 
     def test_writes_as_the_user_and_replace_files_atomically(self):
         source = self.source()
-        writer = function(source, 'writeAccountFiles')
-        self.assertLess(writer.index('seteuid(g_originalUid);'), writer.index('writeFileIfChanged('))
-        self.assertIn('seteuid(euid);', writer)
+        writer = function(source, 'refreshAccountFiles')
+        self.assertLess(writer.index('useInvokingIds();'), writer.index('writeFileIfChanged('))
+        self.assertLess(writer.index('writeFileIfChanged('), writer.index('restoreRootIds();'))
+        # A link to the host's database (an older prefix) is never changed.
+        self.assertLess(writer.index('if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode))'),
+                        writer.index('writeFileIfChanged('))
         # A missing Linux account must not stop the container from starting.
         self.assertNotIn('exit(', writer)
 
@@ -212,7 +220,7 @@ int main(void) {
         self.assertTrue(all(entry.startswith('_trustd:') for entry in added.values()))
 
         source = self.source()
-        writer = function(source, 'writeAccountFiles')
+        writer = function(source, 'refreshAccountFiles')
         self.assertLess(writer.index('keepServiceAccounts(content, sizeof(content), path)'),
                         writer.index('writeFileIfChanged(path, content)'))
         keep = function(source, 'keepServiceAccounts')

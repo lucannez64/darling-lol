@@ -12,21 +12,19 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+import test_runtime_compatibility as sources  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[1]
-PATCH = patch_file('xnu')
 EMU = 'darling/src/libsystem_kernel/emulation/'
 
 
+class _Needs:
+    def skipTest(self, reason):
+        raise unittest.SkipTest(reason)
+
+
 def new_side(path):
-    """Context and added lines of `path`'s section in the xnu patch."""
-    sections = PATCH.read_text().split('diff --git ')
-    matches = [s for s in sections if s.startswith(f'a/{path} b/{path}\n')]
-    if len(matches) != 1:
-        raise AssertionError(f'expected one {path} section in the patch, found {len(matches)}')
-    return '\n'.join(line[1:] for line in matches[0].splitlines()
-                     if line[:1] in (' ', '+') and not line.startswith('+++'))
+    """The patched file (#412: ea2abb4 is upstream since xnu 31198b9c)."""
+    return sources.CompatibilityChecks.patched(_Needs(), 'xnu', path)
 
 
 class SignalMaskTests(unittest.TestCase):

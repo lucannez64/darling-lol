@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:06:48 +0100
+Subject: xnu: an RT control signal the server cannot take is dropped, not
+ fatal
+
+sigrt_handler aborted the process when dserver_rpc_interrupt_enter
+failed, which a thread with a stale RPC socket hits. Faults keep upstream's
+handle_signal_without_server path; RT control signals are consumed.
+
+Origin: other, darling-lol runtime snapshot a96cdc6
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index 6a57a64c8cb69f9151b832479247a0e85a598a91..a439df79fa3c67de0814a0317da7cf9f9d852bf4 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -560,8 +560,12 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ 	int status = sigexc_interrupt_enter(true);
+ 
+ 	if (status != 0) {
+-		__simple_printf("*** dserver_rpc_interrupt_enter failed with code %d ***\n", status);
+-		__simple_abort();
++		/* darling-lol: do not abort inside the handler when darlingserver is
++		 * unreachable (a freshly forked or spawned thread whose RPC socket is
++		 * stale answers -ECONNREFUSED). RT signals are control traffic: if we
++		 * cannot service one, it is consumed instead of killing the process. */
++		__simple_printf("*** sigrt_handler: dserver_rpc_interrupt_enter failed with code %d (returning) ***\n", status);
++		return;
+ 	}
+ 
+ 	if (signum == SIGNAL_SIGEXC_SUSPEND) {

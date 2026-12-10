@@ -602,8 +602,7 @@ class GpuAndVulkanTests(unittest.TestCase):
 class WaylandCheckTests(unittest.TestCase):
     def wayland(self, **fields):
         base = {'requested': '', 'session_type': 'x11', 'socket': '/run/user/1000/wayland-1',
-                'socket_found': False, 'library': '/checkout/build/libdarling-wayland.so',
-                'library_found': False}
+                'socket_found': False}
         base.update(fields)
         return facts(wayland=base)
 
@@ -615,36 +614,30 @@ class WaylandCheckTests(unittest.TestCase):
         status, message = doctor.check_wayland(self.wayland(session_type='wayland'))
         self.assertEqual(status, 'ok')
         self.assertIn('socket /run/user/1000/wayland-1 (missing)', message)
-        self.assertIn('library /checkout/build/libdarling-wayland.so (missing)', message)
+        self.assertNotIn('library', message)   # Darling's backend loads the host libwayland itself
 
-    def test_flag_on_with_socket_and_library_is_ok(self):
+    def test_flag_on_with_socket_is_ok(self):
         status, message = doctor.check_wayland(self.wayland(
-            requested='1', session_type='wayland', socket_found=True, library_found=True))
+            requested='1', session_type='wayland', socket_found=True))
         self.assertEqual(status, 'ok')
         self.assertIn('RCLOL_WAYLAND=1', message)
 
-    def test_flag_on_without_socket_or_library_warns_and_never_fails(self):
-        for fields in ({'socket_found': False, 'library_found': True},
-                       {'socket_found': True, 'library_found': False},
-                       {'socket_found': False, 'library_found': False}):
-            status, message = doctor.check_wayland(self.wayland(requested='1', **fields))
-            self.assertEqual(status, 'warn', fields)
-            self.assertIn('stays on X11', message)
-
-    def test_game_scope_is_a_valid_on_value(self):
-        status, message = doctor.check_wayland(self.wayland(
-            requested='game', session_type='wayland', socket_found=True, library_found=True))
-        self.assertEqual(status, 'ok')
-        self.assertIn('RCLOL_WAYLAND=game', message)
-        status, message = doctor.check_wayland(self.wayland(requested='game', socket_found=False,
-                                                            library_found=True))
+    def test_flag_on_without_socket_warns_and_never_fails(self):
+        status, message = doctor.check_wayland(self.wayland(requested='1', socket_found=False))
         self.assertEqual(status, 'warn')
-        self.assertIn('stays on X11', message)
+        self.assertIn('stay on X11', message)
+
+    def test_game_scope_is_no_longer_supported(self):
+        status, message = doctor.check_wayland(self.wayland(
+            requested='game', session_type='wayland', socket_found=True))
+        self.assertEqual(status, 'warn')
+        self.assertIn('RCLOL_WAYLAND=game is no longer supported', message)
+        self.assertIn('RCLOL_WAYLAND=1', message)
 
     def test_invalid_value_warns_as_off(self):
         status, message = doctor.check_wayland(self.wayland(requested='yes'))
         self.assertEqual(status, 'warn')
-        self.assertIn('is not 0, 1 or game', message)
+        self.assertIn('is not 0 or 1', message)
         self.assertIn('treats it as 0', message)
 
     def test_socket_rule_matches_the_launcher(self):
@@ -656,7 +649,7 @@ class WaylandCheckTests(unittest.TestCase):
         self.assertEqual(doctor.wayland_socket_path({'XDG_RUNTIME_DIR': '/run/user/1000'}),
                          '/run/user/1000/wayland-0')
 
-    def test_gather_finds_a_real_socket_and_the_workspace_library(self):
+    def test_gather_finds_a_real_socket(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             runtime = root / 'runtime'
@@ -664,20 +657,15 @@ class WaylandCheckTests(unittest.TestCase):
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 listener.bind(str(runtime / 'wayland-1'))
-                workspace = root / 'workspace'
-                (workspace / 'build').mkdir(parents=True)
-                (workspace / 'build/libdarling-wayland.so').write_bytes(b'')
                 env = {'RCLOL_WAYLAND': '1', 'WAYLAND_DISPLAY': 'wayland-1',
-                       'XDG_RUNTIME_DIR': str(runtime), 'XDG_SESSION_TYPE': 'wayland',
-                       'DARLING_WORKSPACE': str(workspace)}
+                       'XDG_RUNTIME_DIR': str(runtime), 'XDG_SESSION_TYPE': 'wayland'}
                 data = doctor.gather(prefix=root / 'prefix', env=env, host_tmp=root,
                                      which=lambda name: None)
             finally:
                 listener.close()
             wayland = data['wayland']
             self.assertTrue(wayland['socket_found'])
-            self.assertTrue(wayland['library_found'])
-            self.assertEqual(wayland['library'], str(workspace / 'build/libdarling-wayland.so'))
+            self.assertNotIn('library', wayland)
             self.assertEqual(doctor.check_wayland(data)[0], 'ok')
             self.assertIn('RCLOL_WAYLAND', data['environment'])
             self.assertIn('wayland', [check[0] for check in doctor.CHECKS])

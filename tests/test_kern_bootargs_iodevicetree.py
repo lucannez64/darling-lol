@@ -46,11 +46,11 @@ class KernBootargsAndIODeviceTreeTests(unittest.TestCase):
         section = patch_section('patches/iokitd.patch', PLATFORM_DEVICE)
         added = patch_added('patches/iokitd.patch', PLATFORM_DEVICE)
         self.assertIn(
-            'device->registerInPlane(kIOServicePlane, "Platform", IORegistryEntry::root());',
+            'device->registerInPlane(kIOServicePlane, name.c_str(), IORegistryEntry::root());',
             section,
         )
         self.assertIn(
-            'device->registerInPlane(kIODeviceTreePlane, "Platform", IORegistryEntry::root());',
+            'device->registerInPlane(kIODeviceTreePlane, name.c_str(), IORegistryEntry::root());',
             added,
         )
 

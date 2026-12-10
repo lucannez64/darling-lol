@@ -8,7 +8,7 @@
       "revision": "ecc27af9135970564b4f25a1c7664eb5dbd3c3b7",
       "repository": "https://github.com/darlinghq/darling.git",
       "series": "patches/darling/series",
-      "modified_files": 12,
+      "modified_files": 24,
       "new_files": [
         "src/startup/mldr/commpage-cpu-caps.h",
         "src/frameworks/CoreServices/src/LaunchServices/launchservicesd/lsregister.m",
@@ -38,7 +38,7 @@
       "revision": "df012cca6a248c3a2eb6e8f865d85aa92756ecb8",
       "repository": "https://github.com/darlinghq/darling-cocotron.git",
       "series": "patches/cocotron/series",
-      "modified_files": 2,
+      "modified_files": 4,
       "new_files": []
     },
     {
@@ -62,7 +62,7 @@
       "revision": "aca01f82cbabec9d07747ca5c027a94bf68bed7c",
       "repository": "https://github.com/darlinghq/darlingserver.git",
       "series": "patches/darlingserver/series",
-      "modified_files": 16,
+      "modified_files": 26,
       "new_files": [
         "internal-include/darlingserver/uring.hpp",
         "src/uring.cpp",
@@ -165,7 +165,7 @@
       "revision": "31198b9cc16861a417a1e37118daf876d3e6d5c4",
       "repository": "https://github.com/darlinghq/darling-xnu.git",
       "series": "patches/xnu/series",
-      "modified_files": 14,
+      "modified_files": 50,
       "new_files": [
         "darling/src/libsystem_kernel/emulation/include/common/cpu_frequency.h",
         "darling/src/libsystem_kernel/emulation/include/common/cpu_identity.h",
@@ -174,7 +174,9 @@
         "darling/src/libsystem_kernel/emulation/src/common/cpu_identity.c",
         "darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c",
         "darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/darwin_syscall_trap.h",
-        "darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c"
+        "darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c",
+        "darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/sip.h",
+        "darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sip.c"
       ]
     },
     {
@@ -182,8 +184,11 @@
       "revision": "0b82f1118444fd8327ba4bb61106153dca0aa403",
       "repository": "https://github.com/darlinghq/indium.git",
       "series": "patches/metal--deps--indium/series",
-      "modified_files": 2,
-      "new_files": []
+      "modified_files": 9,
+      "new_files": [
+        "private-include/indium/completion-spin.private.hpp",
+        "private-include/indium/texture-sync.private.hpp"
+      ]
     }
   ],
   "omitted": [

@@ -37,12 +37,13 @@ clang -target x86_64-apple-macosx11.0 -fuse-ld=lld -dynamiclib -nostdlib -O3 -ma
   "-DDARLING_XSHM_HOST_LIBRARY=\"$project_dir/build/libdarling-xshm.so\"" \
   -Wl,-undefined,dynamic_lookup "-Wl,-install_name,@GUEST_HOME@/libDarlingXShm.dylib" \
   "$project_dir/tools/m58f299-native-wrapper.c" -o "$project_dir/build/libDarlingXShm.next.dylib"
-# Experimental native Wayland transport for the game window (used only with RCLOL_WAYLAND=1).
+# darling-lol's former Wayland bridge. The launcher no longer loads it (RCLOL_WAYLAND=1 uses
+# Darling's own Wayland backend); it is still built until its removal is checked live.
 # Optional: the build skips itself when the Wayland development files are missing, and a
 # failed build leaves the rest of the runtime install alone.
 rm -f "$project_dir/build/libdarling-wayland.next.so" "$project_dir/build/libDarlingWayland.next.dylib"
 sh "$project_dir/tools/build-darling-wayland.sh" ||
-  echo 'warning: the experimental Wayland transport did not build; RCLOL_WAYLAND=1 will stay on X11' >&2
+  echo 'warning: the former Wayland bridge did not build; RCLOL_WAYLAND=1 does not use it' >&2
 # Stop before changing the overlay's upper directory, even with atomic writes.
 [ "${RCLOL_RUNTIME_STOPPED:-0}" = 1 ] || python3 "$project_dir/tools/stop-darling-runtime.py"
 mkdir -p "$guest_home"

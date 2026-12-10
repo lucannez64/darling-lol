@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 17:18:49 +0100
+Subject: fix(compat): define the WebAuthn constants and CVBufferHasAttachment
+ the Riot Client links
+
+The Riot Client 142 Electron framework links ASAuthorizationErrorDomain, the
+WebAuthn attestation and user verification constants, and the macOS 15
+CVBufferHasAttachment. Upstream implements the rest of what darling-lol's
+Riot Client 142 port stubbed (AVFoundation capture classes, speech
+synthesis, GameController gamepads, CATapDescription, block listeners), but
+not these, so dyld cannot bind the client.
+
+CVBufferHasAttachment answers from upstream's attachment store instead of
+the old always-false stub.
+
+Origin: other, darling-lol pull request #175 (merged as 19a4fc17c802)
+Forwarded: no
+
+diff --git a/src/frameworks/AuthenticationServices/include/AuthenticationServices/ASAuthorization.h b/src/frameworks/AuthenticationServices/include/AuthenticationServices/ASAuthorization.h
+index 55685b05063332b5825e37ceb3a39c2a3134a86c..5d17da861b7394bcdf6603084c0032ab360c325f 100644
+--- a/src/frameworks/AuthenticationServices/include/AuthenticationServices/ASAuthorization.h
++++ b/src/frameworks/AuthenticationServices/include/AuthenticationServices/ASAuthorization.h
+@@ -26,6 +26,17 @@ typedef NSString *ASAuthorizationScope NS_TYPED_ENUM;
+ extern ASAuthorizationScope const ASAuthorizationScopeFullName;
+ extern ASAuthorizationScope const ASAuthorizationScopeEmail;
+ 
++// darling-lol: WebAuthn constants linked by the Riot Client's Electron.
++extern NSErrorDomain const ASAuthorizationErrorDomain;
++
++typedef NSString *ASAuthorizationPublicKeyCredentialAttestationKind NS_TYPED_ENUM;
++extern ASAuthorizationPublicKeyCredentialAttestationKind const ASAuthorizationPublicKeyCredentialAttestationKindNone;
++
++typedef NSString *ASAuthorizationPublicKeyCredentialUserVerificationPreference NS_TYPED_ENUM;
++extern ASAuthorizationPublicKeyCredentialUserVerificationPreference const ASAuthorizationPublicKeyCredentialUserVerificationPreferenceDiscouraged;
++extern ASAuthorizationPublicKeyCredentialUserVerificationPreference const ASAuthorizationPublicKeyCredentialUserVerificationPreferencePreferred;
++extern ASAuthorizationPublicKeyCredentialUserVerificationPreference const ASAuthorizationPublicKeyCredentialUserVerificationPreferenceRequired;
++
+ @interface ASAuthorization : NSObject
+ @property(nonatomic, readonly, strong) id<ASAuthorizationCredential> credential;
+ @end
+diff --git a/src/frameworks/AuthenticationServices/src/ASAuthorization.m b/src/frameworks/AuthenticationServices/src/ASAuthorization.m
+index c49bb9b5b77e5202dbef9178113e13d73fc84e8b..91011db176334e154e5c76d3dcf407ab4692d6f6 100644
+--- a/src/frameworks/AuthenticationServices/src/ASAuthorization.m
++++ b/src/frameworks/AuthenticationServices/src/ASAuthorization.m
+@@ -24,6 +24,14 @@
+ ASAuthorizationScope const ASAuthorizationScopeFullName = @"full_name";
+ ASAuthorizationScope const ASAuthorizationScopeEmail = @"email";
+ 
++// darling-lol: WebAuthn constants linked by the Riot Client's Electron; the
++// preference and attestation values are the WebAuthn strings.
++NSErrorDomain const ASAuthorizationErrorDomain = @"com.apple.AuthenticationServices.AuthorizationError";
++ASAuthorizationPublicKeyCredentialAttestationKind const ASAuthorizationPublicKeyCredentialAttestationKindNone = @"none";
++ASAuthorizationPublicKeyCredentialUserVerificationPreference const ASAuthorizationPublicKeyCredentialUserVerificationPreferenceDiscouraged = @"discouraged";
++ASAuthorizationPublicKeyCredentialUserVerificationPreference const ASAuthorizationPublicKeyCredentialUserVerificationPreferencePreferred = @"preferred";
++ASAuthorizationPublicKeyCredentialUserVerificationPreference const ASAuthorizationPublicKeyCredentialUserVerificationPreferenceRequired = @"required";
++
+ @implementation ASWebAuthenticationSessionCallback
+ 
+ - (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+diff --git a/src/frameworks/CoreVideo/include/CoreVideo/CVBuffer.h b/src/frameworks/CoreVideo/include/CoreVideo/CVBuffer.h
+index 9a8e01db82da1c355af848ed25f252126fe16819..4bb3d0c56e4a2f951e733d48b8a97e2bc7032190 100644
+--- a/src/frameworks/CoreVideo/include/CoreVideo/CVBuffer.h
++++ b/src/frameworks/CoreVideo/include/CoreVideo/CVBuffer.h
+@@ -22,6 +22,7 @@ CV_EXPORT void CVBufferRelease(CVBufferRef buffer);
+ CV_EXPORT void CVBufferSetAttachment(CVBufferRef buffer, CFStringRef key, CFTypeRef value, CVAttachmentMode attachmentMode);
+ CV_EXPORT CFTypeRef CVBufferGetAttachment(CVBufferRef buffer, CFStringRef key, CVAttachmentMode *attachmentMode);
+ CV_EXPORT CFTypeRef CVBufferCopyAttachment(CVBufferRef buffer, CFStringRef key, CVAttachmentMode *attachmentMode);
++CV_EXPORT Boolean CVBufferHasAttachment(CVBufferRef buffer, CFStringRef key);
+ CV_EXPORT void CVBufferRemoveAttachment(CVBufferRef buffer, CFStringRef key);
+ CV_EXPORT void CVBufferRemoveAllAttachments(CVBufferRef buffer);
+ CV_EXPORT CFDictionaryRef CVBufferGetAttachments(CVBufferRef buffer, CVAttachmentMode attachmentMode);
+diff --git a/src/frameworks/CoreVideo/src/CVPixelBuffer.c b/src/frameworks/CoreVideo/src/CVPixelBuffer.c
+index 3d770313b3752be1665711854d39d449064e5f26..06ca25022d1db1f0fcb54720ab66884323001542 100644
+--- a/src/frameworks/CoreVideo/src/CVPixelBuffer.c
++++ b/src/frameworks/CoreVideo/src/CVPixelBuffer.c
+@@ -687,6 +687,18 @@ CFTypeRef CVBufferCopyAttachment(CVBufferRef buffer, CFStringRef key, CVAttachme
+ 	return value;
+ }
+ 
++// darling-lol: macOS 15 API linked by the Riot Client's Electron; whether the
++// buffer has an attachment for the key, in either attachment mode.
++Boolean CVBufferHasAttachment(CVBufferRef buffer, CFStringRef key)
++{
++	if (!buffer || !key)
++		return false;
++	pthread_mutex_lock(&attachmentLock);
++	Boolean found = findAttachmentLocked(buffer, key, NULL) != NULL;
++	pthread_mutex_unlock(&attachmentLock);
++	return found;
++}
++
+ void CVBufferRemoveAttachment(CVBufferRef buffer, CFStringRef key)
+ {
+ 	if (!buffer || !key)

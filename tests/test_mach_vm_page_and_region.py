@@ -335,6 +335,10 @@ static int copyoutmap(vm_map_t map, const void* from, mach_vm_address_t to, vm_s
     memcpy((char*)g_copyout_buf + (to - 0x200000ULL), from, len);
     return 0;
 }
+
+static bool region_at_or_above(vm_map_t map, mach_vm_address_t address, dtape_memory_region_info_t* region_info) {
+    return dtape_hooks->task_get_memory_region_info(map->dtape_task->context, address, region_info);
+}
 '''
 
 HARNESS_MAIN = r'''

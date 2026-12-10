@@ -20,6 +20,7 @@ from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
+import iridium_identity  # noqa: E402
 import llvm_tools  # noqa: E402
 
 COMPONENT = 'src/external/metal/deps/indium'
@@ -100,8 +101,8 @@ class IridiumLifetimeMarkersTest(unittest.TestCase):
             translator = work / 'translate'
             subprocess.run(['clang++', '-O0', '-std=c++17', '-w',
                             f'-DHOST_LLVM_LIBNAME="{library}"',
-                            # Iridium with the translation cache (#211) refuses to build without an identity.
-                            '-DIRIDIUM_SOURCE_HASH="host-test-translator-identity"',
+                            # iridium.cpp includes the <iridium-id.hpp> CMake generates (#412)
+                            iridium_identity.write_headers(tree, work / 'generated'),
                             '-I' + llvm_tools.config('--includedir'),
                             '-I' + str(tree / 'include'), '-I' + str(tree / 'private-include'),
                             str(ROOT / 'tools/riot-air-translate-check.cpp'),

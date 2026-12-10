@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:15:20 +0100
+Subject: sysctl: kern.hv_vmm_present is 0 under the compat platform profile
+
+The compat profile presents a physical Mac (docs/PLATFORM_IDENTITY.md);
+the host's CPUID hypervisor bit is reported only under the host profile.
+
+Origin: other, darling-lol runtime snapshot a96cdc6
+Forwarded: not-needed
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+index 978cc2ff689680f980ecc4441cc9c8f2907b8153..46af75cd2059b97e3aa411bedf849634b44b32e6 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+@@ -24,6 +24,7 @@
+ #include <darling/emulation/common/string.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/misc/platform_identity.h>
++#include <darling/emulation/common/cpu_identity.h>
+ #include "proc_boottime.h"
+ 
+ #include <darling-config.h>
+@@ -520,9 +521,14 @@ static sysctl_handler(handle_hv_vmm_present)
+ 		return -ENOMEM;
+ 
+ #if defined(__i386__) || defined(__x86_64__)
+-	unsigned int eax = 1, ebx, ecx = 0, edx;
+-	__asm__ volatile ("cpuid" : "+a" (eax), "=b" (ebx), "+c" (ecx), "=d" (edx));
+-	present = (ecx >> 31) & 1;
++	// darling-lol: the compat platform profile presents a physical Mac, so a
++	// host hypervisor is not reported there.
++	if (!darling_compat_profile_enabled())
++	{
++		unsigned int eax = 1, ebx, ecx = 0, edx;
++		__asm__ volatile ("cpuid" : "+a" (eax), "=b" (ebx), "+c" (ecx), "=d" (edx));
++		present = (ecx >> 31) & 1;
++	}
+ #endif
+ 
+ 	*(int*) old = present;

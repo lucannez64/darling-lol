@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 17:30:19 +0100
+Subject: fix(opengl): log once what the host EGL offers when no window config
+ fits
+
+darling-lol #253: a host EGL without an OpenGL window config leaves every
+CGL context failing. Upstream now asks for EGL_OPENGL_BIT configs, which
+fixes the GLES1-less Mesa case; this keeps the one stderr line that names
+the EGL vendor, version, client APIs, config counts and the environment
+variables that steer EGL, so a report shows why no config matched.
+
+Origin: other, darling-lol pull request #248 (merged as 99e3698e519c)
+Forwarded: no
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/src/frameworks/OpenGL/OpenGL.c b/src/frameworks/OpenGL/OpenGL.c
+index 4209be9bbe86b4b680f91c8489bec7ed7e33a7aa..0c738b4afb41b0c204407cff1d8dc6aefc360c58 100644
+--- a/src/frameworks/OpenGL/OpenGL.c
++++ b/src/frameworks/OpenGL/OpenGL.c
+@@ -95,7 +95,9 @@
+     X(eglDestroyContext) \
+     X(eglDestroySurface) \
+     X(eglGetConfigAttrib) \
++    X(eglGetConfigs) \
+     X(eglGetDisplay) \
++    X(eglGetError) \
+     X(eglGetPlatformDisplay) \
+     X(eglGetProcAddress) \
+     X(eglInitialize) \
+@@ -567,6 +569,56 @@ static EGLBoolean choose_registered_config(EGLDisplay dpy, EGLConfig *out_config
+         || choose_config(dpy, EGL_WINDOW_BIT, 1, out_config, out_count);
+ }
+ 
++static const char *egl_env_value(const char *name) {
++    const char *value = getenv(name);
++    return value ? value : "-";
++}
++
++// darling-lol #253: a window-system display without an OpenGL window config
++// leaves every CGL context failing. Log once per process what decides the
++// host EGL's config set, so a report shows which vendor answered and what it
++// offers.
++static void log_no_egl_config(EGLDisplay disp, const char *where) {
++    static int logged;
++    if (logged++)
++        return;
++    const char *vendor = p_eglQueryString(disp, EGL_VENDOR);
++    const char *version = p_eglQueryString(disp, EGL_VERSION);
++    const char *apis = p_eglQueryString(disp, EGL_CLIENT_APIS);
++    EGLint error = p_eglGetError();
++    EGLint total = -1, window = 0, gl = 0, gles1 = 0, window_gl = 0;
++    if (p_eglGetConfigs(disp, NULL, 0, &total) && total > 0) {
++        EGLConfig *all = calloc((size_t)total, sizeof(*all));
++        EGLint got = 0;
++        if (all && p_eglGetConfigs(disp, all, total, &got)) {
++            for (EGLint i = 0; i < got; i++) {
++                EGLint surface_type = 0, renderable = 0;
++                p_eglGetConfigAttrib(disp, all[i], EGL_SURFACE_TYPE, &surface_type);
++                p_eglGetConfigAttrib(disp, all[i], EGL_RENDERABLE_TYPE, &renderable);
++                window += (surface_type & EGL_WINDOW_BIT) != 0;
++                gl += (renderable & EGL_OPENGL_BIT) != 0;
++                gles1 += (renderable & EGL_OPENGL_ES_BIT) != 0;
++                window_gl += (surface_type & EGL_WINDOW_BIT) && (renderable & EGL_OPENGL_BIT);
++            }
++        }
++        free(all);
++    }
++    fprintf(stderr, "darling-lol EGL: no usable config (%s): disp=%p EGL_VENDOR=\"%s\" EGL_VERSION=\"%s\" "
++        "EGL_CLIENT_APIS=\"%s\" eglGetConfigs=%d window=%d opengl=%d gles1=%d window+opengl=%d "
++        "eglGetError=0x%x DISPLAY=%s WAYLAND_DISPLAY=%s XDG_SESSION_TYPE=%s EGL_PLATFORM=%s "
++        "__EGL_VENDOR_LIBRARY_FILENAMES=%s __EGL_VENDOR_LIBRARY_DIRS=%s __GLX_VENDOR_LIBRARY_NAME=%s "
++        "LIBGL_ALWAYS_SOFTWARE=%s LIBGL_ALWAYS_INDIRECT=%s LIBGL_DRI3_DISABLE=%s MESA_LOADER_DRIVER_OVERRIDE=%s "
++        "GALLIUM_DRIVER=%s DRI_PRIME=%s EGL_LOG_LEVEL=%s\n",
++        where, (void *) disp, vendor ? vendor : "?", version ? version : "?", apis ? apis : "?",
++        (int) total, (int) window, (int) gl, (int) gles1, (int) window_gl, (unsigned) error,
++        egl_env_value("DISPLAY"), egl_env_value("WAYLAND_DISPLAY"), egl_env_value("XDG_SESSION_TYPE"),
++        egl_env_value("EGL_PLATFORM"), egl_env_value("__EGL_VENDOR_LIBRARY_FILENAMES"),
++        egl_env_value("__EGL_VENDOR_LIBRARY_DIRS"), egl_env_value("__GLX_VENDOR_LIBRARY_NAME"),
++        egl_env_value("LIBGL_ALWAYS_SOFTWARE"), egl_env_value("LIBGL_ALWAYS_INDIRECT"),
++        egl_env_value("LIBGL_DRI3_DISABLE"), egl_env_value("MESA_LOADER_DRIVER_OVERRIDE"),
++        egl_env_value("GALLIUM_DRIVER"), egl_env_value("DRI_PRIME"), egl_env_value("EGL_LOG_LEVEL"));
++}
++
+ // A process that creates a context without registering a window-system
+ // display, such as an offscreen renderer, gets EGL's default display, whose
+ // platform EGL picks, or a surfaceless display if that cannot be opened.
+@@ -848,8 +900,10 @@ static CGLError register_native_display(void *native_display, EGLenum platform)
+         return kCGLBadConnection;
+     EGLConfig candidate_config;
+     int count = 0;
+-    if (!choose_registered_config(candidate, &candidate_config, &count))
++    if (!choose_registered_config(candidate, &candidate_config, &count)) {
++        log_no_egl_config(candidate, "register_native_display");
+         return kCGLBadPixelFormat;
++    }
+     if (!p_eglBindAPI(EGL_OPENGL_API))
+         return kCGLBadState;
+ 
+@@ -946,6 +1000,7 @@ static struct _CGLDisplay* getCGLDisplay(CGSConnectionID cid)
+         }
+         if (!choose_registered_config(new_disp->display, &new_disp->config, &new_disp->num_config))
+         {
++            log_no_egl_config(new_disp->display, "getCGLDisplay");
+             // Not terminated: EGL returns the same handle for the same native
+             // display, so it may be the registered display that live contexts use.
+             free(new_disp);

@@ -13,23 +13,16 @@ import test_runtime_compatibility as sources
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import patched_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 TASK_C = 'duct-tape/src/task.c'
 
 
-def task_c_section():
-    patch = patch_file('darlingserver').read_text()
-    marker = f'diff --git a/{TASK_C} b/{TASK_C}\n'
-    return patch.split(marker, 1)[1].split('\ndiff --git ', 1)[0]
-
-
 def task_c_added():
-    return '\n'.join(
-        line[1:] for line in task_c_section().splitlines()
-        if line.startswith('+') and not line.startswith('+++')
-    ) + '\n'
+    # #412: upstream darlingserver aca01f82 carries the TASK_EXTMOD_INFO case; the queue adds
+    # the task_for_pid counters (rclol-extmod-task-for-pid). Both are read from the patched file.
+    return patched_text('darlingserver', TASK_C)
 
 
 @unittest.skipUnless(shutil.which('cc'), 'C compiler required')
@@ -43,8 +36,12 @@ class TaskExtmodInfoTests(unittest.TestCase):
         self.assertIn('memset(info->task_uuid, 0, sizeof(info->task_uuid));', added)
         self.assertIn('info->extmod_statistics = xtask->extmod_statistics;', added)
         self.assertIn('*task_info_count = TASK_EXTMOD_INFO_COUNT;', added)
-        self.assertIn('caller_task->xnu_task.extmod_statistics.task_for_pid_caller_count++;', added)
-        self.assertIn('looked_up_task->xnu_task.extmod_statistics.task_for_pid_count++;', added)
+        counted = added[added.index('static kern_return_t task_for_pid_internal('):]
+        counted = counted[:counted.index('\n}')]
+        self.assertIn('if (flavor == TASK_FLAVOR_CONTROL && &looked_up_task->xnu_task != current_task()) {', counted)
+        self.assertIn('current_task()->extmod_statistics.task_for_pid_caller_count++;', counted)
+        self.assertIn('looked_up_task->xnu_task.extmod_statistics.task_for_pid_count++;', counted)
+        self.assertLess(counted.index('task_port_allowed('), counted.index('task_for_pid_count++;'))
 
     def test_task_extmod_info_case_behavior(self):
         added = task_c_added()

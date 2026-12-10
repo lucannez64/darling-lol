@@ -1,4 +1,15 @@
-"""Exercise the patched vertex fallback bounds checks with real Indium types."""
+"""An unbound vertex buffer falls back to the zero buffer only when every fetch stays inside it.
+
+darling-lol carried validateVertexBufferFallback in src/indium/render-pipeline.cpp. #412:
+upstream Indium (ecc27af9 gitlink) plans the vertex input in planVertexInput
+(private-include/indium/vertex-plan.private.hpp). A binding is fallbackSafe only when its
+stride is zero (a constant step function, whatever its step rate, or a zero-stride layout)
+and every attribute's offset plus size fits the fallback buffer, compared without overflow.
+Invalid-format attributes are left out of the pipeline. updateBindings
+(src/indium/render-command-encoder.cpp) prefers a null descriptor, then the fallback buffer
+for a safe binding, and otherwise skips the draw. These checks run the same cases the old
+patch had against upstream's planner.
+"""
 from pathlib import Path
 import shutil
 import subprocess
@@ -7,78 +18,75 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import patched_text  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[1]
-INDIUM = ROOT / 'build/darling-src/src/external/metal/deps/indium'
+HEADERS = ('include/indium/base.hpp', 'include/indium/types.hpp', 'include/indium/vertex-descriptor.hpp',
+           'private-include/indium/vertex-plan.private.hpp')
 
-
-@unittest.skipUnless(shutil.which('c++') and (INDIUM / 'include/indium/vertex-descriptor.hpp').exists(),
-                     'C++ compiler and prepared Indium headers required')
-class VertexBufferFallbackTest(unittest.TestCase):
-    def test_zero_stride_bounds_and_unsupported_fetches(self):
-        patch = patch_file('metal--deps--indium').read_text()
-        section = patch.split('diff --git a/src/indium/render-pipeline.cpp b/src/indium/render-pipeline.cpp', 1)[1]
-        section = section.split('\ndiff --git ', 1)[0]
-        source_lines = '\n'.join(line[1:] for line in section.splitlines()
-                                 if line.startswith(('+', ' ')) and not line.startswith('+++'))
-        body = source_lines.split('void Indium::PrivateRenderPipelineState::validateVertexBufferFallback', 1)[1]
-        opening = body.index('{')
-        depth, end = 1, opening + 1
-        while depth:
-            depth += (body[end] == '{') - (body[end] == '}')
-            end += 1
-        body = body[:end]
-        source = r'''
-#include <indium/vertex-descriptor.hpp>
-#include <optional>
-#include <stdexcept>
-#include <string>
+HARNESS = r'''
+#include <indium/vertex-plan.private.hpp>
 #include <limits>
-namespace Indium {
-class PrivateRenderPipelineState {
-public:
-    std::optional<VertexDescriptor> _vertexDescriptor;
-    void validateVertexBufferFallback(size_t metalIndex, size_t length) const;
-};
+
+using namespace Indium;
+
+static int safe(const VertexDescriptor& d, size_t length) {
+    auto plan = planVertexInput(d, std::nullopt, length);
+    for (const auto& binding: plan.bindings) {
+        if (binding.metalIndex == 29) return binding.fallbackSafe ? 1 : 0;
+    }
+    return -1;
 }
-void Indium::PrivateRenderPipelineState::validateVertexBufferFallback''' + body + r'''
-bool rejected(Indium::PrivateRenderPipelineState& pipeline, size_t length) {
-    try { pipeline.validateVertexBufferFallback(29, length); return false; }
-    catch (const std::runtime_error&) { return true; }
-}
+
 int main() {
-    using namespace Indium;
-    PrivateRenderPipelineState pipeline;
-    pipeline._vertexDescriptor.emplace();
-    auto& descriptor = pipeline._vertexDescriptor.value();
-    descriptor.layouts[29] = {32, VertexStepFunction::Constant, 0};
-    descriptor.attributes[0] = {VertexFormat::Float4, 48, 29};
-    descriptor.attributes[1] = {VertexFormat::Float4, 9999, 30};
-    if (rejected(pipeline, 64)) return 1; // Constant step forces effective zero stride; exact end fits.
-    descriptor.layouts[29].stepRate = 3; // Constant stepping ignores step rate.
-    if (rejected(pipeline, 64)) return 7;
-    if (!rejected(pipeline, 63)) return 2; // Fetch crosses the buffer end.
-    descriptor.attributes[0].offset = std::numeric_limits<size_t>::max();
-    if (!rejected(pipeline, 64)) return 3; // Offset arithmetic must not wrap.
-    descriptor.attributes[0].offset = 0;
-    descriptor.layouts[29] = {0, VertexStepFunction::PerVertex, 1};
-    if (rejected(pipeline, 64)) return 4; // Ordinary zero-stride layout is also bounded.
-    descriptor.layouts[29].stride = 1;
-    if (!rejected(pipeline, 64)) return 5; // Unbounded vertex indices cannot use a finite fallback.
-    descriptor.layouts[29].stride = 0;
-    descriptor.attributes[0].format = VertexFormat::Invalid;
-    if (!rejected(pipeline, 64)) return 6;
+    VertexDescriptor d;
+    d.layouts[29] = {32, VertexStepFunction::Constant, 0};
+    d.layouts[30] = {16, VertexStepFunction::PerVertex, 1};
+    d.attributes[0] = {VertexFormat::Float4, 48, 29};
+    d.attributes[1] = {VertexFormat::Float4, 0, 30};
+    if (safe(d, 64) != 1) return 1;            // constant step reads one element; the exact end fits
+    d.layouts[29].stepRate = 3;                // constant stepping ignores the step rate
+    if (safe(d, 64) != 1) return 7;
+    if (safe(d, 63) != 0) return 2;            // the fetch crosses the buffer end
+    d.attributes[0].offset = std::numeric_limits<size_t>::max();
+    if (safe(d, 64) != 0) return 3;            // offset arithmetic must not wrap
+    d.attributes[0].offset = 0;
+    d.layouts[29] = {0, VertexStepFunction::PerVertex, 1};
+    if (safe(d, 64) != 1) return 4;            // an ordinary zero-stride layout is bounded too
+    d.layouts[29].stride = 1;
+    if (safe(d, 64) != 0) return 5;            // advancing vertex indices cannot use a finite fallback
+    d.layouts[29].stride = 0;
+    d.attributes[0].format = VertexFormat::Invalid;
+    if (safe(d, 64) != -1) return 6;           // an invalid attribute is not fetched at all
     return 0;
 }
 '''
+
+
+@unittest.skipUnless(shutil.which('c++'), 'C++ compiler required')
+class VertexBufferFallbackTest(unittest.TestCase):
+    def test_zero_stride_bounds_and_unsupported_fetches(self):
         with tempfile.TemporaryDirectory() as directory:
-            source_path = Path(directory) / 'vertex-fallback.cpp'
-            executable = Path(directory) / 'vertex-fallback'
-            source_path.write_text(source)
-            subprocess.run(['c++', '-std=c++17', '-I' + str(INDIUM / 'include'),
-                            str(source_path), '-o', str(executable)], check=True)
-            subprocess.run([str(executable)], check=True)
+            path = Path(directory)
+            for name in HEADERS:
+                (path / name).parent.mkdir(parents=True, exist_ok=True)
+                (path / name).write_text(patched_text('metal--deps--indium', name))
+            (path / 'check.cpp').write_text(HARNESS)
+            build = subprocess.run(['c++', '-std=c++17', '-I' + str(path / 'include'),
+                                    '-I' + str(path / 'private-include'), str(path / 'check.cpp'),
+                                    '-o', str(path / 'check')], capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            result = subprocess.run([str(path / 'check')], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_unsafe_unbound_buffers_skip_the_draw(self):
+        source = patched_text('metal--deps--indium', 'src/indium/render-command-encoder.cpp')
+        body = source.split('bool Indium::PrivateRenderCommandEncoder::updateBindings()', 1)[1]
+        body = body.split('\nvoid Indium::', 1)[0]
+        null = body.index('_privateDevice->nullDescriptorEnabled()')
+        fallback = body.index('} else if (fallbackSafe[vulkanIndex]) {')
+        self.assertLess(null, fallback)
+        self.assertIn('_privateDevice->fallbackBuffer()', body[fallback:])
+        self.assertIn('return false;', body[fallback:])
 
 
 if __name__ == '__main__':

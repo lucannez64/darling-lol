@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:13:58 +0100
+Subject: bsdthread: restore the game's mutex policy and core isolation hooks
+
+The rebase kept __darling_core_isolate_* and __darling_is_league_game in
+mach_traps.c but lost their callers, leaving /tmp/rclol-core-isolation inert
+and the League game on libpthread's default mutex policy. Registration sets
+FIRSTFIT|USE_ULOCK for the game again (opt-out /tmp/rclol-no-local-condvars),
+the initial thread takes its core scheduling cookie, and new and workqueue
+threads drop the inherited one.
+
+Origin: other, darling-lol runtime snapshot a96cdc6
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
+index 97ad96ca8e1e34692a7260b74298ded22f7ec1a8..0cee69500b7937ce8bf1a1d63135584f396d3149 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
+@@ -36,6 +36,32 @@ struct _pthread_registration_data {
+ static struct _pthread_registration_data g_pth_regdata;
+ static bool g_registered = false;
+ 
++// darling-lol: core isolation and the game detection live in mach_traps.c.
++extern int __darling_is_league_game(void);
++extern void __darling_core_isolate_main_thread(void);
++extern void __darling_core_isolate_new_thread(void);
++
++/* darling-lol: the League game process takes FIRSTFIT mutexes, whose contention the process handles
++ * itself (psynch_inproc.c), and whose condition variables then use the ulock path. Modern libpthread
++ * registration data has stack_addr_hint at byte 36, followed by mutex_default_policy at byte 44, which
++ * the kernel fills in. This is decided once per process: on for the game unless
++ * /tmp/rclol-no-local-condvars exists; /tmp/rclol-local-condvars-all turns it on for every process
++ * (probe tests). */
++static void enable_local_conditions(const struct _pthread_registration_data* data,
++		unsigned long length)
++{
++	if (length < 48 || data->version < 48)
++		return;
++	if (LINUX_SYSCALL(__NR_access, "/tmp/rclol-local-condvars-all", 0) != 0 &&
++		(LINUX_SYSCALL(__NR_access, "/tmp/rclol-no-local-condvars", 0) == 0 ||
++		 !__darling_is_league_game()))
++		return;
++	/* FIRSTFIT (3) | USE_ULOCK (0x100). Recursive, error-checking and shared mutexes
++	 * still take libpthread's psynch path. */
++	uint32_t policy = 3u | 0x100u;
++	__builtin_memcpy((char*)(uintptr_t)data + 44, &policy, sizeof(policy));
++}
++
+ bool bsdthread_registered(void)
+ {
+ 	return g_registered;
+@@ -73,6 +99,13 @@ long sys_bsdthread_register(void* thread_start, void* wqthread, int pthsize,
+ 	wqueue_entry_point = (bsdwqthread_entry_t) wqthread;
+ 	g_pth_regdata = *pth_regdata;
+ 
++	enable_local_conditions(pth_regdata, pth_regdata_len);
++	/* darling-lol: libpthread initializes here, on the process' initial thread, before any thread can be
++	 * created. That is the one place where the game process' main thread can be given its own core
++	 * scheduling cookie (see mach_traps.c). The call decides for itself whether this is the game, whether
++	 * the caller is the initial thread and whether the host supports the prctl. */
++	__darling_core_isolate_main_thread();
++
+ 	set_thread_handles(_pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_SELF));
+ 
+ 	// libpthread has set up the TSD of this thread, and it does so for every thread it creates later
+@@ -89,6 +122,10 @@ void pthread_entry_point_wrapper(void* self, int thread_port, void* funptr,
+ 		void* funarg, unsigned long stack_addr, unsigned int flags)
+ {
+ 	sigexc_thread_setup();
++	/* darling-lol: every guest thread starts here; it must not keep the core scheduling cookie it
++	 * inherited from its creator (a thread created by the main thread would carry the main cookie and
++	 * could run on the main thread's core). See mach_traps.c. */
++	__darling_core_isolate_new_thread();
+ 
+ 	set_thread_handles((uintptr_t) self);
+ 
+@@ -180,6 +217,9 @@ void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
+ 		void* item, int reuse, int nevents)
+ {
+ 	sigexc_thread_setup();
++	/* darling-lol: workqueue threads must lose the inherited core scheduling cookie the same way
++	 * normal pthreads do (see mach_traps.c). */
++	__darling_core_isolate_new_thread();
+ 	set_thread_handles((uintptr_t) self);
+ 	wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
+ }

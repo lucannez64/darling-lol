@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:05:14 +0100
+Subject: xnu: idle-poll backoff for the Riot client's zero-timeout select
+ loops
+
+LeagueClient, LeagueClientUx and RiotClientServices threads call select()
+with a zero timeout tens of thousands of times a second and find nothing.
+After 2000 empty polls in a row a thread sleeps 0.1 ms (0.5 ms after
+20000) before its next one; any poll that finds something resets it. The
+game is left alone. /tmp/rclol-no-select-backoff disables it. Wraps
+upstream's sys_select_common; the old select trace is not carried.
+
+Origin: other, darling-lol runtime snapshot a96cdc6 and issue #82
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/select.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/select.c
+index 1704d395a815b8e88ea7b06a6272443b088a32b9..b1107af74e2c3ccdd20d0db3353df2075ee8c4ea 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/select.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/select.c
+@@ -323,13 +323,107 @@ done:
+ 	return ret;
+ }
+ 
++/* darling-lol: idle-poll backoff.
++ * The League client's HTTP/TLS reader (LeagueClient thread "ExternalClient") and a second client process call
++ * select() with a zero timeout in a tight loop, 20-30 thousand times a second, finding nothing (measured: 8 million
++ * calls, 99.95% empty, always the same descriptor). That burns ~80% of a core, i.e. several watts of a power-limited
++ * APU that the game's main thread would otherwise turn into clock speed. Limit this workaround to those client
++ * executables: the game also does repeated empty polls on its frame thread, where sleeping delays every frame.
++ * A client thread that has polled with a zero timeout
++ * and found nothing thousands of times in a row is idle-polling, so sleep briefly between its polls: the first
++ * poll that finds something resets the streak, and the added latency is at most 0.5 ms. Streaks are tracked per
++ * thread in a small table. Disable with the host file /tmp/rclol-no-select-backoff. */
++struct rclol_poll_slot { int tid; unsigned streak; };
++static struct rclol_poll_slot rclol_poll_slots[256];
++static int rclol_backoff_state = -1; /* -1 unknown, 0 off, 1 on */
++
++static int rclol_client_poll_backoff_enabled(void)
++{
++	char argv0[512];
++	const char* basename = argv0;
++	const char* clients[] = { "LeagueClient", "LeagueClientUx", "RiotClientServices" }; /* Ux: CEF browser main thread, issue #82 */
++	long fd, length;
++	unsigned i, j;
++	if (LINUX_SYSCALL(__NR_access, "/tmp/rclol-no-select-backoff", 0) == 0)
++		return 0;
++	/* Native /proc identifies argv[0] without a server RPC or guest path translation.
++	 * Fail closed on a read error or a truncated executable name; never log arguments. */
++	fd = LINUX_SYSCALL(__NR_open, "/proc/self/cmdline", 0, 0);
++	if (fd < 0)
++		return 0;
++	length = LINUX_SYSCALL(__NR_read, fd, argv0, sizeof(argv0));
++	LINUX_SYSCALL1(__NR_close, fd);
++	if (length <= 0)
++		return 0;
++	for (i = 0; i < (unsigned) length && argv0[i]; ++i)
++		if (argv0[i] == '/') basename = argv0 + i + 1;
++	if (i == (unsigned) length)
++		return 0;
++	for (i = 0; i < sizeof(clients) / sizeof(clients[0]); ++i) {
++		for (j = 0; basename[j] && basename[j] == clients[i][j]; ++j) {}
++		if (!basename[j] && !clients[i][j])
++			return 1;
++	}
++	return 0;
++}
++
++static void rclol_select_backoff_before(struct bsd_timeval* timeout)
++{
++	struct rclol_poll_slot* slot;
++	unsigned streak;
++	int tid;
++	if (rclol_backoff_state < 0)
++		rclol_backoff_state = rclol_client_poll_backoff_enabled();
++	if (!rclol_backoff_state || timeout == NULL || timeout->tv_sec != 0 || timeout->tv_usec != 0)
++		return;
++	tid = (int) LINUX_SYSCALL0(__NR_gettid);
++	slot = &rclol_poll_slots[(unsigned) tid & 255];
++	if (__atomic_load_n(&slot->tid, __ATOMIC_RELAXED) != tid)
++		return;
++	streak = __atomic_load_n(&slot->streak, __ATOMIC_RELAXED);
++	if (streak >= 2000) {
++		struct { long tv_sec; long tv_nsec; } pause = { 0, streak >= 20000 ? 500000 : 100000 };
++		LINUX_SYSCALL(__NR_nanosleep, &pause, 0);
++	}
++}
++
++static void rclol_select_backoff_after(struct bsd_timeval* timeout, long ret)
++{
++	struct rclol_poll_slot* slot;
++	int tid;
++	if (!rclol_backoff_state)
++		return;
++	tid = (int) LINUX_SYSCALL0(__NR_gettid);
++	slot = &rclol_poll_slots[(unsigned) tid & 255];
++	if (timeout != NULL && timeout->tv_sec == 0 && timeout->tv_usec == 0 && ret == 0) {
++		if (__atomic_load_n(&slot->tid, __ATOMIC_RELAXED) != tid) {
++			__atomic_store_n(&slot->tid, tid, __ATOMIC_RELAXED);
++			__atomic_store_n(&slot->streak, 1, __ATOMIC_RELAXED);
++		} else if (__atomic_load_n(&slot->streak, __ATOMIC_RELAXED) < 1000000) {
++			__atomic_fetch_add(&slot->streak, 1, __ATOMIC_RELAXED);
++		}
++	} else {
++		__atomic_store_n(&slot->streak, 0, __ATOMIC_RELAXED);
++	}
++}
++
++static long sys_select_backoff(int nfds, void* rfds, void* wfds, void* efds, struct bsd_timeval* timeout, bool cancelable)
++{
++	long ret;
++
++	rclol_select_backoff_before(timeout);
++	ret = sys_select_common(nfds, rfds, wfds, efds, timeout, cancelable);
++	rclol_select_backoff_after(timeout, ret);
++	return ret;
++}
++
+ long sys_select(int nfds, void* rfds, void* wfds, void* efds, struct bsd_timeval* timeout)
+ {
+ 	CANCELATION_POINT();
+-	return sys_select_common(nfds, rfds, wfds, efds, timeout, true);
++	return sys_select_backoff(nfds, rfds, wfds, efds, timeout, true);
+ }
+ 
+ long sys_select_nocancel(int nfds, void* rfds, void* wfds, void* efds, struct bsd_timeval* timeout)
+ {
+-	return sys_select_common(nfds, rfds, wfds, efds, timeout, false);
++	return sys_select_backoff(nfds, rfds, wfds, efds, timeout, false);
+ }
