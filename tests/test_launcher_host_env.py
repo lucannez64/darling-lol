@@ -516,6 +516,45 @@ class ToolboxNvidia(HostEnvFixture):
         self.stage = ''
         values = self.launch()
         self.assertEqual(values['__EGL_VENDOR_LIBRARY_FILENAMES'], 'unset')
+class DenyImages(HostEnvFixture):
+    """The loader deny list is set only when the compat identity contradicts the host.
+
+    Intel MKL, bundled in the Krisp voice SDK, identifies the CPU with cpuid. Under the
+    compat identity an AMD host contradicts it, MKL refuses the CPU and the SDK is used
+    anyway, which aborts the Riot Client in champ select (issue #443). Refusing the load is
+    only correct where that failure is certain, so an Intel host must not be affected.
+    """
+
+    BLOCK = launcher_text('rclol_host_cpu_vendor() {', '# True when the host has a DRM card')
+    TAIL = 'printf "%s\\n" "${RCLOL_DENY_IMAGES-unset}"'
+
+    def exported(self, vendor, profile='compat', preset=None):
+        cpuinfo = Path(self.tmp.name) / 'cpuinfo'
+        cpuinfo.write_text('processor\t: 0\nvendor_id\t: %s\n' % vendor)
+        extra = {'profile': profile, 'RCLOL_CPUINFO': str(cpuinfo)}
+        if preset is not None:
+            extra['RCLOL_DENY_IMAGES'] = preset
+        return self.run_block(self.BLOCK, self.TAIL, **extra)
+
+    def test_set_for_amd_under_the_compat_identity(self):
+        self.assertEqual(self.exported('AuthenticAMD'), 'libkrisp-audio-sdk')
+
+    def test_not_set_for_intel_where_the_sdk_works(self):
+        self.assertEqual(self.exported('GenuineIntel'), 'unset')
+
+    def test_not_set_when_presenting_the_host_identity(self):
+        self.assertEqual(self.exported('AuthenticAMD', profile='host'), 'unset')
+
+    def test_appends_to_an_existing_list(self):
+        self.assertEqual(self.exported('AuthenticAMD', preset='other-lib'),
+                         'other-lib:libkrisp-audio-sdk')
+
+    def test_missing_cpuinfo_stays_silent(self):
+        missing = str(Path(self.tmp.name) / 'absent')
+        self.assertEqual(self.run_block(self.BLOCK, self.TAIL,
+                                        profile='compat', RCLOL_CPUINFO=missing), 'unset')
+
+
 class ShaderCacheDirectories(HostEnvFixture):
     """Host shader caches: the guest $HOME (/Users/<user>) does not exist on the host."""
 
