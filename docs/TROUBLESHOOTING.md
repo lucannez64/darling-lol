@@ -878,6 +878,52 @@ count. With a 1024 soft limit the old server reproduced the crash and logged
 limit under the same launch. To check a running server, read the `Max open files`
 line of `/proc/$(pgrep -x darlingserver)/limits`.
 
+## Riot Client crashes in champ select on an AMD host (League 16.24+)
+
+The Riot Client aborts about a minute after login, usually when champ select
+opens, and the match ends with the game losing its client. The client's stderr
+shows the Intel MKL rejection immediately before the abort:
+
+```
+Intel MKL ERROR: CPU 0 is not supported.
+libc++abi: terminating with uncaught exception of type std::__1::system_error: mutex lock failed: Invalid argument
+LOLSIGFAIL pid=<n> sig=6 code=-6 addr=0x3E800000000
+```
+
+Some runs report `sig=11 … addr=0x0` instead. Same location, different surface.
+
+This is the runtime case of the `dlopen only` class noted under
+*Check a new Riot Client release for missing imports*: the import audit passes
+because nothing links to these images, and the failure appears only once the
+client opens one.
+
+League 16.24 ships the Krisp noise-cancellation SDK at
+`Riot Client.app/Contents/Frameworks/RiotGamesApi.framework/Krisp/x64/libkrisp-audio-sdk-<ver>.dylib`,
+which carries a bundled Intel MKL. Voicemod is dlopened the same way and should be
+expected to behave alike. MKL performs its own CPU feature dispatch with
+`cpuid`. The compatibility CPU identity is armed only in processes that map
+`mvg.framework`, and only on a fixed table of known call sites, so the Riot Client
+is not covered: it reads the host's real `AuthenticAMD` vendor while
+`machdep.cpu.vendor` reports `GenuineIntel`. MKL trusts `cpuid`, rejects the CPU
+and fails to initialise; Krisp continues past that failure and corrupts memory.
+Resolving the `LOLSIGFRAME` addresses against the host `/proc/<pid>/maps` of the
+guest process puts the faulting instruction and most frames inside Krisp's library.
+
+The game itself is unaffected because its identity queries are the ones the site
+table covers. Intel hosts are unaffected, because their real `cpuid` already
+agrees with the presented identity.
+
+Workaround: disable noise suppression, which prevents Krisp from loading at all.
+Untick **Noise Suppression** in the client's voice settings, or set
+`noiseSuppressionEnabled: false` under `lol-premade-voice` in
+`LoL/Config/LCULocalPreferences.yaml` while the client is closed. Voice chat keeps
+working without the noise filter. To confirm the cause, check that the `Intel MKL
+ERROR` line disappears from the client's stderr once the setting is off.
+
+Making the presented CPU identity consistent for every guest process is tracked in
+issue #443 and needs a design decision about the debug-register budget, so this
+workaround is the only available option for now.
+
 ## UI crashes after a button opens an external link
 
 LaunchServices dereferenced a nullable error-output pointer in six paths. The patch checks the pointer itself and populates supplied outputs; the standalone regression covers missing handlers and null outputs. Electron opens LaunchServices through an absolute CoreServices subframework path, so the paired installer also replaces that binary in the stopped guest prefix. Updating only `RuntimeFrameworks/LaunchServices.framework` can leave the crash unfixed.
