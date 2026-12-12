@@ -104,23 +104,38 @@ GNOME names and icons a window from the desktop entry whose `StartupWMClass`
 matches the window's `WM_CLASS`. Only the Riot Client startup window
 (`RiotClientServices`) matches the launcher, so the League client
 (`LeagueClientUx`), the game window (`LeagueofLegends`) and the main Riot Client
-window (`Riot Client`) show up under their raw class names. `--window-entries`
-(or `DARLING_LOL_WINDOW_ENTRIES=1`) adds three hidden entries (`NoDisplay=true`,
-`darling-league-client.desktop`, `darling-league-game.desktop` and
-`darling-riot-client.desktop`) that name the two League windows `League of
-Legends` and the Riot Client window `Riot Client` and give all three the
-launcher icon, or the custom icon passed with `--icon`; it also adds `LoL`,
-`League` and `Riot` as search keywords of the launcher:
+window (`Riot Client`) show up under their raw class names. Three hidden entries
+(`NoDisplay=true`, `darling-league-client.desktop`,
+`darling-league-game.desktop` and `darling-riot-client.desktop`) name the two
+League windows `League of Legends` and the Riot Client window `Riot Client` and
+give all three the launcher icon, or the custom icon passed with `--icon`; they
+also add `LoL`, `League` and `Riot` as search keywords of the launcher.
+
+Only `gnome-shell` matches a window to an entry by `StartupWMClass`, so they
+only help in a GNOME session. The installer and `create-desktop-entry.sh` create
+them only when asked:
 
 ```sh
-scripts/create-desktop-entry.sh --window-entries
-./scripts/install-native.sh --window-entries   # same option at install time
+./scripts/install-native.sh --window-entries      # at install time
+scripts/create-desktop-entry.sh --window-entries  # later
+scripts/create-desktop-entry.sh --no-window-entries  # remove them again
 ```
 
-The option is off by default because those fields carry third-party product
-names while the shipped launcher stays neutral (see `docs/COMPLIANCE.md`; the
-Nix package and its checks are unchanged). Running the helper again without the
-option removes the three entries it created. The helper leaves conflicting files
+`DARLING_LOL_WINDOW_ENTRIES=1` is the same as `--window-entries`.
+`scripts/create-shortcuts.sh` asks before creating them in an interactive GNOME
+session, and takes the same two flags to skip the question.
+
+`scripts/update.sh` rebuilds and reinstalls the runtime and never rewrites
+shortcuts, so an installation made before these entries existed, or made from
+another session, picks them up by running `scripts/create-shortcuts.sh` or
+`scripts/create-desktop-entry.sh --window-entries` once in the GNOME session.
+
+The option is off by default because these three files carry third-party
+product names while the shipped launcher stays neutral; they are only ever
+generated locally, and the repository commits no entry at all (see
+`docs/COMPLIANCE.md`; the Nix package and its checks are unchanged). Running the
+helper again without `--window-entries` removes the three entries it created.
+The helper leaves conflicting files
 in place and reports them on stderr when window entries are enabled. The helper never
 extracts an icon from the game. Reopen the client after creating the entries:
 the shell matches a window to its entry when the window is created.

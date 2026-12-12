@@ -2,7 +2,8 @@
 # Create/update GNOME desktop entry and launcher icon.
 # --window-entries (or DARLING_LOL_WINDOW_ENTRIES=1) also creates the hidden
 # entries that give the League client, game and Riot Client windows a name and
-# icon.
+# icon; --no-window-entries (or DARLING_LOL_WINDOW_ENTRIES=0, the default)
+# removes the ones it created.
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo"
@@ -11,6 +12,7 @@ if [ "${DARLING_LOL_WINDOW_ENTRIES:-0}" = 1 ]; then window_entries=--window-entr
 for arg in "$@"; do
   case $arg in
     --window-entries) window_entries=--window-entries ;;
+    --no-window-entries) window_entries= ;;
     *) echo "create-desktop-entry.sh: unknown option: $arg" >&2; exit 2 ;;
   esac
 done
