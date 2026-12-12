@@ -827,7 +827,7 @@ ffmpeg_supported_releases() {
 # 0 when apt knows an installation candidate for package $1.
 apt_has_candidate() {
   local candidate
-  candidate=$(apt-cache policy -- "$1" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)
+  candidate=$(LC_ALL=C apt-cache policy -- "$1" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)
   [[ -n $candidate && $candidate != '(none)' ]]
 }
 
@@ -867,7 +867,7 @@ check_repo_ffmpeg() {
       fi
       ;;
     debian)
-      candidate=$(apt-cache policy libavcodec-dev 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)
+      candidate=$(LC_ALL=C apt-cache policy libavcodec-dev 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)
       if [[ $candidate == '(none)' ]]; then candidate=''; fi
       ;;
   esac

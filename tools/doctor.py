@@ -398,14 +398,14 @@ WINDOW_ENTRY_FILES = (
 
 
 def window_entries(env):
-    """The names of the installed window entries, in WINDOW_ENTRY_FILES order."""
-    data_home = env.get('XDG_DATA_HOME')
-    if data_home:
-        folder = Path(data_home) / 'applications'
-    elif env.get('HOME'):
-        folder = Path(env['HOME']) / '.local/share/applications'
-    else:
+    """The names of the installed window entries, in WINDOW_ENTRY_FILES order.
+
+    tools/desktop-entry.py always writes them under ~/.local/share/applications,
+    whatever XDG_DATA_HOME says, so look in the same place.
+    """
+    if not env.get('HOME'):
         return []
+    folder = Path(env['HOME']) / '.local/share/applications'
     return [name for name in WINDOW_ENTRY_FILES if (folder / name).is_file()]
 
 
@@ -1038,8 +1038,9 @@ def render(facts, results):
     lines.append('darling-lol doctor - %s' % host['distro'])
     lines.append('  kernel %s  python %s  %s' % (host['kernel'], host['python'], host['arch']))
     results_by_id = {result['id']: result for result in results}
-    for key in ('gpu', 'vulkan', 'session', 'memory', 'disk'):
-        lines.append('  %-8s %s' % (results_by_id[key]['title'] + ':', results_by_id[key]['message']))
+    for key in ('gpu', 'vulkan', 'session', 'desktop', 'memory', 'disk'):
+        if key in results_by_id:
+            lines.append('  %-8s %s' % (results_by_id[key]['title'] + ':', results_by_id[key]['message']))
     lines.append('')
     for result in results:
         if result['status'] == 'ok':

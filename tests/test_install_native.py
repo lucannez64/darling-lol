@@ -2423,9 +2423,6 @@ install_packages
             self.assertEqual(cfg_log.read_text().splitlines(), ['configured'])
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 
 class FFmpegAbiSetTests(unittest.TestCase):
     """Debian 13 (trixie) ships FFmpeg 7; the installer accepts 7, 8 and 9."""
@@ -2592,3 +2589,24 @@ class DebianPackageAlternativeTests(unittest.TestCase):
         for name in trixie:
             self.assertIn(name, packages)
         self.assertFalse([name for name in packages if '|' in name], packages)
+
+    def test_a_localized_apt_still_finds_the_fallback(self):
+        # APT translates 'Candidate:'; the installer must parse the C locale output.
+        snippet = (
+            'source "$INSTALLER"\n'
+            'apt-cache() {\n'
+            '  if [ "${LC_ALL:-}" != C ]; then printf "  \\345\\200\\231\\351\\200\\211\\357\\274\\232 1.0-1\\n"; return 0; fi\n'
+            '  [ "$3" = libgl-dev ] && { printf "  Candidate: 1.0-1\\n"; return 0; }\n'
+            '  printf "  Candidate: (none)\\n"\n'
+            '}\n'
+            "PACKAGES=('libgl1-mesa-dev|libgl-dev')\n"
+            'resolve_debian_alternatives\n'
+            'printf "%s\\n" "${PACKAGES[@]}"\n'
+        )
+        result = run_sourced(snippet, LANG='zh_CN.UTF-8', LC_ALL='zh_CN.UTF-8')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), ['libgl-dev'])
+
+
+if __name__ == '__main__':
+    unittest.main()

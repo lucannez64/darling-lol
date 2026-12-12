@@ -133,10 +133,12 @@ class CheckTests(unittest.TestCase):
             self.assertEqual(doctor.window_entries({'HOME': str(home)}),
                              ['darling-league-client.desktop', 'darling-riot-client.desktop'])
 
+            # desktop-entry.py ignores XDG_DATA_HOME, so the doctor must too.
             data_home = home / 'data'
             (data_home / 'applications').mkdir(parents=True)
             self.assertEqual(
-                doctor.window_entries({'HOME': str(home), 'XDG_DATA_HOME': str(data_home)}), [])
+                doctor.window_entries({'HOME': str(home), 'XDG_DATA_HOME': str(data_home)}),
+                ['darling-league-client.desktop', 'darling-riot-client.desktop'])
             self.assertEqual(doctor.window_entries({}), [])
 
     def test_mangohud_is_a_failure(self):
