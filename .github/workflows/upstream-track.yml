@@ -1,0 +1,155 @@
+name: Upstream Darling tracking
+# Replay every patch queue onto upstream Darling once a day (docs/PATCH_QUEUE.md).
+# A clean replay that passes the checks goes to the track/upstream branch and one
+# draft pull request; a conflict or a failing check updates one tracking issue.
+# main still moves only after a build and a match.
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      darling:
+        description: Darling branch, tag or full commit id
+        required: true
+        default: master
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+concurrency:
+  group: upstream-track
+  cancel-in-progress: false
+jobs:
+  track:
+    if: github.repository == 'lucannez64/darling-lol'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # Read by the scripts below through the environment, never pasted into them.
+      DARLING_REF: ${{ inputs.darling || 'master' }}
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: track/upstream
+      ISSUE_TITLE: Upstream Darling tracking
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Replay the patch queues
+        id: rebase
+        run: |
+          set +e
+          python scripts/patchkit.py pq rebase --darling "$DARLING_REF" \
+            --report "$RUNNER_TEMP/report.md" --json "$RUNNER_TEMP/report.json"
+          code=$?
+          set -e
+          case "$code" in
+            0) result=clean ;;
+            2) result=conflict ;;
+            *) exit "$code" ;;
+          esac
+          if [ "$result" = clean ] && [ -z "$(git status --porcelain -- patches upstream)" ]; then
+            result=current
+          fi
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+      - name: Check dependencies
+        if: steps.rebase.outputs.result == 'clean'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxml2-dev pkg-config git-lfs
+          gcc_dir=$(clang -v 2>&1 | sed -n 's/^Selected GCC installation: //p')
+          sudo apt-get install -y -qq "libobjc-$(basename "$gcc_dir")-dev"
+          command -v c++
+      # A prepared checkout at the new pins: prepare.py applies every patch for
+      # real, and the patch tests read it instead of skipping.
+      - name: Prepare the Darling sources and run the checks
+        id: checks
+        if: steps.rebase.outputs.result == 'clean'
+        run: |
+          set +e
+          log="$RUNNER_TEMP/checks.log"
+          step() {
+            echo "### $1" >> "$log"
+            shift
+            "$@" >> "$log" 2>&1
+          }
+          # The same offline checks source-check runs outside the suite.
+          offline_checks() {
+            for check in tools/riot-*-offline-check.py; do
+              echo "$check"
+              python "$check" || return 1
+            done
+          }
+          step prepare python scripts/prepare.py --source build/darling-src &&
+            step validate python scripts/validate.py &&
+            step offline offline_checks &&
+            step suite python -m unittest discover -s tests
+          code=$?
+          grep -E '^(### |Ran |OK|FAILED)' "$log"
+          if [ "$code" -eq 0 ]; then echo passed=true; else echo passed=false; fi >> "$GITHUB_OUTPUT"
+      - name: Push track/upstream and update the draft pull request
+        if: steps.checks.outputs.passed == 'true'
+        run: |
+          darling=$(jq -r .darling "$RUNNER_TEMP/report.json")
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -C "$BRANCH"
+          git add -A -- patches upstream
+          git commit -q -s -m "upstream: move the Darling pins to ${darling:0:12} (#412)" \
+            -m "$(cat "$RUNNER_TEMP/report.md")"
+          if git fetch -q origin "$BRANCH" &&
+             [ "$(git rev-parse HEAD^{tree})" = "$(git rev-parse FETCH_HEAD^{tree})" ]; then
+            echo "track/upstream already holds this result"
+          else
+            git push -q --force origin "HEAD:refs/heads/$BRANCH"
+          fi
+          {
+            echo "Daily replay of the patch queues onto upstream Darling ([run]($RUN_URL))."
+            echo "Every patch applies and the host checks pass on a prepared checkout."
+            echo "Merge only after a build and a match."
+            echo
+            cat "$RUNNER_TEMP/report.md"
+          } > "$RUNNER_TEMP/pr.md"
+          title="upstream: move the Darling pins to ${darling:0:12}"
+          pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "$title" --body-file "$RUNNER_TEMP/pr.md"
+          else
+            gh pr create --draft --base main --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/pr.md"
+          fi
+      - name: Report a conflict or a failing check
+        if: steps.rebase.outputs.result == 'conflict' || steps.checks.outputs.passed == 'false'
+        run: |
+          {
+            echo "Last run: $RUN_URL"
+            echo
+            cat "$RUNNER_TEMP/report.md"
+            if [ -f "$RUNNER_TEMP/checks.log" ]; then
+              echo
+              echo "Every patch replays, but a check failed:"
+              echo
+              echo '```'
+              grep -E '^(### |Ran |OK|FAILED|ERROR:|FAIL:)' "$RUNNER_TEMP/checks.log" | head -n 60
+              echo '```'
+            fi
+          } > "$RUNNER_TEMP/issue.md"
+          issue=$(gh issue list --state open --search "in:title \"$ISSUE_TITLE\"" --json number,title \
+            --jq 'map(select(.title == env.ISSUE_TITLE))[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue edit "$issue" --body-file "$RUNNER_TEMP/issue.md"
+          else
+            gh issue create --title "$ISSUE_TITLE" --body-file "$RUNNER_TEMP/issue.md"
+          fi
+          exit 1
+      - name: Close the tracking issue
+        if: steps.rebase.outputs.result == 'current' || steps.checks.outputs.passed == 'true'
+        run: |
+          issue=$(gh issue list --state open --search "in:title \"$ISSUE_TITLE\"" --json number,title \
+            --jq 'map(select(.title == env.ISSUE_TITLE))[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue close "$issue" --comment "Every patch replays onto upstream again: $RUN_URL"
+          fi

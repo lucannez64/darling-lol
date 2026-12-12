@@ -1360,6 +1360,32 @@ def cmd_pq(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pq_rebase(args: argparse.Namespace) -> int:
+    """Exit 0 when the pins moved (or were already there), 2 when a patch conflicts and nothing was written."""
+    import patchqueue
+    import pqrebase
+
+    root = args.root.resolve()
+    only = {patchseries.component_name(resolve_component(load_manifest(root), query)) for query in args.only or []}
+    cache = args.cache.resolve()
+    cache.mkdir(parents=True, exist_ok=True)
+    try:
+        with _file_lock(cache / "pq-rebase.lock"):
+            darling, outcomes = pqrebase.rebase_all(root, cache, args.darling, only or None)
+            text = pqrebase.report(darling, outcomes)
+            conflicted = any(o.status == "conflict" for o in outcomes)
+            if not (conflicted or args.dry_run or only):
+                pqrebase.write_results(root, cache, darling, outcomes)
+    except patchqueue.QueueError as exc:
+        raise PatchkitError(str(exc)) from exc
+    if args.report:
+        args.report.write_text(text)
+    if args.json:
+        args.json.write_text(pqrebase.outcomes_json(darling, outcomes))
+    print(text, end="")
+    return 2 if conflicted else 0
+
+
 def cmd_overlay(args: argparse.Namespace) -> int:
     root = args.root.resolve()
     ledger_path = args.ledger.resolve()
@@ -1475,6 +1501,18 @@ def build_parser() -> argparse.ArgumentParser:
     pq_export.add_argument("--base", default=None,
                            help="Revision the branch starts from after a rebase; also becomes the pin")
     pq_export.add_argument("--branch", default=None, help="Branch to export (default pq/<name>)")
+    pq_rebase = pq_sub.add_parser(
+        "rebase", help="Move every pin to a newer upstream Darling, replaying each patch queue onto it")
+    pq_rebase.add_argument("--darling", default="master",
+                           help="Upstream Darling branch, tag or full commit id (default: master)")
+    pq_rebase.add_argument("--cache", type=Path, default=ROOT / "build/pq-rebase",
+                           help="Where the small per-component repositories are kept between runs")
+    pq_rebase.add_argument("--only", action="append", default=None, metavar="COMPONENT",
+                           help="Replay only these components (a dry run; pins move only all together)")
+    pq_rebase.add_argument("--dry-run", action="store_true", help="Report only; never write patches or the manifest")
+    pq_rebase.add_argument("--report", type=Path, default=None, help="Also write the Markdown report here")
+    pq_rebase.add_argument("--json", type=Path, default=None, help="Also write the outcome of each component here")
+    pq_rebase.set_defaults(func=cmd_pq_rebase)
     ov_sub = p_ov.add_subparsers(dest="overlay_cmd", required=True)
 
     p_ov_st = ov_sub.add_parser("status", help="List installed overlays and verify on-disk checksums")
