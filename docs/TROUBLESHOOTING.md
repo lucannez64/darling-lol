@@ -99,6 +99,10 @@ python3 scripts/preflight.py --json
 
 If a required check is stricter than your setup, `RCLOL_SKIP_PREFLIGHT=1 ./scripts/build.sh` (and the same for `scripts/install-runtime.sh`) skips the gate for that run. Include the preflight output when reporting a setup failure, and keep `--json` output when a tool needs to parse it.
 
+## Build stops because clang itself crashed
+
+A compiler that dies with a signal while compiling one file is not a source failure. With clang 23.1 this happened once in the inliner (`cgscc(devirt<4>(inline,...))`) on `src/external/security/OSX/libsecurity_keychain/lib/Item.cpp` at `-O3 -march=native`; the same file compiled cleanly when retried, and the full `./scripts/build.sh` at `JOBS=10` then finished. Finished objects are kept, so running `./scripts/build.sh` again resumes where it stopped. If the same file crashes every time, retry with `JOBS=2`, then report the file and the compiler's stack trace.
+
 ## Toolbox install fails with an old Fedora container
 
 With `--toolbox`, the installer validates the distribution and the FFmpeg libraries inside the container, and requires Fedora 44 or newer there. Two ways the created container can end up older than that:
@@ -1923,3 +1927,17 @@ user-only event to find out, and warn when that fails while
 `perf_event_paranoid` allows it. Start the launcher outside that sandbox, or
 allow `perf_event_open` in its seccomp profile (Podman/Docker:
 `--security-opt seccomp=` with a profile that permits it).
+
+## Noise suppression does nothing on a non-Intel host
+
+The launcher asks dyld to refuse `libkrisp-audio-sdk` when the host CPU vendor is not
+`GenuineIntel`, because its bundled Intel MKL has no non-Intel fallback — macOS never
+shipped on AMD — so MKL rejects the CPU, the SDK stays uninitialised, and the caller
+corrupts memory (issue #443). This applies under either presentation profile, not only
+the compatibility identity. The toggle stays visible and enabled, but no noise filtering
+is applied and voice chat otherwise works normally.
+
+This is intentional and only applies where the SDK cannot work: on an Intel host the
+variable is never set, the SDK loads, and noise suppression behaves as usual. A crash
+here would mean the refusal stopped being applied, so `Intel MKL ERROR: CPU 0 is not
+supported` in the client's stderr is the signal to look for.
