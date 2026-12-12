@@ -172,6 +172,10 @@ one in `scripts/install-native.sh`.
   recommended Wayland mode; see
   [experimental native Wayland](#experimental-native-wayland-windows-rclol_wayland).
 
+## Build stops because clang itself crashed
+
+A compiler that dies with a signal while compiling one file is not a source failure. With clang 23.1 this happened once in the inliner (`cgscc(devirt<4>(inline,...))`) on `src/external/security/OSX/libsecurity_keychain/lib/Item.cpp` at `-O3 -march=native`; the same file compiled cleanly when retried, and the full `./scripts/build.sh` at `JOBS=10` then finished. Finished objects are kept, so running `./scripts/build.sh` again resumes where it stopped. If the same file crashes every time, retry with `JOBS=2`, then report the file and the compiler's stack trace.
+
 ## Toolbox install fails with an old Fedora container
 
 With `--toolbox`, the installer validates the distribution and the FFmpeg libraries inside the container, and requires Fedora 44 or newer there. Two ways the created container can end up older than that:
