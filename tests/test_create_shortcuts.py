@@ -107,6 +107,7 @@ exit 1
             return subprocess.run(
                 ['bash', str(self.repo / 'scripts/create-shortcuts.sh'), *args],
                 capture_output=True, text=True, env=env, check=False,
+                stdin=subprocess.DEVNULL,
                 cwd=str(self.repo))
         return self.run_pty(args, env, input)
 
@@ -128,6 +129,7 @@ exit 1
             ['bash', '-c',
              f'source "$DARLING_LOL_SHORTCUT_SCRIPT"\n{snippet}'],
             capture_output=True, text=True, env=env, check=False,
+            stdin=subprocess.DEVNULL,
             cwd=str(self.repo))
 
     def run_pty(self, args, env, input):
@@ -712,7 +714,8 @@ esac
             env['PATH'] = path + os.pathsep + env.get('PATH', '')
         return subprocess.run(
             ['bash', str(self.repo / 'scripts/create-shortcuts.sh'), *args],
-            capture_output=True, text=True, env=env, check=False, cwd=str(self.repo))
+            capture_output=True, text=True, env=env, check=False,
+            stdin=subprocess.DEVNULL, cwd=str(self.repo))
 
     def test_distrobox_flag_creates_distrobox_shortcut(self):
         path = self.fake_distrobox('my-dbx')
@@ -765,7 +768,8 @@ esac
                'CONTAINER_ID': 'my-dbx'}
         result = subprocess.run(
             ['bash', str(self.repo / 'scripts/create-shortcuts.sh'), '--create', '--yes'],
-            capture_output=True, text=True, env=env, check=False, cwd=str(self.repo))
+            capture_output=True, text=True, env=env, check=False,
+            stdin=subprocess.DEVNULL, cwd=str(self.repo))
         self.assertEqual(result.returncode, 0, result.stderr)
         entry = parse_entry((self.home / '.local/share/applications/darling-launcher.desktop').read_text())
         self.assertTrue(entry['Exec'].startswith('env DBX_CONTAINER_MANAGER=podman distrobox enter --no-tty --name my-dbx -- '), entry['Exec'])
@@ -789,7 +793,8 @@ esac
                'CONTAINER_ID': 'new-box'}
         result = subprocess.run(
             ['bash', str(self.repo / 'scripts/create-shortcuts.sh'), '--create', '--yes'],
-            capture_output=True, text=True, env=env, check=False, cwd=str(self.repo))
+            capture_output=True, text=True, env=env, check=False,
+            stdin=subprocess.DEVNULL, cwd=str(self.repo))
         self.assertEqual(result.returncode, 0, result.stderr)
         entry = parse_entry((self.home / '.local/share/applications/darling-launcher.desktop').read_text())
         self.assertTrue(entry['Exec'].startswith('env DBX_CONTAINER_MANAGER=podman distrobox enter --no-tty --name new-box -- '), entry['Exec'])
@@ -811,7 +816,8 @@ esac
         result = subprocess.run(
             ['bash', str(self.repo / 'scripts/create-shortcuts.sh'),
              '--create', '--yes', '--distrobox', 'other-box'],
-            capture_output=True, text=True, env=env, check=False, cwd=str(self.repo))
+            capture_output=True, text=True, env=env, check=False,
+            stdin=subprocess.DEVNULL, cwd=str(self.repo))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ignoring container override 'other-box'", result.stderr)
         entry = parse_entry((self.home / '.local/share/applications/darling-launcher.desktop').read_text())
@@ -839,7 +845,8 @@ esac
         env.pop('DARLING_LOL_TOOLBOX', None)
         result = subprocess.run(
             ['bash', str(self.repo / 'scripts/create-shortcuts.sh'), '--create', '--yes'],
-            capture_output=True, text=True, env=env, check=False, cwd=str(self.repo))
+            capture_output=True, text=True, env=env, check=False,
+            stdin=subprocess.DEVNULL, cwd=str(self.repo))
         self.assertEqual(result.returncode, 0, result.stderr)
         entry = parse_entry((self.home / '.local/share/applications/darling-launcher.desktop').read_text())
         self.assertTrue(entry['Exec'].startswith('toolbox run -c tbx '), entry['Exec'])
