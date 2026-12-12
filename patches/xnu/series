@@ -53,3 +53,4 @@ pr382-darwin-raw-syscall-dispatch.patch
 pr392-ps-process-credentials.patch
 pr393-task-read-inspect-for-pid.patch
 pr389-xnu-max-protection.patch
+cpuid-trace-chain-single-step.patch

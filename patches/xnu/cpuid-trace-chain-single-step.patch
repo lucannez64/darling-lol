@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasilis Sakellariou Kyrou <billkyrou@gmail.com>
+Date: Sat, 12 Dec 2026 15:27:59 +0200
+Subject: xnu: step chained Group 1 cpuid sites with EFLAGS.TF instead of
+ dynamic DR
+
+Replace the ephemeral thread-local perf_event_open/ioctl/close hardware breakpoint in Group 1 chaining with EFLAGS.TF single-stepping on the triggering thread.
+
+On AMD hosts without hardware CPUID faulting, opening a fourth dynamic hardware breakpoint inside the SIGTRAP handler intermittently failed to trap sites 1..3 after site 0 hit, leaving a mixed Intel/AMD CPU brand string and host Family/Model/Stepping. Stepping through the 258-byte Group 1 window with EFLAGS.TF uses zero extra debug registers, zero syscalls/file descriptors inside the signal handler, and bounds stepping with a per-thread step limit.
+
+Forwarded: not-needed
+Signed-off-by: Vasilis Sakellariou Kyrou <billkyrou@gmail.com>
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c
+index d0b137237030861062ed96bc3fc33c3a3735ba6d..519debf6bbfda066d2e6aca03de10c7854d54e73 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c
+@@ -86,9 +86,11 @@ struct rclol_perf_event_attr {
+ 
+ #define RCLOL_PERF_TYPE_BREAKPOINT 5u
+ #define RCLOL_HW_BREAKPOINT_X      4u
++#define RCLOL_TRAP_TRACE           2     // si_code for single-step SIGTRAP (EFLAGS.TF)
+ #define RCLOL_TRAP_PERF            6     // si_code for perf-generated SIGTRAP
+-#define RCLOL_PERF_EVENT_IOC_MODIFY_ATTRIBUTES 0x4008240bUL
++#define RCLOL_EFLAGS_TF            0x100LL
+ #define RCLOL_CHAIN_SLOTS          32
++#define RCLOL_CHAIN_STEP_LIMIT     16384u
+ 
+ #define RCLOL_O_WRONLY  0x001
+ #define RCLOL_O_CREAT   0x040
+@@ -141,12 +143,13 @@ static int g_log_enabled = 0;
+ static int g_log_fd = -1;
+ 
+ // Chained Group 1 state: when mvg.framework is also mapped in LeagueofLegends,
+-// Group 1 uses only DR0 permanently (site 0) plus one ephemeral thread-local
+-// DR1 breakpoint stepping site 1 -> site 2 -> site 3 -> close, freeing DR2-DR3
+-// for mvg.framework's two cpuinfo helpers within the 4-DR hardware budget.
++// Group 1 uses only DR0 permanently (site 0) and steps through sites 1..3 on
++// the triggering thread with EFLAGS.TF (single-step), freeing DR1-DR3 for
++// mvg.framework's two cpuinfo helpers without opening or retargeting a fourth
++// perf_event breakpoint inside the signal handler.
+ struct rclol_chain_slot {
+ 	long tid;
+-	int fd;
++	unsigned int steps;
+ };
+ static struct rclol_site g_chain_sites[RCLOL_MAX_SITES];
+ static int g_chain_count = 0;
+@@ -644,94 +647,24 @@ static struct rclol_chain_slot* rclol_chain_slot_find_or_claim(long tid, int cla
+ 		long expected = 0;
+ 		if (__atomic_compare_exchange_n(&g_chain_slots[i].tid, &expected, tid,
+ 				0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+-			g_chain_slots[i].fd = -1;
++			g_chain_slots[i].steps = 0;
+ 			return &g_chain_slots[i];
+ 		}
+ 	}
+ 	return NULL;
+ }
+ 
+-static int rclol_chain_open_site(const struct rclol_site* next_site)
++static int rclol_chain_find_at_rip(unsigned long rip)
+ {
+-	struct rclol_perf_event_attr attr;
+-	rclol_init_bp_attr(&attr, next_site->runtime, next_site->cookie, 0);
+-	return (int) rclol_sys(__NR_perf_event_open, (long) &attr, 0, -1, -1, 0, 0);
+-}
+-
+-static int rclol_chain_retarget_site(int fd, const struct rclol_site* next_site)
+-{
+-	struct rclol_perf_event_attr attr;
+-	rclol_init_bp_attr(&attr, next_site->runtime, next_site->cookie, 0);
+-	if (fd >= 0 && rclol_sys(__NR_ioctl, fd, (long) RCLOL_PERF_EVENT_IOC_MODIFY_ATTRIBUTES,
+-			(long) &attr, 0, 0, 0) == 0)
+-		return fd;
+-	if (fd >= 0)
+-		rclol_sys(__NR_close, fd, 0, 0, 0, 0, 0);
+-	return rclol_chain_open_site(next_site);
+-}
+-
+-static void rclol_chain_advance(int chain_idx)
+-{
+-	long tid = rclol_gettid();
+-	if (chain_idx == 0) {
+-		struct rclol_chain_slot* slot = rclol_chain_slot_find_or_claim(tid, 1);
+-		if (!slot)
+-			return;
+-		if (slot->fd >= 0) {
+-			slot->fd = rclol_chain_retarget_site(slot->fd, &g_chain_sites[1]);
+-		} else {
+-			slot->fd = rclol_chain_open_site(&g_chain_sites[1]);
+-		}
+-		if (slot->fd < 0)
+-			__atomic_store_n(&slot->tid, 0, __ATOMIC_RELEASE);
+-	} else if (chain_idx > 0 && chain_idx + 1 < g_chain_count) {
+-		struct rclol_chain_slot* slot = rclol_chain_slot_find_or_claim(tid, 0);
+-		if (!slot)
+-			return;
+-		slot->fd = rclol_chain_retarget_site(slot->fd, &g_chain_sites[chain_idx + 1]);
+-		if (slot->fd < 0)
+-			__atomic_store_n(&slot->tid, 0, __ATOMIC_RELEASE);
+-	} else if (chain_idx + 1 == g_chain_count) {
+-		struct rclol_chain_slot* slot = rclol_chain_slot_find_or_claim(tid, 0);
+-		if (!slot)
+-			return;
+-		if (slot->fd >= 0) {
+-			rclol_sys(__NR_close, slot->fd, 0, 0, 0, 0, 0);
+-			slot->fd = -1;
+-		}
+-		__atomic_store_n(&slot->tid, 0, __ATOMIC_RELEASE);
++	for (int i = 0; i < g_chain_count; ++i) {
++		if (g_chain_sites[i].runtime == rip)
++			return i;
+ 	}
++	return -1;
+ }
+ 
+-bool rclol_cpuid_trace_handle(struct linux_siginfo* info, struct linux_ucontext* ctxt)
++static void rclol_emulate_cpuid_site(struct linux_gregset* r, struct rclol_site* site)
+ {
+-	if (!info || !ctxt)
+-		return false;
+-	if (info->si_code != RCLOL_TRAP_PERF)
+-		return false;
+-
+-	// si_value overlaps si_perf_data in the kernel siginfo (offset 24).
+-	unsigned long cookie = (unsigned long) info->si_value;
+-
+-	struct rclol_site* site = NULL;
+-	int chain_idx = -1;
+-	for (int i = 0; i < g_chain_count; ++i) {
+-		if (g_chain_sites[i].cookie == cookie) {
+-			site = &g_chain_sites[i];
+-			chain_idx = i;
+-			break;
+-		}
+-	}
+-	if (!site) {
+-		for (int i = 0; i < g_site_count; ++i) {
+-			if (g_sites[i].cookie == cookie) { site = &g_sites[i]; break; }
+-		}
+-	}
+-	if (!site)
+-		return false; // a perf SIGTRAP that isn't ours; let normal handling run
+-
+-	struct linux_gregset* r = &ctxt->uc_mcontext.gregs;
+-
+ 	// Emulate the instruction: run cpuid with the trapped eax/ecx, then let
+ 	// fake mode substitute the compatibility identity for the trapped leaves.
+ 	uint32_t in_eax = (uint32_t) r->rax;
+@@ -750,9 +683,7 @@ bool rclol_cpuid_trace_handle(struct linux_siginfo* info, struct linux_ucontext*
+ 	r->rdx = od;
+ 	r->rip += 2;  // skip the two-byte `0f a2`
+ 
+-	if (chain_idx >= 0)
+-		rclol_chain_advance(chain_idx);
+-
++	unsigned long cookie = site->cookie;
+ 	unsigned long n = site->hits++;
+ 	if (g_log_enabled) {
+ 		if (n < RCLOL_LOG_FIRST_N) {
+@@ -772,6 +703,99 @@ bool rclol_cpuid_trace_handle(struct linux_siginfo* info, struct linux_ucontext*
+ 			rclol_write_str(line);
+ 		}
+ 	}
++}
++
++static void rclol_chain_step_drain(struct rclol_chain_slot* slot, struct linux_gregset* r)
++{
++	int idx;
++	while ((idx = rclol_chain_find_at_rip((unsigned long) r->rip)) >= 0) {
++		rclol_emulate_cpuid_site(r, &g_chain_sites[idx]);
++		if (idx == 0)
++			slot->steps = 0;
++		if (idx + 1 == g_chain_count) {
++			r->efl &= ~RCLOL_EFLAGS_TF;
++			__atomic_store_n(&slot->tid, 0, __ATOMIC_RELEASE);
++			return;
++		}
++	}
++}
++
++static void rclol_chain_begin(struct linux_gregset* r)
++{
++	if (g_chain_count <= 1)
++		return;
++	long tid = rclol_gettid();
++	struct rclol_chain_slot* slot = rclol_chain_slot_find_or_claim(tid, 1);
++	if (!slot)
++		return;
++	slot->steps = 0;
++	r->efl |= RCLOL_EFLAGS_TF;
++	rclol_chain_step_drain(slot, r);
++}
++
++static bool rclol_chain_step_handle(struct linux_gregset* r)
++{
++	if (g_chain_count <= 1)
++		return false;
++	long tid = rclol_gettid();
++	struct rclol_chain_slot* slot = rclol_chain_slot_find_or_claim(tid, 0);
++	if (!slot)
++		return false;
++
++	if (rclol_chain_find_at_rip((unsigned long) r->rip) >= 0) {
++		rclol_chain_step_drain(slot, r);
++		return true;
++	}
++
++	if (++slot->steps >= RCLOL_CHAIN_STEP_LIMIT) {
++		r->efl &= ~RCLOL_EFLAGS_TF;
++		__atomic_store_n(&slot->tid, 0, __ATOMIC_RELEASE);
++		if (g_log_enabled) {
++			char line[128];
++			__simple_snprintf(line, sizeof(line),
++				"cpuid-trace: chain step limit (%u) reached tid=%ld rip=0x%lx\n",
++				RCLOL_CHAIN_STEP_LIMIT, tid, (unsigned long) r->rip);
++			rclol_write_str(line);
++		}
++	}
++	return true;
++}
++
++bool rclol_cpuid_trace_handle(struct linux_siginfo* info, struct linux_ucontext* ctxt)
++{
++	if (!info || !ctxt)
++		return false;
++
++	struct linux_gregset* r = &ctxt->uc_mcontext.gregs;
++	if (info->si_code == RCLOL_TRAP_TRACE)
++		return rclol_chain_step_handle(r);
++	if (info->si_code != RCLOL_TRAP_PERF)
++		return false;
++
++	// si_value overlaps si_perf_data in the kernel siginfo (offset 24).
++	unsigned long cookie = (unsigned long) info->si_value;
++
++	struct rclol_site* site = NULL;
++	int chain_idx = -1;
++	for (int i = 0; i < g_chain_count; ++i) {
++		if (g_chain_sites[i].cookie == cookie) {
++			site = &g_chain_sites[i];
++			chain_idx = i;
++			break;
++		}
++	}
++	if (!site) {
++		for (int i = 0; i < g_site_count; ++i) {
++			if (g_sites[i].cookie == cookie) { site = &g_sites[i]; break; }
++		}
++	}
++	if (!site)
++		return false; // a perf SIGTRAP that isn't ours; let normal handling run
++
++	rclol_emulate_cpuid_site(r, site);
++
++	if (chain_idx == 0)
++		rclol_chain_begin(r);
+ 
+ 	return true;
+ }
