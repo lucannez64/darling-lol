@@ -209,19 +209,20 @@ class RegionAndArgumentTests(unittest.TestCase):
         self.assertEqual(default.stdout.strip(), '0')
 
     def resolve_window_entries(self, *args, **env):
-        """parse_args + resolve_window_entries, printing the resolved value."""
+        """parse_args, printing the window entry choice."""
         flags = ' '.join(args)
         return run_sourced(
-            f'source "$INSTALLER"\nparse_args {flags}\nresolve_window_entries\n'
+            f'source "$INSTALLER"\nparse_args {flags}\n'
             'echo "$WINDOW_ENTRIES"',
             **env)
 
-    def test_a_gnome_session_creates_the_window_entries_by_default(self):
+    def test_a_gnome_session_keeps_the_window_entries_opt_in(self):
+        # They carry third-party product names, so even GNOME only gets them on request.
         for desktop in ('GNOME', 'ubuntu:GNOME', 'GNOME-Classic:GNOME', 'pop:GNOME'):
             with self.subTest(desktop=desktop):
                 result = self.resolve_window_entries(XDG_CURRENT_DESKTOP=desktop)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), '1')
+                self.assertEqual(result.stdout.strip(), '0')
 
     def test_other_sessions_keep_the_window_entries_off(self):
         for desktop in ('KDE', 'XFCE', 'Hyprland', ''):
@@ -230,7 +231,7 @@ class RegionAndArgumentTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), '0')
 
-    def test_an_explicit_choice_beats_the_gnome_default(self):
+    def test_an_explicit_choice_decides(self):
         off = self.resolve_window_entries('--no-window-entries', XDG_CURRENT_DESKTOP='GNOME')
         self.assertEqual(off.returncode, 0, off.stderr)
         self.assertEqual(off.stdout.strip(), '0')

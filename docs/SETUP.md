@@ -98,7 +98,7 @@ the basename of `argv[0]`, so that is the window class of the client the entry
 starts, while `Riot Client` is only its bundle display name.
 Region/locale remain the existing `RCLOL_REGION`/`RCLOL_LOCALE` options.
 
-### Named windows in the GNOME overview (GNOME default)
+### Named windows in the GNOME overview (opt-in)
 
 GNOME names and icons a window from the desktop entry whose `StartupWMClass`
 matches the window's `WM_CLASS`. Only the Riot Client startup window
@@ -111,32 +111,31 @@ League windows `League of Legends` and the Riot Client window `Riot Client` and
 give all three the launcher icon, or the custom icon passed with `--icon`; they
 also add `LoL`, `League` and `Riot` as search keywords of the launcher.
 
-Because only `gnome-shell` matches a window to an entry by `StartupWMClass`, the
-installer and the shortcut helpers create these entries in a GNOME session
-(`XDG_CURRENT_DESKTOP` contains `GNOME`) and skip them in every other session.
-The choice can be made explicitly either way:
+Only `gnome-shell` matches a window to an entry by `StartupWMClass`, so they
+only help in a GNOME session. The installer and `create-desktop-entry.sh` create
+them only when asked:
 
 ```sh
-./scripts/install-native.sh                      # GNOME: entries; other sessions: none
-./scripts/install-native.sh --no-window-entries  # never, not even on GNOME
-scripts/create-desktop-entry.sh --window-entries # also outside GNOME
-DARLING_LOL_WINDOW_ENTRIES=0 scripts/create-desktop-entry.sh   # same as --no-window-entries
+./scripts/install-native.sh --window-entries      # at install time
+scripts/create-desktop-entry.sh --window-entries  # later
+scripts/create-desktop-entry.sh --no-window-entries  # remove them again
 ```
 
-`scripts/create-shortcuts.sh` still asks before creating them in an interactive
-GNOME session, and takes the same two flags to skip the question.
+`DARLING_LOL_WINDOW_ENTRIES=1` is the same as `--window-entries`.
+`scripts/create-shortcuts.sh` asks before creating them in an interactive GNOME
+session, and takes the same two flags to skip the question.
 
 `scripts/update.sh` rebuilds and reinstalls the runtime and never rewrites
 shortcuts, so an installation made before these entries existed, or made from
 another session, picks them up by running `scripts/create-shortcuts.sh` or
-`scripts/create-desktop-entry.sh` once in the GNOME session.
+`scripts/create-desktop-entry.sh --window-entries` once in the GNOME session.
 
-These three files carry third-party product names, so they are only ever
-generated locally, never shipped: the launcher entry itself stays neutral and
-the repository commits no entry at all (see `docs/COMPLIANCE.md`; the Nix package
-and its checks are unchanged). Running the helper again with
-`--no-window-entries` removes the three entries it created, and so does running
-it in a session that is not GNOME. The helper leaves conflicting files
+The option is off by default because these three files carry third-party
+product names while the shipped launcher stays neutral; they are only ever
+generated locally, and the repository commits no entry at all (see
+`docs/COMPLIANCE.md`; the Nix package and its checks are unchanged). Running the
+helper again without `--window-entries` removes the three entries it created.
+The helper leaves conflicting files
 in place and reports them on stderr when window entries are enabled. The helper never
 extracts an icon from the game. Reopen the client after creating the entries:
 the shell matches a window to its entry when the window is created.

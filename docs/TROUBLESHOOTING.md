@@ -153,10 +153,10 @@ one in `scripts/install-native.sh`.
 - **The session line.** Every launch prints one `session: <desktop> (<type>)`
   line on stderr, for example `session: ubuntu:GNOME (wayland)`. Include it when
   reporting a window, focus or input problem.
-- **Named client windows.** The hidden window entries are created in a GNOME
-  session and skipped elsewhere, because only `gnome-shell` matches a window to
-  a desktop entry by `StartupWMClass`. See
-  [setup](SETUP.md#named-windows-in-the-gnome-overview-gnome-default).
+- **Named client windows.** The hidden window entries are opt-in
+  (`--window-entries`) and only help GNOME, because only `gnome-shell` matches a
+  window to a desktop entry by `StartupWMClass`. See
+  [setup](SETUP.md#named-windows-in-the-gnome-overview-opt-in).
   `darling-lol --doctor` reports them under *Desktop environment*, and warns
   when entries are installed in a session that cannot use them; remove them with
   `scripts/create-shortcuts.sh --no-window-entries`.

@@ -52,17 +52,12 @@ CONTAINER_INSTALL=0
 INSIDE_TOOLBOX=0
 CONTAINER_BACKEND=''
 TOOLBOX_RELEASE=''
-# 1 when the hidden League/Riot Client window entries will be created. They
-# only do something in GNOME, which matches windows to desktop entries by
-# StartupWMClass, so resolve_window_entries turns them on there and leaves them
-# off everywhere else. --window-entries/--no-window-entries and
-# DARLING_LOL_WINDOW_ENTRIES=1/0 decide instead of the session.
+# 1 when the hidden League/Riot Client window entries were requested
+# (--window-entries or DARLING_LOL_WINDOW_ENTRIES=1); never created by default,
+# because they carry third-party product names (docs/COMPLIANCE.md).
+# --no-window-entries or DARLING_LOL_WINDOW_ENTRIES=0 turn them off again.
 WINDOW_ENTRIES=0
-WINDOW_ENTRIES_EXPLICIT=0
-case ${DARLING_LOL_WINDOW_ENTRIES:-} in
-  1) WINDOW_ENTRIES=1; WINDOW_ENTRIES_EXPLICIT=1 ;;
-  0) WINDOW_ENTRIES=0; WINDOW_ENTRIES_EXPLICIT=1 ;;
-esac
+if [[ ${DARLING_LOL_WINDOW_ENTRIES:-0} == 1 ]]; then WINDOW_ENTRIES=1; fi
 YES=0
 NO_CONFIRM=0
 FAMILY=''
@@ -297,11 +292,11 @@ Options:
                       with --yes or without a terminal: ${DEFAULT_LOCALE})
                       A prefix that already ran the client keeps its saved
                       language unless RCLOL_LOCALE is exported at launch.
-      --window-entries  Create the hidden desktop entries that name and icon the
+      --window-entries  Also create hidden desktop entries that name and icon the
                       League client, game and Riot Client windows in the GNOME
-                      overview, whatever the session is (the default in a GNOME
-                      session; the launcher itself stays neutral)
-      --no-window-entries  Never create them, not even in a GNOME session
+                      overview (off by default; the launcher itself stays neutral)
+      --no-window-entries  Do not create them (the default); overrides
+                      DARLING_LOL_WINDOW_ENTRIES=1
   -h, --help          Show this help
 
 Environment:
@@ -312,9 +307,7 @@ Environment:
                              hosts (default: ${DEFAULT_FEDORA_RELEASE})
   DARLING_LOL_DESKTOP_ENTRY  Create the desktop entry without asking (1/0);
                              when unset, ask at the end of an interactive install
-  DARLING_LOL_WINDOW_ENTRIES Same as --window-entries when set to 1, same as
-                             --no-window-entries when set to 0; when unset, the
-                             entries follow the desktop session (GNOME only)
+  DARLING_LOL_WINDOW_ENTRIES Same as --window-entries when set to 1
   NO_COLOR                   Disable colored output
   XDG_CACHE_HOME             Where the install log is written
 EOF
@@ -326,8 +319,8 @@ parse_args() {
       -v|--verbose) VERBOSE=1 ;;
       -t|--toolbox) USE_TOOLBOX=1 ;;
       -y|--yes) YES=1 ;;
-      --window-entries) WINDOW_ENTRIES=1; WINDOW_ENTRIES_EXPLICIT=1 ;;
-      --no-window-entries) WINDOW_ENTRIES=0; WINDOW_ENTRIES_EXPLICIT=1 ;;
+      --window-entries) WINDOW_ENTRIES=1 ;;
+      --no-window-entries) WINDOW_ENTRIES=0 ;;
       --no-confirm) NO_CONFIRM=1 ;;
       --region)
         (( $# >= 2 )) || fail '--region requires a value.'
@@ -966,8 +959,8 @@ install_toolbox() {
   local args=(--no-confirm --region "$REGION" --locale "$LOCALE")
   if (( YES )); then args+=(--yes); fi
   if (( VERBOSE )); then args+=(--verbose); fi
-  # Pass the resolved choice either way: the container inherits the desktop
-  # session's variables, so the inner installer must not resolve it again.
+  # Pass the choice either way, so DARLING_LOL_WINDOW_ENTRIES inherited by the
+  # container cannot override a --no-window-entries given outside it.
   if (( WINDOW_ENTRIES )); then
     args+=(--window-entries)
   else
@@ -1437,30 +1430,6 @@ launcher_entry_uses_shortcut_script() {
   [[ -f $entry ]] && grep -q 'scripts/launch-shortcut.sh' "$entry"
 }
 
-# The hidden window entries only help GNOME: gnome-shell matches client windows
-# to desktop entries by StartupWMClass to name and icon them in the overview and
-# the dash. Other sessions ignore them. Kept identical to the check in
-# scripts/create-shortcuts.sh.
-is_gnome_session() {
-  case ${XDG_CURRENT_DESKTOP:-} in
-    *GNOME*|*gnome*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-# Decide the window entries when neither a flag nor DARLING_LOL_WINDOW_ENTRIES
-# said so: on in a GNOME session, off everywhere else.
-resolve_window_entries() {
-  if (( WINDOW_ENTRIES_EXPLICIT )); then
-    return 0
-  fi
-  if is_gnome_session; then
-    WINDOW_ENTRIES=1
-  else
-    WINDOW_ENTRIES=0
-  fi
-}
-
 create_desktop_entry() {
   local helper="$TARGET_DIR/build/runtime/tools/desktop-entry.py"
   local args=()
@@ -1643,7 +1612,6 @@ main() {
   trap 'printf "\n%s%s Unexpected failure at line %s: %s%s\n" "$RED" "$ICON_ERR" "$LINENO" "$BASH_COMMAND" "$RESET" >&2' ERR
 
   parse_args "$@"
-  resolve_window_entries
 
   CONTAINER_INSTALL=0
   if (( USE_TOOLBOX && ! INSIDE_TOOLBOX )); then

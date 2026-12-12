@@ -84,10 +84,10 @@ class CreateDesktopEntryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
-    def test_a_gnome_session_asks_for_the_window_entries(self):
+    def test_a_gnome_session_keeps_the_window_entries_opt_in(self):
         for desktop in ('GNOME', 'ubuntu:GNOME', 'pop:GNOME'):
             with self.subTest(desktop=desktop):
-                self.assertIn('--window-entries', self.run_entry_session(desktop=desktop))
+                self.assertNotIn('--window-entries', self.run_entry_session(desktop=desktop))
 
     def test_other_sessions_get_no_window_entries(self):
         for desktop in ('KDE', 'XFCE', 'Hyprland', ''):
