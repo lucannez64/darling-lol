@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 18:40:18 +0100
+Subject: fix(iokitd): publish per-prefix USB serials instead of the host's
+
+A USB device's serial is a real hardware identifier that the same device
+reports to every OS on the machine. iokitd now publishes a stand-in: a
+SHA-256 stream of the per-prefix identity salt, the vendor/product IDs
+and the real serial, shaped like the original. Without a salt the
+serial is left out, since an unsalted hash of a published algorithm
+would map back to the real value.
+
+Forwarded: not-needed
+Signed-off-by: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+
+diff --git a/src/HostUSBDevices.h b/src/HostUSBDevices.h
+index e1c555518b0b3282afc2c65f06f3c26dfd787bf7..e8e4e50194ae61efae21deffebca3ed3e610195a 100644
+--- a/src/HostUSBDevices.h
++++ b/src/HostUSBDevices.h
+@@ -147,6 +147,56 @@ inline uint32_t locationIdFromSysfsName(const std::string& name, uint32_t bus)
+ 	return location;
+ }
+ 
++// Builds a stand-in for a real USB serial from a pseudorandom byte stream, one
++// byte per character, so it keeps the shape a device of that model reports: a
++// serial made only of digits stays digits; one made only of hex digits stays
++// hex in the same case; otherwise digits stay digits, letters stay letters of
++// the same case, and the separators "-._: " are kept. Every other character
++// would be copied from the host as is, so a serial holding one (non-ASCII text,
++// other punctuation), or holding no letter or digit at all, gets no stand-in.
++// Returns an empty string then, and when the stream is shorter than the serial.
++inline std::string shapeSyntheticSerial(const std::string& real, const unsigned char* stream, size_t streamLen)
++{
++	if (streamLen < real.size())
++		return {};
++	bool digits = true, upperHex = true, lowerHex = true, anyAlnum = false;
++	for (unsigned char c : real)
++	{
++		bool digit = c >= '0' && c <= '9';
++		bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
++		if (!digit && !letter && (c == 0 || !std::strchr("-._: ", c)))
++			return {};
++		anyAlnum = anyAlnum || digit || letter;
++		digits = digits && digit;
++		upperHex = upperHex && (digit || (c >= 'A' && c <= 'F'));
++		lowerHex = lowerHex && (digit || (c >= 'a' && c <= 'f'));
++	}
++	if (!anyAlnum)
++		return {};
++	if (digits)
++		upperHex = lowerHex = false;
++	std::string out;
++	out.reserve(real.size());
++	for (size_t i = 0; i < real.size(); ++i)
++	{
++		unsigned char c = static_cast<unsigned char>(real[i]);
++		unsigned b = stream[i];
++		if (upperHex)
++			out.push_back("0123456789ABCDEF"[b % 16]);
++		else if (lowerHex)
++			out.push_back("0123456789abcdef"[b % 16]);
++		else if (c >= '0' && c <= '9')
++			out.push_back(static_cast<char>('0' + b % 10));
++		else if (c >= 'A' && c <= 'Z')
++			out.push_back(static_cast<char>('A' + b % 26));
++		else if (c >= 'a' && c <= 'z')
++			out.push_back(static_cast<char>('a' + b % 26));
++		else
++			out.push_back(static_cast<char>(c));
++	}
++	return out;
++}
++
+ inline std::vector<DeviceInfo> discoverFromDir(const std::string& baseDir)
+ {
+ 	std::vector<DeviceInfo> result;
+diff --git a/src/IOPlatformExpertDevice.h b/src/IOPlatformExpertDevice.h
+index 38ad635f8ccd0777339fd4b86fde3c2846dbe33f..24c2f67b7d36ddd1f818430ec4f8779e4cec66cd 100644
+--- a/src/IOPlatformExpertDevice.h
++++ b/src/IOPlatformExpertDevice.h
+@@ -18,4 +18,8 @@ public:
+ 	static void registerSelf(ServiceRegistry* targetServiceRegistry);
+ };
+ 
++// The per-prefix random salt in /private/etc/darling-identity-salt, created on first use.
++// False if it cannot be read or written. Every synthetic identifier derives from it.
++bool identitySalt(unsigned char salt[32]);
++
+ #endif
+diff --git a/src/IOPlatformExpertDevice.mm b/src/IOPlatformExpertDevice.mm
+index 132d48ad68ea7fcf4a361004aedd2033d50cd38c..9ffcec74dd44d904f35ee253f3abf4efa0c55950 100644
+--- a/src/IOPlatformExpertDevice.mm
++++ b/src/IOPlatformExpertDevice.mm
+@@ -38,7 +38,7 @@ NSDictionary* IOPlatformExpertDevice::matchingDictionary()
+ static const char identitySaltPath[] = "/private/etc/darling-identity-salt";
+ 
+ // Returns the stored 32-byte salt, creating it on first use. False if it cannot be read or written.
+-static bool identitySalt(unsigned char salt[32])
++bool identitySalt(unsigned char salt[32])
+ {
+ 	for (int attempt = 0; attempt < 2; attempt++)
+ 	{
+diff --git a/src/IOUSBHostDevice.mm b/src/IOUSBHostDevice.mm
+index 0b1f3264f9ceff2bb4bacf1c07a1dabee1b199b5..aee7007b11ba13b11b1370c9dc05bb559b6f648f 100644
+--- a/src/IOUSBHostDevice.mm
++++ b/src/IOUSBHostDevice.mm
+@@ -4,13 +4,54 @@
+ #import <Foundation/NSNumber.h>
+ #import <Foundation/NSString.h>
+ #include <IOKit/IOKitKeys.h>
++#include <CommonCrypto/CommonDigest.h>
+ #include <cstring>
+ #include <os/log.h>
+ #include <set>
++#include <vector>
++#include "IOPlatformExpertDevice.h"
++
++// A USB device's serial is a real hardware identifier: the same device reports it to every
++// OS on the machine. Publish a per-prefix stand-in instead, a SHA-256 stream of the identity
++// salt, a fixed string, the vendor/product IDs and the real serial, shaped like the original.
++// It stays stable for one device in one prefix and changes when the prefix identity is
++// regenerated. Without a salt there is no secret, and the published algorithm would let anyone
++// map a known serial to its stand-in, so the serial is left out.
++static std::string syntheticSerial(const HostUSBDevices::DeviceInfo& info)
++{
++	if (info.serial.empty())
++		return {};
++	unsigned char salt[32];
++	if (!identitySalt(salt))
++		return {};
++	static const char app[] = "darling-lol IOUSBHostDevice serial";
++	std::vector<unsigned char> stream;
++	for (uint32_t block = 0; stream.size() < info.serial.size(); ++block)
++	{
++		const unsigned char ids[8] = {
++			static_cast<unsigned char>(info.vendorId >> 8), static_cast<unsigned char>(info.vendorId),
++			static_cast<unsigned char>(info.productId >> 8), static_cast<unsigned char>(info.productId),
++			static_cast<unsigned char>(block >> 24), static_cast<unsigned char>(block >> 16),
++			static_cast<unsigned char>(block >> 8), static_cast<unsigned char>(block),
++		};
++		CC_SHA256_CTX ctx;
++		CC_SHA256_Init(&ctx);
++		CC_SHA256_Update(&ctx, salt, sizeof(salt));
++		CC_SHA256_Update(&ctx, app, sizeof(app));
++		CC_SHA256_Update(&ctx, ids, sizeof(ids));
++		CC_SHA256_Update(&ctx, info.serial.data(), static_cast<CC_LONG>(info.serial.size()));
++		unsigned char digest[CC_SHA256_DIGEST_LENGTH];
++		CC_SHA256_Final(digest, &ctx);
++		stream.insert(stream.end(), digest, digest + sizeof(digest));
++	}
++	std::memset(salt, 0, sizeof(salt));
++	return HostUSBDevices::shapeSyntheticSerial(info.serial, stream.data(), stream.size());
++}
+ 
+ IOUSBHostDevice::IOUSBHostDevice(const HostUSBDevices::DeviceInfo& info)
+ 	: m_info(info)
+ {
++	m_info.serial = syntheticSerial(info);
+ }
+ 
+ const char* IOUSBHostDevice::className() const
