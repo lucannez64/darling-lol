@@ -36,7 +36,8 @@
 # rcodesign. Cache: $DARLING_SIGN_CACHE, else /var/cache/darling-lol/signed for
 # root and ~/.cache/darling-lol/signed otherwise. It is used only when owned by
 # the caller and not writable by group or others, one directory per signed root,
-# and pruned to the binaries the root still has.
+# and pruned to the binaries the root still has. Each run writes the paths it
+# restored to `restored` in that directory and prints where, even with --quiet.
 #
 # Exit: 0 all good, 1 some file failed, 2 usage/setup error.
 
@@ -633,6 +634,22 @@ for root in sys.argv[1:]:
         if res['trust_hash']:
             trust_lines.append(f'{res["trust_hash"]} 1\n')
     prune_cache(cache_dir, kept_paths, new_entries)
+    # Name every file this run restored from the cache, even under --quiet, so a
+    # restore that replaced a freshly installed binary can be traced (issue #444).
+    restored_paths = sorted(res['new_index'][1] for res in results if res['restored'])
+    restored_list = os.path.join(cache_dir, 'restored') if cache_dir else ''
+    if restored_list and not restored_paths:
+        try:
+            os.unlink(restored_list)
+        except OSError:
+            pass
+    elif restored_list:
+        try:
+            with open(restored_list, 'w', encoding='utf-8', errors='surrogateescape') as handle:
+                handle.writelines(path + '\n' for path in restored_paths)
+            sys.stdout.write(f'restored {len(restored_paths)} cached signed copies under {root}; list: {restored_list}\n')
+        except OSError as exc:
+            sys.stderr.write(f'sign-darling-runtime.sh: cannot write {restored_list}: {exc}\n')
 
 if trust_lines:
     with open(TRUST_ENTRIES, 'a', encoding='utf-8') as handle:
