@@ -34,7 +34,9 @@ class SocketInterfaceList(unittest.TestCase):
     def test_each_interface_gets_a_link_record(self):
         self.assertIn('dl->sdl_family = AF_LINK;', self.lines)
         self.assertIn('dl->sdl_type = IFT_ETHER;', self.lines)
-        self.assertIn('if (__real_ioctl(fd, LINUX_SIOCGIFHWADDR, &hw) == 0 && hw.lifr_addr.sa_family == LINUX_ARPHRD_ETHER)', self.lines)
+        # The address is the per-prefix one (test_hardware_identifiers.py).
+        self.assertIn('if (__real_ioctl(fd, LINUX_SIOCGIFHWADDR, &hw) == 0 && hw.lifr_addr.sa_family == LINUX_ARPHRD_ETHER', self.lines)
+        self.assertIn('&& darling_identity_mac(curr->lifr_name, name_len,', self.lines)
 
     def test_ipv4_record_is_a_darwin_sockaddr(self):
         self.assertIn('ifr->ifr_addr.sa_len = sizeof(struct sockaddr_in);', self.lines)
