@@ -170,6 +170,7 @@ class OverlayStampTests(unittest.TestCase):
     def test_non_builder_tools_do_not_invalidate_the_stamp(self):
         non_builders = (
             'tools/run-riot-client.sh',
+            'tools/krisp-voice-guard.py',
             'tools/session-supervisor.py',
             'tools/doctor.py',
             'tools/runtime-sign-stamp.py',

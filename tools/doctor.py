@@ -47,6 +47,7 @@ ENV_ALLOWLIST = (
     'RCLOL_REGION',
     'RCLOL_LOCALE',
     'RCLOL_CDN_IPV4_ONLY',
+    'RCLOL_KRISP_VOICE_GUARD',
     'RCLOL_RECOVER_STALE_CLIENT',
     'RCLOL_CLIENT_IN_GAME_TRICKS',
     'RCLOL_HIDE_LEAGUE_SPLASH',
@@ -343,6 +344,41 @@ def probe_perf_event_open():
     return errno.errorcode.get(code, str(code))
 
 
+def _krisp_voice_guard():
+    """krisp-voice-guard.py next to this file (source or rendered copy), or None."""
+    path = Path(__file__).resolve().parent / 'krisp-voice-guard.py'
+    try:
+        spec = importlib.util.spec_from_file_location('darling_lol_krisp_voice_guard', path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except (OSError, ImportError, SyntaxError, AttributeError):
+        return None
+
+
+def krisp_voice_state(prefix, env=None, proc_root=Path('/proc')):
+    """Host CPU vendor and League voice noise-suppression preference (issue #443)."""
+    env = os.environ if env is None else env
+    guard_disabled = (env.get('RCLOL_KRISP_VOICE_GUARD') or '1') == '0'
+    guard = _krisp_voice_guard()
+    if guard is None:
+        return {
+            'cpu_vendor': '',
+            'noise_suppression': None,
+            'preferences_path': '',
+            'guard_disabled': guard_disabled,
+        }
+    vendor = guard.cpu_vendor(Path(proc_root) / 'cpuinfo')
+    pref_path = guard.preferences_path(prefix)
+    enabled = guard.noise_suppression_enabled(pref_path)
+    return {
+        'cpu_vendor': vendor,
+        'noise_suppression': enabled,
+        'preferences_path': str(pref_path),
+        'guard_disabled': guard_disabled,
+    }
+
+
 def _platform_tool():
     """configure-darling-platform.py next to this file (source or rendered copy), or None."""
     path = Path(__file__).resolve().parent / 'configure-darling-platform.py'
@@ -562,6 +598,7 @@ def gather(prefix=None, env=None, proc_root=Path('/proc'), sys_root=Path('/sys')
         'overlay_stamp': {'path': str(overlay_stamp), 'found': overlay_stamp.is_file()},
         'tools':{name: which(name) for name in ('xprop', 'xdpyinfo', 'vulkaninfo', 'dmesg', 'coredumpctl')},
         'gamemode': gamemode_state(env, which),
+        'krisp_voice': krisp_voice_state(prefix, env, proc_root),
     }
 
 
@@ -895,6 +932,37 @@ def check_gamemode(facts):
     return 'ok', 'GameMode is used (%s)' % state['gamemoderun']
 
 
+def check_krisp_voice(facts):
+    """Warn on non-Intel CPUs when Krisp voice noise suppression is enabled (issue #443)."""
+    state = facts.get('krisp_voice') or {}
+    vendor = state.get('cpu_vendor') or ''
+    if not vendor:
+        return 'ok', 'CPU vendor unavailable; skipping Krisp voice noise suppression check'
+    if vendor == 'GenuineIntel':
+        return 'ok', 'Intel CPU (%s); Krisp voice noise suppression is supported' % vendor
+    enabled = state.get('noise_suppression')
+    if enabled is True:
+        pref = state.get('preferences_path') or (
+            'Applications/League of Legends.app/Contents/LoL/Config/LCULocalPreferences.yaml')
+        if state.get('guard_disabled'):
+            guard_note = (
+                'RCLOL_KRISP_VOICE_GUARD=0 disables the launcher guard; unset it or set '
+                'noiseSuppressionEnabled: false under lol-premade-voice in %s' % pref)
+        else:
+            guard_note = (
+                'The launcher disables it before startup (set RCLOL_KRISP_VOICE_GUARD=0 to '
+                'opt out), or set noiseSuppressionEnabled: false under lol-premade-voice in %s '
+                'and keep Noise Suppression off in League Voice settings' % pref)
+        return 'warn', (
+            'Non-Intel CPU (%s) with voice noiseSuppressionEnabled: true: Krisp\'s bundled '
+            'macOS Intel MKL aborts RiotClientServices ("CPU 0 is not supported." -> SIGABRT) '
+            'when voice connects (issue #443). %s' % (vendor, guard_note))
+    if enabled is False:
+        return 'ok', 'Non-Intel CPU (%s) with voice noiseSuppressionEnabled: false' % vendor
+    return 'ok', ('Non-Intel CPU (%s); LCULocalPreferences.yaml absent or '
+                  'noiseSuppressionEnabled unset' % vendor)
+
+
 CHECKS = (
     ('kernel', 'Kernel', check_kernel),
     ('memory', 'Memory', check_memory),
@@ -911,6 +979,7 @@ CHECKS = (
     ('psr', 'Panel self-refresh', check_psr),
     ('perf_event_paranoid', 'Perf event access', check_perf_event_paranoid),
     ('perf_event_open', 'Perf event syscall', check_perf_event_open),
+    ('krisp_voice', 'Krisp voice noise suppression', check_krisp_voice),
     ('gamemode', 'GameMode', check_gamemode),
     ('platform_identity', 'Platform identity', check_platform_identity),
     ('runtime_signing', 'Runtime signing', check_runtime_signing),
