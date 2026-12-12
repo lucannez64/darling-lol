@@ -150,6 +150,15 @@ example with your chosen unicast OUI). It only affects a missing ROM; run
 `scripts/clean-prefix.sh` to regenerate an existing one. An OUI does not make a
 generated identity Apple-issued.
 
+USB devices are published with their host vendor, product and string
+descriptors, but never with the host serial: a peripheral reports the same
+serial to every OS on the machine. iokitd publishes a stand-in derived from the
+per-prefix salt in `private/etc/darling-identity-salt` (the one the host-derived
+UUID and serial use), the vendor and product IDs and the real serial. It keeps
+the original's length and character classes, stays stable for one device in one
+prefix, and changes when `scripts/clean-prefix.sh` removes the salt. When no
+salt can be read or created, the device has no serial.
+
 Provisioning replaces the known shared serial `C02ZL0GVMD6N` and UUID
 `6F3B2A1E-8C4D-4E5F-9A7B-1D2C3E4F5A6B`, along with the latter's derived fields
 (including a standalone `system-id` or `provisioning_UDID` derived from it).

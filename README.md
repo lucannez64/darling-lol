@@ -1,3 +1,9 @@
+> [!CAUTION]
+>
+> # Riot bans accounts that play through Darling-LoL
+>
+> **Every account you log in with on this machine can be permanently banned, new ones included, even in the tutorial or vs AI.** Riot's macOS integrity check flags Darling on every session, and it cannot be fixed for now. Only use accounts you accept to lose.
+
 <div align="center">
   <img width="150" height="150" alt="darling-lol" src="darling-lol.png" />
   <h3>Darling-LoL</h3>
@@ -19,7 +25,7 @@
 > - **DO NOT play ranked.**
 > - **DO NOT use your main account.**
 >
-> _Note: Currently triggering 3-Day Suspensions ("UNSUPPORTED_THIRD_PARTY_TOOLS"). DON'T USE IT RN._
+> _Note: Riot's penalty is "UNSUPPORTED_THIRD_PARTY_TOOLS", from 3-day suspensions to permanent bans of every account used on the machine. DON'T USE IT RN._
 >
 > **3. Continuity:** If discontinued, patches remain available under their upstream licenses, and the original integration tooling under GPL-3.0.
 >
