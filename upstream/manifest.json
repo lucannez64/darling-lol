@@ -187,7 +187,7 @@
       "revision": "5549ac4cd2db923c256f016a1381b3bfb716730a",
       "repository": "https://github.com/darlinghq/darling-iokitd.git",
       "series": "patches/iokitd/series",
-      "modified_files": 17,
+      "modified_files": 18,
       "new_files": [
         "src/IOPlatformExpertDevice.h",
         "src/IOPlatformExpertDevice.mm",
@@ -211,7 +211,8 @@
         "src/IODTNVRAM.mm",
         "src/HostUSBDevices.h",
         "src/IOUSBHostDevice.h",
-        "src/IOUSBHostDevice.mm"
+        "src/IOUSBHostDevice.mm",
+        "src/DisplayIdentity.h"
       ]
     },
     {
@@ -383,7 +384,9 @@
         "darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/thread_selfusage.h",
         "darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c",
         "darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/darwin_syscall_trap.h",
-        "darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c"
+        "darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c",
+        "darling/src/libsystem_kernel/emulation/include/common/identity_mac.h",
+        "darling/src/libsystem_kernel/emulation/src/common/identity_mac.c"
       ]
     },
     {

@@ -15,3 +15,5 @@ pr344-kern-bootargs-iodevicetree.patch
 pr347-iokitd-dt-nvram-secure-boot.patch
 pr348-iokitd-secure-boot-policy-override.patch
 pr382-darwin-raw-syscall-dispatch.patch
+usb-serial-identity.patch
+edid-serial-identity.patch

@@ -184,6 +184,98 @@ int main(int argc, char** argv) {{
             (usb_dir / '1-3' / 'devnum').write_text('7\n')
             subprocess.run([str(exe), '7'], check=True)
 
+    def test_published_usb_serial_is_a_salted_stand_in(self):
+        # The host serial is a real hardware identifier, so the published
+        # device carries a per-prefix stand-in and never the sysfs value.
+        mm = new_file_from_patch(IOKITD_PATCH, 'src/IOUSBHostDevice.mm')
+        ctor = mm[mm.index('IOUSBHostDevice::IOUSBHostDevice('):]
+        ctor = ctor[:ctor.index('\n}\n')]
+        self.assertIn('m_info.serial = syntheticSerial(info);', ctor)
+
+        synth = mm[mm.index('static std::string syntheticSerial('):]
+        synth = synth[:synth.index('\n}\n')]
+        # No salt, no serial: an unsalted hash of a published algorithm maps
+        # back to the real value.
+        self.assertRegex(synth, r'if \(!identitySalt\(salt\)\)\s*return \{\};')
+        for part in ('CC_SHA256_Update(&ctx, salt, sizeof(salt));',
+                     'info.vendorId >> 8', 'info.productId >> 8',
+                     'CC_SHA256_Update(&ctx, info.serial.data()',
+                     'HostUSBDevices::shapeSyntheticSerial(info.serial'):
+            self.assertIn(part, synth)
+        # The properties read only m_info, which the constructor rewrote.
+        props = mm[mm.index('NSDictionary* IOUSBHostDevice::getProperties()'):]
+        self.assertNotIn('info.serial', props.replace('m_info.serial', ''))
+
+        # The salt is the one IOPlatformExpertDevice derives the platform
+        # UUID and serial from, shared through its header.
+        iokitd = IOKITD_PATCH.read_text()
+        self.assertIn('bool identitySalt(unsigned char salt[32]);', iokitd)
+        self.assertNotIn('static bool identitySalt(', iokitd)
+
+    @unittest.skipUnless(shutil.which('c++'), 'no C++ compiler')
+    def test_synthetic_usb_serial_keeps_the_shape_of_the_real_one(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'HostUSBDevices.h').write_text(
+                new_file_from_patch(IOKITD_PATCH, 'src/HostUSBDevices.h')
+            )
+            cpp = root / 'check.cpp'
+            exe = root / 'check'
+            cpp.write_text('''
+#include "HostUSBDevices.h"
+#include <cassert>
+#include <cctype>
+#include <string>
+using HostUSBDevices::shapeSyntheticSerial;
+
+static std::string shape(const std::string& real, unsigned char seed) {
+    unsigned char stream[256];
+    for (unsigned i = 0; i < sizeof(stream); ++i) stream[i] = (unsigned char)(seed + i * 37);
+    return shapeSyntheticSerial(real, stream, sizeof(stream));
+}
+static bool all(const std::string& s, int (*pred)(int)) {
+    for (unsigned char c : s) if (!pred(c)) return false;
+    return !s.empty();
+}
+static int upperHex(int c) { return isdigit(c) || (c >= 'A' && c <= 'F'); }
+static int lowerHex(int c) { return isdigit(c) || (c >= 'a' && c <= 'f'); }
+
+int main() {
+    // Upper-case hex stays upper-case hex of the same length, and changes.
+    std::string hex = shape("0123ABCDEF4567", 1);
+    assert(hex.size() == 14 && all(hex, upperHex) && hex != "0123ABCDEF4567");
+    // Lower-case hex stays lower-case hex.
+    assert(all(shape("a1b2c3d4", 2), lowerHex));
+    // Mixed serials keep each character class and the separators.
+    std::string mixed = shape("SN-12x.Q9", 3);
+    assert(mixed.size() == 9);
+    assert(isupper((unsigned char)mixed[0]) && isupper((unsigned char)mixed[1]));
+    assert(mixed[2] == '-' && mixed[6] == '.');
+    assert(isdigit((unsigned char)mixed[3]) && isdigit((unsigned char)mixed[4]));
+    assert(islower((unsigned char)mixed[5]) && isdigit((unsigned char)mixed[8]));
+    // The same stream gives the same value; another stream another value.
+    assert(shape("SN123456", 4) == shape("SN123456", 4));
+    assert(shape("SN123456", 4) != shape("SN123456", 5));
+    // Digits only stays digits only, never hex letters.
+    std::string numeric = shape("12345678", 7);
+    assert(numeric.size() == 8);
+    for (unsigned char c : numeric) assert(isdigit(c));
+    // A serial with a character that would be copied as is (non-ASCII text,
+    // other punctuation) or with no letter or digit gets no stand-in.
+    assert(shape("\\xe8\\xae\\xbe\\xe5\\xa4\\x87A1", 8).empty());
+    assert(shape("AB#12", 9).empty());
+    assert(shape("----", 10).empty());
+    assert(shape(std::string("AB\\0" "12", 5), 11).empty());
+    // A stream shorter than the serial yields nothing rather than a prefix.
+    unsigned char few[2] = {1, 2};
+    assert(shapeSyntheticSerial("ABCDEF", few, sizeof(few)).empty());
+    assert(shape("", 6).empty());
+    return 0;
+}
+''')
+            subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', str(cpp), '-o', str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
     @unittest.skipUnless(shutil.which('c++'), 'no C++ compiler')
     def test_discovery_recovers_devices_added_after_an_empty_scan(self):
         # iokitd's refresh loop relies on discover() re-reading sysfs each call,
