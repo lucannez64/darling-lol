@@ -658,26 +658,44 @@ int main(void) {{
         attr_end = src.index('#define RCLOL_O_WRONLY')
         attr_defs = src[attr_start:attr_end]
 
-        bp_start = src.index('static void rclol_init_bp_attr(')
-        bp_end = src.index('int rclol_cpuid_trace_arm(')
-        bp_helper = src[bp_start:bp_end]
-
         chain_start = src.index('static struct rclol_chain_slot* rclol_chain_slot_find_or_claim(')
-        chain_end = src.index('bool rclol_cpuid_trace_handle(')
-        chain_helpers = src[chain_start:chain_end]
+        chain_end = src.index('unsigned long rclol_cpuid_trace_hits(')
+        chain_and_handler = src[chain_start:chain_end]
 
         harness = f"""
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
-#define __NR_perf_event_open 298
-#define __NR_ioctl 16
-#define __NR_close 3
+#define RCLOL_IMAGE_TEXT_BASE 0x100000000UL
 #define RCLOL_MAX_SITES 4
+#define RCLOL_LOG_FIRST_N 64
+#define __simple_snprintf snprintf
 
 {attr_defs}
+
+struct linux_siginfo {{
+    int si_signo;
+    int si_errno;
+    int si_code;
+    unsigned long si_value;
+}};
+
+struct linux_gregset {{
+    long long r8, r9, r10, r11, r12, r13, r14, r15, rdi, rsi, rbp, rbx;
+    long long rdx, rax, rcx, rsp, rip, efl;
+}};
+
+struct linux_mcontext {{
+    struct linux_gregset gregs;
+}};
+
+struct linux_ucontext {{
+    struct linux_mcontext uc_mcontext;
+}};
 
 struct rclol_site {{
     unsigned long cookie;
@@ -686,56 +704,38 @@ struct rclol_site {{
 }};
 struct rclol_chain_slot {{
     long tid;
-    int fd;
+    unsigned int steps;
 }};
+static struct rclol_site g_sites[RCLOL_MAX_SITES];
+static int g_site_count = 0;
 static struct rclol_site g_chain_sites[RCLOL_MAX_SITES];
 static int g_chain_count = 0;
 static struct rclol_chain_slot g_chain_slots[RCLOL_CHAIN_SLOTS];
+static int g_fake = 1;
+static int g_log_enabled = 0;
 
 static long cur_tid = 101;
 static long rclol_gettid(void) {{ return cur_tid; }}
+static unsigned long long rclol_monotonic_ns(void) {{ return 0; }}
+static void rclol_write_str(const char* s) {{ (void) s; }}
 
-static int next_fd = 20;
-static int fail_ioctl = 0;
-static int open_count = 0;
-static int ioctl_count = 0;
-static int close_count = 0;
-static unsigned long last_bp_addr = 0;
-static unsigned long last_cookie = 0;
-static int last_inherit = -1;
-static int last_closed_fd = -1;
-
-static long rclol_sys(long nr, long a1, long a2, long a3, long a4, long a5, long a6) {{
-    (void)a4; (void)a5; (void)a6;
-    if (nr == __NR_perf_event_open) {{
-        const struct rclol_perf_event_attr* a = (const struct rclol_perf_event_attr*) a1;
-        open_count++;
-        last_bp_addr = a->bp_addr;
-        last_cookie = a->sig_data;
-        last_inherit = (int) a->inherit;
-        return next_fd++;
-    }}
-    if (nr == __NR_ioctl) {{
-        assert((unsigned long) a2 == RCLOL_PERF_EVENT_IOC_MODIFY_ATTRIBUTES);
-        ioctl_count++;
-        if (fail_ioctl)
-            return -22;
-        const struct rclol_perf_event_attr* a = (const struct rclol_perf_event_attr*) a3;
-        last_bp_addr = a->bp_addr;
-        last_cookie = a->sig_data;
-        last_inherit = (int) a->inherit;
-        return 0;
-    }}
-    if (nr == __NR_close) {{
-        close_count++;
-        last_closed_fd = (int) a1;
-        return 0;
-    }}
-    return -1;
+static void rclol_cpuid_trace_spoof(uint32_t leaf, uint32_t subleaf,
+    uint32_t* eax, uint32_t* ebx, uint32_t* ecx, uint32_t* edx)
+{{
+    (void) subleaf;
+    *eax = 0x55000000u | (leaf & 0xffu);
+    *ebx = 0x66000000u | (leaf & 0xffu);
+    *ecx = 0x77000000u | (leaf & 0xffu);
+    *edx = 0x88000000u | (leaf & 0xffu);
 }}
 
-{bp_helper}
-{chain_helpers}
+{chain_and_handler}
+
+static void init_ctx(struct linux_ucontext* uc, unsigned long rip, uint32_t leaf) {{
+    memset(uc, 0, sizeof(*uc));
+    uc->uc_mcontext.gregs.rip = (long long) rip;
+    uc->uc_mcontext.gregs.rax = (long long) leaf;
+}}
 
 int main(void) {{
     g_chain_count = 4;
@@ -745,45 +745,86 @@ int main(void) {{
         g_chain_sites[i].hits = 0;
     }}
 
-    /* Thread 101 hits site 0 -> opens thread-local (inherit=0) DR1 for site 1. */
-    cur_tid = 101;
-    rclol_chain_advance(0);
-    assert(open_count == 1 && last_inherit == 0);
-    assert(last_bp_addr == g_chain_sites[1].runtime && last_cookie == g_chain_sites[1].cookie);
-    int fd101 = g_chain_slots[0].fd;
-    assert(g_chain_slots[0].tid == 101 && fd101 == 20);
+    /* Unrelated TRAP_TRACE on a thread with no active chain must pass through. */
+    struct linux_siginfo si;
+    struct linux_ucontext uc101, uc202;
+    cur_tid = 999;
+    memset(&si, 0, sizeof(si));
+    si.si_code = RCLOL_TRAP_TRACE;
+    init_ctx(&uc101, 0x9000UL, 0);
+    assert(!rclol_cpuid_trace_handle(&si, &uc101));
 
-    /* Concurrent thread 202 hits site 0 -> gets its own independent slot and fd. */
+    /* Thread 101 hits site 0 (TRAP_PERF) -> emulates cpuid, claims slot, sets EFLAGS.TF. */
+    cur_tid = 101;
+    si.si_code = RCLOL_TRAP_PERF;
+    si.si_value = g_chain_sites[0].cookie;
+    init_ctx(&uc101, g_chain_sites[0].runtime, 0x80000002u);
+    assert(rclol_cpuid_trace_handle(&si, &uc101));
+    assert(uc101.uc_mcontext.gregs.rax == 0x55000002LL);
+    assert((unsigned long) uc101.uc_mcontext.gregs.rip == g_chain_sites[0].runtime + 2UL);
+    assert((uc101.uc_mcontext.gregs.efl & RCLOL_EFLAGS_TF) != 0);
+    assert(g_chain_slots[0].tid == 101);
+
+    /* Concurrent thread 202 hits site 0 -> gets its own independent slot and TF. */
     cur_tid = 202;
-    rclol_chain_advance(0);
-    assert(open_count == 2 && g_chain_slots[1].tid == 202 && g_chain_slots[1].fd == 21);
+    init_ctx(&uc202, g_chain_sites[0].runtime, 0x80000002u);
+    assert(rclol_cpuid_trace_handle(&si, &uc202));
+    assert((uc202.uc_mcontext.gregs.efl & RCLOL_EFLAGS_TF) != 0);
+    assert(g_chain_slots[1].tid == 202);
 
-    /* Thread 101 hits site 1 -> ioctl retargets fd 20 to site 2 without opening a new fd. */
+    /* Thread 101 single-steps an intermediate instruction -> consumed, TF stays set. */
     cur_tid = 101;
-    rclol_chain_advance(1);
-    assert(ioctl_count == 1 && open_count == 2 && close_count == 0);
-    assert(last_bp_addr == g_chain_sites[2].runtime && last_cookie == g_chain_sites[2].cookie);
+    si.si_code = RCLOL_TRAP_TRACE;
+    uc101.uc_mcontext.gregs.rip = (long long) (g_chain_sites[0].runtime + 8UL);
+    assert(rclol_cpuid_trace_handle(&si, &uc101));
+    assert((uc101.uc_mcontext.gregs.efl & RCLOL_EFLAGS_TF) != 0);
+    assert(g_chain_slots[0].steps == 1);
 
-    /* Thread 101 hits site 2 with ioctl failing -> closes fd 20 and reopens fd 22 for site 3. */
-    fail_ioctl = 1;
-    rclol_chain_advance(2);
-    assert(close_count == 1 && last_closed_fd == 20 && open_count == 3);
-    assert(g_chain_slots[0].fd == 22 && last_bp_addr == g_chain_sites[3].runtime);
-    fail_ioctl = 0;
-
-    /* Thread 101 hits site 3 -> closes fd 22 and releases slot 0 cleanly. */
-    rclol_chain_advance(3);
-    assert(close_count == 2 && last_closed_fd == 22);
-    assert(g_chain_slots[0].tid == 0 && g_chain_slots[0].fd == -1);
+    /* Thread 101 reaches sites 1, 2, then 3 -> emulates each, clears TF and frees slot on site 3. */
+    const uint32_t leaves[3] = {{ 0x80000003u, 0x80000004u, 0x00000001u }};
+    for (int i = 1; i < 4; ++i) {{
+        uc101.uc_mcontext.gregs.rip = (long long) g_chain_sites[i].runtime;
+        uc101.uc_mcontext.gregs.rax = (long long) leaves[i - 1];
+        assert(rclol_cpuid_trace_handle(&si, &uc101));
+        assert(uc101.uc_mcontext.gregs.rax == (long long) (0x55000000u | (leaves[i - 1] & 0xffu)));
+        assert((unsigned long) uc101.uc_mcontext.gregs.rip == g_chain_sites[i].runtime + 2UL);
+        if (i < 3) {{
+            assert((uc101.uc_mcontext.gregs.efl & RCLOL_EFLAGS_TF) != 0);
+            assert(g_chain_slots[0].tid == 101);
+        }} else {{
+            assert((uc101.uc_mcontext.gregs.efl & RCLOL_EFLAGS_TF) == 0);
+            assert(g_chain_slots[0].tid == 0);
+        }}
+    }}
     /* Thread 202's slot is untouched. */
-    assert(g_chain_slots[1].tid == 202 && g_chain_slots[1].fd == 21);
+    assert(g_chain_slots[1].tid == 202);
 
-    /* Thread 202 completes sites 1 -> 2 -> 3 and releases slot 1 cleanly. */
+    /* Thread 202 hits the step limit without reaching site 3 -> clears TF and releases slot. */
     cur_tid = 202;
-    rclol_chain_advance(1);
-    rclol_chain_advance(2);
-    rclol_chain_advance(3);
-    assert(g_chain_slots[1].tid == 0 && g_chain_slots[1].fd == -1);
+    uc202.uc_mcontext.gregs.rip = (long long) (g_chain_sites[0].runtime + 0x10UL);
+    for (unsigned int s = 0; s < RCLOL_CHAIN_STEP_LIMIT; ++s) {{
+        assert(rclol_cpuid_trace_handle(&si, &uc202));
+    }}
+    assert((uc202.uc_mcontext.gregs.efl & RCLOL_EFLAGS_TF) == 0);
+    assert(g_chain_slots[1].tid == 0);
+
+    /* Immediately adjacent chain sites (0 bytes apart) are drained in one pass. */
+    for (int i = 0; i < 4; ++i) {{
+        g_chain_sites[i].cookie = 0x3000UL + (unsigned long) i * 2UL;
+        g_chain_sites[i].runtime = 0x4000UL + (unsigned long) i * 2UL;
+        g_chain_sites[i].hits = 0;
+    }}
+    cur_tid = 303;
+    si.si_code = RCLOL_TRAP_PERF;
+    si.si_value = g_chain_sites[0].cookie;
+    init_ctx(&uc101, g_chain_sites[0].runtime, 0x80000002u);
+    assert(rclol_cpuid_trace_handle(&si, &uc101));
+    assert((unsigned long) uc101.uc_mcontext.gregs.rip == g_chain_sites[3].runtime + 2UL);
+    assert((uc101.uc_mcontext.gregs.efl & RCLOL_EFLAGS_TF) == 0);
+    for (int i = 0; i < 4; ++i)
+        assert(g_chain_sites[i].hits == 1);
+    for (int i = 0; i < RCLOL_CHAIN_SLOTS; ++i)
+        assert(g_chain_slots[i].tid == 0);
     return 0;
 }}
 """
