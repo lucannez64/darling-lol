@@ -86,6 +86,27 @@ fi
 case "$memory_bytes" in ''|*[!0-9]*) ;; *) export RCLOL_MEMORY_BYTES="$memory_bytes";; esac
 export RCLOL_GPU_NAME="$gpu_name"
 export RCLOL_GPU_VRAM_MB="$gpu_vram"
+# The host CPU vendor from a cpuinfo file. $1 replaces /proc/cpuinfo in tests.
+rclol_host_cpu_vendor() {
+ awk -F': *' '/^vendor_id/ {print $2; exit}' "$1" 2>/dev/null
+}
+# Intel MKL, bundled inside some voice SDKs, identifies the CPU with cpuid and ships no
+# non-Intel fallback, because macOS never ran on AMD. On a host whose real vendor is not
+# GenuineIntel MKL therefore rejects the CPU and leaves the SDK uninitialised; its caller
+# ignores that failure and corrupts memory, aborting the process (issue #443). This does not
+# depend on which identity the profile presents, so it applies under profile=host as well,
+# where the same MKL build fails just the same. Fails open when the vendor cannot be read.
+# RCLOL_DENY_IMAGES is the generic mechanism in dyld; image names are policy, so they live
+# here.
+rclol_host_cpu_vendor_now=$(rclol_host_cpu_vendor "${RCLOL_CPUINFO:-/proc/cpuinfo}") ||
+	rclol_host_cpu_vendor_now=
+if [ -n "$rclol_host_cpu_vendor_now" ] && [ "$rclol_host_cpu_vendor_now" != GenuineIntel ]; then
+ if [ -n "${RCLOL_DENY_IMAGES:-}" ]; then
+  export RCLOL_DENY_IMAGES="${RCLOL_DENY_IMAGES}:libkrisp-audio-sdk"
+ else
+  export RCLOL_DENY_IMAGES="libkrisp-audio-sdk"
+ fi
+fi
 # True when the host has a DRM card and every card is NVIDIA (vendor 0x10de), so not on
 # a hybrid laptop. $1 replaces /sys/class/drm in tests.
 host_gpus_all_nvidia() {
