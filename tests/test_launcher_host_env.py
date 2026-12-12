@@ -544,20 +544,31 @@ class ToolboxNvidia(HostEnvFixture):
         values = self.launch()
         self.assertEqual(values['__EGL_VENDOR_LIBRARY_FILENAMES'], 'unset')
 class DenyImages(HostEnvFixture):
-    """The loader deny list is set only when the compat identity contradicts the host.
+    """The loader deny list is set only where a bundled SDK is certain to fail on the host.
 
     Intel MKL, bundled in the Krisp voice SDK, identifies the CPU with cpuid. Under the
     compat identity an AMD host contradicts it, MKL refuses the CPU and the SDK is used
-    anyway, which aborts the Riot Client in champ select (issue #443). Refusing the load is
-    only correct where that failure is certain, so an Intel host must not be affected.
+    anyway, which aborts the Riot Client in champ select (issue #443). The Voicemod SDK runs
+    AVX2 instructions unconditionally, so on a host without AVX2 the Riot Client dies with
+    SIGILL when Play is clicked (issue #447). Refusing a load is only correct where that
+    failure is certain, so a host that can run the SDK must not be affected.
     """
 
     BLOCK = launcher_text('rclol_host_cpu_vendor() {', '# True when the host has a DRM card')
     TAIL = 'printf "%s\\n" "${RCLOL_DENY_IMAGES-unset}"'
 
-    def exported(self, vendor, profile='compat', preset=None):
+    AVX2 = 'fpu sse sse2 avx f16c fma avx2 bmi2'
+    NO_AVX2 = 'fpu sse sse2 avx f16c'
+
+    def exported(self, vendor, profile='compat', preset=None, flags=None):
         cpuinfo = Path(self.tmp.name) / 'cpuinfo'
-        cpuinfo.write_text('processor\t: 0\nvendor_id\t: %s\n' % vendor)
+        text = 'processor\t: 0\nvendor_id\t: %s\n' % vendor
+        if flags is not None:
+            text += 'flags\t\t: %s\n' % flags
+        # A second CPU with different flags must not change the answer: only the first
+        # flags line is read, like the vendor.
+        text += 'processor\t: 1\nvendor_id\t: %s\nflags\t\t: %s\n' % (vendor, self.AVX2)
+        cpuinfo.write_text(text)
         extra = {'profile': profile, 'RCLOL_CPUINFO': str(cpuinfo)}
         if preset is not None:
             extra['RCLOL_DENY_IMAGES'] = preset
@@ -577,6 +588,38 @@ class DenyImages(HostEnvFixture):
     def test_appends_to_an_existing_list(self):
         self.assertEqual(self.exported('AuthenticAMD', preset='other-lib'),
                          'other-lib:libkrisp-audio-sdk')
+
+    def test_voicemod_denied_without_avx2(self):
+        # Ivy Bridge, the host of issue #447: AVX but no AVX2.
+        self.assertEqual(self.exported('GenuineIntel', flags=self.NO_AVX2), 'libVoicemodUSDK')
+
+    def test_voicemod_kept_with_avx2(self):
+        self.assertEqual(self.exported('GenuineIntel', flags=self.AVX2), 'unset')
+
+    def test_avx2_is_matched_as_a_whole_flag(self):
+        # avx2 must be its own word; avx512 or a vendor flag that contains it does not count.
+        self.assertEqual(self.exported('GenuineIntel', flags='avx avx512f xavx2x'),
+                         'libVoicemodUSDK')
+
+    def test_voicemod_denied_under_the_host_identity_too(self):
+        # The missing instructions are a hardware limit, whichever identity is presented.
+        self.assertEqual(self.exported('GenuineIntel', profile='host', flags=self.NO_AVX2),
+                         'libVoicemodUSDK')
+
+    def test_both_images_denied_on_an_amd_host_without_avx2(self):
+        # An AMD FX or Phenom host hits both failures.
+        self.assertEqual(self.exported('AuthenticAMD', flags=self.NO_AVX2),
+                         'libkrisp-audio-sdk:libVoicemodUSDK')
+
+    def test_voicemod_appends_to_an_existing_list(self):
+        self.assertEqual(self.exported('GenuineIntel', preset='other-lib', flags=self.NO_AVX2),
+                         'other-lib:libVoicemodUSDK')
+
+    def test_cpuinfo_without_flags_stays_silent(self):
+        cpuinfo = Path(self.tmp.name) / 'cpuinfo'
+        cpuinfo.write_text('processor\t: 0\nvendor_id\t: GenuineIntel\n')
+        self.assertEqual(self.run_block(self.BLOCK, self.TAIL,
+                                        profile='compat', RCLOL_CPUINFO=str(cpuinfo)), 'unset')
 
     def test_missing_cpuinfo_stays_silent(self):
         missing = str(Path(self.tmp.name) / 'absent')
