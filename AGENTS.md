@@ -200,9 +200,9 @@ guest probes; do not run the guest probes on your own.
 
 - Desktop window entries are opt-in (`--window-entries` or
   `DARLING_LOL_WINDOW_ENTRIES=1`; `--no-window-entries` turns them off), hidden
-  (`NoDisplay=true`), and use `StartupWMClass` values `LeagueClientUx`,
-  `LeagueofLegends` and `Riot Client`. The launcher itself matches
-  `RiotClientServices`. The installer and `create-desktop-entry.sh` never
+  (`NoDisplay=true`), and use `StartupWMClass` values
+  `LeagueClientUx`, `LeagueofLegends` and `Riot Client`.
+  The launcher itself matches `RiotClientServices`. The installer and `create-desktop-entry.sh` never
   create them by default; only the interactive `create-shortcuts.sh` offers
   them in a GNOME session. They are generated locally only: no entry is
   committed and the launcher entry keeps no third-party product name.
