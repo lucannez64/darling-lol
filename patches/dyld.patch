@@ -460,7 +460,7 @@ index 43fe9ba..ced0f7b 100644
  
  	const char*							getInstallPath() const;
 diff --git a/src/dyldAPIs.cpp b/src/dyldAPIs.cpp
-index 428f08f..555ed8f 100644
+index 428f08f..596d1da 100644
 --- a/src/dyldAPIs.cpp
 +++ b/src/dyldAPIs.cpp
 @@ -127,6 +127,7 @@ static int sLastErrorNo;
@@ -480,3 +480,73 @@ index 428f08f..555ed8f 100644
  #endif
  #pragma clang diagnostic pop
  #endif //DEPRECATED_APIS_SUPPORTED
+@@ -1512,6 +1515,51 @@ bool static callerIsNonOSApp(void* callerAddress, const char** shortName)
+ }
+ #endif
+ 
++// darling-lol: refuse an image whose CPU-feature dispatch cannot succeed on this host.
++//
++// Some third-party SDKs bundle Intel MKL, which identifies the CPU with cpuid. When the
++// compatibility CPU identity contradicts the host's real vendor, MKL rejects the CPU and
++// leaves the SDK uninitialised; callers that do not check for that failure then use the
++// broken handle and corrupt memory, aborting the process. Refusing the load makes the image
++// absent instead, which is the case those callers already handle.
++//
++// RCLOL_DENY_IMAGES is a ':'-separated list of substrings matched against the requested
++// path. Nothing here names an application, a vendor or a CPU: the launcher sets the variable
++// only when the presented identity contradicts the host's real one, so a host where the SDK
++// initialises correctly is left untouched.
++static bool rclolImageDenied(const char* path)
++{
++	static const char kName[] = "RCLOL_DENY_IMAGES";
++	const char** entry;
++	const char* list = NULL;
++
++	for ( entry = dyld::gLinkContext.envp; (entry != NULL) && (*entry != NULL); ++entry ) {
++		if ( (strncmp(*entry, kName, sizeof(kName) - 1) == 0) && ((*entry)[sizeof(kName) - 1] == '=') ) {
++			list = &(*entry)[sizeof(kName)];
++			break;
++		}
++	}
++	if ( (list == NULL) || (list[0] == '\0') )
++		return false;
++
++	size_t pathLength = strlen(path);
++	while ( *list != '\0' ) {
++		const char* end = strchr(list, ':');
++		size_t length = (end != NULL) ? (size_t)(end - list) : strlen(list);
++		if ( (length > 0) && (length <= pathLength) ) {
++			for ( size_t offset = 0; offset + length <= pathLength; ++offset ) {
++				if ( strncmp(&path[offset], list, length) == 0 )
++					return true;
++			}
++		}
++		if ( end == NULL )
++			break;
++		list = end + 1;
++	}
++	return false;
++}
++
++
+ void* dlopen_internal(const char* path, int mode, void* callerAddress)
+ {
+ 	if ( dyld::gLogAPIs )
+@@ -1536,7 +1584,16 @@ void* dlopen_internal(const char* path, int mode, void* callerAddress)
+ 		else
+ 			return RTLD_DEFAULT;
+ 	}
+-	
++
++	// darling-lol: see rclolImageDenied(). Checked before the lock so a refused load costs
++	// nothing and cannot interact with dlopen's own locking.
++	if ( rclolImageDenied(path) ) {
++		if ( dyld::gLogAPIs )
++			dyld::log("rclol: refusing dlopen of %s\n", path);
++		dlerrorSet("image not supported on this host CPU");
++		return NULL;
++	}
++
+ 	// acquire global dyld lock (dlopen is special - libSystem glue does not do locking)
+ 	bool lockHeld = false;
+ 	if ( (dyld::gLibSystemHelpers != NULL) && (dyld::gLibSystemHelpers->version >= 4) ) {
