@@ -14,30 +14,41 @@ Forwarded: not-needed
 Signed-off-by: lucannez64 <58551020+lucannez64@users.noreply.github.com>
 
 diff --git a/src/HostUSBDevices.h b/src/HostUSBDevices.h
-index e1c555518b0b3282afc2c65f06f3c26dfd787bf7..1cb6e59bb35432a56c10c5b6f58fb10dc772eac4 100644
+index e1c555518b0b3282afc2c65f06f3c26dfd787bf7..e8e4e50194ae61efae21deffebca3ed3e610195a 100644
 --- a/src/HostUSBDevices.h
 +++ b/src/HostUSBDevices.h
-@@ -147,6 +147,45 @@ inline uint32_t locationIdFromSysfsName(const std::string& name, uint32_t bus)
+@@ -147,6 +147,56 @@ inline uint32_t locationIdFromSysfsName(const std::string& name, uint32_t bus)
  	return location;
  }
  
 +// Builds a stand-in for a real USB serial from a pseudorandom byte stream, one
 +// byte per character, so it keeps the shape a device of that model reports: a
-+// serial made only of hex digits stays hex in the same case; otherwise digits
-+// stay digits, letters stay letters of the same case, and any other character
-+// (a dash, a dot) is kept. Returns an empty string when the stream is shorter
-+// than the serial.
++// serial made only of digits stays digits; one made only of hex digits stays
++// hex in the same case; otherwise digits stay digits, letters stay letters of
++// the same case, and the separators "-._: " are kept. Every other character
++// would be copied from the host as is, so a serial holding one (non-ASCII text,
++// other punctuation), or holding no letter or digit at all, gets no stand-in.
++// Returns an empty string then, and when the stream is shorter than the serial.
 +inline std::string shapeSyntheticSerial(const std::string& real, const unsigned char* stream, size_t streamLen)
 +{
 +	if (streamLen < real.size())
 +		return {};
-+	bool upperHex = true, lowerHex = true;
++	bool digits = true, upperHex = true, lowerHex = true, anyAlnum = false;
 +	for (unsigned char c : real)
 +	{
 +		bool digit = c >= '0' && c <= '9';
++		bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
++		if (!digit && !letter && (c == 0 || !std::strchr("-._: ", c)))
++			return {};
++		anyAlnum = anyAlnum || digit || letter;
++		digits = digits && digit;
 +		upperHex = upperHex && (digit || (c >= 'A' && c <= 'F'));
 +		lowerHex = lowerHex && (digit || (c >= 'a' && c <= 'f'));
 +	}
++	if (!anyAlnum)
++		return {};
++	if (digits)
++		upperHex = lowerHex = false;
 +	std::string out;
 +	out.reserve(real.size());
 +	for (size_t i = 0; i < real.size(); ++i)

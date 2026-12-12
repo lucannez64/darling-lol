@@ -256,6 +256,16 @@ int main() {
     // The same stream gives the same value; another stream another value.
     assert(shape("SN123456", 4) == shape("SN123456", 4));
     assert(shape("SN123456", 4) != shape("SN123456", 5));
+    // Digits only stays digits only, never hex letters.
+    std::string numeric = shape("12345678", 7);
+    assert(numeric.size() == 8);
+    for (unsigned char c : numeric) assert(isdigit(c));
+    // A serial with a character that would be copied as is (non-ASCII text,
+    // other punctuation) or with no letter or digit gets no stand-in.
+    assert(shape("\\xe8\\xae\\xbe\\xe5\\xa4\\x87A1", 8).empty());
+    assert(shape("AB#12", 9).empty());
+    assert(shape("----", 10).empty());
+    assert(shape(std::string("AB\\0" "12", 5), 11).empty());
     // A stream shorter than the serial yields nothing rather than a prefix.
     unsigned char few[2] = {1, 2};
     assert(shapeSyntheticSerial("ABCDEF", few, sizeof(few)).empty());
