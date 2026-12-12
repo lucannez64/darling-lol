@@ -8,10 +8,11 @@ import sys
 import tempfile
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import patch_file, patched_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
+import iridium_identity  # noqa: E402
 import llvm_tools  # noqa: E402
 
 COMPONENT = 'src/external/metal/deps/indium'
@@ -274,21 +275,20 @@ SKIP = prerequisites()
 
 class Iridium1623BuiltinsTests(unittest.TestCase):
     def test_patch_handles_16_23_parameter_kinds(self):
-        patch = patch_file('metal--deps--indium').read_text()
-        section = patch.split('diff --git a/src/iridium/air.cpp b/src/iridium/air.cpp\n', 1)[1]
-        section = section.split('\ndiff --git ', 1)[0]
-        added = ''.join(line[1:] + '\n' for line in section.splitlines() if line.startswith('+'))
+        # #412: upstream Iridium carries the compute positions, threadgroup storage and barriers; the indium
+        # queue adds base_vertex/base_instance (pr243-base-vertex-1623). Check the file as built.
+        added = patched_text('metal--deps--indium', 'src/iridium/air.cpp')
         for token in (
             '"air.base_vertex"',
             '"air.base_instance"',
             '"air.thread_position_in_threadgroup"',
             '"air.threadgroup_position_in_grid"',
-            'SPIRV::BuiltinID::LocalInvocationId',
-            'SPIRV::BuiltinID::WorkgroupId',
-            'SPIRVOp::UConvert',
+            'BuiltinID::LocalInvocationId',
+            'BuiltinID::WorkgroupId',
+            'Opcode::UConvert',
             'StorageClass::Workgroup',
             '"air.wg.barrier"',
-            'SPIRVOp::ControlBarrier',
+            'Opcode::ControlBarrier',
         ):
             self.assertIn(token, added)
 
@@ -311,7 +311,8 @@ class Iridium1623BuiltinsTests(unittest.TestCase):
             translator = work / 'translate'
             subprocess.run(['clang++', '-O0', '-std=c++17', '-w',
                             f'-DHOST_LLVM_LIBNAME="{library}"',
-                            '-DIRIDIUM_SOURCE_HASH="host-test-translator-identity"',
+                            # iridium.cpp includes the <iridium-id.hpp> CMake generates (#412)
+                            iridium_identity.write_headers(tree, work / 'generated'),
                             '-I' + llvm_tools.config('--includedir'),
                             '-I' + str(tree / 'include'), '-I' + str(tree / 'private-include'),
                             str(ROOT / 'tools/riot-air-translate-check.cpp'),

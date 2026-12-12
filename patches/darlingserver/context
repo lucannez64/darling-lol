@@ -1,3 +1,2 @@
 # Sections written with more context than git's default (docs/PATCH_QUEUE.md).
-duct-tape/src/locks.c 16
 internal-include/darlingserver/registry.hpp 13

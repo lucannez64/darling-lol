@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:04:31 +0100
+Subject: perf(OpenGL): make an X11 display registration on its first use
+
+cocotron's X11Display calls CGLRegisterNativeDisplay in every AppKit
+process, and most of them never draw with OpenGL. Registering loads the
+host EGL with its vendor driver and initializes the X11 display.
+
+CGLRegisterNativeDisplay now only notes the display. The first reader of
+the registered display (pixel formats, contexts, windows, per-connection
+displays, renderer info, the fullscreen connection) makes the registration
+once; concurrent first readers wait for it. Until then the noted display
+still chooses the vendor when anything else loads EGL, and making no
+context current does not load EGL. CGLRegisterNativeDisplayForPlatform
+(Wayland) stays immediate, as its caller reports a failure, and drops a
+noted X11 registration.
+
+darling-lol carried this before the ecc27af9 rebase.
+
+Origin: darling-lol tests/test_opengl_lazy_egl.py
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/src/frameworks/OpenGL/OpenGL.c b/src/frameworks/OpenGL/OpenGL.c
+index 0c738b4afb41b0c204407cff1d8dc6aefc360c58..736a3490009e54549fcb2277a7707fa0d53b668e 100644
+--- a/src/frameworks/OpenGL/OpenGL.c
++++ b/src/frameworks/OpenGL/OpenGL.c
+@@ -444,7 +444,7 @@ static void load_native_egl(void *native_display, EGLenum platform) {
+         // glvnd read the variable now, once, before it is removed again.
+         if (handle && restricted)
+             p_eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+-        native_egl_loaded = handle != NULL;
++        __atomic_store_n(&native_egl_loaded, handle != NULL, __ATOMIC_RELEASE);
+     }
+     if (restricted)
+         host_unsetenv("__EGL_VENDOR_LIBRARY_FILENAMES");
+@@ -467,10 +467,33 @@ static int native_egl_load(void *native_display, EGLenum platform) {
+     return loaded;
+ }
+ 
++// darling-lol: every AppKit process registers its X11 connection when it makes
++// its X11Display, and most of them never draw with OpenGL; registering loads
++// the host EGL with its vendor driver and initializes the display. So an X11
++// registration (CGLRegisterNativeDisplay) is only noted, and made on the first
++// use of the registered display (complete_deferred_registration). Until then
++// the noted display still picks the vendor when anything else loads EGL.
++// deferred_registration_pending is set and cleared under
++// deferred_registration_lock and cleared only after the registration is made,
++// so a reader that sees it clear sees the registered display.
++static pthread_mutex_t deferred_registration_lock = PTHREAD_MUTEX_INITIALIZER;
++static void *deferred_native_display;
++static int deferred_registration_pending;
++
++static void *deferred_registration_display(void) {
++    if (!__atomic_load_n(&deferred_registration_pending, __ATOMIC_ACQUIRE))
++        return NULL;
++    pthread_mutex_lock(&deferred_registration_lock);
++    void *native_display = deferred_registration_pending ? deferred_native_display : NULL;
++    pthread_mutex_unlock(&deferred_registration_lock);
++    return native_display;
++}
++
+ // Every entry point that can reach EGL before a context or a window exists
+ // checks this; contexts and windows only exist once EGL has been loaded.
+ static int native_egl_available(void) {
+-    return native_egl_load(NULL, 0);
++    void *pending = deferred_registration_display();
++    return native_egl_load(pending, pending ? EGL_PLATFORM_X11_KHR : 0);
+ }
+ 
+ static EGLDisplay display;
+@@ -921,6 +944,20 @@ static CGLError register_native_display(void *native_display, EGLenum platform)
+     return kCGLNoError;
+ }
+ 
++// darling-lol: makes the noted X11 registration, once. Every reader of the
++// registered display calls this first, without holding registration_lock.
++static void complete_deferred_registration(void) {
++    if (!__atomic_load_n(&deferred_registration_pending, __ATOMIC_ACQUIRE))
++        return;
++    pthread_mutex_lock(&deferred_registration_lock);
++    if (deferred_registration_pending) {
++        register_native_display(deferred_native_display, EGL_PLATFORM_X11_KHR);
++        deferred_native_display = NULL;
++        __atomic_store_n(&deferred_registration_pending, 0, __ATOMIC_RELEASE);
++    }
++    pthread_mutex_unlock(&deferred_registration_lock);
++}
++
+ // A fullscreen context draws into a window of the process's own window-system
+ // connection, so its EGL display has to be that connection's: the platform
+ // EGL picks by itself (X11 whenever DISPLAY is set) is not necessarily the
+@@ -933,6 +970,7 @@ enum { kConnectionKindX11 = 1, kConnectionKindWayland = 2 };
+ extern int _CGSNativeConnectionKind(void);
+ 
+ static void register_connection_display(void) {
++    complete_deferred_registration();
+     pthread_mutex_lock(&registration_lock);
+     int registered = display != EGL_NO_DISPLAY;
+     pthread_mutex_unlock(&registration_lock);
+@@ -954,19 +992,33 @@ static void register_connection_display(void) {
+     }
+ }
+ 
++// darling-lol: noted only, see deferred_registration_lock. A later registration replaces it.
+ CGLError CGLRegisterNativeDisplay(void *native_display) {
+-    return register_native_display(native_display, EGL_PLATFORM_X11_KHR);
++    if (!native_display)
++        return kCGLBadConnection;
++    pthread_mutex_lock(&deferred_registration_lock);
++    deferred_native_display = native_display;
++    __atomic_store_n(&deferred_registration_pending, 1, __ATOMIC_RELEASE);
++    pthread_mutex_unlock(&deferred_registration_lock);
++    return kCGLNoError;
+ }
+ 
+ // For backends whose native display is not an X11 Display, such as Wayland.
++// Made at once: the caller reports a failure, and it replaces a noted X11 registration.
+ CGLError CGLRegisterNativeDisplayForPlatform(void *native_display, unsigned int platform) {
+-    return register_native_display(native_display, (EGLenum) platform);
++    pthread_mutex_lock(&deferred_registration_lock);
++    deferred_native_display = NULL;
++    __atomic_store_n(&deferred_registration_pending, 0, __ATOMIC_RELEASE);
++    CGLError error = register_native_display(native_display, (EGLenum) platform);
++    pthread_mutex_unlock(&deferred_registration_lock);
++    return error;
+ }
+ 
+ static struct _CGLDisplay* getCGLDisplay(CGSConnectionID cid)
+ {
+     struct _CGLDisplay* rv;
+ 
++    complete_deferred_registration();
+     if (!native_egl_available())
+         return NULL;
+ 
+@@ -1181,6 +1233,7 @@ static CGLWindowRef createWindow(EGLDisplay owner, EGLConfig owner_config, void
+ }
+ 
+ CGLWindowRef CGLGetWindow(void *native_window) {
++    complete_deferred_registration();
+     pthread_mutex_lock(&registration_lock);
+     EGLDisplay owner = display;
+     EGLConfig owner_config = config;
+@@ -1206,6 +1259,7 @@ CGLWindowRef CGLGetWindowWithAlpha(void *native_window, unsigned long visual_id)
+         EGL_NONE
+     };
+ 
++    complete_deferred_registration();
+     pthread_mutex_lock(&registration_lock);
+     EGLDisplay owner = display;
+     pthread_mutex_unlock(&registration_lock);
+@@ -1402,6 +1456,9 @@ static void initDefaultBuffers(CGLContextObj context, EGLSurface surface);
+ // The EGL part of making context current on this thread.
+ static CGLError bindCurrentContext(CGLContextObj context) {
+     // A context exists only if EGL was loaded, and without EGL nothing can be current.
++    // darling-lol: so making no context current does not load EGL for a noted registration.
++    if (!context && !__atomic_load_n(&native_egl_loaded, __ATOMIC_ACQUIRE))
++        return kCGLNoError;
+     if (!native_egl_available())
+         return context ? kCGLBadContext : kCGLNoError;
+     if (!p_eglBindAPI(EGL_OPENGL_API))
+@@ -2236,6 +2293,7 @@ CGLError CGLChoosePixelFormat(
+ 
+     int count = attributes_count(attrs);
+ 
++    complete_deferred_registration();
+     pthread_mutex_lock(&registration_lock);
+     format->egl_display = display;
+     format->egl_config = config;
+@@ -2415,6 +2473,7 @@ static CGLError createContext(CGLPixelFormatObj pixelFormat, CGLContextObj share
+     if (resultp == NULL)
+         return kCGLBadAddress;
+     *resultp = NULL;
++    complete_deferred_registration();
+     if (!native_egl_available())
+         return kCGLBadConnection;
+ 
+@@ -6070,6 +6129,7 @@ static int describeHostRenderer(struct cgl_renderer *out) {
+     static EGLDisplay cached_display = EGL_NO_DISPLAY;
+     static int cached_valid;
+ 
++    complete_deferred_registration();
+     pthread_mutex_lock(&registration_lock);
+     EGLDisplay wanted = display;
+     pthread_mutex_unlock(&registration_lock);

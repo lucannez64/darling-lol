@@ -34,7 +34,7 @@ static int sys_getgid(void) { return 20; }
 static int dserver_rpc_process_uidgid(int32_t pid, int32_t* uid, int32_t* gid) {
 	if (pid == 1) { *uid = 0; *gid = 0; return 0; }          /* launchd */
 	if (pid == 7) { *uid = 278; *gid = 278; return 0; }      /* daemon with UserName */
-	if (pid == 9) { *uid = -1; *gid = -1; return 0; }        /* no credentials */
+	if (pid == 9) { *uid = -2; *gid = -2; return 0; }        /* nobody: ids are unsigned */
 	if (pid == 8) return -22;                                /* server error */
 	return ESRCH;                                            /* unknown/exited */
 }
@@ -45,7 +45,8 @@ int main(void) {
 	darling_process_uidgid(7, &uid, &gid); assert(uid == 278 && gid == 278);
 	darling_process_uidgid(42, &uid, &gid); assert(uid == 501 && gid == 20);
 	darling_process_uidgid(8, &uid, &gid); assert(uid == 501 && gid == 20);
-	darling_process_uidgid(9, &uid, &gid); assert(uid == 501 && gid == 20);
+	/* #412: upstream xnu 31198b9c trusts the reply code, not the sign: -2 is nobody */
+	darling_process_uidgid(9, &uid, &gid); assert(uid == -2 && gid == -2);
 	return 0;
 }
 ''')
@@ -57,7 +58,7 @@ int main(void) {
         self.assertNotIn('sys_getuid()', shortinfo)
 
         load_proc = function(self.patched('xnu', SYSCTL_PROC), 'load_proc')
-        self.assertIn('darling_process_uidgid(kinfo->kinfo.kp_proc.p_pid, &uid, &gid);', load_proc)
+        self.assertIn('darling_process_uidgid(__simple_atoi(name, NULL), &uid, &gid);', load_proc)
         self.assertNotIn('static int uid', load_proc)
         self.assertNotIn('everything is owned by us', load_proc)
         # KERN_PROC_UID / KERN_PROC_RUID filter on the per-process value.
@@ -68,10 +69,7 @@ int main(void) {
         rpc = self.patched('darlingserver', 'scripts/generate-rpc-wrappers.py')
         calls = rpc.split('\ncalls = [', 1)[1].split('\n]\n', 1)[0]
         names = re.findall(r"^\t\('(\w+)',", calls, re.M)
-        # Appended after the last upstream-era call: later calls may follow,
-        # but nothing may be inserted before it (call numbers must not shift).
-        self.assertEqual(names.index('process_uidgid'), names.index('trustcache_contains') + 1,
-                         'append new calls to keep numbering stable')
+        # #412: upstream darlingserver carries the call and owns its number.
         self.assertEqual(names.count('process_uidgid'), 1)
 
         call = self.patched('darlingserver', 'src/call.cpp')
@@ -82,12 +80,10 @@ int main(void) {
         self.assertIn('code = ESRCH;', body)
 
     def test_fork_child_inherits_executable_path(self):
+        # #412: upstream darlingserver sets it when the fork child checks in.
         process = self.patched('darlingserver', 'src/process.cpp')
-        ctor = process.split('DarlingServer::Process::Process(ID id', 1)[1]
-        ctor = ctor.split('DarlingServer::Process::Process(KernelProcessConstructorTag', 1)[0]
-        parent_block = ctor.split('if (parentProcess) {', 1)[1]
-        self.assertIn('std::shared_lock parentLock(parentProcess->_rwlock);', parent_block)
-        self.assertIn('_executablePath = parentProcess->_executablePath;', parent_block)
+        fork_branch = process.split('} else if (isFork) {', 1)[1].split('\n\t}\n', 1)[0]
+        self.assertIn('setExecutablePath(parent->executablePath());', fork_branch)
 
 
 if __name__ == '__main__':

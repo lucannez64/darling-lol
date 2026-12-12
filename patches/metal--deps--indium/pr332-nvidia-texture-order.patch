@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:54:53 +0100
+Subject: perf(nvidia): order textures by their last use instead of a timeline
+ each
+
+Each texture owned a timeline semaphore that every submission using it
+waited on and signalled. On NVIDIA each semaphore costs interrupt time
+for as long as it exists: the kernel module walks its listeners on
+every non-stall interrupt, and a League match keeps thousands of
+textures.
+
+On NVIDIA (or with /tmp/metal-no-texture-timelines) textures now create
+none. A texture records the completion signal (its command queue's
+timeline and value) of the last submission that used it, and the next
+submission waits for that, once per semaphore at the highest value.
+The completion value is reserved before the textures are acquired,
+still under the graphics queue mutex. The signal sits in the last batch,
+where the texture signal was, so the order is the same as before.
+Indium-kit's extended-range textures keep a timeline, since their
+present signals it. Other vendors are unchanged;
+/tmp/metal-texture-timelines forces the timelines back.
+
+Origin: other, darling-lol pull request #332 (merged as 6b54b07), redone for upstream's per-queue submission
+Forwarded: no
+Co-authored-by: Salty <99386653+PjSalty@users.noreply.github.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/private-include/indium/device.private.hpp b/private-include/indium/device.private.hpp
+index 9efc346fab8b040c37821562c9b38581f3713b89..e1df1efc5f2e9a449519f49b845cb86a3dca66a7 100644
+--- a/private-include/indium/device.private.hpp
++++ b/private-include/indium/device.private.hpp
+@@ -167,6 +167,8 @@ namespace Indium {
+ 		virtual Size maxThreadsPerThreadgroup() const override;
+ 		virtual size_t maxThreadgroupMemoryLength() const override;
+ 		virtual uint32_t vendorID() const override;
++		// darling-lol #332: whether this device's textures own a timeline semaphore (texture-sync.private.hpp)
++		bool textureTimelines() const;
+ 		virtual uint32_t deviceID() const override;
+ 		virtual DeviceType deviceType() const override;
+ 		virtual std::vector<MemoryHeap> memoryHeaps() const override;
+diff --git a/private-include/indium/texture-sync.private.hpp b/private-include/indium/texture-sync.private.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2613f99ba475b92edb5a27c1be284dc063b235f6
+--- /dev/null
++++ b/private-include/indium/texture-sync.private.hpp
+@@ -0,0 +1,24 @@
++#pragma once
++#include <cstdint>
++
++namespace Indium {
++// Whether the textures of a device own a timeline semaphore (darling-lol #332).
++//
++// A texture with a timeline makes each submission that uses it wait for the value the previous user signals and
++// signal the next one. On NVIDIA every such semaphore costs interrupt time for as long as it exists: the kernel module
++// walks a per-engine list of listeners on each non-stall interrupt, inside the interrupt handler
++// (event_notification.c, _gpuEngineEventNotificationListNotify), and semaphore surfaces register on that list
++// (sem_surf.c). The cost of an interrupt followed the number of textures loaded, and a League match keeps thousands.
++//
++// A texture without a timeline records the completion value of the last submission that used it, on the timeline of
++// that submission's command queue (PrivateTexture::acquireOrdered()), and the next user waits for that instead. A
++// device then has one such semaphore per command queue.
++//
++// NVIDIA devices default to no texture timelines and other vendors keep them. /tmp/metal-texture-timelines forces them
++// on and wins over /tmp/metal-no-texture-timelines, which forces them off. The files are read once per process.
++inline bool textureTimelinesWanted(uint32_t vendorID, bool forcedOn, bool forcedOff) {
++    if (forcedOn) return true;
++    if (forcedOff) return false;
++    return vendorID != 0x10de;
++}
++}
+diff --git a/private-include/indium/texture.private.hpp b/private-include/indium/texture.private.hpp
+index d1e1ac9af0b4672d171f06b99e55eb4bc933e3e3..dd92ca0b9806f053d747b8e59caf6a74213b6ab7 100644
+--- a/private-include/indium/texture.private.hpp
++++ b/private-include/indium/texture.private.hpp
+@@ -27,6 +27,10 @@ namespace Indium {
+ 	protected:
+ 		std::mutex _syncMutex;
+ 		std::shared_ptr<TimelineSemaphore> _syncSemaphore;
++		// darling-lol #332: without _syncSemaphore, the completion signal (a command queue's timeline and value) of
++		// the last submission that used the texture; VK_NULL_HANDLE until one has. Not owned.
++		VkSemaphore _lastUseSemaphore = VK_NULL_HANDLE;
++		uint64_t _lastUseValue = 0;
+ 		std::shared_ptr<BinarySemaphore> _extraWaitSemaphore;
+ 
+ 		std::mutex _presentationMutex;
+@@ -144,6 +148,22 @@ namespace Indium {
+ 		 */
+ 		virtual const TimelineSemaphore& acquire(uint64_t& waitValue, std::shared_ptr<BinarySemaphore>& extraWaitSemaphore, uint64_t& signalValue);
+ 
++		/**
++		 * acquire() for a submission whose completion is signalled as `completionValue` on `completion`.
++		 *
++		 * A texture with its own timeline does what acquire() does. One without (PrivateDevice::textureTimelines(),
++		 * darling-lol #332) returns the completion signal of the previous submission that used it to wait for, or
++		 * VK_NULL_HANDLE when there was none, with `signalValue` 0, and records this submission's as the last use:
++		 * the submission's own completion signal then stands for the texture's.
++		 */
++		virtual TimelineSemaphore acquireOrdered(VkSemaphore completion, uint64_t completionValue, uint64_t& waitValue, std::shared_ptr<BinarySemaphore>& extraWaitSemaphore, uint64_t& signalValue);
++
++		/**
++		 * Gives the texture a timeline of its own if it has none, for users that signal it themselves (Indium-kit's
++		 * presentation, which calls acquire()). Only for a texture that nothing has used yet.
++		 */
++		virtual void requireTimeline();
++
+ 		// TODO: optimize this better to avoid blocking callers of `synchronizePresentation` while someone is updating the presentation semaphore
+ 		virtual void beginUpdatingPresentationSemaphore(std::shared_ptr<BinarySemaphore> presentationSemaphore);
+ 		virtual void endUpdatingPresentationSemaphore();
+@@ -272,6 +292,8 @@ namespace Indium {
+ 		virtual bool isAliasable() override;
+ 
+ 		virtual const TimelineSemaphore& acquire(uint64_t& waitValue, std::shared_ptr<BinarySemaphore>& extraWaitSemaphore, uint64_t& signalValue) override;
++		virtual TimelineSemaphore acquireOrdered(VkSemaphore completion, uint64_t completionValue, uint64_t& waitValue, std::shared_ptr<BinarySemaphore>& extraWaitSemaphore, uint64_t& signalValue) override;
++		virtual void requireTimeline() override;
+ 		virtual void beginUpdatingPresentationSemaphore(std::shared_ptr<BinarySemaphore> presentationSemaphore) override;
+ 		virtual void endUpdatingPresentationSemaphore() override;
+ 		virtual std::shared_ptr<BinarySemaphore> synchronizePresentation() override;
+diff --git a/src/indium-kit/layer.cpp b/src/indium-kit/layer.cpp
+index d955e9690c481b78465a02f4b6e291e3ec6a189e..21f9c8a9c4520ca97aba15050232d3b0cbdf2a87 100644
+--- a/src/indium-kit/layer.cpp
++++ b/src/indium-kit/layer.cpp
+@@ -669,6 +669,10 @@ bool IndiumKit::PrivateLayer::createExtendedRangePresentation(const std::shared_
+ 		if (!texture) {
+ 			return false;
+ 		}
++		// present() waits on and signals the texture's own timeline (darling-lol #332: a device may make textures without one)
++		if (auto privateTexture = std::dynamic_pointer_cast<Indium::PrivateTexture>(texture)) {
++			privateTexture->requireTimeline();
++		}
+ 		presentation.textures.push_back(texture);
+ 		presentation.presentSemaphores.push_back(privateDevice->getWrappedBinarySemaphore());
+ 	}
+diff --git a/src/indium/command-buffer.cpp b/src/indium/command-buffer.cpp
+index 78fc351f96246363b44fe3e22d865d250ae15acd..4643b44123bbdc6be3c82d0a7b022271e0bf18e8 100644
+--- a/src/indium/command-buffer.cpp
++++ b/src/indium/command-buffer.cpp
+@@ -529,11 +529,16 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
+ 
+ 	std::vector<std::shared_ptr<BinarySemaphore>> extraWaitSemaphores;
+ 
++	// The completion signal is reserved before the textures are acquired: a texture without a timeline of its own
++	// records it as its last use (darling-lol #332). This runs under the graphics queue mutex, like the submission.
++	VkSemaphore completionSemaphore = VK_NULL_HANDLE;
++	_privateCommandQueue->nextCompletion(completionSemaphore, _completionValue);
++
+ 	const auto handleTextureSemaphores = [&](const std::shared_ptr<PrivateTexture>& privateTexture) {
+ 		uint64_t waitValue;
+ 		std::shared_ptr<BinarySemaphore> extraWaitSema;
+ 		uint64_t signalValue;
+-		const auto& sema = privateTexture->acquire(waitValue, extraWaitSema, signalValue);
++		const auto sema = privateTexture->acquireOrdered(completionSemaphore, _completionValue, waitValue, extraWaitSema, signalValue);
+ 
+ 		if (extraWaitSema) {
+ 			extraWaitSemaphores.push_back(extraWaitSema);
+@@ -544,6 +549,20 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
+ 			waitInfos.push_back(extraWaitInfo);
+ 		}
+ 
++		if (signalValue == 0) {
++			// a texture without a timeline: wait for the submission that used it last, if any. Many textures share
++			// a command queue's completion timeline, so each semaphore is waited for once, at the highest value.
++			if (sema.semaphore == VK_NULL_HANDLE || waitValue == 0) {
++				return;
++			}
++			for (auto& info: waitInfos) {
++				if (info.semaphore == sema.semaphore && info.value != 0) {
++					info.value = std::max(info.value, waitValue);
++					return;
++				}
++			}
++		}
++
+ 		VkSemaphoreSubmitInfo waitInfo {};
+ 		waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+ 		waitInfo.semaphore = sema.semaphore;
+@@ -625,7 +644,7 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
+ 	VkSemaphoreSubmitInfo completionInfo {};
+ 	completionInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+ 	completionInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+-	_privateCommandQueue->nextCompletion(completionInfo.semaphore, _completionValue);
++	completionInfo.semaphore = completionSemaphore;
+ 	completionInfo.value = _completionValue;
+ 	batches.back().signals.push_back(completionInfo);
+ 
+diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+index 0654737ced8dc87405d9391b2f870599d3a3d9a5..47089a8c8320b9714fa70c123d708fc1e206e58a 100644
+--- a/src/indium/device.cpp
++++ b/src/indium/device.cpp
+@@ -1,7 +1,9 @@
+ #include <indium/device.private.hpp>
+ #include <indium/counter.private.hpp>
+ #include <indium/completion-spin.private.hpp>
++#include <indium/texture-sync.private.hpp>
+ #include <cstdio>
++#include <unistd.h>
+ #include <ctime>
+ #include <indium/memory-type.private.hpp>
+ #include <indium/device-order.private.hpp>
+@@ -1044,6 +1046,12 @@ uint32_t Indium::PrivateDevice::vendorID() const {
+ 	return _properties.vendorID;
+ };
+ 
++bool Indium::PrivateDevice::textureTimelines() const {
++	static const bool forcedOn = access("/tmp/metal-texture-timelines", F_OK) == 0;
++	static const bool forcedOff = access("/tmp/metal-no-texture-timelines", F_OK) == 0;
++	return textureTimelinesWanted(_properties.vendorID, forcedOn, forcedOff);
++};
++
+ uint32_t Indium::PrivateDevice::deviceID() const {
+ 	return _properties.deviceID;
+ };
+diff --git a/src/indium/texture.cpp b/src/indium/texture.cpp
+index 004966bf9e2ba3d874b91344b7a0655ba79adcf1..6032fb9fc6359147b7e26f1cfde2177c899c0245 100644
+--- a/src/indium/texture.cpp
++++ b/src/indium/texture.cpp
+@@ -325,6 +325,14 @@ const Indium::TimelineSemaphore& Indium::TextureView::acquire(uint64_t& waitValu
+ 	return _original->acquire(waitValue, extraWaitSemaphore, signalValue);
+ };
+ 
++Indium::TimelineSemaphore Indium::TextureView::acquireOrdered(VkSemaphore completion, uint64_t completionValue, uint64_t& waitValue, std::shared_ptr<BinarySemaphore>& extraWaitSemaphore, uint64_t& signalValue) {
++	return _original->acquireOrdered(completion, completionValue, waitValue, extraWaitSemaphore, signalValue);
++};
++
++void Indium::TextureView::requireTimeline() {
++	_original->requireTimeline();
++};
++
+ void Indium::TextureView::beginUpdatingPresentationSemaphore(std::shared_ptr<BinarySemaphore> presentationSemaphore) {
+ 	return _original->beginUpdatingPresentationSemaphore(presentationSemaphore);
+ };
+@@ -417,6 +425,12 @@ const Indium::TimelineSemaphore& Indium::PrivateTexture::acquire(uint64_t& waitV
+ 		_extraWaitSemaphore = VK_NULL_HANDLE;
+ 	}
+ 
++	// darling-lol #332: the users that call this signal the timeline themselves and give the texture one when it is
++	// made (requireTimeline()); never dereference a missing one.
++	if (!_syncSemaphore) {
++		_syncSemaphore = _device->getWrappedTimelineSemaphore();
++	}
++
+ 	waitValue = _syncSemaphore->count;
+ 
+ 	++_syncSemaphore->count;
+@@ -425,6 +439,32 @@ const Indium::TimelineSemaphore& Indium::PrivateTexture::acquire(uint64_t& waitV
+ 	return *_syncSemaphore;
+ };
+ 
++Indium::TimelineSemaphore Indium::PrivateTexture::acquireOrdered(VkSemaphore completion, uint64_t completionValue, uint64_t& waitValue, std::shared_ptr<BinarySemaphore>& extraWaitSemaphore, uint64_t& signalValue) {
++	{
++		std::unique_lock lock(_syncMutex);
++		if (!_syncSemaphore) {
++			if (_extraWaitSemaphore) {
++				extraWaitSemaphore = std::move(_extraWaitSemaphore);
++				_extraWaitSemaphore = VK_NULL_HANDLE;
++			}
++			TimelineSemaphore previous { nullptr, _lastUseSemaphore, _lastUseValue };
++			waitValue = _lastUseValue;
++			signalValue = 0;
++			_lastUseSemaphore = completion;
++			_lastUseValue = completionValue;
++			return previous;
++		}
++	}
++	return acquire(waitValue, extraWaitSemaphore, signalValue);
++};
++
++void Indium::PrivateTexture::requireTimeline() {
++	std::unique_lock lock(_syncMutex);
++	if (!_syncSemaphore) {
++		_syncSemaphore = _device->getWrappedTimelineSemaphore();
++	}
++};
++
+ void Indium::PrivateTexture::beginUpdatingPresentationSemaphore(std::shared_ptr<BinarySemaphore> presentationSemaphore) {
+ 	_presentationMutex.lock();
+ 	_presentationSemaphore = presentationSemaphore;
+@@ -449,7 +489,10 @@ std::shared_ptr<Indium::BinarySemaphore> Indium::PrivateTexture::synchronizePres
+ Indium::PrivateTexture::PrivateTexture(std::shared_ptr<PrivateDevice> device):
+ 	_device(device)
+ {
+-	_syncSemaphore = device->getWrappedTimelineSemaphore();
++	// darling-lol #332: a device without texture timelines orders the texture by its last use (acquireOrdered())
++	if (device->textureTimelines()) {
++		_syncSemaphore = device->getWrappedTimelineSemaphore();
++	}
+ };
+ 
+ std::shared_ptr<Indium::Device> Indium::PrivateTexture::device() {

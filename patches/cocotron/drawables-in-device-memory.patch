@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 20:22:56 +0100
+Subject: perf(quartzcore): keep League's Metal drawables in device memory
+ again
+
+Upstream gives a drawable whose layer turns framebufferOnly off (League
+does) CPU-accessible memory, although, as its own comment says, the
+drawable image is never mapped. On RADV that is system RAM, and League
+rendered about 20 FPS slower in a fight on an RX 6600 before darling-lol
+moved these drawables to device memory. Do that again; the guest file
+/tmp/metal-no-drawable-vram keeps upstream's choice.
+
+Origin: vendor
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/QuartzCore/CAMetalDrawable.mm b/QuartzCore/CAMetalDrawable.mm
+index 0f96fbee2707ca118cb6bc6d3bb4539aef592778..ea59a67ae9c97afa3567bcd9342b035dbdaa9dc2 100644
+--- a/QuartzCore/CAMetalDrawable.mm
++++ b/QuartzCore/CAMetalDrawable.mm
+@@ -36,6 +36,7 @@
+ 
+ #include <atomic>
+ #include <cstring>
++#include <unistd.h>
+ 
+ namespace DynamicVK = Indium::DynamicVK;
+ 
+@@ -431,7 +432,13 @@ void CAMetalDrawableTexture::build() {
+ 
+ 	// Without framebufferOnly, the texture may be used like any other Metal
+ 	// texture, so its memory is CPU-accessible where the device allows it.
+-	size_t targetIndex = findImageMemory(reqs, _device, _framebufferOnly ? Indium::StorageMode::Private : Indium::StorageMode::Shared);
++	// darling-lol: but the image is never mapped (below), and host-visible
++	// memory is system RAM on RADV: League, which turns framebufferOnly off,
++	// rendered about 20 FPS slower there on an RX 6600. Its drawables go to
++	// device memory too, unless the guest file /tmp/metal-no-drawable-vram
++	// exists.
++	const bool sharedDrawable = !_framebufferOnly && access("/tmp/metal-no-drawable-vram", F_OK) == 0;
++	size_t targetIndex = findImageMemory(reqs, _device, sharedDrawable ? Indium::StorageMode::Shared : Indium::StorageMode::Private);
+ 
+ 	// The image is optimally tiled and its memory is never mapped: the CPU
+ 	// neither writes nor reads a drawable's texture. Some drivers (NVIDIA)

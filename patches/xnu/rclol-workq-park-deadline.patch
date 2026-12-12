@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:08:59 +0100
+Subject: xnu: a parked workqueue worker retires on time under signals
+
+worker_return() restarted the full WQ_PARK_TIMEOUT futex wait after every
+EINTR, so thread-control signals kept idle workers parked forever. Wait
+against a monotonic deadline instead, as the pre-rebase sem_down() did.
+
+Origin: other, darling-lol runtime snapshot a96cdc6
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c
+index 363e7eb978156beb4cea9df246ca1d266079767e..6feca1a0967e75f587774ed57a93c1280e6a5182 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c
+@@ -457,12 +457,31 @@ static void __attribute__((noreturn)) worker_return(void)
+ 
+ 	libsimple_lock_unlock(&workq_lock);
+ 
++	// darling-lol: wait against a monotonic deadline, so the signals Darling
++	// uses for thread control do not restart the idle timeout and keep a
++	// parked worker alive forever.
++	struct timespec deadline;
++	LINUX_SYSCALL(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, &deadline);
++	deadline.tv_sec += WQ_PARK_TIMEOUT;
++
+ 	while (__atomic_load_n(&me.state, __ATOMIC_ACQUIRE) == 0)
+ 	{
++		struct timespec now;
++		LINUX_SYSCALL(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, &now);
++		ts.tv_sec = deadline.tv_sec - now.tv_sec;
++		ts.tv_nsec = deadline.tv_nsec - now.tv_nsec;
++		if (ts.tv_nsec < 0)
++		{
++			ts.tv_nsec += 1000000000;
++			ts.tv_sec--;
++		}
++		if (ts.tv_sec < 0 || (ts.tv_sec == 0 && ts.tv_nsec == 0))
++			break;
++
+ 		long result = LINUX_SYSCALL(__NR_futex, &me.state, FUTEX_WAIT, 0, &ts, NULL, 0);
+ 
+-		// Linux's ETIMEDOUT. EAGAIN means we were just woken, EINTR is a signal
+-		// (which starts the timeout over; at worst the thread retires late).
++		// Linux's ETIMEDOUT. EAGAIN means we were just woken, EINTR is a
++		// signal; the loop then waits for what is left of the deadline.
+ 		if (result == -110)
+ 			break;
+ 	}

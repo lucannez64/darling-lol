@@ -3,32 +3,26 @@
 Security.exp-in #includes other .exp-in files. An incremental build must regenerate
 Security.<arch>.exp when any of them changes, and must relink Security when the list
 changes; otherwise a newly exported symbol is compiled but dropped at link time.
+#412: upstream darling-security (d2c38867 gitlink) has SECURITY_EXP_IN_DEPENDS and the
+per-architecture LINK_DEPENDS in OSX/CMakeLists.txt; these checks read it.
 """
 from pathlib import Path
 import re
+import sys
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patched_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CMAKE = 'OSX/CMakeLists.txt'
 
 
-def section(path):
-    text = (ROOT / 'patches/security.patch').read_text()
-    match = re.search(rf'^diff --git \w/{re.escape(path)} \w/{re.escape(path)}\n', text, re.M)
-    if not match:
-        return ''
-    return text[match.end():].split('\ndiff --git ', 1)[0]
-
-
-def added(path):
-    return '\n'.join(line[1:] for line in section(path).splitlines()
-                     if line.startswith('+') and not line.startswith('+++'))
-
-
 class SecurityExportListTests(unittest.TestCase):
     def test_export_list_depends_on_every_included_file(self):
-        source = added(CMAKE)
+        source = patched_text('security', CMAKE)
+        source = source[source.index('set(SECURITY_EXP_IN_DEPENDS'):]
+        source = source[:source.index('\n)\n')]
         for included in (
             '${CMAKE_CURRENT_SOURCE_DIR}/../Security.exp-in',
             '${CMAKE_CURRENT_SOURCE_DIR}/../CSSMOID.exp-in',
@@ -45,17 +39,17 @@ class SecurityExportListTests(unittest.TestCase):
             self.assertIn(included, source)
 
     def test_both_architectures_use_the_full_list(self):
-        self.assertEqual(len(re.findall(r'^\+\t\t\t\$\{SECURITY_EXP_IN_DEPENDS\}$', section(CMAKE), re.M)), 2)
+        # one rule per architecture, generated in a loop over DARLING_ARCHS
+        source = patched_text('security', CMAKE)
+        self.assertRegex(source, r'foreach \(arch IN LISTS DARLING_ARCHS\)\s*darling_arch_triple\([^)]*\)\s*add_custom_command\(\s*'
+                                 r'OUTPUT\s*\$\{CMAKE_CURRENT_BINARY_DIR\}/Security\.\$\{arch\}\.exp\s*DEPENDS\s*\$\{SECURITY_EXP_IN_DEPENDS\}')
 
     def test_security_relinks_when_the_export_list_changes(self):
         # add_dependencies only orders targets; without LINK_DEPENDS the regenerated
         # list never reaches the linked Security.
-        source = added(CMAKE)
-        for arch in ('64BIT', '32BIT'):
-            self.assertIn(
-                f'set_property(TARGET Security_${{APPLE_ARCH_{arch}}}_firstpass Security_${{APPLE_ARCH_{arch}}}\n'
-                f'\t\tAPPEND PROPERTY LINK_DEPENDS ${{CMAKE_CURRENT_BINARY_DIR}}/Security.${{APPLE_ARCH_{arch}}}.exp',
-                source)
+        self.assertIn('set_property(TARGET Security_${arch}_firstpass Security_${arch}\n'
+                      '\t\tAPPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/Security.${arch}.exp',
+                      patched_text('security', CMAKE))
 
 
 class ManifestTests(unittest.TestCase):

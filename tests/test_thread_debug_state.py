@@ -2,8 +2,10 @@
 
 XNU returns a zeroed debug state with KERN_SUCCESS for a thread that has no
 Mach debug state, and accepts a set that clears it. Stock darlingserver
-returned KERN_NOT_SUPPORTED for both. This compiles the patched branches of
-duct-tape/src/thread.c and checks them against the XNU results.
+returned KERN_NOT_SUPPORTED for both. #412: upstream darlingserver aca01f82 keeps the
+debug state and arms enabled slots as perf hardware breakpoints (duct-tape/src/thread.c,
+tests/host/hw_breakpoints_test.cpp). This compiles its x86_DEBUG_STATE64 cases and
+dtape_debug_state_validate() and checks them against the XNU results.
 """
 import shutil
 import unittest
@@ -14,18 +16,25 @@ THREAD_C = 'duct-tape/src/thread.c'
 
 
 def debug_state64_branch(source, function_name):
-    """Body of the `#else` branch of `case x86_DEBUG_STATE64:` in a function."""
+    """Body of `case x86_DEBUG_STATE64:` in a function."""
     start = source.index(function_name + '(')
-    case = source.index('case x86_DEBUG_STATE64:', start)
-    branch = source.index('#else\n', case) + len('#else\n')
-    return source[branch:source.index('#endif', branch)]
+    case = source.index('case x86_DEBUG_STATE64:', start) + len('case x86_DEBUG_STATE64:')
+    return source[case:source.index('\n\t\t\tdefault:', case)]
+
+
+def validate(source):
+    start = source.index('#define DR7_LOCAL_ENABLE(slot)')
+    return source[start:source.index('static void debug_state_slots(', start)]
 
 
 HARNESS = r'''
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
+#define DTAPE_HW_BREAKPOINT_COUNT 4
+#define VM_MAX_PAGE_ADDRESS 0x00007ffffffff000ull
 typedef int kern_return_t;
 typedef unsigned int mach_msg_type_number_t;
 typedef unsigned int *thread_state_t;
@@ -42,7 +51,12 @@ struct fake_thread { uint64_t debug_state[8]; };
 static struct fake_thread the_thread;
 #define dthread (&the_thread)
 static int stub_calls;
-#define dtape_stub(msg) (stub_calls++)
+VALIDATE
+/* stands in for arming the perf breakpoints: stores the state as the real one does */
+static kern_return_t dtape_thread_set_debug_state(struct fake_thread* thread, const uint64_t dr[8]) {
+    memcpy(thread->debug_state, dr, sizeof(thread->debug_state));
+    return KERN_SUCCESS;
+}
 
 static kern_return_t get64(struct task* dtask, thread_state_t state, mach_msg_type_number_t* state_count) {
 GET_BODY
@@ -102,11 +116,17 @@ int main(void) {
     ds.dr7 = 0x40000; /* LEN0 = 01, R/W0 = 00 */
     assert(set64(&t64, (thread_state_t) &ds, x86_DEBUG_STATE64_COUNT) == KERN_INVALID_ARGUMENT);
 
-    /* Arming a breakpoint is still not supported, and the stub fires. */
+    /* An I/O breakpoint (R/W 10) is refused even when disabled, as macOS does. */
     memset(&ds, 0, sizeof(ds));
+    ds.dr7 = 0x20000; /* R/W0 = 10 */
+    assert(set64(&t64, (thread_state_t) &ds, x86_DEBUG_STATE64_COUNT) == KERN_INVALID_ARGUMENT);
+
+    /* An enabled slot beyond user space is refused. */
+    memset(&ds, 0, sizeof(ds));
+    ds.dr0 = 0xffff800000000000ull;
     ds.dr7 = 1;
-    assert(set64(&t64, (thread_state_t) &ds, x86_DEBUG_STATE64_COUNT) == KERN_NOT_SUPPORTED);
-    assert(stub_calls == 1);
+    assert(set64(&t64, (thread_state_t) &ds, x86_DEBUG_STATE64_COUNT) == KERN_INVALID_ARGUMENT);
+    assert(stub_calls == 0);
 
     /* The failed sets above did not change the stored state. */
     count = x86_DEBUG_STATE64_COUNT;
@@ -116,6 +136,15 @@ int main(void) {
     assert(set64(&t64, (thread_state_t) &ds, x86_DEBUG_STATE64_COUNT - 1) == KERN_INVALID_ARGUMENT);
     memset(&ds, 0, sizeof(ds));
     assert(set64(&t32, (thread_state_t) &ds, x86_DEBUG_STATE64_COUNT) == KERN_INVALID_ARGUMENT);
+
+    /* A local execute breakpoint in user space is armed and reads back. */
+    memset(&ds, 0, sizeof(ds));
+    ds.dr0 = 0x401000;
+    ds.dr7 = 1;
+    assert(set64(&t64, (thread_state_t) &ds, x86_DEBUG_STATE64_COUNT) == KERN_SUCCESS);
+    count = x86_DEBUG_STATE64_COUNT;
+    assert(get64(&t64, (thread_state_t) &ds, &count) == KERN_SUCCESS);
+    assert(ds.dr0 == 0x401000 && ds.dr7 == (1 | (1ull << 10)));
     return 0;
 }
 '''
@@ -131,7 +160,8 @@ class ThreadDebugStateTests(unittest.TestCase):
         get_body = debug_state64_branch(source, 'thread_get_state_internal')
         set_body = debug_state64_branch(source, '\nthread_set_state')
         self.assertNotIn('return KERN_NOT_SUPPORTED;\n', get_body)
-        self.run_c(HARNESS.replace('GET_BODY', get_body).replace('SET_BODY', set_body))
+        self.run_c(HARNESS.replace('GET_BODY', get_body).replace('SET_BODY', set_body)
+                   .replace('VALIDATE', validate(source)))
 
 
 if __name__ == '__main__':

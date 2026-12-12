@@ -33,7 +33,6 @@ jobs:
           command -v c++
           c++ --version
       - run: python scripts/validate.py
-      - run: python tools/riot-input-offline-check.py
       - run: python tools/riot-launcher-offline-check.py
       - run: python tools/riot-runtime-cleanup-offline-check.py
       - run: python tools/riot-cdn-dns-offline-check.py

@@ -1,0 +1,603 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:37:49 +0100
+Subject: fix(metal): never destroy a semaphore with a signal or wait still
+ pending
+
+Upstream destroys a timeline or binary semaphore as soon as its last
+reference dies. A texture's timeline is released when the queue's
+completion timeline reaches the command buffer's value, but Vulkan does
+not order the signals of one batch, so the texture's own signal can still
+be pending. A presentation semaphore can still be waited on by the
+present, and a dropped drawable's acquire semaphore may never have been
+waited on. On the NVIDIA proprietary driver the GPU then writes into
+freed semaphore memory (Xid 31) and the game exits (#252).
+
+Released timeline semaphores go back to a pool of 256 with their last
+reserved value. Past that they are destroyed only once their counter
+reaches that value; until then they wait in a list that later releases
+retry. Released binary semaphores are retired by one persistent fence per
+device carried on the next command buffer submission, and kept one more
+fence generation for the present. An acquire semaphore nothing waited on
+gets an empty wait batch. Device teardown waits at most a second and
+leaks what it cannot show idle.
+
+darling-lol carried this before the ecc27af9 rebase.
+
+Origin: darling-lol tests/test_indium_resource_retirement.py
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/private-include/indium/device.private.hpp b/private-include/indium/device.private.hpp
+index e1df1efc5f2e9a449519f49b845cb86a3dca66a7..f419aaf4e8d4ef243d3d24450a2705dd4f74c261 100644
+--- a/private-include/indium/device.private.hpp
++++ b/private-include/indium/device.private.hpp
+@@ -461,5 +461,24 @@ namespace Indium {
+ 		TextureUploader _textureUploader { *this };
+ 		std::unique_ptr<PipelineCache> _pipelineCache;
+ 		ShaderCapabilityFeatures _shaderCapabilityFeatures {};
++		// darling-lol #252: released timeline semaphores and the value each last reserved (see putTimelineSemaphore)
++		static constexpr size_t maxPooledTimelineSemaphores = 256;
++		std::mutex _timelineSemaphorePoolMutex;
++		std::vector<std::pair<VkSemaphore, uint64_t>> _availableTimelineSemaphores;
+ 	};
++
++	// darling-lol #252: a binary semaphore (swapchain acquire or presentation) is not destroyed when its last reference
++	// dies, because its signal, or the present's wait on it, can still be pending. A command buffer submission carries a
++	// fence that retires the released ones (see device.cpp).
++	struct BinaryRetirementSubmit {
++		VkFence fence = VK_NULL_HANDLE;         // the fence argument of the caller's vkQueueSubmit2
++		std::vector<VkSemaphore> batchPending;  // covered by `fence` once that submit succeeds
++		std::vector<VkSemaphore> destroy;       // idle semaphores, destroyed outside graphicsQueueMutex()
++		bool needsWaitSubmit = false;           // a released acquire semaphore was never waited on: submit a wait batch
++	};
++	void noteBinarySemaphoreSignalPending(VkSemaphore semaphore); // after a successful vkAcquireNextImageKHR
++	void noteBinarySemaphoreWaited(VkSemaphore semaphore);        // once a queue submission waits on it
++	BinaryRetirementSubmit beginBinaryRetirementSubmit(VkDevice device); // caller holds graphicsQueueMutex()
++	void finishBinaryRetirementSubmit(VkDevice device, VkQueue queue, BinaryRetirementSubmit& submit, bool submitSucceeded); // caller holds graphicsQueueMutex()
++	void destroyBinaryRetirementSemaphores(VkDevice device, std::vector<VkSemaphore>& destroy); // outside graphicsQueueMutex()
+ };
+diff --git a/src/indium-kit/layer.cpp b/src/indium-kit/layer.cpp
+index 21f9c8a9c4520ca97aba15050232d3b0cbdf2a87..542604a7e17ac10fea695065ea4d5f818757ca60 100644
+--- a/src/indium-kit/layer.cpp
++++ b/src/indium-kit/layer.cpp
+@@ -297,6 +297,10 @@ void IndiumKit::PrivateDrawable::present() {
+ 			std::lock_guard queueLock(privateDevice->graphicsQueueMutex());
+ 			DynamicVK::vkQueueSubmit2(privateDevice->graphicsQueue(), 1, &submit, VK_NULL_HANDLE);
+ 		}
++		if (_acquireSemaphore) {
++			// darling-lol #252: its retirement needs no wait batch of its own
++			Indium::noteBinarySemaphoreWaited(_acquireSemaphore->semaphore);
++		}
+ 		_acquireSemaphore.reset();
+ 		if (!current) {
+ 			sema = nullptr;
+@@ -1008,6 +1012,9 @@ std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable(uint6
+ 			markOutdated(state);
+ 		}
+ 
++		// darling-lol #252: until a submission waits on it, the acquire signal is unwaited even if the drawable is dropped
++		Indium::noteBinarySemaphoreSignalPending(binarySemaphore->semaphore);
++
+ 		_acquirePending = true;
+ 		_acquiredIndex = index;
+ 		_acquiredSemaphore = std::move(binarySemaphore);
+diff --git a/src/indium/command-buffer.cpp b/src/indium/command-buffer.cpp
+index 4643b44123bbdc6be3c82d0a7b022271e0bf18e8..8eb51ee8c928ff9244650116e3181e1d42ea9a8b 100644
+--- a/src/indium/command-buffer.cpp
++++ b/src/indium/command-buffer.cpp
+@@ -331,6 +331,13 @@ void Indium::PrivateCommandBuffer::enqueue() {
+ std::function<void()> Indium::PrivateCommandBuffer::beforeFinishSubmissionForTests;
+ 
+ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>>& afterSubmit) {
++	// darling-lol #252: binary semaphores the retirement fence showed idle; destroyed after the locks below are released
++	struct RetiredBinarySemaphores {
++		VkDevice device;
++		std::vector<VkSemaphore> semaphores;
++		~RetiredBinarySemaphores() { Indium::destroyBinaryRetirementSemaphores(device, semaphores); }
++	} retired { _privateDevice->device(), {} };
++
+ 	std::unique_lock lock(_mutex);
+ 
+ 	// Texture timeline values are handed out below and must reach the queue in the same order,
+@@ -409,7 +416,12 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
+ 		//        the Device constructor tries to choose command queues that support as many operations as possible, but it's possible
+ 		//        that a particular device only supports certain operations on certain queues (e.g. maybe it only supports transfer operations
+ 		//        on an exclusive queue that doesn't support graphics or compute).
+-		if (DynamicVK::vkQueueSubmit2(_privateDevice->graphicsQueue(), infos.size(), infos.data(), VK_NULL_HANDLE) != VK_SUCCESS) {
++		// darling-lol #252: the submission also carries the fence that retires released binary semaphores
++		auto retirement = Indium::beginBinaryRetirementSubmit(_privateDevice->device());
++		VkResult submitResult = DynamicVK::vkQueueSubmit2(_privateDevice->graphicsQueue(), infos.size(), infos.data(), retirement.fence);
++		Indium::finishBinaryRetirementSubmit(_privateDevice->device(), _privateDevice->graphicsQueue(), retirement, submitResult == VK_SUCCESS);
++		retired.semaphores.insert(retired.semaphores.end(), retirement.destroy.begin(), retirement.destroy.end());
++		if (submitResult != VK_SUCCESS) {
+ 			// TODO
+ 			abort();
+ 		}
+@@ -542,6 +554,8 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
+ 
+ 		if (extraWaitSema) {
+ 			extraWaitSemaphores.push_back(extraWaitSema);
++			// darling-lol #252: the command buffer keeps it until it retires, after this wait was submitted
++			Indium::noteBinarySemaphoreWaited(extraWaitSema->semaphore);
+ 			VkSemaphoreSubmitInfo extraWaitInfo {};
+ 			extraWaitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+ 			extraWaitInfo.semaphore = extraWaitSema->semaphore;
+diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+index 47089a8c8320b9714fa70c123d708fc1e206e58a..b38ae277143541cfc7820af2815e47fd50f69ec5 100644
+--- a/src/indium/device.cpp
++++ b/src/indium/device.cpp
+@@ -859,11 +859,25 @@ void Indium::PrivateDevice::createLogicalDevice() {
+ 	_logicalDeviceCondition.notify_all();
+ };
+ 
++namespace {
++void retireTimelineSemaphore(VkDevice device, VkSemaphore semaphore, uint64_t lastSignal); // with the timeline semaphore pool, below
++void destroyRetiringTimelines(VkDevice device);
++void destroyRetiringBinarySemaphores(VkDevice device, VkQueue queue); // with putBinarySemaphore, below
++}
++
+ Indium::PrivateDevice::~PrivateDevice() {
+ 	if (!_logicalDeviceCreated.load(std::memory_order_acquire)) {
+ 		// nothing was created: render passes and memory blocks only exist once the device does
+ 		return;
+ 	}
++	// darling-lol #252: semaphores whose signal or wait could still be pending when they were released
++	destroyRetiringBinarySemaphores(_device, _graphicsQueue);
++	for (const auto& [semaphore, count]: _availableTimelineSemaphores) {
++		// a pooled semaphore can have its last signal pending too: the teardown below waits for it
++		retireTimelineSemaphore(_device, semaphore, count);
++	}
++	_availableTimelineSemaphores.clear();
++	destroyRetiringTimelines(_device);
+ 	_textureUploader.releaseAll();
+ 	_extendedRangeKernel.reset();
+ 	// every buffer and texture holds a reference to the device, so none is left
+@@ -2243,9 +2257,140 @@ void Indium::PrivateDevice::waitForSemaphore(VkSemaphore semaphore, uint64_t tar
+ 	}
+ };
+ 
+-// TODO: create a semaphore pool to avoid constantly creating and destroying semaphores
++// darling-lol #252: a released timeline semaphore goes back to a pool, with the value it last reserved, so that the next
++// owner keeps its values increasing. When the pool is full it is destroyed, but only once its counter reaches that value.
++// For a texture the last owner is the command buffer that used it last, which lets go when the queue's completion
++// timeline reaches the command buffer's value. Vulkan does not order the signal operations of one batch, so the texture's
++// signal can still be pending then, and destroying a semaphore that a submitted batch will still signal is invalid usage:
++// on NVIDIA the semaphore's memory is unmapped and the GPU then writes the signal into an unmapped page (Xid 31, "ENGINE
++// HOST0 ... ACCESS_TYPE_VIRT_WRITE") and the game exits. A semaphore whose signal is pending waits in a list that every
++// later put retries; only a put into a full pool pays the counter query.
++namespace {
++struct RetiringTimelineSemaphore {
++	VkDevice device;
++	VkSemaphore semaphore;
++	uint64_t lastSignal;
++};
++
++struct TimelineRetirement {
++	std::mutex mutex;
++	std::vector<RetiringTimelineSemaphore> waiting;
++	std::atomic<size_t> count {0};
++};
++
++TimelineRetirement& timelineRetirement() {
++	static auto* retirement = new TimelineRetirement; // never destroyed: devices can outlive static destruction
++	return *retirement;
++}
++
++bool timelineSignalled(VkDevice device, VkSemaphore semaphore, uint64_t value) {
++	uint64_t current = 0;
++	return Indium::DynamicVK::vkGetSemaphoreCounterValue(device, semaphore, &current) == VK_SUCCESS && current >= value;
++}
++
++// caller holds the retirement mutex
++void destroySignalledTimelines(TimelineRetirement& retirement) {
++	auto& list = retirement.waiting;
++	list.erase(std::remove_if(list.begin(), list.end(), [](const RetiringTimelineSemaphore& entry) {
++		if (!timelineSignalled(entry.device, entry.semaphore, entry.lastSignal)) {
++			return false;
++		}
++		Indium::DynamicVK::vkDestroySemaphore(entry.device, entry.semaphore, nullptr);
++		return true;
++	}), list.end());
++	retirement.count.store(list.size(), std::memory_order_relaxed);
++}
++
++// a bounded host wait for one value; false on timeout or a lost device. Never called with the retirement mutex held.
++bool waitTimelineSignal(VkDevice device, VkSemaphore semaphore, uint64_t value, uint64_t timeoutNanoseconds) {
++	VkSemaphoreWaitInfo info {};
++	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
++	info.semaphoreCount = 1;
++	info.pSemaphores = &semaphore;
++	info.pValues = &value;
++	return Indium::DynamicVK::vkWaitSemaphores(device, &info, timeoutNanoseconds) == VK_SUCCESS;
++}
++
++void retireTimelineSemaphore(VkDevice device, VkSemaphore semaphore, uint64_t lastSignal) {
++	auto& retirement = timelineRetirement();
++	std::unique_lock lock(retirement.mutex);
++	destroySignalledTimelines(retirement);
++	if (timelineSignalled(device, semaphore, lastSignal)) {
++		Indium::DynamicVK::vkDestroySemaphore(device, semaphore, nullptr);
++		return;
++	}
++	if (retirement.waiting.size() >= 4096) {
++		// backpressure: a bounded wait for this signal, outside the mutex. One still pending after it (a lost device
++		// never signals) stays in the list past the cap, so a later retry or the device teardown still owns it.
++		lock.unlock();
++		if (waitTimelineSignal(device, semaphore, lastSignal, 100'000'000)) {
++			Indium::DynamicVK::vkDestroySemaphore(device, semaphore, nullptr);
++			return;
++		}
++		lock.lock();
++	}
++	retirement.waiting.push_back(RetiringTimelineSemaphore { device, semaphore, lastSignal });
++	retirement.count.store(retirement.waiting.size(), std::memory_order_relaxed);
++}
++
++void retryTimelineRetirement() {
++	auto& retirement = timelineRetirement();
++	if (retirement.count.load(std::memory_order_relaxed) == 0) {
++		return;
++	}
++	std::lock_guard lock(retirement.mutex);
++	destroySignalledTimelines(retirement);
++}
++
++// Device teardown: nothing new is submitted, but the last signal of a waiting semaphore may still be pending. Wait
++// (bounded, outside the mutex) for those signals, destroy the semaphores whose signal landed and leak the rest:
++// destroying a semaphore that a submitted batch will still signal is invalid usage, leaking it at teardown is harmless.
++void destroyRetiringTimelines(VkDevice device) {
++	auto& retirement = timelineRetirement();
++	std::vector<RetiringTimelineSemaphore> mine;
++	{
++		std::lock_guard lock(retirement.mutex);
++		auto& list = retirement.waiting;
++		auto split = std::stable_partition(list.begin(), list.end(), [device](const RetiringTimelineSemaphore& entry) {
++			return entry.device != device;
++		});
++		mine.assign(split, list.end());
++		list.erase(split, list.end());
++		retirement.count.store(list.size(), std::memory_order_relaxed);
++	}
++	if (mine.empty()) {
++		return;
++	}
++	std::vector<VkSemaphore> semaphores;
++	std::vector<uint64_t> values;
++	for (const auto& entry: mine) {
++		semaphores.push_back(entry.semaphore);
++		values.push_back(entry.lastSignal);
++	}
++	VkSemaphoreWaitInfo info {};
++	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
++	info.semaphoreCount = static_cast<uint32_t>(semaphores.size());
++	info.pSemaphores = semaphores.data();
++	info.pValues = values.data();
++	Indium::DynamicVK::vkWaitSemaphores(device, &info, 1'000'000'000); // all of them, 1 s at most
++	for (const auto& entry: mine) {
++		if (timelineSignalled(entry.device, entry.semaphore, entry.lastSignal)) {
++			Indium::DynamicVK::vkDestroySemaphore(entry.device, entry.semaphore, nullptr);
++		}
++	}
++}
++}
+ 
+ Indium::TimelineSemaphore Indium::PrivateDevice::getTimelineSemaphore() {
++	{
++		std::lock_guard lock(_timelineSemaphorePoolMutex);
++		if (!_availableTimelineSemaphores.empty()) {
++			const auto entry = _availableTimelineSemaphores.back();
++			_availableTimelineSemaphores.pop_back();
++			return TimelineSemaphore { shared_from_this(), entry.first, entry.second };
++		}
++	}
++
+ 	VkSemaphoreTypeCreateInfo typeInfo {};
+ 	typeInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+ 	typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+@@ -2268,7 +2413,16 @@ Indium::TimelineSemaphore Indium::PrivateDevice::getTimelineSemaphore() {
+ };
+ 
+ void Indium::PrivateDevice::putTimelineSemaphore(const TimelineSemaphore& semaphore) {
+-	DynamicVK::vkDestroySemaphore(device(), semaphore.semaphore, nullptr);
++	retryTimelineRetirement();
++	{
++		std::lock_guard lock(_timelineSemaphorePoolMutex);
++		if (_availableTimelineSemaphores.size() < maxPooledTimelineSemaphores && semaphore.count != UINT64_MAX) {
++			_availableTimelineSemaphores.emplace_back(semaphore.semaphore, semaphore.count);
++			return;
++		}
++	}
++	// never vkDestroySemaphore() here directly: its last signal may still be pending (see retireTimelineSemaphore)
++	retireTimelineSemaphore(device(), semaphore.semaphore, semaphore.count);
+ };
+ 
+ std::shared_ptr<Indium::TimelineSemaphore> Indium::PrivateDevice::getWrappedTimelineSemaphore() {
+@@ -2308,8 +2462,284 @@ Indium::BinarySemaphore Indium::PrivateDevice::getBinarySemaphore(SemaphoreExpor
+ 	return BinarySemaphore { shared_from_this(), semaphore };
+ };
+ 
++// darling-lol #252: a binary semaphore used to be destroyed as soon as its last reference died. By then its signal could
++// still be pending (a presentation semaphore is signaled in the same batch as the completion timeline, and the signals of
++// a batch land in any order), the present could still be waiting on it, or, for a drawable dropped before anything waited
++// on its acquire semaphore, the acquire signal could still be unwaited. The NVIDIA proprietary driver then writes the
++// payload into freed memory: Xid 31, an MMU fault from the HOST engine, and the game exits.
++//
++// A released semaphore now waits in `pending`. The next command buffer submission carries one persistent VkFence per
++// device (reset with vkResetFences), so the usual path adds no fence creation and no submission; an empty wait batch is
++// submitted only for an acquire semaphore that nothing waited on. A fence covers every queue operation submitted before
++// it, so once it signals the semaphores are idle; they are kept for one more fence generation as a margin for the
++// present. One fence per device is in flight at a time.
++namespace {
++struct BinaryRetirement {
++	struct PerDevice {
++		// guarded by BinaryRetirement::mutex
++		std::vector<VkSemaphore> pending;      // released, no fence submitted since
++		std::vector<VkSemaphore> pendingWaits; // the part of `pending` whose acquire signal no submission waited on
++
++		// guarded by graphicsQueueMutex() (or the device teardown)
++		VkFence fence = VK_NULL_HANDLE;        // the device's retirement fence
++		bool fenceInFlight = false;            // whether `fence` covers `fenced` on the queue
++		std::vector<VkSemaphore> fenced;
++		std::vector<VkSemaphore> aged;         // their fence signaled; destroyed when the next one does
++	};
++	std::mutex mutex;
++	std::unordered_set<VkSemaphore> unwaited; // acquired into, not yet waited on by any submission
++	// unique_ptr keeps a PerDevice in place across rehashes while the mutex is released around Vulkan calls
++	std::unordered_map<VkDevice, std::unique_ptr<PerDevice>> devices;
++};
++
++BinaryRetirement& binaryRetirement() {
++	static auto* retirement = new BinaryRetirement; // never destroyed, like the timeline retirement
++	return *retirement;
++}
++
++VkFence createRetirementFence(VkDevice device) {
++	VkFenceCreateInfo fenceInfo {};
++	fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
++	VkFence fence = VK_NULL_HANDLE;
++	if (Indium::DynamicVK::vkCreateFence(device, &fenceInfo, nullptr, &fence) != VK_SUCCESS) {
++		return VK_NULL_HANDLE;
++	}
++	return fence;
++}
++
++// caller holds graphicsQueueMutex()
++VkFence ensureRetirementFence(VkDevice device, BinaryRetirement::PerDevice& entry) {
++	if (entry.fence == VK_NULL_HANDLE) {
++		entry.fence = createRetirementFence(device);
++	}
++	return entry.fence;
++}
++
++// caller holds graphicsQueueMutex(); appends the semaphores that can now be destroyed outside the queue mutex
++void reapBinarySemaphores(VkDevice device, BinaryRetirement::PerDevice& entry, std::vector<VkSemaphore>& destroy) {
++	if (!entry.fenceInFlight || entry.fence == VK_NULL_HANDLE) {
++		return;
++	}
++	if (Indium::DynamicVK::vkWaitForFences(device, 1, &entry.fence, VK_TRUE, 0) != VK_SUCCESS) {
++		return;
++	}
++	if (Indium::DynamicVK::vkResetFences(device, 1, &entry.fence) != VK_SUCCESS) {
++		Indium::DynamicVK::vkDestroyFence(device, entry.fence, nullptr);
++		entry.fence = VK_NULL_HANDLE;
++	}
++	entry.fenceInFlight = false;
++	destroy.insert(destroy.end(), entry.aged.begin(), entry.aged.end());
++	entry.aged = std::move(entry.fenced);
++	entry.fenced.clear();
++}
++
++// caller holds graphicsQueueMutex() (or is the device teardown)
++bool submitBinaryRetirementWaitBatch(VkQueue queue, VkFence fence, const std::vector<VkSemaphore>& waits) {
++	std::vector<VkSemaphoreSubmitInfo> waitInfos;
++	waitInfos.reserve(waits.size());
++	for (auto semaphore: waits) {
++		VkSemaphoreSubmitInfo waitInfo {};
++		waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
++		waitInfo.semaphore = semaphore;
++		waitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++		waitInfos.push_back(waitInfo);
++	}
++	VkSubmitInfo2 info {};
++	info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
++	info.waitSemaphoreInfoCount = static_cast<uint32_t>(waitInfos.size());
++	info.pWaitSemaphoreInfos = waitInfos.data();
++	return Indium::DynamicVK::vkQueueSubmit2(queue, 1, &info, fence) == VK_SUCCESS;
++}
++
++void restorePendingBinarySemaphores(BinaryRetirement& retirement, BinaryRetirement::PerDevice& entry, std::vector<VkSemaphore>& pending, std::vector<VkSemaphore>* waits) {
++	if (pending.empty() && (!waits || waits->empty())) {
++		return;
++	}
++	std::lock_guard lock(retirement.mutex);
++	entry.pending.insert(entry.pending.end(), pending.begin(), pending.end());
++	pending.clear();
++	if (waits) {
++		entry.pendingWaits.insert(entry.pendingWaits.end(), waits->begin(), waits->end());
++		waits->clear();
++	}
++}
++
++// Device teardown: waits (1 s at most) for the in-flight fence and for a fence over what is still pending, then destroys
++// every retired semaphore. If they cannot be shown idle they are leaked, as destroying them would be the same fault.
++void destroyRetiringBinarySemaphores(VkDevice device, VkQueue queue) {
++	auto& retirement = binaryRetirement();
++	std::unique_ptr<BinaryRetirement::PerDevice> entry;
++	{
++		std::lock_guard lock(retirement.mutex);
++		auto it = retirement.devices.find(device);
++		if (it == retirement.devices.end()) {
++			return;
++		}
++		entry = std::move(it->second);
++		retirement.devices.erase(it);
++		for (auto semaphore: entry->pending) {
++			retirement.unwaited.erase(semaphore);
++		}
++	}
++	std::vector<VkFence> waitFences;
++	VkFence tempFence = VK_NULL_HANDLE;
++	bool tempFenceSubmitted = false;
++	if (entry->fenceInFlight && entry->fence != VK_NULL_HANDLE) {
++		waitFences.push_back(entry->fence);
++	}
++	bool submitOk = true;
++	if (!entry->pending.empty()) {
++		VkFence target = VK_NULL_HANDLE;
++		if (!entry->fenceInFlight) {
++			target = ensureRetirementFence(device, *entry);
++		} else {
++			tempFence = createRetirementFence(device);
++			target = tempFence;
++		}
++		if (target == VK_NULL_HANDLE || !submitBinaryRetirementWaitBatch(queue, target, entry->pendingWaits)) {
++			submitOk = false;
++		} else {
++			tempFenceSubmitted = target == tempFence;
++			waitFences.push_back(target);
++		}
++	}
++	bool idle = submitOk && (waitFences.empty() ? true
++		: Indium::DynamicVK::vkWaitForFences(device, static_cast<uint32_t>(waitFences.size()), waitFences.data(), VK_TRUE, 1'000'000'000) == VK_SUCCESS);
++	if (!idle) {
++		if (tempFence != VK_NULL_HANDLE && !tempFenceSubmitted) {
++			Indium::DynamicVK::vkDestroyFence(device, tempFence, nullptr);
++		}
++		return;
++	}
++	if (entry->fence != VK_NULL_HANDLE) {
++		Indium::DynamicVK::vkDestroyFence(device, entry->fence, nullptr);
++	}
++	if (tempFence != VK_NULL_HANDLE) {
++		Indium::DynamicVK::vkDestroyFence(device, tempFence, nullptr);
++	}
++	for (const auto* list: { &entry->aged, &entry->fenced, &entry->pending }) {
++		for (auto semaphore: *list) {
++			Indium::DynamicVK::vkDestroySemaphore(device, semaphore, nullptr);
++		}
++	}
++}
++}
++
++void Indium::noteBinarySemaphoreSignalPending(VkSemaphore semaphore) {
++	auto& retirement = binaryRetirement();
++	std::lock_guard lock(retirement.mutex);
++	retirement.unwaited.insert(semaphore);
++}
++
++void Indium::noteBinarySemaphoreWaited(VkSemaphore semaphore) {
++	auto& retirement = binaryRetirement();
++	std::lock_guard lock(retirement.mutex);
++	retirement.unwaited.erase(semaphore);
++}
++
++Indium::BinaryRetirementSubmit Indium::beginBinaryRetirementSubmit(VkDevice device) {
++	BinaryRetirementSubmit submit;
++	auto& retirement = binaryRetirement();
++	BinaryRetirement::PerDevice* entry = nullptr;
++	{
++		std::lock_guard lock(retirement.mutex);
++		auto it = retirement.devices.find(device);
++		if (it == retirement.devices.end()) {
++			return submit;
++		}
++		entry = it->second.get();
++	}
++	reapBinarySemaphores(device, *entry, submit.destroy);
++	if (entry->fenceInFlight) {
++		return submit;
++	}
++
++	{
++		std::lock_guard lock(retirement.mutex);
++		if (entry->pending.empty() && entry->aged.empty()) {
++			return submit;
++		}
++		if (!entry->pendingWaits.empty()) {
++			submit.needsWaitSubmit = true;
++			return submit;
++		}
++		submit.batchPending = std::move(entry->pending);
++		entry->pending.clear();
++	}
++
++	VkFence fence = ensureRetirementFence(device, *entry);
++	if (fence == VK_NULL_HANDLE) {
++		restorePendingBinarySemaphores(retirement, *entry, submit.batchPending, nullptr);
++		return submit;
++	}
++	submit.fence = fence;
++	return submit;
++}
++
++void Indium::finishBinaryRetirementSubmit(VkDevice device, VkQueue queue, BinaryRetirementSubmit& submit, bool submitSucceeded) {
++	auto& retirement = binaryRetirement();
++	BinaryRetirement::PerDevice* entry = nullptr;
++	{
++		std::lock_guard lock(retirement.mutex);
++		auto it = retirement.devices.find(device);
++		if (it == retirement.devices.end()) {
++			return;
++		}
++		entry = it->second.get();
++	}
++
++	if (submit.fence != VK_NULL_HANDLE) {
++		if (submitSucceeded) {
++			entry->fenceInFlight = true;
++			entry->fenced = std::move(submit.batchPending);
++		} else {
++			restorePendingBinarySemaphores(retirement, *entry, submit.batchPending, nullptr);
++		}
++		return;
++	}
++
++	if (submit.needsWaitSubmit && !entry->fenceInFlight) {
++		std::vector<VkSemaphore> waitedPending;
++		std::vector<VkSemaphore> waits;
++		{
++			std::lock_guard lock(retirement.mutex);
++			if (entry->pending.empty() && entry->aged.empty()) {
++				return;
++			}
++			waitedPending = std::move(entry->pending);
++			entry->pending.clear();
++			waits = std::move(entry->pendingWaits);
++			entry->pendingWaits.clear();
++		}
++		VkFence fence = ensureRetirementFence(device, *entry);
++		if (fence != VK_NULL_HANDLE && submitBinaryRetirementWaitBatch(queue, fence, waits)) {
++			entry->fenceInFlight = true;
++			entry->fenced = std::move(waitedPending);
++		} else {
++			restorePendingBinarySemaphores(retirement, *entry, waitedPending, &waits);
++		}
++	}
++}
++
++void Indium::destroyBinaryRetirementSemaphores(VkDevice device, std::vector<VkSemaphore>& destroy) {
++	for (auto semaphore: destroy) {
++		DynamicVK::vkDestroySemaphore(device, semaphore, nullptr);
++	}
++	destroy.clear();
++}
++
+ void Indium::PrivateDevice::putBinarySemaphore(const BinarySemaphore& semaphore) {
+-	DynamicVK::vkDestroySemaphore(device(), semaphore.semaphore, nullptr);
++	// never vkDestroySemaphore() here directly: its signal may still be pending (see BinaryRetirement)
++	auto& retirement = binaryRetirement();
++	std::lock_guard lock(retirement.mutex);
++	auto& entry = retirement.devices[device()];
++	if (!entry) {
++		entry = std::make_unique<BinaryRetirement::PerDevice>();
++	}
++	entry->pending.push_back(semaphore.semaphore);
++	if (retirement.unwaited.erase(semaphore.semaphore) != 0) {
++		entry->pendingWaits.push_back(semaphore.semaphore);
++	}
+ };
+ 
+ std::shared_ptr<Indium::BinarySemaphore> Indium::PrivateDevice::getWrappedBinarySemaphore(bool exportable) {

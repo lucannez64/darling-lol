@@ -20,7 +20,8 @@ if '--native' in sys.argv:
     print(f'Iridium LLVM headers: {llvm_include}; library: {llvm_library}', flush=True)
     subprocess.run(['clang++', '-O2', '-std=c++17',
                     '-DHOST_LLVM_LIBNAME="' + str(llvm_library) + '"',
-                    iridium_identity.definition(indium), '-I' + llvm_include,
+                    iridium_identity.write_headers(indium, root / 'build/riot-indium-generated'),
+                    '-I' + llvm_include,
                     '-I' + str(indium / 'include'), '-I' + str(indium / 'private-include'),
                     str(root / 'tools/riot-air-translate-check.cpp'),
                     *[str(indium / 'src/iridium' / (name + '.cpp'))

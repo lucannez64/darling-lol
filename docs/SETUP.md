@@ -161,81 +161,68 @@ optimizations with close disabled, and unreadable files select no action. The
 low-level `RCLOL_CLOSE_CLIENT_IN_GAME=1` and
 `RCLOL_HIDE_CLIENT_IN_GAME=1` switches remain available when the automatic
 switch is not set. The feature is off by default, requires X11/Xwayland, and
-does not patch client binaries, CEF or the game. With `RCLOL_WAYLAND` unset, `0` or
-`game` the clients still run on Xwayland, so these helpers still apply. With
-`RCLOL_WAYLAND=1` the client windows are native Wayland windows that the X11 helpers
-cannot see (see the native Wayland section below). The hide helper exits after ten
+does not patch client binaries, CEF or the game. With `RCLOL_WAYLAND` unset or `0`
+the clients run on Xwayland, so these helpers apply. With `RCLOL_WAYLAND=1` the
+client windows are native Wayland windows that the X11 helpers cannot see (see the
+native Wayland section below). The hide helper exits after ten
 minutes without a client or match once it has seen one. See
 [the troubleshooting measurement](TROUBLESHOOTING.md#automatic-client-handling-during-a-match)
 for the measured CPU effect and limitations.
 
 ### Experimental native Wayland windows (`RCLOL_WAYLAND`)
 
-`RCLOL_WAYLAND` opts in to a native Wayland path. It has three settings:
+`RCLOL_WAYLAND` opts in to Darling's native Wayland backend. It has two settings:
 
 | Setting | Windows on native Wayland |
 |---|---|
 | `0` (default, or unset) | none; everything stays on X11/Xwayland |
-| `game` | the League game window only (recommended Wayland mode for daily play); clients stay on Xwayland |
-| `1` | the League game window, the League client window and the Riot Client window |
+| `1` | every guest window: the League game, the League client and the Riot Client |
 
 ```sh
-RCLOL_WAYLAND=game ./scripts/run.sh   # game window only (clients keep GPU-direct Xwayland)
-RCLOL_WAYLAND=1 ./scripts/run.sh      # game, League client and Riot Client
+RCLOL_WAYLAND=1 ./scripts/run.sh
 ```
 
-The game process loads `libDarlingWayland.dylib` from the guest home, next to
-`libDarlingXShm.dylib`, and talks to the host compositor (`libdarling-wayland.so`).
-It supports xdg-activation focus, fullscreen direct-scanout opaque regions,
-native pointer lock, confinement and relative motion, `wp_pointer_warp_v1`,
-and native Wayland EGL presentation.
+With `1` and a compositor socket, the launcher passes the socket's host path as
+`WAYLAND_DISPLAY` and sets `DARLING_APPKIT_BACKEND=wayland` for the guest. Darling's
+AppKit and CoreGraphics then load the host `libwayland-client`, `libwayland-cursor`,
+`libwayland-egl` and `libxkbcommon` themselves: windows are xdg-shell toplevels and
+popups drawn into `wl_shm` buffers, with xdg-activation focus, pointer constraints,
+relative motion, `wp_pointer_warp_v1`, cursor-shape, fractional scale and
+xdg-decoration when the compositor offers them. The game presents through Vulkan's
+`VK_KHR_wayland_surface`. If the compositor or a host library cannot be reached,
+AppKit logs the reason and continues on X11. An explicit `DARLING_APPKIT_BACKEND`
+in the caller's environment wins over the launcher's choice.
 
-This path is experimental and off (`0`) by default. On GNOME/Mutter with a
-discrete NVIDIA GPU (`RCLOL_WAYLAND=game` keeps clients on Xwayland), post-game
-reloading and gameplay were exercised; KDE Plasma, Hyprland, Sway, AMD/Intel
-Mesa, hybrid NVIDIA (PRIME) laptops, and Nix builds remain untested. GNOME has
-no tearing-control protocol (`wp_tearing_control_manager_v1`), so disabling
-VSync behaves differently than on unthrottled X11/Xwayland. Windowed (titled)
-game windows and the 512x216 splash may stay on X11.
+The backend is chosen per process, so there is no game-only mode any more: the
+former `RCLOL_WAYLAND=game` setting (darling-lol's earlier Wayland bridge) is
+rejected with a warning and the session stays on X11.
+
+This path is experimental and off (`0`) by default. It has not been measured in a
+match on this runtime; GNOME, KDE Plasma, Hyprland, Sway, AMD/Intel Mesa and NVIDIA
+all remain untested. Client frames go through `wl_shm` rather than GPU-direct
+presentation, so the client may cost more CPU than on Xwayland. X11 window helpers
+(`RCLOL_HIDE_CLIENT_IN_GAME`, `RCLOL_HIDE_RIOT_CLIENT_IN_GAME`,
+`RCLOL_HIDE_LEAGUE_SPLASH`) and the client-window idle stop do not see Wayland
+windows; `RCLOL_CLOSE_CLIENT_IN_GAME` works from the process list and still applies.
+The compositor still decides focus: a client cannot steal focus without recent user
+input. If something misbehaves, unset `RCLOL_WAYLAND` or set it to `0`.
 
 Requirements: a Wayland session whose compositor socket is at an absolute
-`$WAYLAND_DISPLAY` or at `$WAYLAND_DISPLAY` under `$XDG_RUNTIME_DIR`. The runtime
-build needs the host packages `wayland-devel` (or `libwayland-dev`),
-`wayland-protocols`, `libxkbcommon` and `wayland-scanner` (and Wayland EGL headers).
-When they are missing, the runtime build skips the library and says so, and the
-game stays on X11.
-
-#### Game-only vs full client Wayland (`game` vs `1`)
-
-- **`RCLOL_WAYLAND=game`:** Recommended for everyday play when testing Wayland.
-  Only the game window connects directly to Wayland; the Riot Client and League
-  client remain on Xwayland so they keep `RCLOL_GPU_DIRECT_PRESENT=1` (no CPU
-  readback for client frames) and X11 helpers such as
-  `RCLOL_HIDE_RIOT_CLIENT_IN_GAME` and `RCLOL_HIDE_LEAGUE_SPLASH`.
-- **`RCLOL_WAYLAND=1`:** Moves the League client and Riot Client windows to
-  native Wayland too (`xdg_toplevel` and relative `xdg_popup` menus/tooltips,
-  compositor-driven window dragging, `wayland-handoff` activation tokens, and
-  `XDG_TOPLEVEL_STATE_SUSPENDED` occlusion notification / remote-frame upload
-  pausing while covered on `xdg_wm_base` v6+ compositors). Because Chromium's
-  GPU process stays on X11 EGL, client frames use CPU readback plus `wl_shm`
-  instead of GPU-direct presentation, and X11 window helpers (`RCLOL_HIDE_CLIENT_IN_GAME`,
-  `RCLOL_HIDE_RIOT_CLIENT_IN_GAME`, `RCLOL_HIDE_LEAGUE_SPLASH`) do not see
-  Wayland windows. (`RCLOL_CLOSE_CLIENT_IN_GAME` works from the process list and
-  still applies.) GNOME still decides focus: a client cannot steal focus without
-  recent user input. If clients misbehave, switch to `RCLOL_WAYLAND=game` or `0`.
+`$WAYLAND_DISPLAY` or at `$WAYLAND_DISPLAY` (default `wayland-0`) under
+`$XDG_RUNTIME_DIR`, and the host libraries above. Nothing extra is built.
 
 #### What the launcher prints
 
-When the socket is found, the launcher prints one `wayland:` line. For `1` it is
-`wayland: experimental native Wayland for the game and client windows (socket <path>)`;
-for `game` it is `wayland: experimental native Wayland for the game window (socket <path>)`.
-Otherwise it prints one line saying the game stays on X11 and passes nothing to the
-guest. Any other value prints a warning and is treated as `0`. To turn it off, unset
+When the socket is found, the launcher prints
+`wayland: experimental native Wayland for the game and client windows (socket <path>)`
+and a second line saying the client-window idle stop is off for the session.
+Without a socket it prints one line saying the windows stay on X11. `game` and any
+other value print a warning and are treated as `0`. To turn it off, unset
 `RCLOL_WAYLAND` (or set it to `0`) and start again.
 
 When reporting a result, include the `wayland:` line, the session type, the
 desktop and compositor, the GPU and driver, and the output of
-`darling-lol --doctor` (its "Experimental Wayland game window" line). See
+`darling-lol --doctor` (its "Experimental Wayland windows" line). See
 [troubleshooting](TROUBLESHOOTING.md#experimental-native-wayland-windows-rclol_wayland)
 for what to check and how to compare with X11.
 
@@ -361,25 +348,20 @@ sh build/runtime/tools/install-riot-metal-pair.sh
 
 The installer copies `build/riot-Metal` and `build/riot-libindium.dylib` into the guest `RuntimeFrameworks/Metal.framework` and `RuntimeLibraries`. It backs up the pair it replaces in `build/metal-pair-backups`; a repeated install keeps the older backup. `sh build/runtime/tools/install-riot-metal-pair.sh --rollback` restores that backup. `tools/install-riot-gpu-runtime.sh` still builds and installs the whole GPU set, including these two. Activation needs the namespace restart below.
 
-The hand-off experiments (`metal-present-dispatch-wait`, `metal-deferred-blit` and `metal-worker-lease`) are **off by default**; two matches with them enabled had lower FPS. The table also lists diagnostics and tuning controls with their own defaults. Lazy event-loop wake-ups are **on by default** and `metal-no-lazy-wakeup` disables them. Texture timeline semaphores are **off by default on NVIDIA** and on elsewhere; `metal-texture-timelines` and `metal-no-texture-timelines` override that. Files are read once per game process at startup unless an entry specifies a different refresh interval.
+Texture timeline semaphores are **off by default on NVIDIA** and on elsewhere; `metal-texture-timelines` and `metal-no-texture-timelines` override that. Submit batching is **on by default** and `metal-no-submit-batch` disables it. Lazy event-loop wake-ups are always on (upstream Indium has no switch for them). Files are read once per game process at startup unless an entry specifies a different refresh interval.
 
 | Guest file | Effect when present |
 |---|---|
-| `/tmp/metal-present-dispatch-wait` | a presenting commit waits only for its own present dispatch on the submit thread, instead of the whole submit queue |
-| `/tmp/metal-deferred-blit` | blit encoders are recorded on the game thread and replayed on the submit thread (only while deferred render encoding is on) |
-| `/tmp/metal-worker-lease` | the Vulkan command buffer is set up by the first thread that records into it (the submit thread) instead of when `MTLCommandBuffer` is created |
-| `/tmp/metal-skip-cpu-devices` | software Vulkan devices (lavapipe) are skipped while a hardware device exists |
-| `/tmp/metal-gpu` | diagnostic: selects the Vulkan device used for Metal by index or case-insensitive name substring instead of the loader's first device. The OpenGL context that presents does not follow it; see [hybrid laptops](TROUBLESHOOTING.md#hybrid-graphics-laptops-amdintel-igpu--nvidia). `METAL_INDIUM_GPU` is the environment equivalent; the file wins |
-| `/tmp/metal-all-devices` | a `VkDevice` is created for every supported Vulkan device, as before 2026-10-16. Without it only the selected device gets one; on a machine with lavapipe installed this also drops lavapipe's idle rasterizer threads |
-| `/tmp/metal-no-drawable-vram` | drawables of a layer with `framebufferOnly` off (League sets it off) go back to host-visible system RAM, as before 2026-10-16. Without the file they are allocated in GPU memory like `framebufferOnly` drawables; nothing maps drawable memory from the CPU. On the RX 6600 this gave about 20 FPS more in a practice-tool fight and the same FPS when idle, not yet measured in an ARAM. `/tmp/metal-device.log` (with `DARLING_METAL_DEVICE_LOG=1`) shows `drawable-vram=on` and `storage=vram` |
-| `/tmp/metal-no-lazy-wakeup` | every completion registration signals the event loop's wake-up semaphore from the CPU again, as before 2026-10-18. The handshake is per device. Without the file a registration signals only while the poller has announced a blocking wait (a spinning poller re-reads the registrations on its next pass, and its spin ends when one arrives). On the NVIDIA proprietary driver each `vkSignalSemaphore` is an RM control ioctl that waits on a driver-wide lock, about 0.3 ms each and ~25 per League frame, and it was the largest kernel cost of the submit worker. Re-read every 256 registrations; the wait log counts `wakeupSignalled` and `wakeupSkipped` |
-| `/tmp/metal-texture-timelines` | every texture, texture view and drawable owns a timeline semaphore again, and each command buffer waits on and signals the semaphore of every texture it reads or writes, as on NVIDIA before 2026-11-24. Other vendors still do this by default. On NVIDIA the default is no texture timelines: command buffers already reach the one graphics queue in submission order, so each submission starts with the batch barrier, whose first synchronization scope is everything submitted before it. The NVIDIA kernel module walks a list of semaphore listeners on each non-stall interrupt, inside the interrupt handler, and the cost of an interrupt grew with the number of textures loaded. Wins over `metal-no-texture-timelines` |
+| `/tmp/metal-no-drawable-vram` | drawables of a layer with `framebufferOnly` off (League sets it off) go back to host-visible system RAM, as before 2026-10-16. Without the file they are allocated in GPU memory like `framebufferOnly` drawables; nothing maps drawable memory from the CPU. On the RX 6600 this gave about 20 FPS more in a practice-tool fight and the same FPS when idle, not yet measured in an ARAM. Read when each drawable is created |
+| `/tmp/metal-texture-timelines` | every texture, texture view and drawable owns a timeline semaphore again, and each command buffer waits on and signals the semaphore of every texture it reads or writes, as on NVIDIA before 2026-11-24. Other vendors still do this by default. On NVIDIA the default is no texture timelines: a texture records the completion value of the last command buffer that used it, on that command queue's timeline, and the next command buffer waits for that, so a device keeps one such semaphore per command queue. The NVIDIA kernel module walks a list of semaphore listeners on each non-stall interrupt, inside the interrupt handler, and the cost of an interrupt grew with the number of textures loaded. Wins over `metal-no-texture-timelines` |
 | `/tmp/metal-no-texture-timelines` | no texture timelines on any vendor, which is the NVIDIA default. Not measured on AMD or Intel |
 | `/tmp/metal-submit-batch-us` | the submit batch window in microseconds (500–100000, default 500); re-read every 256 checks, so it can be changed during a match. A presenting commit and every CPU wait still flush the batch at once. On the NVIDIA proprietary driver every `vkQueueSubmit2` is an RM control ioctl that waits on a driver-wide lock (about 0.4 ms each in a League match); with the default window a frame took about 8.5 submits, with `5000` about 2.5 (RTX 4090: 89 → 113 FPS, same match) |
 | `/tmp/metal-submit-batch-max` | command buffers per batch (1–256, default 16), re-read like the window; `64` lets one batch hold a whole frame |
-| `/tmp/metal-debug-waits` | diagnostic: counts how often and how long threads block at the hand-off waits and in `nextDrawable`, every 5 s in `/tmp/metal-trace.log`; the first check writes a `waits enabled` line |
+| `/tmp/metal-no-submit-batch` | every command buffer goes to the queue in its own `vkQueueSubmit2` again, as upstream Indium does; re-read every 512 submissions |
 
-Create these files from inside the guest, for example `darling shell touch /tmp/metal-debug-waits`, after Darling has started and before the game starts. Darling empties the guest `/tmp` when it starts, so a file created while Darling is shut down is gone by the time the game looks for it (seen on 2026-11-16: the flags created before `sh scripts/run.sh` produced no diagnostics, and the directory was empty after the next start). The guest `/tmp` is `~/.darling/private/tmp` seen through Darling's overlay mount. A file created on the host in that directory while Darling runs may stay invisible to guest processes that already looked for it; created after the Riot Client had started and before the game, host-side flag files did take effect in the same test. The same applies to removing a file. The older `/tmp/metal-no-present-dispatch-wait`, `/tmp/metal-no-deferred-blit` and `/tmp/metal-no-skip-cpu-devices` files are ignored.
+The diagnostics and hand-off experiments of the older pins (`metal-present-dispatch-wait`, `metal-deferred-blit`, `metal-worker-lease`, `metal-skip-cpu-devices`, `metal-all-devices`, `metal-no-lazy-wakeup`, `metal-debug-waits`, `metal-gpu` and `DARLING_METAL_DEVICE_LOG`) are not carried on the ecc27af9 pins and their files are ignored. Upstream Metal chooses its device from the `PreferredGPU` key of the guest's `/Library/Preferences/org.darlinghq.platform.plist` (a device index or part of its name), for example `darling shell defaults write /Library/Preferences/org.darlinghq.platform PreferredGPU nvidia` (not yet tried with these pins; the write needs access to the guest `/Library/Preferences`). Like `/tmp/metal-gpu` before it, it moves only the Vulkan side; see [hybrid laptops](TROUBLESHOOTING.md#hybrid-graphics-laptops-amdintel-igpu--nvidia).
+
+Create these files from inside the guest, for example `darling shell touch /tmp/metal-no-submit-batch`, after Darling has started and before the game starts. Darling empties the guest `/tmp` when it starts, so a file created while Darling is shut down is gone by the time the game looks for it (seen on 2026-11-16: the flags created before `sh scripts/run.sh` produced no diagnostics, and the directory was empty after the next start). The guest `/tmp` is `~/.darling/private/tmp` seen through Darling's overlay mount. A file created on the host in that directory while Darling runs may stay invisible to guest processes that already looked for it; created after the Riot Client had started and before the game, host-side flag files did take effect in the same test. The same applies to removing a file.
 
 ### Game-process switches
 

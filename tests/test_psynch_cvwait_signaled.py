@@ -4,29 +4,24 @@
 variable had already caught up with the L (lock) sequence of the wait. It
 returned before releasing the mutex, so the caller kept holding it and every
 other thread that needed that mutex blocked forever. It now drops the mutex as
-the normal wait path does and reports a completed wakeup. Backport of upstream
-darlingserver b81eb72.
+the normal wait path does and reports a completed wakeup. darling-lol carried
+this as a backport of darlingserver b81eb72; since the #412 rebase the pinned
+upstream (aca01f82, through merge d8c336d) has the same code, so this checks
+the source as built.
 """
 from pathlib import Path
 import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import patched_text  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[1]
-PATCH = patch_file('darlingserver')
 SYNCH = 'duct-tape/pthread/kern_synch.c'
 
 
 def new_side(path):
-    """Context and added lines of `path`'s section in the darlingserver patch."""
-    sections = PATCH.read_text().split('diff --git ')
-    matches = [s for s in sections if s.startswith(f'a/{path} b/{path}\n')]
-    if len(matches) != 1:
-        raise AssertionError(f'expected one {path} section in the patch, found {len(matches)}')
-    return '\n'.join(line[1:] for line in matches[0].splitlines()
-                     if line[:1] in (' ', '+') and not line.startswith('+++'))
+    """`path` as built: the pinned upstream file with the darlingserver queue applied."""
+    return patched_text('darlingserver', path)
 
 
 class SignaledCondWaitTests(unittest.TestCase):

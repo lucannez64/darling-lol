@@ -225,7 +225,7 @@ class FSEventsMonitorSourceTests(unittest.TestCase):
         cmake = additions(DIRECTORY + 'CMakeLists.txt')
         self.assertIn('add_darling_executable(UserEventAgent', cmake)
         self.assertIn('LaunchDaemons', cmake)
-        self.assertIn('add_subdirectory(UserEventAgent)', additions('src/CMakeLists.txt'))
+        self.assertIn('darling_add_unit(core UserEventAgent)', additions('src/CMakeLists.txt'))
 
 
 class LaunchdWatchPathsTests(unittest.TestCase):

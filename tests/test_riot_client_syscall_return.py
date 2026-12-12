@@ -6,29 +6,23 @@ UX fail to load its local page. pipe() is the one BSD syscall that returns a
 second descriptor there, so it keeps the register.
 """
 from pathlib import Path
-import re
 import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+import test_runtime_compatibility as sources  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[1]
-PATCH = patch_file('xnu')
 FILE = 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall.S'
 
 
+class _Needs:
+    def skipTest(self, reason):
+        raise unittest.SkipTest(reason)
+
+
 def patched_text(path):
-    """Context and added lines of path's section: the file after the patch."""
-    patch = PATCH.read_text()
-    match = re.search(
-        r'(?ms)^diff --git [ai]/%s [bw]/%s\n(.*?)(?=^diff --git |\Z)'
-        % (re.escape(path), re.escape(path)), patch)
-    if not match:
-        raise AssertionError(path + ' is not in patches/xnu.patch')
-    body = match.group(1)
-    return ''.join(line[1:] if line[:1] in ('+', ' ') else ''
-                   for line in body.splitlines(keepends=True))
+    """The patched file (#412: upstream xnu 7abd8d77 clears %rdx and keeps it for pipe())."""
+    return sources.CompatibilityChecks.patched(_Needs(), 'xnu', path)
 
 
 class BsdSyscallReturnTests(unittest.TestCase):

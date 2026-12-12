@@ -14,10 +14,14 @@ class HiddenWindowChecks(unittest.TestCase):
         source = self.patched('cocotron', 'AppKit/X11.backend/X11Window.m')
         self.assertIn('[_delegate isVisible]', body(source, '- (void) ensureMappedIfVisible'))
         for signature in ('- (void) placeAboveWindow: (NSInteger) otherNumber',
-                          '- (void) placeBelowWindow: (NSInteger) otherNumber', '- (void) makeKey'):
+                          '- (void) placeBelowWindow: (NSInteger) otherNumber'):
             method = body(source, signature)
             self.assertIn('[self ensureMappedIfVisible]', method, signature)
             self.assertNotIn('[self ensureMapped]', method, signature)
+        # Upstream (darling-cocotron #1442) never maps from makeKey: an unmapped window just records the request.
+        make_key = body(source, '- (void) makeKey')
+        self.assertNotIn('ensureMapped', make_key)
+        self.assertIn('if (!_mapped)\n        return;', make_key)
 
     def test_ordering_marks_window_visible_before_placing_it(self):
         source = self.patched('cocotron', 'AppKit/NSWindow.m')
@@ -28,8 +32,8 @@ class HiddenWindowChecks(unittest.TestCase):
     def test_hiding_reaches_the_platform_window_when_already_not_visible(self):
         source = self.patched('cocotron', 'AppKit/NSWindow.m')
         method = body(source, '- (void) setIsVisible: (BOOL) visible')
-        self.assertIn('_isVisible == visible && visible', method)
-        self.assertIn('hideWindow', method)
+        unchanged = method.split('_isVisible == visible) {', 1)[1].split('return;', 1)[0]
+        self.assertIn('if (!visible)\n            [[self platformWindow] hideWindow];', unchanged)
 
 
 if __name__ == '__main__':

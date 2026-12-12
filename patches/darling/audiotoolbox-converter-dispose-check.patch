@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:58:58 +0100
+Subject: fix(AudioToolbox): dispose only a converter AudioConverterNew handed
+ out
+
+AudioConverterDispose() deleted whatever pointer it was given, so a second
+dispose of the same converter, or a handle that never came from
+AudioConverterNew(), freed memory twice or freed foreign memory. Keep the
+set of live converters and return paramErr for anything else, as for a
+NULL converter.
+
+darling-lol carried this before the ecc27af9 rebase.
+
+Origin: darling-lol tests/test_audiotoolbox_converter_dispose.py
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/src/CoreAudio/AudioToolbox/AudioConverter.cpp b/src/CoreAudio/AudioToolbox/AudioConverter.cpp
+index c2573a05b857527caa44d1530cb11dfb9cf9793e..b6db66a0e072018db1bac3ffde02d13b6d8a3703 100644
+--- a/src/CoreAudio/AudioToolbox/AudioConverter.cpp
++++ b/src/CoreAudio/AudioToolbox/AudioConverter.cpp
+@@ -23,10 +23,24 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ #include <CarbonCore/MacErrors.h>
+ #include <stdexcept>
+ #include <cstring>
++#include <mutex>
++#include <unordered_set>
++
++// darling-lol: AudioConverterDispose() checks that it was handed a live converter before deleting it, so a
++// stale or foreign handle (a second dispose, a pointer the caller never got from us) returns paramErr instead of
++// freeing memory twice.
++static std::mutex converterMutex;
++static std::unordered_set<AudioConverterRef> liveConverters;
+ 
+ OSStatus AudioConverterNew(const AudioStreamBasicDescription* inSourceFormat, const AudioStreamBasicDescription* inDestinationFormat, AudioConverterRef* outAudioConverter)
+ {
+-	return AudioConverter::create(inSourceFormat, inDestinationFormat, (AudioConverter**)outAudioConverter);
++	OSStatus status = AudioConverter::create(inSourceFormat, inDestinationFormat, (AudioConverter**)outAudioConverter);
++	if (status == noErr && outAudioConverter && *outAudioConverter)
++	{
++		std::lock_guard<std::mutex> lock(converterMutex);
++		liveConverters.insert(*outAudioConverter);
++	}
++	return status;
+ }
+ 
+ OSStatus AudioConverterNewSpecific(const AudioStreamBasicDescription* inSourceFormat, const AudioStreamBasicDescription* inDestinationFormat, UInt32 inNumberClassDescriptions, const AudioClassDescription* nClassDescriptions, AudioConverterRef* outAudioConverter)
+@@ -48,6 +62,13 @@ OSStatus AudioConverterReset(AudioConverterRef inAudioConverter)
+ 
+ OSStatus AudioConverterDispose(AudioConverterRef inAudioConverter)
+ {
++	if (!inAudioConverter)
++		return paramErr;
++	{
++		std::lock_guard<std::mutex> lock(converterMutex);
++		if (!liveConverters.erase(inAudioConverter))
++			return paramErr;
++	}
+ 	delete (AudioConverter*)inAudioConverter;
+ 	return noErr;
+ }

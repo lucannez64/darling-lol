@@ -8,13 +8,19 @@ Origin: other, darling-lol pull request #402 (merged as d8a6238f7200)
 Forwarded: no
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 8bf5b3d448be4308f312162c024e70e5b9fb0fd1..e93a9eec9095660962c326f4f103bbac17df6559 100644
+index a0e096c56931845bb8b717ca69baebf017f69159..d02a4958a0b62b7893f83bfbca06e3aaceb134ca 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -251,6 +251,10 @@ if (COMPONENT_cli OR COMPONENT_dev_gui_common)
- 	add_subdirectory(external/openssl/src)
+@@ -494,6 +494,16 @@ if (COMPONENT_system)
+ 	add_subdirectory(external/swift)
  endif()
  
++# Security's software EC keys use the OpenSSL libcrypto dylib.
++if (COMPONENT_cli OR COMPONENT_dev_gui_common)
++	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "cli_gui_common")
++	add_subdirectory(external/openssl/src)
++endif()
++
 +option(DARLING_SKIP_LEGACY_LIBRESSL "Skip unused legacy LibreSSL versions (2.2.9, 2.5.5, 2.6.5)" OFF)
 +option(DARLING_SKIP_OPENJDK "Skip OpenJDK JavaNativeFoundation framework" OFF)
 +option(DARLING_FAST_STUBS "Compile stub frameworks at -O0 for faster builds" OFF)
@@ -22,7 +28,15 @@ index 8bf5b3d448be4308f312162c024e70e5b9fb0fd1..e93a9eec9095660962c326f4f103bbac
  if (COMPONENT_cli)
  	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "cli")
  
-@@ -309,9 +313,11 @@ if (COMPONENT_cli)
+@@ -504,7 +514,6 @@ if (COMPONENT_cli)
+ 	add_subdirectory(external/libutil)
+ 	add_subdirectory(xtrace)
+ 	add_subdirectory(external/libxslt)
+-	add_subdirectory(external/openssl/src)
+ 	add_subdirectory(external/nghttp2)
+ 	add_subdirectory(external/passwordserver_sasl)
+ 	add_subdirectory(external/curl)
+@@ -562,9 +571,11 @@ if (COMPONENT_cli)
  
  	# these aren't used by anything we build (they're just included because they're also present in macOS)
  	# TODO: maybe we should introduce another component (e.g. `lib_stock`) for libraries we don't need but are expected in a stock macOS installation.
@@ -37,7 +51,7 @@ index 8bf5b3d448be4308f312162c024e70e5b9fb0fd1..e93a9eec9095660962c326f4f103bbac
  endif()
  
  if (COMPONENT_python OR COMPONENT_ruby)
-@@ -361,7 +367,9 @@ if (COMPONENT_dev_gui_common)
+@@ -626,7 +637,9 @@ if (COMPONENT_dev_gui_common)
  	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "cli_dev_gui_common")
  
  	add_subdirectory(libaccessibility)
@@ -49,10 +63,10 @@ index 8bf5b3d448be4308f312162c024e70e5b9fb0fd1..e93a9eec9095660962c326f4f103bbac
  
  if (COMPONENT_cli_extra)
 diff --git a/src/frameworks/CMakeLists.txt b/src/frameworks/CMakeLists.txt
-index ea2f9c07e83e2520de3fbce792ef7c429d11dc5a..bfd723887ff6031bb36a8dd3ef5a86f55bca81b0 100644
+index cdd2363735665e55bcf1174f64967f3e12d08e5d..32b579e74ba912d01057818796b3b7521eaa19b9 100644
 --- a/src/frameworks/CMakeLists.txt
 +++ b/src/frameworks/CMakeLists.txt
-@@ -54,6 +54,12 @@ if (COMPONENT_dev_gui_stubs_common)
+@@ -72,6 +72,12 @@ if (COMPONENT_dev_gui_stubs_common)
  	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "cli_dev_gui_stubs_common")
  
  	add_subdirectory(Accelerate)
@@ -62,10 +76,10 @@ index ea2f9c07e83e2520de3fbce792ef7c429d11dc5a..bfd723887ff6031bb36a8dd3ef5a86f5
 +		set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O0")
 +		set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O0")
 +	endif()
+ 	# AVFAudio has to come first: AVFoundation re-exports it only if the target already exists.
+ 	add_subdirectory(AVFAudio)
  	add_subdirectory(AVFoundation)
- 	add_subdirectory(Contacts)
- 	add_subdirectory(CoreMedia)
-@@ -70,6 +76,8 @@ if (COMPONENT_dev_gui_stubs_common)
+@@ -95,6 +101,8 @@ if (COMPONENT_dev_gui_stubs_common)
  	add_subdirectory(UniformTypeIdentifiers)
  	add_subdirectory(UserNotifications)
  	add_subdirectory(VideoToolbox)
@@ -74,7 +88,7 @@ index ea2f9c07e83e2520de3fbce792ef7c429d11dc5a..bfd723887ff6031bb36a8dd3ef5a86f5
  endif()
  
  # this is for core GUI frameworks with actual implementations
-@@ -84,6 +92,12 @@ endif()
+@@ -114,6 +122,12 @@ endif()
  if (COMPONENT_gui_stubs)
  	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "gui_stubs")
  
@@ -87,17 +101,17 @@ index ea2f9c07e83e2520de3fbce792ef7c429d11dc5a..bfd723887ff6031bb36a8dd3ef5a86f5
  	add_subdirectory(AddressBook)
  	add_subdirectory(AGL)
  	add_subdirectory(AuthenticationServices)
-@@ -133,6 +147,8 @@ if (COMPONENT_gui_stubs)
- 	add_subdirectory(SyncServices)
- 	add_subdirectory(VideoDecodeAcceleration)
+@@ -176,6 +190,8 @@ if (COMPONENT_gui_stubs)
  	add_subdirectory(Vision)
+ 	add_subdirectory(VisionKit)
+ 	add_subdirectory(WidgetKit)
 +	set(CMAKE_C_FLAGS "${_DARLING_SAVED_C_FLAGS}")
 +	set(CMAKE_CXX_FLAGS "${_DARLING_SAVED_CXX_FLAGS}")
  endif()
  
  # Xcode also needs WebKit, even on the CLI! it may be a weak dependency (i didn't check that),
-@@ -145,8 +161,16 @@ endif()
- if (COMPONENT_dev_gui_common OR COMPONENT_webkit)
+@@ -184,8 +200,16 @@ endif()
+ if (COMPONENT_dev_gui_common AND NOT COMPONENT_webkit)
  	set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME "cli_dev_gui_common")
  
 +	set(_DARLING_SAVED_C_FLAGS "${CMAKE_C_FLAGS}")
@@ -114,7 +128,7 @@ index ea2f9c07e83e2520de3fbce792ef7c429d11dc5a..bfd723887ff6031bb36a8dd3ef5a86f5
  
  # we build these stubs if we're building `cli_dev` and *not* building Cocotron OR if we explicitly want them (`cli_dev_gui_stubs`).
 diff --git a/src/private-frameworks/CMakeLists.txt b/src/private-frameworks/CMakeLists.txt
-index 43c30020f75c8032fa314739e6f1d302af9ec13d..37bc1a976d469cfc34d1d462f5a4143d203c592a 100644
+index 305084ee2970f19f180c3f36b976f758d2c526ea..5362bfcb881ef9b2f9604708ce34d6bca86601e2 100644
 --- a/src/private-frameworks/CMakeLists.txt
 +++ b/src/private-frameworks/CMakeLists.txt
 @@ -1,5 +1,10 @@

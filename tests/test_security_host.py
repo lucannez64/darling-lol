@@ -11,7 +11,7 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import combined_path, patch_file  # noqa: E402,F401
+from patch_sources import combined_path, patch_file, patched_text  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -42,6 +42,9 @@ class SecurityHostTests(unittest.TestCase):
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             return subprocess.run([str(binary)], capture_output=True, text=True)
 
+    @unittest.skip('#412: upstream darlingserver aca01f82 carries the one code-signing implementation '
+                   '(src/codesign/dc_codesign.c, dc_entitlements.c, tested by tests/host/codesign_test.c); '
+                   'mldr and dyld no longer keep copies')
     def test_policy_helpers_are_identical_in_both_runtime_consumers(self):
         copies = {
             'dc_entitlements.h': [('patches/darling.patch', 'src/startup/mldr/include/dc_entitlements.h'),
@@ -67,13 +70,16 @@ class SecurityHostTests(unittest.TestCase):
         # libxml2 built with ICU (Ubuntu 24.04 and derivatives) includes
         # <unicode/ucnv.h> from encoding.h, which defines C++ templates;
         # inside an extern "C" block those fail with "templates must have
-        # C++ linkage". cs_verify.cpp is the only C++ consumer of the header.
-        source = added_file('patches/darlingserver.patch', 'src/cs_verify.cpp')
-        start = source.index('extern "C" {')
-        close = source.index('\n}', start)
-        include = '#include <darlingserver/dc_entitlements.h>'
-        self.assertNotIn(include, source[start:close])
-        self.assertIn(include, source[close:])
+        # C++ linkage". Upstream darlingserver (ecc27af9) replaced
+        # cs_verify.cpp with src/code-signing.cpp, which has no extern "C"
+        # block, and its entitlement header wraps only its own declarations.
+        source = patched_text('darlingserver', 'src/code-signing.cpp')
+        self.assertIn('#include <darlingserver/dc_entitlements.h>', source)
+        self.assertNotIn('extern "C" {', source)
+        header = patched_text('darlingserver', 'include/darlingserver/dc_entitlements.h')
+        includes = re.findall(r'^#include\s*<([^>]+)>', header, re.M)
+        self.assertFalse([name for name in includes if 'libxml' in name], includes)
+        self.assertIn('#ifdef __cplusplus\nextern "C" {', header)
 
     def test_plist_policy(self):
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'libxml-2.0'], text=True).split()
@@ -86,6 +92,9 @@ class SecurityHostTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('PASS', result.stdout)
 
+    @unittest.skip('#412: slice selection and CodeDirectory verification moved to upstream darlingserver aca01f82 '
+                   '(src/codesign/dc_codesign.c; tests/host/codesign_test.c, tests/fixtures/codesign); mldr asks '
+                   'darlingserver for the state (darling ecc27af9 src/startup/mldr/mldr.c own_code_signing_state)')
     def test_gate_verifies_selected_slice_and_keeps_real_flags(self):
         # Minimal synthetic CodeDirectory: one SHA-256 code page, no CMS.
         # This tests slice selection and hashes, not Apple trust policy.
@@ -176,6 +185,8 @@ struct load_results { uint32_t bprefs[4]; };
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('PASS', result.stdout)
 
+    @unittest.skip('#412: upstream xnu 31198b9c csops.c reads every answer from darlingserver (cs_get_state) and '
+                   'applies flag changes there (update_flags -> dserver_rpc_cs_update_flags); no local copy remains')
     def test_csops_uses_authoritative_state_and_commits_only_accepted_updates(self):
         source = added_file('patches/xnu.patch',
                             'darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops.c')

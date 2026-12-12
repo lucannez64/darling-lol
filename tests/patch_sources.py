@@ -46,3 +46,40 @@ def patch_file(name):
         path.write_text(patchseries.patch_text(stem, ROOT))
         _cache[stem] = path
     return _cache[stem]
+
+
+def _skip(reason):
+    import unittest
+    raise unittest.SkipTest(reason)
+
+
+def upstream_text(name, path):
+    """`path` at the component's pinned revision ('' for a file the patches create)."""
+    import json
+    import subprocess
+    stem = _stem(name)
+    manifest = json.loads((ROOT / 'upstream/manifest.json').read_text())
+    component = next(c for c in manifest['components'] if combined_path(c) == 'patches/' + stem + '.patch')
+    if path in component.get('new_files', ()):
+        return ''
+    repo = ROOT / 'build/darling-src' / component['path']
+    if not (repo / '.git').exists():
+        _skip('prepared Darling sources required')
+    return subprocess.check_output(['git', '-C', str(repo), 'show', component['revision'] + ':' + path]).decode()
+
+
+def patched_text(name, path):
+    """`path` after the component's patches."""
+    import test_runtime_compatibility as sources
+
+    class _Needs:
+        skipTest = staticmethod(_skip)
+    return sources.CompatibilityChecks.patched(_Needs(), _stem(name), path)
+
+
+def added_text(name, path):
+    """The lines the component's patches add to `path` (their own diff against the pinned file)."""
+    import difflib
+    diff = difflib.unified_diff(upstream_text(name, path).splitlines(), patched_text(name, path).splitlines(),
+                                n=0, lineterm='')
+    return '\n'.join(line[1:] for line in diff if line.startswith('+') and not line.startswith('+++'))

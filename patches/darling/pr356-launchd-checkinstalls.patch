@@ -8,13 +8,13 @@ Origin: other, darling-lol pull request #356 (merged as c0e020f754da)
 Forwarded: no
 
 diff --git a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/CMakeLists.txt b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/CMakeLists.txt
-index 7a3a2a1cabd5f0473a199fdb753c97c06e7a9020..e99104fb52718a19bb51e586e3ead911afae9196 100644
+index bb844819eabee3ff36bf29a61121a7176b26c4ee..67fcea40e12e56dc484d92de5ef94d4eb3857297 100644
 --- a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/CMakeLists.txt
 +++ b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/CMakeLists.txt
-@@ -10,3 +10,13 @@ add_darling_executable(launchservicesd ${sources})
- target_link_libraries(launchservicesd system Foundation CoreFoundation CoreServices FMDB sqlite3 z)
- install(TARGETS launchservicesd DESTINATION libexec/darling/System/Library/CoreServices)
+@@ -14,3 +14,13 @@ install(TARGETS launchservicesd DESTINATION libexec/darling/System/Library/CoreS
  install(FILES schema.sql RENAME launchservicesd-schema.sql DESTINATION libexec/darling/System/Library/Frameworks/CoreServices.framework/Versions/A/Resources)
+ install(FILES com.apple.coreservices.launchservicesd.plist DESTINATION libexec/darling/System/Library/LaunchDaemons)
+ install(FILES ../../../CoreTypes/Info.plist DESTINATION libexec/darling/System/Library/CoreServices/CoreTypes.bundle/Contents)
 +
 +# lsregister lives where macOS has it, so tools that run it by its full path
 +# (/System/Library/Frameworks/CoreServices.framework/Frameworks/
@@ -26,27 +26,27 @@ index 7a3a2a1cabd5f0473a199fdb753c97c06e7a9020..e99104fb52718a19bb51e586e3ead911
 +install(TARGETS lsregister DESTINATION "${lsregister_framework}/Versions/A/Support")
 +InstallSymlink("Versions/Current/Support" "${CMAKE_INSTALL_PREFIX}/${lsregister_framework}/Support")
 diff --git a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.h b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.h
-index 61b58e1458fc2993f331e4235fe9970392829e71..672e037b0dc5b21cfd802918acf60bd4e6c4e7ef 100644
+index 631580669cfc17b1c5d48cb532d4eb133d2b2458..e33295224a3d74f87d6ff86a89e7162673c7fd3c 100644
 --- a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.h
 +++ b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.h
-@@ -35,6 +35,12 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+@@ -35,7 +35,12 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
  
  +(void)scanForBundles;
  +(void)watchForBundles;
 +
 +// Used by lsregister as well as launchservicesd.
 ++(BOOL)databaseIsOpen;
-++(BOOL)registerBundleAtPath:(NSString*)path;
+ +(BOOL)registerBundleAtPath:(NSString*)path;
 ++(void)scanForBundles:(NSString*)dir;
 ++(BOOL)deleteBundleAtPath:(NSString*)path;
  @end
  
  #endif
 diff --git a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.m b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.m
-index 38eec3a123a0cbed3fa977a6528bda189323bfae..16b8c69c22168c6f4c7a68d3de2f042d06325be9 100644
+index e54a5a9a4ef4b5e4011b8e4c55e17e6726a8fd6b..29252372d82e3eaaeda368c81e17117cdc12ef86 100644
 --- a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.m
 +++ b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.m
-@@ -468,12 +468,50 @@ static FSEventStreamRef g_eventStream;
+@@ -548,12 +548,50 @@ static FSEventStreamRef g_eventStream;
  	FSEventStreamStart(g_eventStream);
  }
  
@@ -276,55 +276,3 @@ index 0000000000000000000000000000000000000000..e04f28b206dbce0c83a3221c29e8a006
 +		return status;
 +	}
 +}
-diff --git a/src/launchd/support/launchctl.c b/src/launchd/support/launchctl.c
-index 24c2ee29990d0984cdaf2002faff0b76c12d09a1..72018cbd385050fd550c0689ff7ff1ce7d0a9eb9 100644
---- a/src/launchd/support/launchctl.c
-+++ b/src/launchd/support/launchctl.c
-@@ -2779,11 +2779,14 @@ load_and_unload_cmd(int argc, char *const argv[])
- 	}
- 
- 	if (launch_data_array_get_count(lus.pass1) == 0) {
-+		// macOS's legacy load/unload report a failure but exit 0, so a
-+		// caller that unloads before loading carries on.
- 		if (!_launchctl_is_managed) {
--			launchctl_log(LOG_ERR, "nothing found to %s", lus.load ? "load" : "unload");
-+			launchctl_log(LOG_ERR, "%s failed: 5: Input/output error", lus.load ? "Load" : "Unload");
-+			launchctl_log(LOG_ERR, "Try running `launchctl %s` as root for richer errors.", lus.load ? "bootstrap" : "bootout");
- 		}
- 		launch_data_free(lus.pass1);
--		return _launchctl_is_managed ? 0 : 1;
-+		return 0;
- 	}
- 
- 	if (lus.load) {
-@@ -2874,6 +2877,7 @@ start_stop_remove_cmd(int argc, char *const argv[])
- 
- 	if (0 == strcmp(argv[0], "remove"))
- 		lmsgcmd = LAUNCH_KEY_REMOVEJOB;
-+	// macOS exits with the error number (3, ESRCH, for an unknown label).
- 
- 	if (argc != 2) {
- 		launchctl_log(LOG_ERR, "usage: %s %s <job label>", getprogname(), argv[0]);
-@@ -2892,7 +2896,7 @@ start_stop_remove_cmd(int argc, char *const argv[])
- 	} else if (launch_data_get_type(resp) == LAUNCH_DATA_ERRNO) {
- 		if ((e = launch_data_get_errno(resp))) {
- 			launchctl_log(LOG_ERR, "%s %s error: %s", getprogname(), argv[0], strerror(e));
--			r = 1;
-+			r = e;
- 		}
- 	} else {
- 		launchctl_log(LOG_ERR, "%s %s returned unknown response", getprogname(), argv[0]);
-@@ -3054,6 +3058,13 @@ list_cmd(int argc, char *const argv[])
- 				r = 0;
- 			}
- 			launch_data_free(resp);
-+		} else if (launch_data_get_type(resp) == LAUNCH_DATA_ERRNO && launch_data_get_errno(resp) == ESRCH) {
-+			// macOS reports an unknown label this way and exits 113; callers
-+			// (such as Riot Client's agent) rely on it to tell "not loaded"
-+			// apart from a failure.
-+			launchctl_log(LOG_ERR, "Could not find service \"%s\" in domain for port", label);
-+			r = 113;
-+			launch_data_free(resp);
- 		} else {
- 			launchctl_log(LOG_ERR, "%s %s returned unknown response", getprogname(), argv[0]);
- 			r = 1;

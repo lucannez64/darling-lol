@@ -253,6 +253,11 @@ unrecognized-selector crashes from callers (such as Electron file dialogs).
 
 ### Presentation publisher handoff
 
+This probe and the next one test the IOSurface/XShm presentation transport of the pins before ecc27af9.
+Upstream CoreAnimation (CAContext/CALayerHost) replaced that transport, and `DARLING_XSHM_LIBRARY`,
+`DARLING_CA_PRESENT_AT_COMMIT` and `DARLING_CA_SKIP_LOCAL_IOSURFACE_RENDER` are no longer read; on the
+current pins the client resize and presentation checks are live checks.
+
 With clients closed, run `build/riot-client-resize-check --handoff` through Darling with the normal runtime overrides. This creates an owned window and two fixture frame slots. The live software owner first supplies a 1280×720 main frame, then switches to a 262×131 popup; another slot supplies the resized main frame without the software flag. The test samples its own window beyond the original frame extent and checks generation colors across growth and shrinkage. The old selector reports black at the 1600×900 sample; the correction passes all four sizes. Repeat with `RCLOL_XSHM=0` and with `DARLING_XSHM_LIBRARY` pointing to the normal transport to cover both paths. The fixtures remove their own frame slots on exit; they do not read client pixels or send input.
 
 ### Pixels after a window resize
@@ -299,7 +304,7 @@ Useful probes (build tokenized Python helpers from `build/runtime/tools/`):
 - `riot-runloop-idle-check`: an idle main thread waiting in `-nextEventMatchingMask:untilDate:` makes few run-loop passes, and a main-queue block, a signalled run-loop source with `CFRunLoopWakeUp`, and a timer each end the wait promptly; expected `idle_passes_per_s` below 150, `dispatch_ms`, `source_ms` and `timer_late_ms` below 8, and `ok=1`. A timer that never fires fails the probe. Uses main's AppKit port wait; `RCLOL_APPKIT_PORT_WAIT=0` restores polling.
 - `riot-event-coalescing-check`: preserve key events and latest mouse motion. Build with `build-riot-appkit-runtime.py` (or reinstall with `RCLOL_SKIP_PROBES=0`).
 - `m327-cgl-resolver-check`: first calls through dynamically looked-up GL functions retain floating-point arguments; expected `first_sampler_linear=1 first_color_arguments=1 errors=0,0`. Build with `build-m58f327-opengl.py` and run with `run-riot-native-check.py m327-cgl-resolver-check`.
-- `m327-cgl-direct-check`: with `RCLOL_GPU_DIRECT_OTHER_WINDOW_TEST=1` and an owned 337x339 native target, interleave 338x339 fallback surfaces; expected `active_presenter_preserved=1 fallback_frames=357`. This needs the native presentation fixture; it is not a `run-riot-native-check.py` choice.
+- `m327-cgl-direct-check` (pins before ecc27af9 only; the direct presenter is gone): with `RCLOL_GPU_DIRECT_OTHER_WINDOW_TEST=1` and an owned 337x339 native target, interleave 338x339 fallback surfaces; expected `active_presenter_preserved=1 fallback_frames=357`. This needs the native presentation fixture; it is not a `run-riot-native-check.py` choice.
 - `riot-metal-presentation-check`: Vulkan clear reaches the GL texture, including late window/context attachment. Set `RIOT_PRESENTATION_NESTED=1` to place the Metal layer beneath two ordinary layers and verify that its drawables are still presented and recycled past the three-drawable pool limit.
 - `riot-ca-render-policy-check`: headless check of the actual compositor render policy. A nested Metal layer must still be prepared when a full-window IOSurface is present; surface-only trees should retain the local-render shortcut. Built by `build-riot-metal-presentation.py`; expected `PASS: mixed-tree Metal preparation survives IOSurface shortcut`. Creates no window or GPU work and does not publish its test surface.
 - `riot-metal-concurrency-check`: submission ordering, resource lifetime and concurrent recording.
@@ -646,13 +651,16 @@ sh tools/riot-metal-bind-model/run.sh
 
 The bind-tracking helpers are extracted verbatim from `MTLRenderCommandEncoder.mm`. The model drives two encoder states, one receiving every call and one only the forwarded calls, and requires them to be equal after every call. That covers directed scenarios, among them a freed wrapper whose address is reused by a different resource and depth-stencil retention, plus 119,401 random calls. Expected: `randomized calls=119401 forwarded=110294 dropped=9107 (7.6%)`, `BIND_DEDUP_MODEL failures=0` and `BLIT_CAST_MODEL failures=0`.
 
-## Indium hand-off tests
+## Indium submit batch test
 
 ```sh
-sh tools/run-deferred-handoff-tests.sh
+python3 -m unittest tests.test_indium_submit_batch
 ```
 
-Both tests compile the real Indium private headers with the host compiler. `test-deferred-handoff` checks four things. The submit thread runs tasks in post order. The present-dispatch token returns while a later task is still queued, and `drain()` waits for that task. The wait counters write nothing without `/tmp/metal-debug-waits` (checked in a forked child). With the flag, they write one `waits enabled` line and then count only waits that actually blocked. `test-deferred-encoder-model` checks the deferred blit and render hand-off: order, resource lifetime and the drop after commit. The test creates the host `/tmp/metal-debug-waits` for its run and removes it afterwards. In the runtime these mechanisms are opt-in (see [setup](SETUP.md#metal-and-indium-overlays)). Expected: `all host deferred-hand-off tests passed`.
+The test compiles the real `src/indium/submit-batch.cpp` from the queue patch against a fake device and Vulkan
+entry points, then checks the batch limit, the timer flush on its own thread, the flush on a CPU wait, retirement,
+shutdown and the `/tmp/metal-no-submit-batch` switch. The hand-off tests of the pins before ecc27af9
+(`tools/run-deferred-handoff-tests.sh`) were removed with the submit thread they tested.
 
 ## Manual game observation
 
@@ -689,8 +697,6 @@ After preparing the sources and configuring/building Darling, run:
 ```sh
 python3 scripts/prepare.py --check-only
 python3 tools/check-x11-display-geometry.py
-cc -std=c11 -Wall -Wextra -Werror tools/test-x11-relative-mouse.c -o build/test-x11-relative-mouse
-build/test-x11-relative-mouse
 ```
 
 The native probe requires the existing per-user AppKit and CoreGraphics overlays

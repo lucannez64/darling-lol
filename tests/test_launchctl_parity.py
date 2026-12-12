@@ -10,7 +10,8 @@ start for its com.riot.riotclient.checkinstalls LaunchAgent. On macOS 15.5:
   and exits 0 when there is nothing to do.
 
 Darling exited 1 in all of these cases, so the agent logged `Failed stopping
-existing service` and gave up. These checks read the patch; CI cannot run
+existing service` and gave up. #412: upstream darling (ecc27af9) has these exit
+codes in src/launchd/support/launchctl.c; these checks read it. CI cannot run
 Darling.
 """
 from pathlib import Path
@@ -18,26 +19,14 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import combined_path, patch_file  # noqa: E402,F401
+from patch_sources import patched_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH = 'patches/darling.patch'
 LAUNCHCTL = 'src/launchd/support/launchctl.c'
 
 
-def section(path):
-    sections = patch_file(PATCH).read_text().split('diff --git ')
-    return next(s for s in sections if s.startswith('a/' + path + ' b/'))
-
-
 def added(path):
-    return '\n'.join(line[1:] for line in section(path).splitlines()
-                     if line.startswith('+') and not line.startswith('+++'))
-
-
-def removed(path):
-    return '\n'.join(line[1:] for line in section(path).splitlines()
-                     if line.startswith('-') and not line.startswith('---'))
+    return patched_text('darling', path)
 
 
 class LaunchctlExitCodeTests(unittest.TestCase):
@@ -54,7 +43,7 @@ class LaunchctlExitCodeTests(unittest.TestCase):
         code = added(LAUNCHCTL)
         self.assertIn('"%s failed: 5: Input/output error", lus.load ? "Load" : "Unload"', code)
         self.assertIn('return 0;', code)
-        self.assertIn('return _launchctl_is_managed ? 0 : 1;', removed(LAUNCHCTL))
+        self.assertNotIn('return _launchctl_is_managed ? 0 : 1;', code)
 
 
 if __name__ == '__main__':

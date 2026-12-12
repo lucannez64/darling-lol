@@ -18,7 +18,7 @@ class IOPlatformCompatibleChecks(unittest.TestCase):
             'diff --git a/src/IOPlatformExpertDevice.mm b/src/IOPlatformExpertDevice.mm\n'
         )
         device_body = device_section.split('\ndiff --git ', 1)[0]
-        self.assertIn('+		@"compatible": dataForString(@"MacBookPro16,1"),\n', device_body)
+        self.assertIn('+\t\tproperties[@"compatible"] = deviceTreeString(model.c_str());\n', device_body)
 
         _, _, identity_section = patch.partition(
             'diff --git a/src/PlatformIdentity.h b/src/PlatformIdentity.h\n'

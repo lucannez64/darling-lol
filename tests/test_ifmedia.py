@@ -1,4 +1,9 @@
-"""Compile the added interface-media handler with inert ioctl fixtures."""
+"""Compile the interface-media handler with inert ioctl fixtures.
+
+#412: upstream xnu 31198b9c answers SIOCGIFMEDIA/SIOCGIFXMEDIA in socket.c with XNU's errors
+(ENXIO for an unknown interface, EOPNOTSUPP on lo0, EFAULT for a NULL request) and treats a
+NULL list as a count query; this compiles that handler from the patched file.
+"""
 from pathlib import Path
 import shutil
 import unittest
@@ -7,24 +12,25 @@ import test_runtime_compatibility as sources
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+
+FILE = 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/socket.c'
 
 
 @unittest.skipUnless(shutil.which('cc'), 'C compiler required')
 class InterfaceMediaTests(unittest.TestCase):
     run_c = sources.CompatibilityChecks.run_c
+    patched = sources.CompatibilityChecks.patched
 
     def test_media_queries_preserve_buffers_and_exclude_loopback(self):
-        patch = patch_file('xnu').read_text()
-        section = patch.split('diff --git a/darling/src/libsystem_kernel/emulation/src/'
-                              'xnu_syscall/bsd/helper/ioctl/socket.c ', 1)[1].split('\ndiff --git ', 1)[0]
-        added = '\n'.join(line[1:] for line in section.splitlines()
-                          if line.startswith('+') and not line.startswith('+++'))
-        handler = added.split('\t\tcase SIOCGIFMEDIA:', 1)[1]
+        source = self.patched('xnu', FILE)
+        handler = source.split('case SIOCGIFMEDIA:', 1)[1].split('// Mutating network configuration', 1)[0]
         self.run_c(r'''
 #include <assert.h>
 #include <errno.h>
 #include <string.h>
+#define LINUX_ENODEV ENODEV
+#define errno_linux_to_bsd(e) (e)
+#define if_flags_linux_to_bsd(f) ((unsigned int)(unsigned short)(f))
 #define SIOCGIFMEDIA 1
 #define SIOCGIFXMEDIA 2
 #define IOCTL_HANDLED 1
@@ -78,18 +84,18 @@ int main(void) {
     flags = IFF_UP | IFF_RUNNING | IFF_LOOPBACK;
     list[0] = -1;
     handle_socket(3, SIOCGIFMEDIA, &request, &result);
-    assert(result == -ENOTSUP && list[0] == -1 && request.ifm_ulist == list);
-    flags = IFF_UP | IFF_RUNNING; request.ifm_count = -1;
+    assert(result == -EOPNOTSUPP && list[0] == -1 && request.ifm_ulist == list);
+    flags = IFF_UP | IFF_RUNNING; request.ifm_count = 0;
     handle_socket(3, SIOCGIFMEDIA, &request, &result);
-    assert(result == -EINVAL);
-    request.ifm_count = 1; request.ifm_ulist = NULL;
+    assert(result == 0 && list[0] == -1 && request.ifm_count == 0);
+    request.ifm_count = 5; request.ifm_ulist = NULL;
     handle_socket(3, SIOCGIFMEDIA, &request, &result);
-    assert(result == -EFAULT);
+    assert(result == 0 && request.ifm_count == 1);
     handle_socket(3, SIOCGIFMEDIA, NULL, &result);
-    assert(result == -EINVAL);
-    request.ifm_count = 0; ioctl_result = -ENODEV;
+    assert(result == -EFAULT);
+    ioctl_result = -ENODEV;
     handle_socket(3, SIOCGIFMEDIA, &request, &result);
-    assert(result == -ENODEV);
+    assert(result == -ENXIO);
 }
 ''')
 

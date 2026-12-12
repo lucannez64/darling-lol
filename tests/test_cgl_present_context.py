@@ -30,6 +30,11 @@ def function_text(source, signature):
     raise AssertionError('unbalanced braces in extracted function')
 
 
+@unittest.skip('CGLPresentIOSurface belongs to the /dev/shm slot, XShm and direct-present transport that is not in '
+               'the #412 rebase: upstream darling-cocotron df012cca6 presents remote Chromium frames through CAContext '
+               'and CALayerHost (QuartzCore/CALayerHost.m, CARemoteContextProtocol.h), and upstream OpenGL.c has no '
+               'CGLPresentIOSurface. Delete this module with test_client_frame_handoff once a live League client '
+               'check confirms it')
 @unittest.skipUnless(shutil.which('cc'), 'C compiler required')
 class CGLPresentCurrentContext(unittest.TestCase):
 

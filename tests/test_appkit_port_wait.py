@@ -1,36 +1,32 @@
-"""Keep the AppKit Mach port wait wired to CoreFoundation and its safety fallbacks.
+"""Check that an idle AppKit event loop blocks instead of polling.
 
-The behaviour itself is checked in Darling by tools/check-appkit-idle-wait.py.
+darling-lol PR #237 replaced the X11 backend's 4 ms polling slice with a wait on
+the run loop's Mach ports and the X connection. Upstream darling-cocotron
+(pinned since df012cca6) rebuilt the event queue on HIToolbox's
+ReceiveNextEvent (darling#937 design): -nextEventMatchingMask: hands the
+caller's deadline to the run loop, and the X connection is a CFSocket source,
+so the port wait and its fallbacks are gone with the polling they replaced.
 """
 import unittest
 
 import test_runtime_compatibility as runtime
 
-DISPLAY = 'AppKit/X11.backend/X11Display.m'
-
 
 class AppKitPortWaitChecks(unittest.TestCase):
-    def test_corefoundation_exposes_mode_port_set(self):
-        source = runtime.CompatibilityChecks().patched('corefoundation', 'CFRunLoop.c')
-        body = runtime.function(source, '_CFRunLoopGetModePortSet_darling')
-        self.assertIn('__CFRunLoopFindMode(rl, modeName, false)', body)
-        self.assertIn('__CFRunLoopModeUnlock(rlm)', body)
-        self.assertIn('__CFRunLoopUnlock(rl)', body)
+    def test_event_queue_waits_with_the_callers_deadline(self):
+        source = runtime.CompatibilityChecks().patched('cocotron', 'AppKit/NSEventQueue.m')
+        body = runtime.function(source, '_NSEventQueueNextEvent')
+        self.assertIn('[untilDate timeIntervalSinceNow]', body)
+        self.assertIn('_HIReceiveNextEventMatchingWithOptions(nextEventFilter, &filter, (CFStringRef) mode, timeout,',
+                      body)
 
-    def test_display_waits_on_ports_with_fallbacks(self):
-        source = runtime.CompatibilityChecks().patched('cocotron', DISPLAY)
-        # Older CoreFoundation without the accessor keeps the polling wait.
-        self.assertIn('_CFRunLoopGetModePortSet_darling(CFRunLoopRef, CFStringRef) '
-                      '__attribute__((weak_import))', source)
-        self.assertIn('RCLOL_APPKIT_PORT_WAIT', source)
-        # The game process keeps its input timing.
-        self.assertIn('!X11IsLeagueGameWindow(_display, None, nil)', source)
-        # Cross-thread postEvent: must wake the blocked main loop.
-        post = source[source.index('- (void) postEvent: (NSEvent *) event atStart: (BOOL) atStart {'):]
-        post = post[:post.index('\n}\n')]
-        self.assertIn('CFRunLoopWakeUp(CFRunLoopGetMain())', post)
-        # The idle wait still falls back to the short poll when ports are not watched.
-        self.assertIn('![self _waitForX11OrPortsUntil: deadline mode: cfMode]', source)
+    def test_x11_connection_wakes_the_run_loop_and_nothing_polls(self):
+        connection = runtime.CompatibilityChecks().patched('cocotron', 'CoreGraphics/X11.backend/CGSConnectionX11.m')
+        self.assertIn('CFSocketCreateWithNative(kCFAllocatorDefault, fd, kCFSocketReadCallBack', connection)
+        for path in ('AppKit/X11.backend/X11Display.m', 'CoreGraphics/X11.backend/CGSConnectionX11.m'):
+            source = runtime.CompatibilityChecks().patched('cocotron', path)
+            for poll in ('nanosleep', 'usleep', '__lolsys_syscall'):
+                self.assertNotIn(poll, source, path)
 
 
 if __name__ == '__main__':

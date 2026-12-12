@@ -58,14 +58,18 @@ class HostEnvFixture(unittest.TestCase):
         return result.stdout.strip()
 
 
-class WaylandGameWindow(HostEnvFixture):
-    """RCLOL_WAYLAND plumbing: the launcher's own block, then its guest `env` assignments."""
+class WaylandWindows(HostEnvFixture):
+    """RCLOL_WAYLAND plumbing: the launcher's own block, then its guest `env` assignments.
+
+    RCLOL_WAYLAND=1 runs every guest window on Darling's Wayland backend (DARLING_APPKIT_BACKEND=wayland) with the
+    host socket as WAYLAND_DISPLAY. The former bridge's variables and its game-only scope are gone.
+    """
     BLOCK = launcher_text('wayland_socket_path() {', '# The client saves its locale')
     ASSIGNMENTS = launcher_text('  XMODIFIERS=', '  "$darling_bin" "$A"')
     GUEST_PATH = '/.darling/guest'
-    SEEN = 'printf "%s\\n" "${RCLOL_WAYLAND_SOCKET-unset}" "${DARLING_WAYLAND_LIBRARY-unset}" ' \
-           '"${RCLOL_WAYLAND_ACTIVATION_TOKEN-unset}" "${RCLOL_WAYLAND_SCOPE-unset}"'
-    OFF = ['unset', 'unset', 'unset', 'unset']
+    BRIDGE = ('RCLOL_WAYLAND_SOCKET', 'DARLING_WAYLAND_LIBRARY', 'RCLOL_WAYLAND_ACTIVATION_TOKEN', 'RCLOL_WAYLAND_SCOPE')
+    SEEN = 'printf "%s\\n" ' + ' '.join('"${%s-unset}"' % name for name in BRIDGE + (
+        'DARLING_APPKIT_BACKEND', 'WAYLAND_DISPLAY', 'XDG_ACTIVATION_TOKEN'))
 
     def setUp(self):
         super().setUp()
@@ -81,7 +85,7 @@ class WaylandGameWindow(HostEnvFixture):
         return str(path)
 
     def launch(self, **env):
-        """Run the block and the guest env list; return (guest values, stderr)."""
+        """Run the block and the guest env list; return ({name: guest value}, stderr)."""
         script = Path(self.tmp.name) / 'wayland launch.sh'
         script.write_text(
             'set -eu\nguest_path=' + self.GUEST_PATH + '\n' + self.BLOCK +
@@ -91,37 +95,42 @@ class WaylandGameWindow(HostEnvFixture):
         base.update(env)
         result = subprocess.run([SH, str(script)], env=base, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout.splitlines(), result.stderr
+        names = self.BRIDGE + ('DARLING_APPKIT_BACKEND', 'WAYLAND_DISPLAY', 'XDG_ACTIVATION_TOKEN')
+        values = dict(zip(names, result.stdout.splitlines()))
+        for name in self.BRIDGE:
+            self.assertEqual(values[name], 'unset', name)   # the former bridge never reaches the guest
+        return values, result.stderr
 
-    def test_unset_flag_passes_nothing_even_with_a_socket(self):
+    def test_unset_flag_keeps_x11_even_with_a_socket(self):
         self.listen(self.runtime / 'wayland-1')
         values, stderr = self.launch(WAYLAND_DISPLAY='wayland-1', XDG_RUNTIME_DIR=str(self.runtime))
-        self.assertEqual(values, self.OFF)
+        self.assertEqual(values['DARLING_APPKIT_BACKEND'], 'x11')
         self.assertEqual(stderr, '')
 
-    def test_inherited_guest_values_do_not_survive_when_the_flag_is_off(self):
-        values, _ = self.launch(RCLOL_WAYLAND='0', RCLOL_WAYLAND_SOCKET='/stale', XDG_RUNTIME_DIR=str(self.runtime),
-                                RCLOL_WAYLAND_ACTIVATION_TOKEN='stale', XDG_ACTIVATION_TOKEN='fresh')
-        self.assertEqual(values, self.OFF)
-
-    def test_flag_on_passes_the_host_socket_library_and_token(self):
+    def test_inherited_bridge_values_do_not_survive(self):
         socket_path = self.listen(self.runtime / 'wayland-1')
-        values, stderr = self.launch(RCLOL_WAYLAND='game', WAYLAND_DISPLAY='wayland-1',
-                                     XDG_RUNTIME_DIR=str(self.runtime), XDG_ACTIVATION_TOKEN='token-1')
-        self.assertEqual(values, [socket_path, self.GUEST_PATH + '/libDarlingWayland.dylib', 'token-1', 'game'])
-        self.assertEqual(stderr, 'wayland: experimental native Wayland for the game window '
-                                 '(socket %s)\n' % socket_path)
-        self.assertNotIn('token-1', stderr)
+        stale = {name: 'stale' for name in self.BRIDGE}
+        for flag in ('0', '1'):
+            values, _ = self.launch(RCLOL_WAYLAND=flag, WAYLAND_DISPLAY='wayland-1',
+                                    XDG_RUNTIME_DIR=str(self.runtime), **stale)
+        self.assertEqual(values['WAYLAND_DISPLAY'], socket_path)
 
-    def test_flag_one_passes_scope_all_and_the_game_and_client_line(self):
+    def test_flag_one_selects_the_wayland_backend_with_the_host_socket_and_token(self):
         socket_path = self.listen(self.runtime / 'wayland-1')
         values, stderr = self.launch(RCLOL_WAYLAND='1', WAYLAND_DISPLAY='wayland-1',
                                      XDG_RUNTIME_DIR=str(self.runtime), XDG_ACTIVATION_TOKEN='token-1')
-        self.assertEqual(values, [socket_path, self.GUEST_PATH + '/libDarlingWayland.dylib', 'token-1', 'all'])
+        self.assertEqual((values['DARLING_APPKIT_BACKEND'], values['WAYLAND_DISPLAY'], values['XDG_ACTIVATION_TOKEN']),
+                         ('wayland', socket_path, 'token-1'))
         self.assertEqual(stderr, 'wayland: experimental native Wayland for the game and client windows '
                                  '(socket %s)\n' % socket_path +
                          'wayland: the client-window idle stop cannot see Wayland windows; it is off for this session\n')
         self.assertNotIn('token-1', stderr)
+
+    def test_an_explicit_backend_wins(self):
+        self.listen(self.runtime / 'wayland-1')
+        values, _ = self.launch(RCLOL_WAYLAND='1', WAYLAND_DISPLAY='wayland-1', XDG_RUNTIME_DIR=str(self.runtime),
+                                DARLING_APPKIT_BACKEND='x11')
+        self.assertEqual(values['DARLING_APPKIT_BACKEND'], 'x11')
 
     def idle_stop_seconds(self, **env):
         """Run only the launcher block; return RCLOL_STOP_AFTER_CLIENT_SECONDS as it leaves the block."""
@@ -135,89 +144,49 @@ class WaylandGameWindow(HostEnvFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
 
-    def test_client_scope_turns_off_the_x11_window_idle_stop(self):
+    def test_wayland_windows_turn_off_the_x11_window_idle_stop(self):
         self.listen(self.runtime / 'wayland-1')
         self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='1'), '0')
         self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='1', RCLOL_STOP_AFTER_CLIENT_SECONDS='90'), '0')
-        # The game scope keeps client windows on X11, where the supervisor can see them.
-        self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='game'), 'unset')
-        self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='game', RCLOL_STOP_AFTER_CLIENT_SECONDS='90'), '90')
         self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='0'), 'unset')
+        self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='game', RCLOL_STOP_AFTER_CLIENT_SECONDS='90'), '90')
 
-    def test_flag_game_passes_scope_game_with_the_game_only_line(self):
-        socket_path = self.listen(self.runtime / 'wayland-1')
-        values, stderr = self.launch(RCLOL_WAYLAND='game', WAYLAND_DISPLAY='wayland-1',
-                                     XDG_RUNTIME_DIR=str(self.runtime))
-        self.assertEqual(values[0], socket_path)
-        self.assertEqual(values[3], 'game')
-        self.assertEqual(stderr, 'wayland: experimental native Wayland for the game window '
-                                 '(socket %s)\n' % socket_path)
-
-    def test_scope_is_removed_when_off_or_without_a_socket(self):
+    def test_the_former_game_scope_stays_on_x11_and_says_why(self):
         self.listen(self.runtime / 'wayland-1')
-        inherited = {'RCLOL_WAYLAND_SCOPE': 'all', 'XDG_RUNTIME_DIR': str(self.runtime),
-                     'WAYLAND_DISPLAY': 'wayland-1'}
-        values, stderr = self.launch(RCLOL_WAYLAND='0', **inherited)
-        self.assertEqual((values, stderr), (self.OFF, ''))
-        values, stderr = self.launch(**inherited)
-        self.assertEqual((values, stderr), (self.OFF, ''))
-        values, _ = self.launch(RCLOL_WAYLAND='game', RCLOL_WAYLAND_SCOPE='all', XDG_RUNTIME_DIR=str(self.runtime),
-                                WAYLAND_DISPLAY='wayland-missing')
-        self.assertEqual(values, self.OFF)
-        values, _ = self.launch(RCLOL_WAYLAND='1', RCLOL_WAYLAND_SCOPE='game', XDG_RUNTIME_DIR=str(self.runtime),
-                                WAYLAND_DISPLAY='wayland-missing')
-        self.assertEqual(values, self.OFF)
-
-    def test_game_without_a_socket_warns_and_passes_nothing(self):
-        path = self.runtime / 'wayland-1'
         values, stderr = self.launch(RCLOL_WAYLAND='game', WAYLAND_DISPLAY='wayland-1',
                                      XDG_RUNTIME_DIR=str(self.runtime))
-        self.assertEqual(values, self.OFF)
-        self.assertEqual(stderr, 'wayland: RCLOL_WAYLAND=game but no Wayland socket at %s; '
-                                 'the game stays on X11\n' % path)
+        self.assertEqual(values['DARLING_APPKIT_BACKEND'], 'x11')
+        self.assertEqual(stderr, 'wayland: RCLOL_WAYLAND=game is no longer supported (the backend is per process); '
+                                 'use 1 for every window. Staying on X11\n')
 
     def test_absolute_display_is_used_as_it_is_and_the_default_name_is_wayland_0(self):
         absolute = self.listen(Path(self.tmp.name) / 'compositor dir' / 'wl')
         values, _ = self.launch(RCLOL_WAYLAND='1', WAYLAND_DISPLAY=absolute, XDG_RUNTIME_DIR=str(self.runtime))
-        self.assertEqual(values[0], absolute)
+        self.assertEqual(values['WAYLAND_DISPLAY'], absolute)
         default = self.listen(self.runtime / 'wayland-0')
         values, _ = self.launch(RCLOL_WAYLAND='1', XDG_RUNTIME_DIR=str(self.runtime))
-        self.assertEqual(values[0], default)
+        self.assertEqual(values['WAYLAND_DISPLAY'], default)
 
-    def test_missing_or_non_socket_path_warns_and_passes_nothing(self):
+    def test_missing_or_non_socket_path_warns_and_stays_on_x11(self):
         path = self.runtime / 'wayland-1'
-        expected = ('wayland: RCLOL_WAYLAND=1 but no Wayland socket at %s; the game stays on X11\n' % path)
+        expected = ('wayland: RCLOL_WAYLAND=1 but no Wayland socket at %s; the windows stay on X11\n' % path)
         for setup in (lambda: None, lambda: path.write_text('')):
             setup()
             values, stderr = self.launch(RCLOL_WAYLAND='1', WAYLAND_DISPLAY='wayland-1',
                                          XDG_RUNTIME_DIR=str(self.runtime), XDG_ACTIVATION_TOKEN='token-1')
-            self.assertEqual(values, self.OFF)
+            self.assertEqual(values['DARLING_APPKIT_BACKEND'], 'x11')
             self.assertEqual(stderr, expected)
             path.unlink(missing_ok=True)
 
     def test_other_values_warn_and_mean_off(self):
         self.listen(self.runtime / 'wayland-1')
-        values, stderr = self.launch(RCLOL_WAYLAND='yes', WAYLAND_DISPLAY='wayland-1',
-                                     XDG_RUNTIME_DIR=str(self.runtime))
-        self.assertEqual(values, self.OFF)
-        self.assertIn('RCLOL_WAYLAND=yes is not 0, 1 or game; treating it as 0', stderr)
-        values, stderr = self.launch(RCLOL_WAYLAND='Game', WAYLAND_DISPLAY='wayland-1',
-                                     XDG_RUNTIME_DIR=str(self.runtime))
-        self.assertEqual(values, self.OFF)
-        self.assertIn('RCLOL_WAYLAND=Game is not 0, 1 or game; treating it as 0', stderr)
-        values, stderr = self.launch(RCLOL_WAYLAND='', WAYLAND_DISPLAY='wayland-1',
-                                     XDG_RUNTIME_DIR=str(self.runtime))
-        self.assertEqual((values, stderr), (self.OFF, ''))
-
-    def test_library_path_can_be_overridden(self):
-        self.listen(self.runtime / 'wayland-1')
-        values, _ = self.launch(RCLOL_WAYLAND='1', WAYLAND_DISPLAY='wayland-1', XDG_RUNTIME_DIR=str(self.runtime),
-                                DARLING_WAYLAND_LIBRARY='/opt/custom/libDarlingWayland.dylib')
-        self.assertEqual(values[1], '/opt/custom/libDarlingWayland.dylib')
-
-    def test_the_guest_env_list_keeps_the_xshm_library_line(self):
-        self.assertIn('DARLING_XSHM_LIBRARY="${DARLING_XSHM_LIBRARY:-$guest_path/libDarlingXShm.dylib}"',
-                      self.ASSIGNMENTS)
+        for flag in ('yes', 'Game'):
+            values, stderr = self.launch(RCLOL_WAYLAND=flag, WAYLAND_DISPLAY='wayland-1',
+                                         XDG_RUNTIME_DIR=str(self.runtime))
+            self.assertEqual(values['DARLING_APPKIT_BACKEND'], 'x11')
+            self.assertIn('RCLOL_WAYLAND=%s is not 0 or 1; treating it as 0' % flag, stderr)
+        values, stderr = self.launch(RCLOL_WAYLAND='', WAYLAND_DISPLAY='wayland-1', XDG_RUNTIME_DIR=str(self.runtime))
+        self.assertEqual((values['DARLING_APPKIT_BACKEND'], stderr), ('x11', ''))
 
 
 class XwaylandCookie(HostEnvFixture):

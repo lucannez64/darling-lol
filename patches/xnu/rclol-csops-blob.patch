@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:11:52 +0100
+Subject: csops: CS_OPS_BLOB returns the process's code signature
+
+Ask darlingserver for the SuperBlob (cs_copy_signature) instead of always
+answering with an empty header. Without a signature the answer is still the
+empty header; a short buffer gets ERANGE and a header with the length.
+
+Origin: other, darling-lol M3 truthful csops (b80e6ba)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops.c
+index 307184beabb683ad85e8fe5635106160b8dfd66c..1e54c71ace00eefd8f01774c26633b23ba1ab14f 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops.c
+@@ -156,6 +156,25 @@ static int copy_entitlements(int pid, const dserver_cs_state_t* state, void* use
+ 	return 0;
+ }
+ 
++// darling-lol: CS_OPS_BLOB returns the signature (the SuperBlob) darlingserver
++// verified, as macOS returns the one it loaded. Without one the answer is an
++// empty header; a buffer that is too small gets ERANGE and a header with the
++// length.
++static int copy_signature(int pid, void* useraddr, size_t usersize) {
++	uint64_t length = 0;
++	int ret = dserver_rpc_cs_copy_signature(pid, useraddr, usersize, &length);
++
++	if (ret == -ERANGE) {
++		put_header(useraddr, (uint32_t)length);
++		return -ERANGE;
++	}
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
++	if (length == 0)
++		put_header(useraddr, 0);
++	return 0;
++}
++
+ static long csops_common(int pid, unsigned int ops, void* useraddr, size_t usersize) {
+ 	dserver_cs_state_t state;
+ 	int ret;
+@@ -243,10 +262,7 @@ static long csops_common(int pid, unsigned int ops, void* useraddr, size_t users
+ 				return -ERANGE;
+ 			if (useraddr == NULL)
+ 				return -EFAULT;
+-			// darlingserver does not hand out the signature itself; answer
+-			// as for a process without one, with an empty header
+-			put_header(useraddr, 0);
+-			return 0;
++			return copy_signature(pid, useraddr, usersize);
+ 
+ 		case CS_OPS_IDENTITY:
+ 		case CS_OPS_TEAMID:

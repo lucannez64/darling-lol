@@ -14,7 +14,7 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import added_text, patched_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 EMULATION = 'darling/src/libsystem_kernel/emulation'
@@ -61,10 +61,8 @@ OPTIONAL = {
 
 
 def added_lines(path):
-    patch = patch_file('xnu').read_text()
-    section = patch.split(f'diff --git a/{path} b/{path}\n', 1)[1].split('\ndiff --git ', 1)[0]
-    return '\n'.join(line[1:] for line in section.splitlines()
-                     if line.startswith('+') and not line.startswith('+++'))
+    """What the xnu queue adds to path, diffed against the pinned file (#412)."""
+    return added_text('xnu', path)
 
 
 def function(source, signature):
@@ -74,11 +72,8 @@ def function(source, signature):
 
 
 def patched_lines(path):
-    """Added and context lines: the table heads are upstream context."""
-    patch = patch_file('xnu').read_text()
-    section = patch.split(f'diff --git a/{path} b/{path}\n', 1)[1].split('\ndiff --git ', 1)[0]
-    return '\n'.join(line[1:] for line in section.splitlines()
-                     if line.startswith(('+', ' ')) and not line.startswith('+++'))
+    """The patched file: the table heads are upstream."""
+    return patched_text('xnu', path)
 
 
 # sys/sysctl.h numbers of the fixed hw OIDs the table uses
@@ -91,27 +86,16 @@ HW_OIDS = {'HW_MACHINE': 1, 'HW_MODEL': 2, 'HW_NCPU': 3, 'HW_BYTEORDER': 4, 'HW_
 
 
 def private_oids():
-    """Values of the file's own _HW_* enumerators that the patch lets us compute.
+    """Values of the file's own _HW_* enumerators, numbered as the compiler does.
 
-    The patch holds hunks, not the whole file: an enumerator without an explicit
-    value is numbered only when the one before it is in the same hunk. The
-    others are left out, since the lines between hunks are not in this
-    repository; the host check (tools/riot-host-sysctl-cpu-check.c) walks the
-    complete compiled table for duplicates.
+    #412: read from the whole patched file, so every enumerator is numbered.
     """
-    patch = patch_file('xnu').read_text()
-    section = patch.split(f'diff --git a/{SYSCTL_HW} b/{SYSCTL_HW}\n', 1)[1].split('\ndiff --git ', 1)[0]
     values = {}
     previous = None
-    for line in section.splitlines():
-        if line.startswith('@@'):
-            previous = None  # a gap: the next implicit value is unknown
-            continue
-        if line.startswith('-') or line.startswith(('+++', '---')):
-            continue
-        match = re.match(r'[+ ]\t(_HW_\w+)(?: = (\d+))?,', line)
+    for line in patched_lines(SYSCTL_HW).splitlines():
+        match = re.match(r'\t(_HW_\w+)(?: = (\d+))?,', line)
         if not match:
-            if line[1:].startswith('};'):
+            if line.startswith('};'):
                 previous = None
             continue
         name, value = match.groups()
@@ -167,10 +151,8 @@ class HwSysctlLeavesTests(unittest.TestCase):
         self.assertIn('_HW_CPUFAMILY', added)
         self.assertIn('_HW_TARGETTYPE', added)
         self.assertLessEqual(added, set(private), added - set(private))
-        # numbering stops at a hunk boundary instead of guessing
         self.assertEqual(private['_HW_PHYSICAL_CPU'], 1000)
         self.assertEqual(private['_HW_LOGICAL_CPU'], 1002)
-        self.assertNotIn('_HW_CPUTHREADTYPE', private)
         values = [private[name] for name in added] + list(HW_OIDS.values())
         self.assertEqual(len(values), len(set(values)), sorted(values))
 
@@ -198,10 +180,23 @@ class HwSysctlLeavesTests(unittest.TestCase):
         self.assertIn('if (regs[0] < leaf)', body)
 
     def test_optional_features_use_the_right_cpuid_bits(self):
-        hw = added_lines(SYSCTL_HW)
+        # the table rows match upstream xnu 31198b9c; the handler lines carry our register numbers
+        hw = patched_lines(SYSCTL_HW)
         for name, (leaf, reg, bit) in OPTIONAL.items():
-            self.assertIn(f'optional_handler({name}, {leaf}, {reg}, {bit})', hw)
+            self.assertRegex(hw, rf'optional_handler\({name}, {leaf}, {reg}, {bit}, (0|XSTATE_\w+)\)')
             self.assertIn(f'.name = "{name}", .handler = handle_optional_{name} }}', hw)
+
+    def test_vector_features_need_their_xcr0_state(self):
+        # as upstream xnu 31198b9c and XNU: no AVX/AVX-512/MPX without the host's XCR0 state
+        hw = patched_lines(SYSCTL_HW)
+        for name in ('avx1_0', 'f16c', 'fma', 'avx2_0'):
+            self.assertRegex(hw, rf'optional_handler\({name}, [^)]*, XSTATE_AVX\)')
+        for name in ('avx512f', 'avx512cd', 'avx512dq', 'avx512bw', 'avx512vl', 'avx512ifma', 'avx512vbmi'):
+            self.assertRegex(hw, rf'optional_handler\({name}, [^)]*, XSTATE_AVX512\)')
+        self.assertRegex(hw, r'optional_handler\(mpx, [^)]*, XSTATE_MPX\)')
+        body = function(hw, 'static long optional_feature(')
+        self.assertIn('if ((xcr0_low & xstate) != xstate)', body)
+        self.assertLess(body.index('(1u << 27)'), body.index('"xgetbv"'))
 
     def test_cpuid_trap_and_sysctls_share_the_leaf7_mask(self):
         header = added_lines(f'{EMULATION}/include/common/cpu_identity.h')
@@ -216,7 +211,7 @@ class HwSysctlLeavesTests(unittest.TestCase):
         table_source = added_lines(f'{EMULATION}/src/common/cpu_identity.c')
         start = table_source.index('#define DARLING_COMPAT_BRAND')
         identity = table_source[start:table_source.index('};', start) + 2]
-        hw = added_lines(SYSCTL_HW)
+        hw = patched_lines(SYSCTL_HW)
         handlers = hw[hw.index('// SYSCTL_OUT: a short buffer is left untouched and gets ENOMEM with length 0.'):]
         compat_cache = function(hw, 'static bool compat_cache_level(')
         compat_optional = function(hw, 'static int compat_optional_feature(')

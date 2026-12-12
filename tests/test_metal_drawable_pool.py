@@ -4,6 +4,13 @@ A presented drawable returns to the pool only when the compositor block that
 queuePresent: sends to the main queue runs. A main thread that asks for a
 drawable while the pool is empty cannot run that block, so nextDrawable has to
 present the queued drawables itself instead of timing out after one second.
+
+darling-lol PR #20 and the loading-stall fix 03fcf60a3 added that. Upstream
+darling-cocotron (pinned since df012cca6) does the same in -nextDrawable: a
+main thread with queued presents runs -renderPendingPresents of the layer
+context in place, hands back the displayed drawable when the pass left the
+pool empty, and -queuePresent: wakes a waiting main thread. These checks run
+the upstream loop.
 """
 from pathlib import Path
 import shutil
@@ -20,16 +27,19 @@ class MetalDrawablePoolChecks(unittest.TestCase):
     def wait_loop(self):
         source = self.patched('cocotron', 'QuartzCore/CAMetalLayer.mm')
         method = source.split('- (id<CAMetalDrawable>)nextDrawable\n{', 2)[2]
-        loop = method[method.index('\tint onMainThread = -1;'):method.index('\tif (_usableDrawablesBitmap == 0) {\n\t\t// timeout reached')]
+        loop = method[method.index('\twhile (_usableDrawablesBitmap == 0) {'):
+                      method.index('\tif (_usableDrawablesBitmap == 0) {\n\t\t// timeout reached')]
         # Translate only the Objective-C message syntax; the loop itself is the shipped code.
-        for objc, cpp in (('[NSThread isMainThread]', 'isMainThread()'),
+        for objc, cpp in (('[NSThread isMainThread]', 'threadIsMain()'),
+                          ('[NS_EXTRA(CALayer, self)->_context retain]', 'contextRetain()'),
+                          ('CALayerContext* context', 'Context* context'),
                           ('[_drawableCondition unlock]', 'conditionUnlock()'),
                           ('[_drawableCondition lock]', 'conditionLock()'),
                           ('[_drawableCondition waitUntilDate: endTime]', 'conditionWaitUntilDate()'),
                           ('[_drawableCondition wait]', 'conditionWait()'),
-                          ('[_context render]', 'contextRender()'),
-                          ('[_context flush]', 'contextFlush()'),
-                          ('@autoreleasepool {', '{')):
+                          ('[context renderPendingPresents]', 'contextRender()'),
+                          ('[context release]', 'contextRelease(context)'),
+                          ('[self releaseDisplayedDrawable]', 'releaseDisplayedDrawable()')):
             self.assertIn(objc, loop)
             loop = loop.replace(objc, cpp)
         self.assertNotIn('[', loop.replace('[]', ''))
@@ -37,19 +47,20 @@ class MetalDrawablePoolChecks(unittest.TestCase):
 
     def test_queue_present_wakes_a_waiting_main_thread_before_unlocking(self):
         source, _ = self.wait_loop()
-        wrapper = source.split('- (void)queuePresent: (NSUInteger)drawableID\n{', 1)[1].split('\n}\n', 1)[0]
-        self.assertIn('[self queuePresent: drawableID fromDrawable: nullptr];', wrapper)
-        body = source.split('- (BOOL)queuePresent: (NSUInteger)drawableID fromDrawable: (CAMetalDrawableActual *)drawable\n{', 1)[1].split('\n}\n', 1)[0]
-        wake = body.index('if (mainThreadDrawableWaiter.load(std::memory_order_relaxed) == (void*) self) {')
-        self.assertLess(body.index('++_queuedDrawableCount;'), wake)
-        self.assertLess(wake, body.index('[_drawableCondition broadcast];'))
-        dispatch = body.index('dispatch_async(dispatch_get_main_queue()')
-        unlock = body.rindex('[_drawableCondition unlock];')
-        self.assertLess(body.index('[_drawableCondition broadcast];'), dispatch)
-        # Enqueue callbacks under the producer lock to preserve ticket FIFO order.
-        self.assertLess(dispatch, unlock)
-        self.assertNotIn('[_drawableCondition unlock];', body[wake:dispatch])
-        self.assertLess(body.index('const uint64_t ticket = ++_issuedPresentation;'), dispatch)
+        body = source.split('- (void)queuePresent: (NSUInteger)drawableID\n{', 1)[1].split('\n}\n', 1)[0]
+        lock = body.index('[_drawableCondition lock];')
+        queued = body.index('++_queuedDrawableCount;')
+        wake = body.index('if (_mainThreadWaitingForDrawable) {')
+        broadcast = body.index('[_drawableCondition broadcast];')
+        unlock = body.index('[_drawableCondition unlock];')
+        self.assertLess(lock, queued)
+        self.assertLess(queued, wake)
+        self.assertLess(wake, broadcast)
+        self.assertLess(broadcast, unlock)
+        # The waiter flag is only touched with the condition held.
+        loop = source.split('- (id<CAMetalDrawable>)nextDrawable\n{', 2)[2]
+        self.assertIn('_mainThreadWaitingForDrawable = YES;', loop)
+        self.assertIn('_mainThreadWaitingForDrawable = NO;', loop)
 
     def test_main_thread_presents_queued_drawables_instead_of_timing_out(self):
         _, loop = self.wait_loop()
@@ -58,49 +69,55 @@ class MetalDrawablePoolChecks(unittest.TestCase):
 #include <cassert>
 #include <cstdint>
 using BOOL = bool;
-using CFTimeInterval = double;
-constexpr bool YES = true;
-namespace Indium { namespace Waits { struct Block { Block(const char*) {} }; } }
-static std::atomic<void*> mainThreadDrawableWaiter{nullptr};
-static double CACurrentMediaTime() { return 0; }
-static int inlineTimings;
-static void darlingMetalTiming(const char*, double) { ++inlineTimings; }
+using NSUInteger = unsigned long;
+constexpr bool YES = true, NO = false;
+#define nil nullptr
+
+struct Context { int retains = 0; };
 
 // Pool model: three drawables, as in CAMetalLayerInternal.
 struct Layer {
     uint8_t _usableDrawablesBitmap = 0;
-    unsigned _queuedDrawableCount = 0;
+    NSUInteger _queuedDrawableCount = 0;
     int queued[3] = {};
     int lastPresented = -1;
     bool _allowsNextDrawableTimeout = true;
+    bool _mainThreadWaitingForDrawable = false;
 
-    bool mainThread = true, canRender = true, locked = true;
+    bool mainThread = true, canRender = true, hasContext = true, locked = true;
     int pendingWorkerPresent = -1;   // drawable the submit worker queues while the caller waits
-    int mainThreadChecks = 0, renders = 0, flushes = 0, timedWaits = 0, wakeups = 0;
-    void* self = this;
+    int mainThreadChecks = 0, renders = 0, handBacks = 0, timedWaits = 0, wakeups = 0;
+    Context context;
 
-    bool isMainThread() { ++mainThreadChecks; return mainThread; }
+    bool threadIsMain() { ++mainThreadChecks; return mainThread; }
     void conditionUnlock() { assert(locked); locked = false; }
     void conditionLock() { assert(!locked); locked = true; }
+    Context* contextRetain() { if (!hasContext) return nullptr; ++context.retains; return &context; }
+    void contextRelease(Context* c) { assert(c == &context && c->retains > 0); --c->retains; }
     void queuePresent(int id) {
         queued[_queuedDrawableCount++] = id;
-        if (mainThreadDrawableWaiter.load() == self) ++wakeups;
+        if (_mainThreadWaitingForDrawable) ++wakeups;
     }
-    // prepareRender: take the oldest queued drawable, recycle the one it replaces on screen.
-    void contextRender() {
+    // renderPendingPresents: take the oldest queued drawable and display it,
+    // recycling the one it replaces on screen.
+    BOOL contextRender() {
         assert(!locked);   // releaseDrawable: takes the condition lock
         ++renders;
-        if (!canRender) return;
-        int next = -1;
-        if (_queuedDrawableCount > 0) {
-            next = queued[0];
-            queued[0] = queued[1]; queued[1] = queued[2];
-            --_queuedDrawableCount;
-        }
+        if (!canRender || _queuedDrawableCount == 0) return NO;
+        int next = queued[0];
+        queued[0] = queued[1]; queued[1] = queued[2];
+        --_queuedDrawableCount;
         if (lastPresented >= 0) _usableDrawablesBitmap |= 1u << lastPresented;
         lastPresented = next;
+        return YES;
     }
-    void contextFlush() { assert(!locked); ++flushes; }
+    // Recycles the displayed drawable; its content was copied during the pass.
+    void releaseDisplayedDrawable() {
+        assert(!locked);
+        ++handBacks;
+        if (lastPresented >= 0) _usableDrawablesBitmap |= 1u << lastPresented;
+        lastPresented = -1;
+    }
     bool conditionWaitUntilDate() {
         assert(locked);
         ++timedWaits;
@@ -119,7 +136,7 @@ struct Layer {
     bool waitForDrawable() {
 ''' + loop + r'''
         assert(locked);
-        assert(mainThreadDrawableWaiter.load() == nullptr);
+        assert(!_mainThreadWaitingForDrawable && context.retains == 0);
         return _usableDrawablesBitmap != 0;
     }
 };
@@ -134,27 +151,34 @@ int main() {
         Layer layer; layer.lastPresented = 0; layer.queuePresent(1); layer.queuePresent(2);
         assert(layer.waitForDrawable());
         assert(layer._usableDrawablesBitmap == 0b001 && layer.lastPresented == 1 && layer._queuedDrawableCount == 1);
-        assert(layer.renders == 1 && layer.flushes == 1 && layer.timedWaits == 0 && layer.mainThreadChecks == 1);
+        assert(layer.renders == 1 && layer.handBacks == 0 && layer.timedWaits == 0);
     }
-    {   // Nothing on screen yet and all three queued: the second present frees the first.
+    {   // Nothing on screen yet and all three queued: the pass displays the first,
+        // and the main thread hands it back itself.
         Layer layer; layer.queuePresent(0); layer.queuePresent(1); layer.queuePresent(2);
         assert(layer.waitForDrawable());
-        assert(layer._usableDrawablesBitmap == 0b001 && layer.renders == 2 && layer.timedWaits == 0);
+        assert(layer._usableDrawablesBitmap == 0b001 && layer.renders == 1 && layer.handBacks == 1);
+        assert(layer.timedWaits == 0 && layer._queuedDrawableCount == 2);
     }
     {   // The submit worker has not queued the presentation yet: wait, get woken by it, then present.
         Layer layer; layer.lastPresented = 0; layer.pendingWorkerPresent = 1;
         assert(layer.waitForDrawable());
         assert(layer.timedWaits == 1 && layer.wakeups == 1 && layer.renders == 1 && layer._usableDrawablesBitmap == 0b001);
     }
-    {   // Another thread keeps the previous behaviour: it waits for the main thread and never renders.
+    {   // Another thread waits for the main thread and never renders.
         Layer layer; layer.mainThread = false; layer.lastPresented = 0; layer.queuePresent(1); layer.queuePresent(2);
         assert(!layer.waitForDrawable());
-        assert(layer.renders == 0 && layer.flushes == 0 && layer.timedWaits == 1 && layer.wakeups == 0);
+        assert(layer.renders == 0 && layer.timedWaits == 1 && layer.wakeups == 0);
     }
-    {   // A context that cannot render yet: a bounded number of attempts, then the timed wait.
+    {   // A context that cannot render yet: one attempt, then the timed wait instead of spinning.
         Layer layer; layer.canRender = false; layer.lastPresented = 0; layer.queuePresent(1); layer.queuePresent(2);
         assert(!layer.waitForDrawable());
-        assert(layer.renders == 4 && layer.timedWaits == 1);
+        assert(layer.renders == 1 && layer.timedWaits == 1);
+    }
+    {   // No layer context yet: the timed wait, without a render.
+        Layer layer; layer.hasContext = false; layer.lastPresented = 0; layer.queuePresent(1);
+        assert(!layer.waitForDrawable());
+        assert(layer.renders == 0 && layer.timedWaits == 1);
     }
     {   // Nothing queued and nothing arriving: still the one-second timeout.
         Layer layer; layer.lastPresented = 0;

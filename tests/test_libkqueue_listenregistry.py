@@ -15,39 +15,35 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from patch_sources import patch_file  # noqa: E402
-
-ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / 'patches/libkqueue.patch'
+import test_runtime_compatibility as sources  # noqa: E402
 
 
-def patch_section(target):
-    text = PATCH.read_text()
-    marker = f'diff --git a/{target} b/{target}\n'
-    return text.split(marker, 1)[1].split('\ndiff --git ', 1)[0]
+class _Needs:
+    def skipTest(self, reason):
+        raise unittest.SkipTest(reason)
 
 
-def added_lines(target):
-    return '\n'.join(
-        line[1:]
-        for line in patch_section(target).splitlines()
-        if line.startswith('+') and not line.startswith('+++')
-    )
+def upstream(target):
+    """#412: upstream libkqueue (gitlink of darling ecc27af9) carries these fixes, so the
+    component left the manifest; read the file there (atfork hook renamed
+    __darling_kqueue_listenregistry_atfork)."""
+    return sources.CompatibilityChecks.patched(_Needs(), 'libkqueue', target)
 
 
 class LibkqueueListenRegistryTests(unittest.TestCase):
     def test_kqueue_atfork_resets_kq_mtx_and_listen_registry_unconditionally(self):
-        kqueue_sec = patch_section('src/common/kqueue.c')
-        self.assertIn('+    pthread_mutex_init(&kq_mtx, NULL);', kqueue_sec)
-        self.assertIn('+    __darling_kqueue_listen_atfork();', kqueue_sec)
+        kqueue = upstream('src/common/kqueue.c')
+        atfork_part = kqueue.split('void VISIBLE kqueue_atfork(void)', 1)[1].split('\n}\n', 1)[0]
+        self.assertIn('pthread_mutex_init(&kq_mtx, NULL);', atfork_part)
+        self.assertIn('__darling_kqueue_listenregistry_atfork();', atfork_part)
         # Both resets must happen before the `if (kqmap != NULL)` check.
-        atfork_part = kqueue_sec.split('void VISIBLE kqueue_atfork(void)', 1)[1]
         self.assertLess(
-            atfork_part.index('__darling_kqueue_listen_atfork()'),
+            atfork_part.index('__darling_kqueue_listenregistry_atfork()'),
             atfork_part.index('if (kqmap != NULL)'),
         )
 
     def test_listenregistry_header_declares_atfork(self):
-        self.assertIn('void __darling_kqueue_listen_atfork(void);', added_lines('src/darling/listenregistry.h'))
+        self.assertIn('void __darling_kqueue_listenregistry_atfork(void);', upstream('src/darling/listenregistry.h'))
 
     def test_posix_spawn_resets_libsystem_kernel_kqueue_copy(self):
         xnu_patch = patch_file('xnu').read_text()
@@ -58,10 +54,10 @@ class LibkqueueListenRegistryTests(unittest.TestCase):
         self.assertIn('+			kqueue_atfork();', sec)
 
     def test_listenregistry_patch_fixes_alloc_and_unregister(self):
-        added = added_lines('src/darling/listenregistry.c')
+        added = upstream('src/darling/listenregistry.c')
         self.assertIn('malloc(REGISTRY_VECTOR_INITIAL_CAPACITY * sizeof(int))', added)
         self.assertIn('realloc(registry_vector, registry_vector_capacity * 2 * sizeof(int))', added)
-        self.assertIn('void __darling_kqueue_listen_atfork(void)', added)
+        self.assertIn('void __darling_kqueue_listenregistry_atfork(void)', added)
         self.assertIn('pthread_mutex_init(&registry_mtx, NULL);', added)
 
     @unittest.skipUnless(shutil.which('cc'), 'C compiler required')

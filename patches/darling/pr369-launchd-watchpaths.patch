@@ -8,17 +8,17 @@ Origin: other, darling-lol pull request #369 (merged as 3086302a08eb)
 Forwarded: no
 
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 14db906129d974bf0a2f1a574a4bc3917e5aacc1..8bf5b3d448be4308f312162c024e70e5b9fb0fd1 100644
+index bf0ebc0ac53bd5068f001206337e0a98a9b9ac05..a0e096c56931845bb8b717ca69baebf017f69159 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -181,6 +181,7 @@ add_subdirectory(launchd)
- add_subdirectory(libm)
- add_subdirectory(external/dyld)
- add_subdirectory(external/libxpc)
-+add_subdirectory(UserEventAgent)
- add_subdirectory(libgcc)
- add_subdirectory(external/copyfile)
- add_subdirectory(external/Libinfo)
+@@ -410,6 +410,7 @@ include_directories(BEFORE
+ add_definitions(-D_LIBC_NO_FEATURE_VERIFICATION)
+ 
+ darling_add_unit(core launchd)
++darling_add_unit(core UserEventAgent)
+ darling_add_unit(core libm)
+ darling_add_unit(core external/dyld)
+ darling_add_unit(core external/libxpc)
 diff --git a/src/UserEventAgent/CMakeLists.txt b/src/UserEventAgent/CMakeLists.txt
 new file mode 100644
 index 0000000000000000000000000000000000000000..56a4389b8d0301ca751f04ce5acfe970a2137381
@@ -978,10 +978,10 @@ index 2fa56277d3de47c1b99e0bf9cdd4dfdec3b27789..202636dd812324b4d9b1a21de29be4ed
 +install(DIRECTORY DESTINATION libexec/darling/private/var/db/launchd.db/com.apple.launchd
 +	DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 diff --git a/src/launchd/src/core.c b/src/launchd/src/core.c
-index dbd4c1bb8203225ce6cf21298ac6cfd05a10f2bd..d3fb9a06c5688b36f9fcd8feb20093e9995fc15e 100644
+index 49777ac9a32eb61deea376e1f62433b738277102..090f76192b92ccf327da398f8b71dec6f0a545ed 100644
 --- a/src/launchd/src/core.c
 +++ b/src/launchd/src/core.c
-@@ -7673,6 +7673,82 @@ semaphoreitem_setup(launch_data_t obj, const char *key, void *context)
+@@ -7717,6 +7717,82 @@ semaphoreitem_setup(launch_data_t obj, const char *key, void *context)
  	}
  }
  
@@ -1064,7 +1064,7 @@ index dbd4c1bb8203225ce6cf21298ac6cfd05a10f2bd..d3fb9a06c5688b36f9fcd8feb20093e9
  bool
  externalevent_new(job_t j, struct eventsystem *sys, const char *evname, xpc_object_t event, uint64_t flags)
  {
-@@ -7711,6 +7787,16 @@ externalevent_new(job_t j, struct eventsystem *sys, const char *evname, xpc_obje
+@@ -7755,6 +7831,16 @@ externalevent_new(job_t j, struct eventsystem *sys, const char *evname, xpc_obje
  
  	job_log(j, LOG_DEBUG, "New event: %s/%s", sys->name, evname);
  
@@ -1082,28 +1082,27 @@ index dbd4c1bb8203225ce6cf21298ac6cfd05a10f2bd..d3fb9a06c5688b36f9fcd8feb20093e9
  	return true;
  }
 diff --git a/src/startup/darling.c b/src/startup/darling.c
-index 3e4f05254daf1ca714fb0c0fe9c877027cbd3faa..97c5a7653a4332355537faaf2e5b349943218ed8 100644
+index 762c73541521fe7e97b95c0fc0211a9ccddbc5d1..c0c34990955198f5e431ac92b629113c61b7f4da 100644
 --- a/src/startup/darling.c
 +++ b/src/startup/darling.c
-@@ -51,6 +51,8 @@ uid_t g_originalUid, g_originalGid;
- bool g_fixPermissions = false;
- char g_workingDirectory[4096];
+@@ -261,6 +261,8 @@ static void relaunchUnderMuvm(char** argv)
+ }
+ #endif
  
 +static void setupLaunchdState(void);
 +
  int main(int argc, char ** argv)
  {
  	pid_t pidInit;
-@@ -167,6 +169,8 @@ int main(int argc, char ** argv)
- 	// If prefix's init is not running, start it up
- 	if (pidInit == 0)
- 	{
+@@ -591,6 +593,7 @@ int main(int argc, char ** argv)
+ 				(int)orphanedInit, prefix);
+ 			return 1;
+ 		}
 +		setupLaunchdState();
-+
+ 
  		char socketPath[4096];
  		
- 		snprintf(socketPath, sizeof(socketPath), "%s"  SHELLSPAWN_SOCKPATH, prefix);
-@@ -939,6 +943,79 @@ void createDir(const char* path)
+@@ -1973,6 +1976,79 @@ void createDir(const char* path)
  	}
  }
  

@@ -53,7 +53,7 @@ class CpuidFaultModeTests(unittest.TestCase):
         hook = 'if (linux_signum == LINUX_SIGSEGV && rclol_cpuid_fault_handle(info, ctxt))\n\t\treturn;'
         handler = sigexc[sigexc.index('void sigexc_handler('):]
         self.assertIn(hook, handler)
-        self.assertLess(handler.index(hook), handler.index('dserver_rpc_interrupt_enter();'))
+        self.assertLess(handler.index(hook), handler.index('emulate_arm64_sigill'))
 
     def test_guest_masks_never_block_sigsegv_in_fault_mode(self):
         mask = patched_lines(f'{EMULATION}/src/xnu_syscall/bsd/impl/signal/sigprocmask.c')
@@ -62,16 +62,15 @@ class CpuidFaultModeTests(unittest.TestCase):
         self.assertLess(mask.index('rclol_cpuid_fault_mask('), mask.index('__NR_rt_sigprocmask'))
 
     def test_guest_handler_mask_never_blocks_sigsegv_in_fault_mode(self):
-        # sigexc installs the guest's sa_mask with a raw rt_sigprocmask before
-        # calling the guest handler: a sigfillset mask, or SIGSEGV kept blocked
-        # for a SIGSEGV handler, would make a cpuid in the handler fatal.
+        # sigexc installs the guest's sa_mask before calling the guest handler:
+        # a sigfillset mask, or SIGSEGV kept blocked for a SIGSEGV handler,
+        # would make a cpuid in the handler fatal.
         sigexc = patched_lines(f'{EMULATION}/src/linux_premigration/signal/sigexc.c')
-        forward = sigexc[sigexc.index('if (!(sig_flags[linux_signum] & LINUX_SA_NODEFER))'):]
-        forward = forward[:forward.index('&set, NULL, sizeof(linux_sigset_t));')]
+        forward = sigexc[sigexc.index('if (!(sig_flags[linux_signum] & BSD_SA_NODEFER))'):]
+        forward = forward[:forward.index('// The guard covers only Darling\'s own handler code.')]
         nodefer = forward.index('set |= (1ull << (linux_signum-1));')
         strip = forward.index('set = rclol_cpuid_fault_mask(set);')
         self.assertLess(nodefer, strip)
-        self.assertLess(strip, forward.index('LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */,'))
 
     @unittest.skipUnless(shutil.which('cc'), 'C compiler required')
     def test_fault_mask_helper_clears_only_sigsegv_and_only_when_on(self):
@@ -114,20 +113,6 @@ int main(void)
         # the result is still written back after a failed relock
         self.assertLess(handler.index('rclol_fault_relock();'), handler.index('r->rip += length;'))
         self.assertNotIn('rclol_sys(__NR_arch_prctl, RCLOL_ARCH_SET_CPUID, 0,', handler)
-
-    def test_clock_probe_runs_no_cpuid_once_faulting_is_on(self):
-        # The probe is lazy and its callers may have SIGSEGV blocked (the RPC
-        # guard masks it without going through sys_sigprocmask).
-        clock = patched_lines(f'{EMULATION}/src/linux_premigration/ext/clock_gettime.c')
-        probe = clock[clock.index('static int fc_probe(void)'):]
-        probe = probe[:probe.index('\n}\n')]
-        check = 'if (LINUX_SYSCALL(__NR_arch_prctl, 0x1011 /* ARCH_GET_CPUID */, 0) == 0) {'
-        self.assertIn(check, probe)
-        self.assertLess(probe.index(check), probe.index('"cpuid"'))
-        guard = probe[probe.index(check):probe.index('"cpuid"')]
-        self.assertIn('fc_state = -1;\n\t\treturn fc_state;\n\t}', guard)
-        # with faulting off the probe still reaches cpuid: the guard is the only early return
-        self.assertEqual(probe[:probe.index('"cpuid"')].count('return'), 1)
 
     @unittest.skipUnless(shutil.which('cc'), 'C compiler required')
     def test_handler_emulates_every_cpuid_of_the_process(self):

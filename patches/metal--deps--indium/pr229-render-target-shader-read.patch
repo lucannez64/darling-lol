@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:44:08 +0100
+Subject: fix(metal): a render-target barrier makes attachment writes visible
+ to texture reads
+
+Upstream's memoryBarrier() with the render-target scope flushes colour and
+depth writes into later attachment access only. Metal's render-target scope
+is what a pass uses before later draws sample those attachments as textures:
+the soft-particle light beams on Howling Abyss read the depth earlier draws
+wrote, and without a shader read in the barrier they see stale depth tiles
+and drop out in squares. The fragment self-dependency of the pass already
+declares shader reads, so the barrier stays valid inside the pass.
+
+Origin: other, darling-lol pull request #229 (issue #213), redone on upstream's memoryBarrier
+Forwarded: no
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/src/indium/render-command-encoder.cpp b/src/indium/render-command-encoder.cpp
+index c3f8823f32f0e8eef50ed9b8110317b43cd8df32..13e755715a6555986e5659b31806463af70e151d 100644
+--- a/src/indium/render-command-encoder.cpp
++++ b/src/indium/render-command-encoder.cpp
+@@ -1458,6 +1458,11 @@ void Indium::PrivateRenderCommandEncoder::memoryBarrier(BarrierScope scope, Rend
+ 			barrier.srcAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+ 			barrier.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+ 				VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++			// darling-lol: later draws also read the attachments back through textures. Soft-particle effects (the
++			// light beams on Howling Abyss) sample the depth earlier draws in this pass wrote; without the shader
++			// read here they see stale depth tiles and drop out in squares (darling-lol issue #213). The fragment
++			// self-dependency of the pass declares shader reads, so the barrier stays valid inside the pass.
++			barrier.dstAccessMask |= VK_ACCESS_SHADER_READ_BIT;
+ 		}
+ 		flags = VK_DEPENDENCY_BY_REGION_BIT;
+ 	} else {

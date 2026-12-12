@@ -1,14 +1,1 @@
-publish-portable-darling-runtime-patch-snapshot.patch
-cut-darling-overhead-in-league-fights-and-add-pa.patch
-make-the-indium-hand-off-changes-opt-in-and-reco.patch
-pr43-test-batch-2.patch
-pr67-metal-device-fixes.patch
-pr175-riot-142-remaining.patch
-pr182-metal-vertex-attribute-reflection.patch
-pr243-base-vertex-1623.patch
-pr248-240-air-compute-builtins.patch
-pr258-248-review.patch
-pr278-compat-host-splits.patch
-pr281-apu-dgpu-split-31.patch
-pr341-metal-gpu-family-queries.patch
-pr390-metal-igpu-vram.patch
+compat-gpu-presentation.patch

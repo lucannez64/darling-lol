@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -57,18 +58,6 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(exec_guest.filter_host_environment(environ), [])
         self.assertEqual(environ, {'PATH': '/custom/bin', 'TERM': 'xterm', 'SHELL': '/bin/zsh'})
 
-    def test_experimental_wayland_names_reach_the_guest_under_the_filter(self):
-        # The launcher sets these itself (run-riot-client.sh), so the host filter must not drop them.
-        environ = {**REQUIRED, **SESSION, 'WAYLAND_DISPLAY': 'wayland-1', 'RCLOL_WAYLAND': '1',
-                   'RCLOL_WAYLAND_SOCKET': '/run/user/1000/wayland-1',
-                   'DARLING_WAYLAND_LIBRARY': '/Users/u/libDarlingWayland.dylib',
-                   'RCLOL_WAYLAND_ACTIVATION_TOKEN': 'token'}
-        exec_guest.filter_host_environment(environ)
-        self.assertEqual(environ['RCLOL_WAYLAND_SOCKET'], '/run/user/1000/wayland-1')
-        self.assertEqual(environ['DARLING_WAYLAND_LIBRARY'], '/Users/u/libDarlingWayland.dylib')
-        self.assertEqual(environ['RCLOL_WAYLAND_ACTIVATION_TOKEN'], 'token')
-        self.assertNotIn('WAYLAND_DISPLAY', environ)
-
     def test_keep_list(self):
         environ = {'WAYLAND_DISPLAY': 'wayland-0', 'SSH_AUTH_SOCK': '/s', 'SHELL': '/bin/fish',
                    'RCLOL_KEEP_HOST_ENV': 'WAYLAND_DISPLAY, SHELL'}
@@ -82,11 +71,11 @@ class ExecTests(unittest.TestCase):
     DUMP = ('import json, os; print(json.dumps({"env": dict(os.environ), "fds": sorted('
             'fd for fd in map(int, os.listdir("/proc/self/fd")) if fd < 3 or os.path.exists("/proc/self/fd/%d" % fd))}))')
 
-    def run_helper(self, environ):
+    def run_helper(self, environ, prefix=()):
         leaked = list(os.pipe())
         leaked.append(os.dup2(leaked[0], 41, inheritable=False))
         try:
-            result = subprocess.run([sys.executable, str(HELPER), sys.executable, '-c', self.DUMP],
+            result = subprocess.run([sys.executable, str(HELPER), *prefix, sys.executable, '-c', self.DUMP],
                                     env=environ, pass_fds=leaked, capture_output=True, text=True, check=True)
         finally:
             for fd in leaked:
@@ -110,6 +99,17 @@ class ExecTests(unittest.TestCase):
         self.assertEqual(child['env']['SHELL'], '/bin/zsh')
         self.assertNotIn('RCLOL_FILTER_HOST_ENV', child['env'])
         self.assertNotIn('RCLOL_KEEP_HOST_ENV', child['env'])
+
+    def test_launcher_wayland_assignments_reach_the_guest_under_the_filter(self):
+        # The filter drops the host's WAYLAND_DISPLAY; RCLOL_WAYLAND=1 passes the socket again as an
+        # `env` assignment after exec-guest (run-riot-client.sh), so the guest still gets it.
+        assignments = ('WAYLAND_DISPLAY=/run/user/1000/wayland-1', 'DARLING_APPKIT_BACKEND=wayland',
+                       'XDG_ACTIVATION_TOKEN=token')
+        child = self.run_helper({**REQUIRED, **SESSION, 'RCLOL_FILTER_HOST_ENV': '1'},
+                                prefix=(shutil.which('env'), *assignments))
+        for assignment in assignments:
+            name, value = assignment.split('=', 1)
+            self.assertEqual(child['env'].get(name), value, name)
 
 
 if __name__ == '__main__':

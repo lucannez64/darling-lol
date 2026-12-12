@@ -13,8 +13,11 @@ import re
 import shutil
 import subprocess
 from unittest.mock import patch
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tests'))
+from patch_sources import patched_text  # noqa: E402
 spec = importlib.util.spec_from_file_location(
     'riot_electron43_frameworks', ROOT / 'tools/build-riot-electron43-frameworks.py')
 frameworks = importlib.util.module_from_spec(spec)
@@ -136,56 +139,31 @@ class FrameworkStubTests(unittest.TestCase):
                 installed = home / 'RuntimeFrameworks' / (name + '.framework') / name
                 self.assertEqual(b'second build', installed.read_bytes(), name)
 
-    @unittest.skipUnless(shutil.which('c++'), 'C++ compiler required')
     def test_number_comparison_handles_mixed_integer_signedness(self):
-        # Compile the shipped comparison helper with host accessor stand-ins.
-        # The guest check separately exercises the Objective-C dispatch path.
-        patch_text = (ROOT / 'patches/corefoundation.patch').read_text()
-        section = patch_text.split('diff --git a/NSNumber.m ', 1)[1]
-        added = '\n'.join(line[1:] for line in section.splitlines()
-                          if line.startswith('+') and not line.startswith('+++'))
-        helper = added[added.index('static BOOL _NSTypeIsFloating'):]
-        helper = helper.split('\n    if (!_CFIsCFObject', 1)[0]
-        helper = re.sub(r'\[(\w+) (objCType|doubleValue|longLongValue|unsignedLongLongValue)\]',
-                        r'\1->\2()', helper)
-        preamble = r"""
-#include <cassert>
-#include <climits>
-#include <cstddef>
-using BOOL = bool;
-constexpr bool YES = true, NO = false;
-enum NSComparisonResult { NSOrderedAscending=-1, NSOrderedSame=0, NSOrderedDescending=1 };
-constexpr char _C_FLT='f', _C_DBL='d', _C_UCHR='C', _C_USHT='S',
-               _C_UINT='I', _C_ULNG='L', _C_ULNG_LNG='Q';
-struct Number {
-    const char *type;
-    unsigned long long value;
-    const char *objCType() { return type; }
-    long long longLongValue() { return static_cast<long long>(value); }
-    unsigned long long unsignedLongLongValue() { return value; }
-    double doubleValue() { return type[0]=='Q' ? double(value) : double(longLongValue()); }
-};
-using id = Number *;
-"""
-        cases = r"""
-int main() {
-    Number maximum{"Q", ULLONG_MAX}, negative{"q", ULLONG_MAX},
-           zero{"q", 0}, positive{"q", 42}, unsignedPositive{"Q", 42};
-    assert(_NSCompareNonCFNumber(&maximum, &negative) == NSOrderedDescending);
-    assert(_NSCompareNonCFNumber(&negative, &maximum) == NSOrderedAscending);
-    assert(_NSCompareNonCFNumber(&maximum, &zero) == NSOrderedDescending);
-    assert(_NSCompareNonCFNumber(&zero, &maximum) == NSOrderedAscending);
-    assert(_NSCompareNonCFNumber(&positive, &unsignedPositive) == NSOrderedSame);
-    assert(_NSCompareNonCFNumber(&unsignedPositive, &positive) == NSOrderedSame);
-}
-"""
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / 'compare.cpp'
-            binary = Path(tmp) / 'compare'
-            source.write_text(preamble + helper + cases)
-            subprocess.run(['c++', '-std=c++11', str(source), '-o', str(binary)],
-                           check=True, capture_output=True, text=True)
-            subprocess.run([str(binary)], check=True)
+        # #412: darling-lol's _NSCompareNonCFNumber helper in CoreFoundation's NSNumber.m is gone. Upstream
+        # (corefoundation 0958a4a, foundation 8b0fe3a at the ecc27af9 gitlink) compares a constant literal
+        # through a real CFNumber instead: CFNumberCompare hands an Objective-C operand to its
+        # _reverseCompare:, the literal's compare: unwraps both sides to _equivalentNumber (unsigned
+        # encodings through numberWithUnsignedLongLong), and CFNumberCompare orders CF numbers as 128-bit
+        # integers, so 2^64 - 1 stays above -1. The guest check exercises the dispatch itself.
+        cfnumber = patched_text('corefoundation', 'CFNumber.c')
+        compare_new = cfnumber[cfnumber.index('static CFComparisonResult CFNumberCompare_new('):]
+        compare_new = compare_new[:compare_new.index('\n}\n')]
+        self.assertIn('(NSNumber *)number2, _reverseCompare:(NSNumber *)number1)', compare_new)
+        self.assertIn('__CFNumberGetValue(number1, kCFNumberSInt128Type, &i1);', compare_new)
+        self.assertIn('return cmp128(&i1, &i2);', compare_new)
+
+        numbers = patched_text('foundation', 'src/NSConstantNumbers.m')
+        compare = numbers[numbers.index('- (NSComparisonResult)compare:(NSNumber *)other'):]
+        compare = compare[:compare.index('- (NSString *)stringValue')]
+        self.assertIn('other = [(id)other _equivalentNumber];', compare)
+        self.assertIn('CFNumberCompare((CFNumberRef)[self _equivalentNumber], (CFNumberRef)other, NULL)', compare)
+        self.assertIn('- (NSComparisonResult)_reverseCompare:(NSNumber *)other { return (NSComparisonResult)'
+                      '-(NSInteger)[self compare:other]; }', compare)
+        equivalent = numbers[numbers.index('- (NSNumber *)_equivalentNumber'):]
+        unsigned = equivalent[equivalent.index("case 'C':"):equivalent.index('numberWithUnsignedLongLong')]
+        for encoding in 'CSILQ':
+            self.assertIn(f"case '{encoding}':", unsigned)
 
     def test_imports_exclude_weak_symbols_from_llvm_nm_output(self):
         output = """                 (undefined) external _required (from CoreML)
@@ -261,11 +239,13 @@ int main() {
                 continue  # exercised through the double layout; clang emits it rarely
             self.assertIn(f'objc_getClass("{name}")', check)
 
-    def test_patches_add_the_constant_sources(self):
-        corefoundation = (ROOT / 'patches/corefoundation.patch').read_text()
-        foundation = (ROOT / 'patches/foundation.patch').read_text()
-        self.assertIn('+++ b/NSConstantCollections.m', corefoundation)
-        self.assertIn('+++ b/src/NSConstantNumber.m', foundation)
+    def test_the_build_has_the_constant_sources(self):
+        # #412: upstream carries these now: corefoundation 0958a4a NSConstantCollections.m and
+        # foundation 8b0fe3a src/NSConstantNumbers.m (ecc27af9 gitlink); the patches no longer add them.
+        corefoundation = patched_text('corefoundation', 'NSConstantCollections.m')
+        foundation = patched_text('foundation', 'src/NSConstantNumbers.m')
+        self.assertIn('src/NSConstantNumbers.m', patched_text('foundation', 'CMakeLists.txt'))
+        self.assertIn('NSConstantCollections.m', patched_text('corefoundation', 'CMakeLists.txt'))
         for name in CONSTANT_CLASSES:
             self.assertIn(f'@implementation {name}', corefoundation + foundation)
         for symbol in ('__NSArray0__struct', '__NSDictionary0__struct'):

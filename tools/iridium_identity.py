@@ -1,24 +1,31 @@
-"""Hash the Iridium sources for the translator identity that keys cached shaders.
+"""Write the id headers that key cached shaders, for builds of Iridium and Indium outside CMake.
 
-Indium keeps translated shaders on disk under Iridium::translatorIdentity(),
-which starts with IRIDIUM_SOURCE_HASH. Iridium refuses to compile without that
-definition, so every build of it outside CMake passes definition() from here.
-The value is computed from the sources being compiled, never read from a cached
-CMake flags file: a stale hash would let a translator fix go unnoticed behind
-shaders cached by the old translator. The steps match the Indium CMakeLists.txt.
+Indium's translation store keys what it keeps on disk by Iridium::translatorId(),
+which starts with INDIUM_TRANSLATOR_ID from <iridium-id.hpp>, and by its record
+encoder's INDIUM_RECORD_ID from <record-id.hpp>. CMake writes both headers at
+build time (cmake/translator-id.cmake in Indium). A build outside CMake writes
+them from the sources it compiles and puts them ahead of CMake's: a header left
+by an older CMake build would let a translator fix go unnoticed behind shaders
+cached by the old translator.
 """
 import hashlib
 from pathlib import Path
 
 FOLDERS = ('include/iridium', 'private-include/iridium', 'src/iridium')
-PREFIX = '-DIRIDIUM_SOURCE_HASH='
+# (header, macro, the sources it identifies), as Indium's CMakeLists.txt passes them to translator-id.cmake
+HEADERS = (
+    ('iridium-id.hpp', 'INDIUM_TRANSLATOR_ID', FOLDERS),
+    ('record-id.hpp', 'INDIUM_RECORD_ID', ('src/indium/translation-record.cpp',
+                                           'private-include/indium/translation-record.private.hpp')),
+)
 
 
-def source_hash(indium):
-    """SHA-256 over the sorted 'relative path:SHA-256 of the file' lines."""
+def source_hash(indium, sources=FOLDERS):
+    """SHA-256 over the sorted 'relative path:SHA-256 of the file' lines of `sources` (files or folders)."""
     indium = Path(indium)
-    names = sorted(path.relative_to(indium).as_posix() for folder in FOLDERS
-                   for path in (indium / folder).rglob('*') if path.is_file())
+    names = sorted(path.relative_to(indium).as_posix() for source in sources
+                   for path in ((indium / source).rglob('*') if (indium / source).is_dir() else [indium / source])
+                   if path.is_file())
     if not names:
         raise SystemExit(f'No Iridium sources found to hash under {indium}')
     lines = ''.join(f'{name}:{hashlib.sha256((indium / name).read_bytes()).hexdigest()}\n'
@@ -26,11 +33,16 @@ def source_hash(indium):
     return hashlib.sha256(lines.encode()).hexdigest()
 
 
-def definition(indium):
-    """The compiler argument that gives Iridium the hash of these sources."""
-    return f'{PREFIX}"{source_hash(indium)}"'
+def write_headers(indium, folder):
+    """Write both id headers into `folder` and return the include flag that puts them first.
 
-
-def replace_definition(defines, indium):
-    """The defines of a CMake flags file, with its hash replaced by the current one."""
-    return [value for value in defines if not value.startswith(PREFIX)] + [definition(indium)]
+    A header whose id has not changed is left alone, so what includes it is not rebuilt for nothing.
+    """
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, macro, sources in HEADERS:
+        text = f'#pragma once\n#define {macro} "{source_hash(indium, sources)}"\n'
+        path = folder / name
+        if not path.is_file() or path.read_text() != text:
+            path.write_text(text)
+    return '-I' + str(folder)

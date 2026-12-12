@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:22:17 +0100
+Subject: fix(appkit): keep variable refresh for a fullscreen game with vsync
+ on
+
+A window presenting a layer tree asked for _VARIABLE_REFRESH only while
+its frames did not wait for the display refresh. A fullscreen game with
+its own vsync on then ran at the fixed rate, and a frame that missed a
+refresh waited for the next one. Mesa's adaptive_sync asks for variable
+refresh for a game whatever its swap interval, and darling-lol #88 did
+the same for League.
+
+Ask for it while the window is fullscreen too. A windowed layer that
+syncs to the display, such as a client UI, keeps the fixed rate.
+
+Origin: other, darling-lol pull request #88 (behavior kept on the upstream design)
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
+index 2882b0d174f27da733b968448d89f75646a45f00..09a8585db6c161adedc8ab612f9a4f9a23c9cc1d 100644
+--- a/AppKit/X11.backend/X11Window.m
++++ b/AppKit/X11.backend/X11Window.m
+@@ -458,17 +458,22 @@ static NSArray<NSData *> *windowIconImages(X11Display *display) {
+ // in its own drawable (see -[X11SubWindow sharedCGLWindow]), such as a game's
+ // Metal view: while the window is also fullscreen, it may show the window's
+ // frames without compositing them (_NET_WM_BYPASS_COMPOSITOR, EWMH), and while
+-// the layers' frames do not wait for the display refresh (CAMetalLayer's
+-// displaySyncEnabled is NO), it may refresh the display when a frame arrives
+-// (_VARIABLE_REFRESH, read by Mesa and X compositors). Each property is deleted
+-// when its condition ends.
++// the window is fullscreen or the layers' frames do not wait for the display
++// refresh (CAMetalLayer's displaySyncEnabled is NO), it may refresh the display
++// when a frame arrives (_VARIABLE_REFRESH, read by Mesa and X compositors).
++// darling-lol: a fullscreen game keeps variable refresh with its vsync on, as
++// Mesa's own adaptive_sync does for a game: frames then neither tear nor wait a
++// whole refresh when they miss one. A windowed layer that syncs to the display
++// (a client UI) stays at the fixed rate. Each property is deleted when its
++// condition ends.
+ - (void) updateLayerPresentationHints {
+     BOOL presenting = _layerDrawableOwner != nil;
++    BOOL fullscreen = [_cgsWindow toplevelFullscreenRequested];
+     [self setCardinalHint: "_NET_WM_BYPASS_COMPOSITOR"
+-                       on: presenting && [_cgsWindow toplevelFullscreenRequested]
++                       on: presenting && fullscreen
+                   current: &_bypassCompositorHint];
+     [self setCardinalHint: "_VARIABLE_REFRESH"
+-                       on: presenting && !_layerDrawableSyncs
++                       on: presenting && (fullscreen || !_layerDrawableSyncs)
+                   current: &_variableRefreshHint];
+ }
+ 

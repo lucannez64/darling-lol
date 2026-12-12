@@ -1,80 +1,28 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
-Date: Mon, 19 Oct 2026 08:00:41 +0200
+Date: Mon, 7 Dec 2026 16:59:26 +0100
 Subject: Keep hidden X11 windows unmapped
+
+Upstream took the restack and makeKey half of this change
+(-ensureMappedIfVisible); -setIsVisible: NO still returned early for a
+window AppKit already counts as hidden, so a mapped splash stayed on screen.
 
 Origin: other, darling-lol pull request #89 (merged as c75431507246)
 Forwarded: no
 
+
 diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
-index dfc870792ba21b3f3865927f75037ddd0ebc95fe..1920e594ad498e4b8e8e281e8de95b554b7f8de7 100644
+index 5b77e52057410aacb739d28ba20c1fa02978f4c2..225912af870b98a455e01118c6036a3755ac320e 100644
 --- a/AppKit/NSWindow.m
 +++ b/AppKit/NSWindow.m
-@@ -3107,16 +3107,19 @@ static void traceGeometryTree(NSView *view, unsigned depth, unsigned *remaining)
- }
+@@ -4372,6 +4372,10 @@ static NSRect constrainRectToScreen(NSRect rect, NSScreen *screen) {
  
  - (void) setIsVisible: (BOOL) visible {
--    if (_isVisible == visible) {
-+    /* darling-lol: hiding always reaches the platform window, which may be mapped while _isVisible is NO. */
-+    if (_isVisible == visible && visible) {
+     if (NS_EXTRA(NSWindow, self)->_isVisible == visible) {
++        // darling-lol: hiding always reaches the platform window, which can still be mapped while
++        // _isVisible is NO (the League client's splash); -hideWindow does nothing for an unmapped one.
++        if (!visible)
++            [[self platformWindow] hideWindow];
          return;
      }
-+    BOOL changed = _isVisible != visible;
-     _isVisible = visible;
-     if (visible) {
-         [[self platformWindow] showWindowWithoutActivation];
-     } else {
-         [[self platformWindow] hideWindow];
-     }
--    [self postNotificationName: NSWindowDidChangeOcclusionStateNotification];
-+    if (changed)
-+        [self postNotificationName: NSWindowDidChangeOcclusionStateNotification];
- }
- 
- - (void) orderFront: (id) sender {
-diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
-index 626340c61f979de771746b54f85d0269ab481110..e458d96fea4e51784aace802d72309a521bf0b4a 100644
---- a/AppKit/X11.backend/X11Window.m
-+++ b/AppKit/X11.backend/X11Window.m
-@@ -631,6 +631,14 @@ static NSData *makeWindowIcon() {
-     }
- }
- 
-+/* darling-lol: only map for a window AppKit considers visible. NSWindow sets _isVisible before
-+ * ordering, so ordered windows still map; a hidden one (like the client's splash) must not be
-+ * revived by a later restack or makeKey. */
-+- (void) ensureMappedIfVisible {
-+    if (_delegate == nil || [_delegate isVisible])
-+        [self ensureMapped];
-+}
-+
- - (void) showWindowWithoutActivation {
-     [self ensureMapped];
- }
-@@ -1245,7 +1253,7 @@ selectedFrame:
- 
- - (void) placeAboveWindow: (NSInteger) otherNumber {
-     X11Window *other = [X11Window windowWithWindowNumber: otherNumber];
--    [self ensureMapped];
-+    [self ensureMappedIfVisible];
- 
-     if (!other) {
-         XRaiseWindow(_display, _window);
-@@ -1257,7 +1265,7 @@ selectedFrame:
- 
- - (void) placeBelowWindow: (NSInteger) otherNumber {
-     X11Window *other = [X11Window windowWithWindowNumber: otherNumber];
--    [self ensureMapped];
-+    [self ensureMappedIfVisible];
- 
-     if (!other) {
-         XLowerWindow(_display, _window);
-@@ -1268,7 +1276,7 @@ selectedFrame:
- }
- 
- - (void) makeKey {
--    [self ensureMapped];
-+    [self ensureMappedIfVisible];
-     XRaiseWindow(_display, _window);
-     /* darling-lol: League's game window is managed (not override-redirect), so keyboard focus is
-      * the WM's to give. Ask for activation once when the game makes it key; the WM's focus-stealing
+     [self _willOrderOnScreen: visible];

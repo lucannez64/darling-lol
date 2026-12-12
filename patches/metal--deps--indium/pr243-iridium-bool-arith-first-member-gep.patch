@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:49:55 +0100
+Subject: fix(iridium): translate i1 arithmetic and the 16.23 threadgroup tile
+ accesses
+
+Three lowerings darling-lol's translator had that upstream's lacks, reached once
+internal helpers are inlined and by League 16.23's compute kernels:
+
+- add, sub and mul on i1 (and vectors of it). Upstream maps and/or/xor to the
+  logical instructions and rejects the rest; modulo 2, add and sub are xor
+  and mul is and.
+- a getelementptr whose source element type is the first member of the local
+  or threadgroup object rather than the object itself, such as an array GEP at
+  offset zero of a structure holding that array. The pointer now steps into
+  that member first, as loads and stores already do; a view that is not a
+  first member is still rejected.
+- a whole structure or array stored into a layout-free variable. The value is
+  lowered with the laid-out twin of the variable's type, so the store failed
+  validation; it is now copied across with OpCopyLogical (SPIR-V 1.4, the
+  module is 1.5).
+
+Origin: other, darling-lol pull requests #243 and #259 (Iridium inlined helpers, 16.23 compute kernels), redone on upstream's air.cpp
+Forwarded: no
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/private-include/iridium/spirv.hpp b/private-include/iridium/spirv.hpp
+index f0256ed12e386724ba9cf5444744f6f197fbaa27..0046e4cabaecaf844b83974e3141adfceed08cd0 100644
+--- a/private-include/iridium/spirv.hpp
++++ b/private-include/iridium/spirv.hpp
+@@ -636,6 +636,7 @@ namespace Iridium {
+ 			GroupNonUniformBitwiseAnd = 359,
+ 			GroupNonUniformBitwiseOr = 360,
+ 			GroupNonUniformBitwiseXor = 361,
++			CopyLogical = 400,
+ 			Kill = 252,
+ 			Return = 253,
+ 			ReturnValue = 254,
+diff --git a/src/iridium/air.cpp b/src/iridium/air.cpp
+index e29f9cadca04662cd404b8f0d9816948d3d770c6..4143196a239e6379508fdf2b04080bfc65949f03 100644
+--- a/src/iridium/air.cpp
++++ b/src/iridium/air.cpp
+@@ -840,6 +840,7 @@ static Iridium::SPIRV::ResultID spirvTypeForAIRTypeName(Iridium::SPIRV::Builder&
+ }
+ 
+ static Iridium::SPIRV::ResultID llvmGEPToResultID(Iridium::SPIRV::Builder& builder, LLVMValueRef inst);
++static Iridium::SPIRV::ResultID descendToFirstElement(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID pointer, Iridium::SPIRV::ResultID wantedType);
+ 
+ // The interface location of a vertex output, fragment input or fragment output, from its AIR descriptor.
+ // [[user(locnN)]] varyings name their location explicitly (it is what links the two stages), and a
+@@ -1275,8 +1276,16 @@ static Iridium::SPIRV::ResultID llvmGEPToResultID(Iridium::SPIRV::Builder& build
+ 		if (!DynamicLLVM::LLVMIsAConstantInt(first) || DynamicLLVM::LLVMConstIntGetZExtValue(first) != 0) {
+ 			throw ImpossibleResultID("getelementptr steps past a local or constant object");
+ 		}
+-		if (llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMGetGEPSourceElementType(inst)) != origType.targetType) {
+-			throw ImpossibleResultID("getelementptr reinterprets a local or constant object");
++		auto sourceType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMGetGEPSourceElementType(inst));
++		if (sourceType != origType.targetType) {
++			// darling-lol: a getelementptr may view the first member of the object (an array at offset zero of a
++			// structure, as League 16.23's compute kernels do with threadgroup tiles) as its own type: step into
++			// that member first, as loads and stores do
++			auto stepped = descendToFirstElement(builder, tmp2, sourceType);
++			if (stepped == tmp2) {
++				throw ImpossibleResultID("getelementptr reinterprets a local or constant object");
++			}
++			tmp2 = stepped;
+ 		}
+ 		indices.erase(indices.begin());
+ 		resID = indices.empty() ? tmp2 : builder.encodeAccessChain(resultType, tmp2, indices);
+@@ -5345,6 +5354,21 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+ 						// a variable, texture or sampler has no address to store
+ 						throw ImpossibleResultID("store of a pointer that is not a device or constant address into device memory");
+ 					}
++					if (logical && !address) {
++						// darling-lol: the value was lowered before the layout-free scope, so a whole structure or array
++						// (a constant, or a value read from memory with a layout) has the laid-out twin of the type the
++						// variable holds. The two match member for member: copy it across (SPIR-V 1.4 OpCopyLogical).
++						auto valueType = builder.lookupResultType(val);
++						if (valueType == SPIRV::ResultIDInvalid) {
++							LayoutFreeScope laidOut(false);
++							valueType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(llval));
++						}
++						auto kind = DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(llval));
++						if (valueType != valSpirvType && (kind == LLVMStructTypeKind || kind == LLVMArrayTypeKind)) {
++							val = builder.encodeOp(SPIRV::Opcode::CopyLogical, valSpirvType, { val });
++							builder.setResultType(val, valSpirvType);
++						}
++					}
+ 
+ 					if (logical) {
+ 						// see the LLVMLoad case
+@@ -5584,12 +5608,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+ 					SPIRV::ResultID resID = SPIRV::ResultIDInvalid;
+ 
+ 					if (component.backingType == SPIRV::Type::BackingType::Boolean) {
+-						// bitwise operations on i1 are logical ones on SPIR-V booleans
++						// bitwise operations on i1 are logical ones on SPIR-V booleans; darling-lol: so is i1
++						// arithmetic, which is modulo 2 (add and sub are xor, mul is and), and an inlined
++						// helper's boolean merges reach it
+ 						SPIRV::Opcode logical;
+ 						switch (opcode) {
+-							case LLVMAnd: logical = SPIRV::Opcode::LogicalAnd; break;
++							case LLVMAnd: case LLVMMul: logical = SPIRV::Opcode::LogicalAnd; break;
+ 							case LLVMOr: logical = SPIRV::Opcode::LogicalOr; break;
+-							case LLVMXor: logical = SPIRV::Opcode::LogicalNotEqual; break;
++							case LLVMXor: case LLVMAdd: case LLVMSub: logical = SPIRV::Opcode::LogicalNotEqual; break;
+ 							default: throw ImpossibleResultID("arithmetic on booleans");
+ 						}
+ 						resID = builder.encodeOp(logical, type, { lhs, rhs });

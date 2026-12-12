@@ -31,18 +31,18 @@ class CommpageCpuIdentityTests(unittest.TestCase):
         start = commpage.index('unsigned int signature = 0, ebx1 = 0, c, d;')
         block = commpage[start:commpage.index('*(uint32_t*)CGET(_COMM_PAGE_CPUFAMILY)', start) + 80]
         self.assertIn('__cpuid_count(1, 0, signature, ebx1, c, d);', block)
-        self.assertIn('if (compat_profile)\n\t\t{\n\t\t\tsignature = 0x000906eau;\n\t\t\tebx1 = 8u << 8;', block)
+        self.assertIn('if (compat_profile)\n\t\t\t{\n\t\t\t\tsignature = 0x000906eau;\n\t\t\t\tebx1 = 8u << 8;', block)
         self.assertIn('linesize = commpage_cache_linesize(ebx1);', block)
         self.assertIn('my_caps |= commpage_cache_linesize_cap(linesize);', block)
         self.assertIn('*(uint16_t*)CGET(_COMM_PAGE_CACHE_LINESIZE) = linesize;', block)
         # the capability word is stored after the line-size bit is added
         self.assertLess(commpage.index('my_caps |= commpage_cache_linesize_cap(linesize);'),
-                        commpage.index('*cpu_caps64 = my_caps;'))
+                        commpage.index('if (*ncpus == 1)'))
         self.assertIn('*(uint32_t*)CGET(_COMM_PAGE_CPUFAMILY) = commpage_cpufamily(signature);', block)
 
     def test_compat_capabilities_have_no_hle_or_rtm(self):
         commpage = patched_lines('src/startup/mldr/commpage.c')
-        self.assertIn('ebx7 &= 0x000c432cu;', commpage)
+        self.assertIn('features.leaf7_ebx &= 0x000c432cu;', commpage)
         self.assertEqual(0x000c432c & ((1 << 4) | (1 << 11)), 0)
         # SGX, BMI1, AVX2, BMI2, ERMS, MPX, RDSEED and ADX stay host-gated.
         self.assertEqual(0x000c432c, sum(1 << bit for bit in (2, 3, 5, 8, 9, 14, 18, 19)))

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -21,9 +22,6 @@ static std::atomic<uint64_t> lastTimeout {0};
 static std::mutex kernelMutex;
 static std::condition_variable kernelWake;
 static std::function<void()> onWait, onCounter;
-static bool lazy = true;
-static bool lazyWakeupEnabled() { return lazy; }
-static void noteWakeup(const char*) {}
 struct TestMutex {
     std::mutex mutex;
     std::function<void()> afterUnlock;
@@ -67,6 +65,11 @@ class PrivateDevice {
 public:
     std::mutex _pollingMutex;
     TestMutex _eventLoopMutex;
+    std::atomic<bool> _logicalDeviceCreated {true};
+    std::mutex _logicalDeviceMutex;
+    std::condition_variable _logicalDeviceCondition;
+    bool _wakeupBeforeCreation=false;
+    uint64_t _wakeupsSignaled=0, _wakeupsSeen=0;
     int _device=0;
     uint64_t _completionSpinNanoseconds=0;
     std::atomic<uint64_t> _eventLoopRegistrations {0};
@@ -82,7 +85,7 @@ public:
 /* ACTUAL_PATCHED_METHODS */
 static void reset() {
     for(auto& value:counters) value=0;
-    signalCalls=0; lastTimeout=0; lazy=true; onWait=nullptr; onCounter=nullptr;
+    signalCalls=0; lastTimeout=0; onWait=nullptr; onCounter=nullptr;
 }
 int main() {
     // Registration before snapshot is included without a host-side wakeup.
@@ -121,10 +124,16 @@ int main() {
         onWait=[&]{ assert(d._eventLoopBlockedPollers==0); d.waitForSemaphore(2,1,nullptr); };
         d.pollEvents(0); assert(lastTimeout==0 && signalCalls==0);
     }
-    // Opt-out restores unconditional registration wakeups; shutdown always wakes.
+    // With no blocked poller a registration costs no signal; an explicit wakeup always signals, with a new value.
     reset(); {
-        Indium::PrivateDevice d; lazy=false; d.waitForSemaphore(2,1,nullptr);
-        assert(signalCalls==1); lazy=true; d.wakeupEventLoop(); assert(signalCalls==2);
+        Indium::PrivateDevice d; d.waitForSemaphore(2,1,nullptr); assert(signalCalls==0);
+        d.wakeupEventLoop(); d.wakeupEventLoop(); assert(signalCalls==2 && counters[1]==2);
+    }
+    // A wakeup that lands before the poller snapshots is consumed by that poll, not by a later one.
+    reset(); {
+        Indium::PrivateDevice d; d.wakeupEventLoop(); d.pollEvents(UINT64_MAX);
+        assert(d._wakeupsSeen==1);
+        onWait=[&]{ d.wakeupEventLoop(); }; d.pollEvents(UINT64_MAX); assert(d._wakeupsSeen==2);
     }
     // A blocked poller on another device cannot change this device's policy.
     reset(); {

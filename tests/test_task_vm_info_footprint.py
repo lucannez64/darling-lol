@@ -1,9 +1,9 @@
 """task_info(TASK_VM_INFO) reports a footprint in darlingserver.
 
 The game logs the peak phys_footprint as the "Used" half of "Max Memory = Active/Used";
-it was 0 because darlingserver only filled the sizes and resident size. memoryFootprint()
-is new in the patch, so it compiles on CI; the TASK_VM_INFO case needs the full task.c and
-runs only with prepared sources.
+it was 0 because darlingserver only filled the sizes and resident size. Upstream darlingserver
+aca01f82 now reports it (Process::memoryInfo() and task.c's TASK_VM_INFO case); these tests
+compile that code from the prepared sources.
 """
 from pathlib import Path
 import json
@@ -17,7 +17,7 @@ from test_mach_vm_page_and_region import full_patched_file, patch_section, recon
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import combined_path, patch_file  # noqa: E402,F401
+from patch_sources import combined_path, patch_file, patched_text  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,42 +50,53 @@ def compile_and_run(source, compiler, suffix, flags, args=()):
 
 
 class TaskVmInfoFootprintTests(unittest.TestCase):
+    # #412: upstream darlingserver aca01f82 carries the footprint itself: Process::memoryInfo()
+    # (src/process.cpp) reads RssAnon/RssShmem/VmSwap/VmHWM, dtape_hook_task_get_memory_info
+    # (src/server.cpp) passes phys_footprint and its peak, and task.c's TASK_VM_INFO case fills
+    # them per revision. These tests run against that code.
     def test_patch_wires_the_footprint_hook(self):
-        self.assertIn('typedef struct dtape_memory_footprint {',
-                      added('duct-tape/include/darlingserver/duct-tape/types.h'))
-        self.assertIn('dtape_hook_task_get_memory_footprint_f task_get_memory_footprint;',
-                      added('duct-tape/include/darlingserver/duct-tape/hooks.h'))
-        self.assertIn('.task_get_memory_footprint = dtape_hook_task_get_memory_footprint,', added('src/server.cpp'))
-        task = added('duct-tape/src/task.c')
-        self.assertIn('dtape_hooks->task_get_memory_footprint(task->context, &footprint);', task)
-        self.assertIn('info->phys_footprint = info->internal + info->compressed;', task)
+        types = patched_text('darlingserver', 'duct-tape/include/darlingserver/duct-tape/types.h')
+        self.assertIn('uint64_t phys_footprint;', types)
+        self.assertIn('uint64_t phys_footprint_peak;', types)
+        server = patched_text('darlingserver', 'src/server.cpp')
+        self.assertIn('memory_info->phys_footprint = info.physFootprint;', server)
+        self.assertIn('memory_info->phys_footprint_peak = info.physFootprintPeak;', server)
+        task = patched_text('darlingserver', 'duct-tape/src/task.c')
+        self.assertIn('info->phys_footprint = meminfo.phys_footprint;', task)
+        self.assertIn('info->ledger_phys_footprint_peak = (int64_t)meminfo.phys_footprint_peak;', task)
 
     @unittest.skipUnless(shutil.which('c++'), 'C++ compiler required')
     def test_memory_footprint_reads_proc_status(self):
-        signature = 'DarlingServer::Process::MemoryFootprint DarlingServer::Process::memoryFootprint() const {'
-        text = reconstructed_new_text('src/process.cpp')
+        signature = 'DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {'
+        text = patched_text('darlingserver', 'src/process.cpp')
         start = text.index(signature)
         body = text[start:text.index('\n};\n', start) + 4]
-        body = body.replace(signature, 'Process::MemoryFootprint Process::memoryFootprint() const {')
+        body = body.replace(signature, 'Process::MemoryInfo Process::memoryInfo() const {')
         source = r'''
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <string>
 #include <system_error>
 #include <unistd.h>
 
 struct Process {
-	struct MemoryFootprint {
-		uint64_t residentPeak;
-		uint64_t internalSize;
-		uint64_t swappedSize;
+	struct MemoryInfo {
+		uint64_t virtualSize, residentSize, pageSize, regionCount, residentSizePeak;
+		uint64_t internalSize, externalSize, swappedSize, physFootprint, physFootprintPeak;
 	};
 	pid_t _pid;
 	bool dead;
+	mutable std::atomic<uint64_t> _residentSizePeak{0}, _physFootprintPeak{0};
+	Process(pid_t pid, bool isDead): _pid(pid), dead(isDead) {}
 	bool isDead() const { return dead; }
-	MemoryFootprint memoryFootprint() const;
+	pid_t statisticsPID() const { return _pid; }
+	MemoryInfo memoryInfo() const;
 };
 ''' + body + r'''
 static unsigned long long field(pid_t pid, const char* name) {
@@ -108,17 +119,19 @@ static bool near(unsigned long long a, unsigned long long b) {
 int main() {
 	Process self { getpid(), false };
 	std::string block(64 << 20, 'x'); // dirty anonymous memory
-	Process::MemoryFootprint footprint = self.memoryFootprint();
+	Process::MemoryInfo footprint = self.memoryInfo();
 	// The block is resident or, on a host under memory pressure, already swapped out.
-	if (footprint.residentPeak == 0 || footprint.internalSize + footprint.swappedSize < (64ull << 20)) return 1;
+	if (footprint.residentSizePeak == 0 || footprint.internalSize + footprint.swappedSize < (64ull << 20)) return 1;
 	// field() reads /proc again: a later sample, so the kernel's counters may have moved a little.
 	if (!near(footprint.internalSize, field(self._pid, "RssAnon") + field(self._pid, "RssShmem"))) return 2;
 	if (!near(footprint.swappedSize, field(self._pid, "VmSwap"))) return 3;
+	if (footprint.physFootprint != footprint.internalSize + footprint.swappedSize) return 6;
+	if (footprint.physFootprintPeak < footprint.physFootprint) return 7;
 	if (block[12345] != 'x') return 4;
 
 	Process gone { getpid(), true };
 	try {
-		gone.memoryFootprint();
+		gone.memoryInfo();
 		return 5;
 	} catch (const std::system_error&) {
 	}
@@ -129,13 +142,11 @@ int main() {
 
     @unittest.skipUnless(shutil.which('cc') and shutil.which('patch'), 'C compiler and patch required')
     def test_task_vm_info_case(self):
-        task_c = full_patched_file('duct-tape/src/task.c')
-        if task_c is None:
-            self.skipTest('prepared Darling sources required')
-        start = task_c.index('case TASK_VM_INFO: {')
+        task_c = patched_text('darlingserver', 'duct-tape/src/task.c')
+        start = task_c.index('case TASK_VM_INFO:\n')
         end = task_c.index('\n\t\t};', start) + len('\n\t\t};')
         case_body = task_c[start:end]
-        header = upstream_file('duct-tape/xnu/osfmk/mach/task_info.h')
+        header = patched_text('darlingserver', 'duct-tape/xnu/osfmk/mach/task_info.h')
         struct = re.search(r'struct task_vm_info \{.*?#define TASK_VM_INFO_REV0_COUNT[^\n]*\n[^\n]*\n', header, re.S).group(0)
         source = r'''
 #include <assert.h>
@@ -153,27 +164,30 @@ typedef int* task_info_t;
 #define KERN_SUCCESS 0
 #define KERN_INVALID_ARGUMENT 4
 #define TASK_VM_INFO 22
+#define TASK_VM_INFO_PURGEABLE 23
 #pragma pack(push, 4)
 ''' + struct + r'''
 #pragma pack(pop)
-typedef struct { uint64_t virtual_size, resident_size, page_size, region_count; } dtape_memory_info_t;
-typedef struct { uint64_t resident_peak, internal_size, swapped_size; } dtape_memory_footprint_t;
+typedef struct {
+	uint64_t virtual_size, resident_size, page_size, region_count, resident_size_peak;
+	uint64_t internal_size, external_size, swapped_size, phys_footprint, phys_footprint_peak;
+} dtape_memory_info_t;
 typedef struct { void* context; } dtape_task_t;
-static void get_info(void* context, dtape_memory_info_t* info) {
+static _Bool get_info(void* context, dtape_memory_info_t* info) {
 	(void)context;
 	info->virtual_size = 1ull << 40;
 	info->resident_size = 900ull << 20;
 	info->page_size = 4096;
 	info->region_count = 0;
+	info->resident_size_peak = 1100ull << 20;
+	info->internal_size = 700ull << 20;
+	info->external_size = 150ull << 20;
+	info->swapped_size = 50ull << 20;
+	info->phys_footprint = 750ull << 20;
+	info->phys_footprint_peak = 800ull << 20;
+	return 1;
 }
-static void get_footprint(void* context, dtape_memory_footprint_t* footprint) {
-	(void)context;
-	footprint->resident_peak = 1100ull << 20;
-	footprint->internal_size = 700ull << 20;
-	footprint->swapped_size = 50ull << 20;
-}
-static struct { void (*task_get_memory_info)(void*, dtape_memory_info_t*);
-                void (*task_get_memory_footprint)(void*, dtape_memory_footprint_t*); } hooks = { get_info, get_footprint };
+static struct { _Bool (*task_get_memory_info)(void*, dtape_memory_info_t*); } hooks = { get_info };
 static typeof(hooks)* dtape_hooks = &hooks;
 
 static kern_return_t run(dtape_task_t* task, task_flavor_t flavor, task_info_t task_info_out, mach_msg_type_number_t* task_info_count) {
@@ -195,8 +209,11 @@ int main(void) {
 	assert(out.info.resident_size == 900ull << 20);
 	assert(out.info.resident_size_peak == 1100ull << 20);
 	assert(out.info.internal == 700ull << 20);
-	assert(out.info.compressed == 50ull << 20);
+	assert(out.info.external == 150ull << 20);
+	/* no compressor on Linux: swapped pages count towards the footprint instead */
+	assert(out.info.compressed == 0);
 	assert(out.info.phys_footprint == 750ull << 20);
+	assert(out.info.ledger_phys_footprint_peak == 800ll << 20);
 
 	/* A rev0 caller has no room for phys_footprint: it must stay untouched. */
 	memset(&out, 0xaa, sizeof(out));

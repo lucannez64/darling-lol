@@ -30,9 +30,14 @@ def section(target):
     return patch.split(marker, 1)[1].split('\ndiff --git ', 1)[0]
 
 
+class _Needs:
+    def skipTest(self, reason):
+        raise unittest.SkipTest(reason)
+
+
 def added(target):
-    return '\n'.join(line[1:] for line in section(target).splitlines()
-                     if line.startswith('+') and not line.startswith('+++'))
+    """The patched file (#412: upstream xnu 31198b9c carries proc_listpids, so check the whole file)."""
+    return sources.CompatibilityChecks.patched(_Needs(), 'xnu', target)
 
 
 def listpids_source():
@@ -49,16 +54,17 @@ class ProcListPidsTests(unittest.TestCase):
     def test_callnum_1_is_dispatched_not_rejected(self):
         text = added(PROC_INFO)
         self.assertIn('case 1: // proc_listpids', text)
-        self.assertIn('return _proc_listpids((uint32_t) pid, flavor, buffer, bufsize);', text)
+        self.assertIn('return _proc_listpids(pid, flavor, buffer, bufsize);', text)
 
     def test_nameless_processes_are_left_out_of_the_process_list(self):
         text = added(SYSCTL_PROC)
-        self.assertIn('goto retnull;', text)
-        removed = '\n'.join(line[1:] for line in section(SYSCTL_PROC).splitlines()
-                            if line.startswith('-') and not line.startswith('---'))
-        # The old fallback copied Linux's comm (e.g. "mldr") into p_comm.
-        self.assertIn('strncpy(kinfo->kinfo.kp_proc.p_comm, elem', removed)
+        self.assertRegex(text, r'if \(!darling_process_name\(kinfo->kinfo\.kp_proc\.p_pid, [^\n]*\n\t\tgoto retnull;')
+        # The upstream fallback copied Linux's comm (e.g. "mldr") into p_comm.
+        self.assertNotIn('strncpy(kinfo->kinfo.kp_proc.p_comm, elem', text)
 
+    @unittest.skip('#412: upstream xnu 31198b9c proc_info.c has its own _proc_listpids (sysctl-side PGRP/TTY/UID/RUID '
+                   'filters, NULL sizing with 20 spare pids, ENOMEM retry, unknown types match nothing), covered '
+                   'by darling ecc27af9 tests/src/proc-listpids.c')
     def test_listpids_filters_and_sizes_like_xnu(self):
         self.run_c(r'''
 #include <assert.h>

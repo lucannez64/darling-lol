@@ -25,7 +25,7 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import added_text, patched_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 EMULATION = 'darling/src/libsystem_kernel/emulation'
@@ -79,18 +79,13 @@ NODES = {
 
 
 def added_lines(path):
-    patch = patch_file('xnu').read_text()
-    section = patch.split(f'diff --git a/{path} b/{path}\n', 1)[1].split('\ndiff --git ', 1)[0]
-    return '\n'.join(line[1:] for line in section.splitlines()
-                     if line.startswith('+') and not line.startswith('+++'))
+    """What the xnu queue adds to path, diffed against the pinned file (#412)."""
+    return added_text('xnu', path)
 
 
 def patched_lines(path):
-    """Added and context lines, for code that keeps upstream braces."""
-    patch = patch_file('xnu').read_text()
-    section = patch.split(f'diff --git a/{path} b/{path}\n', 1)[1].split('\ndiff --git ', 1)[0]
-    return '\n'.join(line[1:] for line in section.splitlines()
-                     if line.startswith(('+', ' ')) and not line.startswith('+++'))
+    """The patched file, for code that keeps upstream braces."""
+    return patched_text('xnu', path)
 
 
 def function(source, signature):
@@ -101,7 +96,8 @@ def function(source, signature):
 
 class MachdepCpuLeavesTests(unittest.TestCase):
     def test_leaves_are_registered(self):
-        machdep = added_lines(MACHDEP)
+        # feature_bits is upstream since xnu 31198b9c; the rest come from the queue
+        machdep = patched_lines(MACHDEP)
         for name, kind in LEAVES.items():
             self.assertRegex(machdep, rf'\.type = {kind}, [^\n]*\.name = "{name}", ', name)
 

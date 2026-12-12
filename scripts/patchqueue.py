@@ -324,6 +324,32 @@ def strip_trailer(mail: str) -> str:
     return head + sep + rest
 
 
+def export_single(component: dict[str, Any], repo: Path, base: str, branch: str, root: Path) -> str:
+    """Write base..branch back as the component's single combined patch, in `git diff` form.
+
+    Sections the old patch wrote with wider context (`resplice --context`) keep that width.
+    """
+    target = root / component['patch']
+    old = target.read_text() if target.is_file() else ''
+    overrides = measure_context(old) if old else {}
+    # Keep the order the old patch listed its files in (sections were often appended); new files go last.
+    order = {diff.path: n for n, diff in enumerate(patchseries.parse_patch(old, target.name)[1])} if old else {}
+    paths = [p for p in str(git(repo, 'diff', '--name-only', '--no-renames', '-z', base, branch)).split('\0') if p]
+    paths.sort(key=lambda p: order.get(p, len(order)))
+    sections = []
+    for path in paths:
+        width = overrides.get(path, 3)
+        sections.append(str(git(repo, 'diff', f'-U{width}', '--no-renames', '--no-color', '--no-ext-diff',
+                                '--src-prefix=a/', '--dst-prefix=b/', base, branch, '--', path)))
+    text = ''.join(sections)
+    if not text:
+        raise QueueError(f'{branch} has no changes left; drop the component from the manifest instead')
+    if tree_with(repo, base, [('combined patch', text)]) != str(git(repo, 'rev-parse', f'{branch}^{{tree}}')).strip():
+        raise QueueError(f'{branch}: the exported patch does not rebuild the branch; nothing written')
+    target.write_text(text)
+    return target.name
+
+
 def export(component: dict[str, Any], repo: Path, base: str | None = None, branch: str | None = None,
            root: Path = ROOT, convert: bool = False) -> list[str]:
     """Write pq/<name> back as patches/<name>/series; returns the series entries."""
@@ -336,7 +362,7 @@ def export(component: dict[str, Any], repo: Path, base: str | None = None, branc
         raise QueueError(f'{branch} has merge commits; a patch queue must be linear')
     name = patchseries.component_name(component)
     if not patchseries.is_series(component) and not convert:
-        raise QueueError(f'{name} is a single patch; pass --convert to turn it into a series')
+        return [export_single(component, repo, base, branch, root)]
     folder = root / 'patches' / name
     series_rel = f'patches/{name}/series'
     taken: set[str] = set()

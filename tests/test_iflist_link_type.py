@@ -8,17 +8,20 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+import test_runtime_compatibility as sources  # noqa: E402
 
-PATCH = patch_file('xnu')
 FILE = 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c'
 
 
+class _Needs:
+    def skipTest(self, reason):
+        raise unittest.SkipTest(reason)
+
+
 def added_lines():
-    text = PATCH.read_text()
-    start = text.index('diff --git a/' + FILE + ' ')
-    end = text.find('\ndiff --git ', start)
-    return [line[1:].strip() for line in text[start:end].splitlines() if line.startswith('+') and not line.startswith('+++')]
+    """Lines of the patched sysctl_net.c (#412: upstream xnu 31198b9c types each link entry from
+    its ARPHRD; pr201-iflist-no-address keeps non-Ethernet links without an address)."""
+    return [line.strip() for line in sources.CompatibilityChecks.patched(_Needs(), 'xnu', FILE).splitlines()]
 
 
 class InterfaceListLinkType(unittest.TestCase):
@@ -26,12 +29,12 @@ class InterfaceListLinkType(unittest.TestCase):
         self.lines = added_lines()
 
     def test_ethernet_gets_type_and_address(self):
-        self.assertIn('#define BSD_IFT_ETHER 0x6', self.lines)
-        self.assertIn('dl->sdl_type = BSD_IFT_ETHER;', self.lines)
-        self.assertIn('if (tmp.lifr_hwaddr.sa_family == LINUX_ARPHRD_ETHER) {', self.lines)
+        self.assertIn('if (tmp.lifr_hwaddr.sa_family == 1) // ARPHRD_ETHER', self.lines)
+        self.assertIn('dl->sdl_type = IFT_ETHER;', self.lines)
 
     def test_other_links_have_no_address(self):
-        self.assertIn('#define BSD_IFT_LOOP 0x18', self.lines)
+        self.assertIn('dl->sdl_type = IFT_LOOP;', self.lines)
+        self.assertIn('if (dl->sdl_type != IFT_ETHER)', self.lines)
         self.assertIn('dl->sdl_alen = 0;', self.lines)
 
     def test_interface_data_matches_link_entry(self):

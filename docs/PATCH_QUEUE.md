@@ -84,6 +84,13 @@ Changes upstream already made become empty commits and drop out of the series.
 darling superproject pin and every component revision still move together (see
 issue #412); do that once every component's queue is rebased.
 
+The same steps move a single-patch component: `import` checks the patch out as
+one commit, and `export` without `--convert` writes it back as
+`patches/<name>.patch` in `git diff` form, in the old file order and with the
+sections it wrote wider kept wide.
+darling superproject pin and every component revision still move together (see
+issue #412); do that once every component's queue is rebased.
+
 ## Splitting a combined patch
 
 `pq split` rebuilds a component's history as a queue: one commit for each
