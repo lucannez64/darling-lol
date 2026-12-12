@@ -328,13 +328,15 @@ static void maybe_mint_handoff_token(struct window *w, uint32_t serial) {
  * path the launcher creates) while it has at least one toplevel; the supervisor reads /proc/locks. The lock goes
  * away with the process, so a crash never leaves a window counted. Kept outside `g`: reset_state() clears that. */
 static struct {
-    int fd; /* 0 = not opened yet, -1 = unavailable */
+    bool opened; /* 0 is a valid descriptor (stdin may be closed), so fd alone cannot mark "not opened yet" */
+    int fd;      /* -1 = unavailable */
     unsigned toplevels;
 } window_lock;
 
 static void window_lock_update(void) {
-    if (window_lock.fd == 0) {
+    if (!window_lock.opened) {
         const char *path = getenv("RCLOL_WAYLAND_WINDOW_LOCK");
+        window_lock.opened = true;
         window_lock.fd = -1;
         if (path && path[0] == '/') {
             /* Not created here: a missing file means the supervisor does not watch this session. */
