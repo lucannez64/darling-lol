@@ -100,6 +100,7 @@ FLAGS = (
     ("RCLOL_STOP_AFTER_CLIENT_SECONDS", "`60`", "stop after the last client window with no game"),
     ("RCLOL_STOP_TOOLBOX", "`1`", "`0` leaves the Toolbox container running after the session"),
     ("RCLOL_CDN_IPV4_ONLY", "`1`", "`0` keeps the upstream IPv6 resolver behavior"),
+    ("RCLOL_KRISP_VOICE_GUARD", "`1`", "`0` keeps Krisp voice noise suppression enabled on non-Intel CPUs"),
     ("RCLOL_RECOVER_STALE_CLIENT", "`0`", "opt-in recovery of a windowless client tree"),
     ("RCLOL_RECOVER_HIDDEN_CLIENT", "`0`", "opt-in recovery of a hidden default-prefix session"),
     ("RCLOL_CLEAN_STALE_HELPERS", "`0`", "remove orphaned in-game helpers before launch"),

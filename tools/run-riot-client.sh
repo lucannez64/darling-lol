@@ -425,6 +425,14 @@ if [ -z "${RIOT_LAUNCHER_HOST:-}" ] && [ ! -e "$client" ]; then
   ln -s "../Users/Shared/Riot Games/Riot Client.app" "$client"
  fi
 fi
+# On non-Intel CPUs, Krisp's bundled macOS Intel MKL aborts RiotClientServices
+# (CPU 0 is not supported -> SIGABRT) when voice noise suppression is enabled,
+# trapping auto-rejoin users in a crash loop (issue #443). Clear it before
+# launch unless opted out with RCLOL_KRISP_VOICE_GUARD=0.
+if [ -z "${RIOT_LAUNCHER_HOST:-}" ] && [ "${RCLOL_KRISP_VOICE_GUARD:-1}" != 0 ]; then
+ python3 "$runner_dir/krisp-voice-guard.py" --prefix "$prefix_dir" ||
+  echo 'krisp-voice-guard: check failed; continuing' >&2
+fi
 # Opt-in automatic client-in-game handling. Start the watcher only after the
 # installed-client check above: a failed installer launch must not leave a
 # helper behind. The preference selector returns no action for missing or

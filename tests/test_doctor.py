@@ -793,5 +793,109 @@ class GameModeTests(unittest.TestCase):
         self.assertEqual(doctor.check_gamemode(facts())[0], 'ok')
 
 
+class KrispVoiceTests(unittest.TestCase):
+    """Issue #443: Krisp's bundled Intel MKL aborts RiotClientServices on non-Intel CPUs."""
+
+    def krisp_facts(self, **state):
+        base = {
+            'cpu_vendor': 'AuthenticAMD',
+            'noise_suppression': False,
+            'preferences_path': '/tmp/prefix/Applications/League of Legends.app/Contents/LoL/Config/LCULocalPreferences.yaml',
+            'guard_disabled': False,
+        }
+        base.update(state)
+        return facts(krisp_voice=base)
+
+    def test_amd_with_noise_suppression_enabled_warns_with_fix(self):
+        status, message = doctor.check_krisp_voice(self.krisp_facts(noise_suppression=True))
+        self.assertEqual(status, 'warn')
+        self.assertIn('AuthenticAMD', message)
+        self.assertIn('Intel MKL', message)
+        self.assertIn('RiotClientServices', message)
+        self.assertIn('noiseSuppressionEnabled: false', message)
+        self.assertIn('RCLOL_KRISP_VOICE_GUARD=0', message)
+
+    def test_amd_with_guard_disabled_calls_out_opt_out(self):
+        status, message = doctor.check_krisp_voice(
+            self.krisp_facts(noise_suppression=True, guard_disabled=True))
+        self.assertEqual(status, 'warn')
+        self.assertIn('RCLOL_KRISP_VOICE_GUARD=0 disables the launcher guard', message)
+
+    def test_intel_disabled_missing_or_unknown_vendor_are_ok(self):
+        for state in (
+            {'cpu_vendor': 'GenuineIntel', 'noise_suppression': True},
+            {'cpu_vendor': 'GenuineIntel', 'noise_suppression': False},
+            {'cpu_vendor': 'GenuineIntel', 'noise_suppression': None},
+            {'cpu_vendor': 'AuthenticAMD', 'noise_suppression': False},
+            {'cpu_vendor': 'AuthenticAMD', 'noise_suppression': None},
+            {'cpu_vendor': '', 'noise_suppression': True},
+        ):
+            with self.subTest(state=state):
+                self.assertEqual(doctor.check_krisp_voice(self.krisp_facts(**state))[0], 'ok')
+        # Older fact sets without the key stay valid.
+        self.assertEqual(doctor.check_krisp_voice(facts())[0], 'ok')
+
+    def test_gather_reads_cpuinfo_preferences_and_redacts_prefix(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            prefix = root / 'prefix'
+            pref = prefix / 'Applications/League of Legends.app/Contents/LoL/Config/LCULocalPreferences.yaml'
+            pref.parent.mkdir(parents=True)
+            pref.write_text(
+                'lol-premade-voice:\n'
+                '    data:\n'
+                '        noiseSuppressionEnabled: true\n'
+            )
+            proc_root = root / 'proc'
+            proc_root.mkdir()
+            (proc_root / 'cpuinfo').write_text('processor\t: 0\nvendor_id\t: AuthenticAMD\n')
+
+            data = doctor.gather(
+                prefix=prefix,
+                env={'RCLOL_KRISP_VOICE_GUARD': '0'},
+                proc_root=proc_root,
+                sys_root=root / 'sys',
+                host_tmp=root / 'tmp',
+                which=lambda name: None,
+                perf_probe=lambda: 'ok',
+            )
+            self.assertEqual(data['krisp_voice']['cpu_vendor'], 'AuthenticAMD')
+            self.assertIs(data['krisp_voice']['noise_suppression'], True)
+            self.assertTrue(data['krisp_voice']['guard_disabled'])
+            self.assertEqual(data['environment'].get('RCLOL_KRISP_VOICE_GUARD'), '0')
+
+            results = doctor.run_checks(data)
+            by_id = {result['id']: result for result in results}
+            self.assertEqual(by_id['krisp_voice']['status'], 'warn')
+
+            document = doctor.report(data, results, redact=True)
+            reported = {check['id']: check for check in document['checks']}
+            self.assertIn('<prefix>/Applications/League of Legends.app', reported['krisp_voice']['message'])
+            self.assertNotIn(str(prefix), reported['krisp_voice']['message'])
+
+            # Switching to Intel or setting false turns the check back to ok.
+            (proc_root / 'cpuinfo').write_text('processor\t: 0\nvendor_id\t: GenuineIntel\n')
+            intel_data = doctor.gather(
+                prefix=prefix, env={}, proc_root=proc_root, sys_root=root / 'sys',
+                host_tmp=root / 'tmp', which=lambda name: None, perf_probe=lambda: 'ok',
+            )
+            self.assertEqual(doctor.check_krisp_voice(intel_data)[0], 'ok')
+
+            (proc_root / 'cpuinfo').write_text('processor\t: 0\nvendor_id\t: AuthenticAMD\n')
+            pref.write_text('lol-premade-voice:\n    data:\n        noiseSuppressionEnabled: false\n')
+            false_data = doctor.gather(
+                prefix=prefix, env={}, proc_root=proc_root, sys_root=root / 'sys',
+                host_tmp=root / 'tmp', which=lambda name: None, perf_probe=lambda: 'ok',
+            )
+            self.assertEqual(doctor.check_krisp_voice(false_data)[0], 'ok')
+
+            pref.unlink()
+            absent_data = doctor.gather(
+                prefix=prefix, env={}, proc_root=proc_root, sys_root=root / 'sys',
+                host_tmp=root / 'tmp', which=lambda name: None, perf_probe=lambda: 'ok',
+            )
+            self.assertEqual(doctor.check_krisp_voice(absent_data)[0], 'ok')
+
+
 if __name__ == '__main__':
     unittest.main()

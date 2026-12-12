@@ -113,6 +113,7 @@ TOOL_NON_BUILDERS = frozenset((
     'tools/hide-league-client-in-game.py',
     'tools/hide-league-splash-window.py',
     'tools/install-rcodesign.sh',
+    'tools/krisp-voice-guard.py',
     'tools/migrate-system-profile.py',
     'tools/perf-baseline.py',
     'tools/recover-hidden-riot-client.py',
