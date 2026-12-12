@@ -1918,15 +1918,16 @@ user-only event to find out, and warn when that fails while
 allow `perf_event_open` in its seccomp profile (Podman/Docker:
 `--security-opt seccomp=` with a profile that permits it).
 
-## Noise suppression does nothing on an AMD host
+## Noise suppression does nothing on a non-Intel host
 
-Under the compatibility CPU identity the launcher asks dyld to refuse
-`libkrisp-audio-sdk`, because its bundled Intel MKL cannot pass its own CPU check
-when the host vendor contradicts the presented identity and the caller then corrupts
-memory (issue #443). The toggle stays visible and enabled, but no noise filtering is
-applied and voice chat otherwise works normally.
+The launcher asks dyld to refuse `libkrisp-audio-sdk` when the host CPU vendor is not
+`GenuineIntel`, because its bundled Intel MKL has no non-Intel fallback — macOS never
+shipped on AMD — so MKL rejects the CPU, the SDK stays uninitialised, and the caller
+corrupts memory (issue #443). This applies under either presentation profile, not only
+the compatibility identity. The toggle stays visible and enabled, but no noise filtering
+is applied and voice chat otherwise works normally.
 
-This is intentional and only applies when the contradiction exists: on an Intel host
-the SDK loads and noise suppression works as usual. A visible crash here would mean
-the refusal stopped being applied, so `Intel MKL ERROR: CPU 0 is not supported` in the
-client's stderr is the signal to look for.
+This is intentional and only applies where the SDK cannot work: on an Intel host the
+variable is never set, the SDK loads, and noise suppression behaves as usual. A crash
+here would mean the refusal stopped being applied, so `Intel MKL ERROR: CPU 0 is not
+supported` in the client's stderr is the signal to look for.

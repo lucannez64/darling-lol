@@ -542,8 +542,10 @@ class DenyImages(HostEnvFixture):
     def test_not_set_for_intel_where_the_sdk_works(self):
         self.assertEqual(self.exported('GenuineIntel'), 'unset')
 
-    def test_not_set_when_presenting_the_host_identity(self):
-        self.assertEqual(self.exported('AuthenticAMD', profile='host'), 'unset')
+    def test_set_under_the_host_identity_too(self):
+        # macOS never shipped on AMD, so the bundled MKL has no non-Intel path under either
+        # profile: refusing the load must not depend on which identity is presented.
+        self.assertEqual(self.exported('AuthenticAMD', profile='host'), 'libkrisp-audio-sdk')
 
     def test_appends_to_an_existing_list(self):
         self.assertEqual(self.exported('AuthenticAMD', preset='other-lib'),
