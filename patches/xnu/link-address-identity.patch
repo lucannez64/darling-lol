@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 18:56:39 +0100
+Subject: fix(emulation): report per-prefix MAC addresses in getifaddrs and
+ SIOCGIFCONF
+
+The link records copied each host adapter's MAC address, a real
+hardware identifier the adapter reports to every OS on the machine.
+They now carry an address derived with SipHash-2-4 keyed by the
+per-prefix identity salt, from the interface name and the host
+address, under an Apple OUI. Without a readable salt the interface
+reports no address.
+
+Forwarded: not-needed
+Signed-off-by: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+
+diff --git a/darling/src/libsystem_kernel/emulation/CMakeLists.txt b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+index 6cdc741d9842d0f31cc8f1c26a5279622cb6b272..b9d44f67fa88870eeeb7c7798cb6ac1c421df474 100644
+--- a/darling/src/libsystem_kernel/emulation/CMakeLists.txt
++++ b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+@@ -36,6 +36,7 @@ set(common_sources
+ 	src/common/base.c
+ 	src/common/simple.c
+ 	src/common/cpu_identity.c
++	src/common/identity_mac.c
+ )
+ 
+ set(conversion_sources
+diff --git a/darling/src/libsystem_kernel/emulation/include/common/identity_mac.h b/darling/src/libsystem_kernel/emulation/include/common/identity_mac.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2bb4b193db5019ee1ad04fb7241117c1bd38d0c
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/common/identity_mac.h
+@@ -0,0 +1,113 @@
++#ifndef DARLING_LOL_IDENTITY_MAC_H
++#define DARLING_LOL_IDENTITY_MAC_H
++
++// darling-lol: per-prefix link-layer addresses.
++//
++// A network adapter's MAC address is a real hardware identifier: the same
++// adapter reports it to every OS on the machine. getifaddrs (NET_RT_IFLIST)
++// and SIOCGIFCONF therefore never return the host's address. They return one
++// derived from the per-prefix salt in /private/etc/darling-identity-salt (the
++// one iokitd derives the platform UUID, serial and USB serials from), the
++// interface name and the host address: stable for one adapter in one prefix,
++// different in every prefix, and with an Apple OUI like the ROM a generated
++// identity gets (tools/configure-darling-platform.py APPLE_OUIS).
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define DARLING_IDENTITY_SALT_PATH "/private/etc/darling-identity-salt"
++#define DARLING_IDENTITY_SALT_LENGTH 32
++
++static inline uint64_t darling_identity_rotl(uint64_t x, int b)
++{
++	return (x << b) | (x >> (64 - b));
++}
++
++#define DARLING_SIPROUND(v0, v1, v2, v3) do { \
++	v0 += v1; v1 = darling_identity_rotl(v1, 13); v1 ^= v0; v0 = darling_identity_rotl(v0, 32); \
++	v2 += v3; v3 = darling_identity_rotl(v3, 16); v3 ^= v2; \
++	v0 += v3; v3 = darling_identity_rotl(v3, 21); v3 ^= v0; \
++	v2 += v1; v1 = darling_identity_rotl(v1, 17); v1 ^= v2; v2 = darling_identity_rotl(v2, 32); \
++} while (0)
++
++static inline uint64_t darling_identity_load64(const uint8_t* p)
++{
++	uint64_t v = 0;
++	for (int i = 7; i >= 0; i--)
++		v = (v << 8) | p[i];
++	return v;
++}
++
++// SipHash-2-4: a keyed PRF, so without the salt the output says nothing about the input.
++static inline uint64_t darling_identity_siphash(const uint8_t key[16], const uint8_t* in, size_t len)
++{
++	uint64_t k0 = darling_identity_load64(key), k1 = darling_identity_load64(key + 8);
++	uint64_t v0 = 0x736f6d6570736575ULL ^ k0, v1 = 0x646f72616e646f6dULL ^ k1;
++	uint64_t v2 = 0x6c7967656e657261ULL ^ k0, v3 = 0x7465646279746573ULL ^ k1;
++	size_t whole = len - (len % 8);
++	for (size_t i = 0; i < whole; i += 8)
++	{
++		uint64_t m = darling_identity_load64(in + i);
++		v3 ^= m;
++		DARLING_SIPROUND(v0, v1, v2, v3);
++		DARLING_SIPROUND(v0, v1, v2, v3);
++		v0 ^= m;
++	}
++	uint64_t b = (uint64_t) len << 56;
++	for (size_t i = 0; i < len % 8; i++)
++		b |= (uint64_t) in[whole + i] << (8 * i);
++	v3 ^= b;
++	DARLING_SIPROUND(v0, v1, v2, v3);
++	DARLING_SIPROUND(v0, v1, v2, v3);
++	v0 ^= b;
++	v2 ^= 0xff;
++	for (int i = 0; i < 4; i++)
++		DARLING_SIPROUND(v0, v1, v2, v3);
++	return v0 ^ v1 ^ v2 ^ v3;
++}
++
++// The address for one interface: an Apple OUI and three bytes, both chosen by
++// SipHash keyed with the first half of the salt over a fixed string, the second
++// half of the salt, the interface name and the host address.
++static inline void darling_identity_mac_derive(const uint8_t salt[DARLING_IDENTITY_SALT_LENGTH],
++	const char* name, size_t name_len, const uint8_t host_mac[6], uint8_t out[6])
++{
++	// Keep in step with APPLE_OUIS in tools/configure-darling-platform.py.
++	static const uint8_t apple_ouis[][3] = {
++		{ 0x00, 0x03, 0x93 }, { 0x00, 0x0a, 0x95 }, { 0x00, 0x1b, 0x63 }, { 0x00, 0x1e, 0xc2 },
++		{ 0x00, 0x25, 0x00 }, { 0x3c, 0x07, 0x54 }, { 0xa4, 0x83, 0xe7 }, { 0xf0, 0x18, 0x98 },
++		{ 0xac, 0xbc, 0x32 }, { 0x8c, 0x85, 0x90 }, { 0xf4, 0x0f, 0x24 }, { 0x88, 0x66, 0x5a },
++		{ 0x14, 0x10, 0x9f }, { 0x38, 0xf9, 0xd3 },
++	};
++	static const char domain[] = "darling-lol link address";
++	uint8_t message[sizeof(domain) + 16 + 16 + 6];
++	size_t len = 0;
++	if (name_len > 16)
++		name_len = 16;
++	for (size_t i = 0; i < sizeof(domain); i++)
++		message[len++] = (uint8_t) domain[i];
++	for (size_t i = 0; i < 16; i++)
++		message[len++] = salt[16 + i];
++	for (size_t i = 0; i < name_len; i++)
++		message[len++] = (uint8_t) name[i];
++	for (size_t i = 0; i < 6; i++)
++		message[len++] = host_mac[i];
++
++	uint64_t h = darling_identity_siphash(salt, message, len);
++	const uint8_t* oui = apple_ouis[(h >> 32) %
++		(sizeof(apple_ouis) / sizeof(apple_ouis[0]))];
++	out[0] = oui[0];
++	out[1] = oui[1];
++	out[2] = oui[2];
++	out[3] = (uint8_t) (h >> 16);
++	out[4] = (uint8_t) (h >> 8);
++	out[5] = (uint8_t) h;
++}
++
++// Writes the prefix address for an interface into out. False, leaving out
++// untouched, when the salt cannot be read: the caller then reports no address,
++// since an unkeyed value of a published algorithm would map back to the host's.
++bool darling_identity_mac(const char* name, size_t name_len, const uint8_t host_mac[6], uint8_t out[6]);
++
++#endif
+diff --git a/darling/src/libsystem_kernel/emulation/src/common/identity_mac.c b/darling/src/libsystem_kernel/emulation/src/common/identity_mac.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..3aa4a8f001e872f8116bfcc787cd9c183e4ba762
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/src/common/identity_mac.c
+@@ -0,0 +1,35 @@
++// darling-lol: per-prefix link-layer addresses. See common/identity_mac.h.
++
++#include <darling/emulation/common/identity_mac.h>
++
++#include <darling/emulation/conversion/fcntl/open.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
++
++extern void* memset(void* destination, int value, size_t length);
++
++// iokitd creates the salt on first use, so a missing one is read again on the
++// next call instead of being remembered.
++static bool load_salt(uint8_t salt[DARLING_IDENTITY_SALT_LENGTH])
++{
++	int fd = sys_open(DARLING_IDENTITY_SALT_PATH, BSD_O_RDONLY, 0);
++	if (fd < 0)
++		return false;
++	long got = sys_read(fd, salt, DARLING_IDENTITY_SALT_LENGTH);
++	close_internal(fd);
++	return got == DARLING_IDENTITY_SALT_LENGTH;
++}
++
++bool darling_identity_mac(const char* name, size_t name_len, const uint8_t host_mac[6], uint8_t out[6])
++{
++	uint8_t salt[DARLING_IDENTITY_SALT_LENGTH];
++	if (!load_salt(salt))
++	{
++		memset(salt, 0, sizeof(salt));
++		return false;
++	}
++	darling_identity_mac_derive(salt, name, name_len, host_mac, out);
++	memset(salt, 0, sizeof(salt));
++	return true;
++}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/socket.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/socket.c
+index 43e708dde922af5dc4c2ef0802f711691401dd15..c05c0d6255e3d99c1081fc68a72896826a29396a 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/socket.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/socket.c
+@@ -12,6 +12,7 @@
+ #include <netinet6/in6_var.h>
+ 
+ #include <darling/emulation/xnu_syscall/bsd/impl/ioctl/ioctl.h>
++#include <darling/emulation/common/identity_mac.h>
+ 
+ extern int strcmp(const char* a, const char* b);
+ extern int strncmp(const char* a, const char* b, size_t n);
+@@ -137,11 +138,13 @@ int handle_socket(int fd, unsigned int cmd, void* arg, int* retval)
+ 
+ 				memset(&hw, 0, sizeof(hw));
+ 				memcpy(hw.lifr_name, curr->lifr_name, LINUX_IFNAMSIZ);
+-				if (__real_ioctl(fd, LINUX_SIOCGIFHWADDR, &hw) == 0 && hw.lifr_addr.sa_family == LINUX_ARPHRD_ETHER)
++				// The per-prefix address, never the host adapter's (common/identity_mac.h).
++				if (__real_ioctl(fd, LINUX_SIOCGIFHWADDR, &hw) == 0 && hw.lifr_addr.sa_family == LINUX_ARPHRD_ETHER
++					&& darling_identity_mac(curr->lifr_name, name_len,
++						(const uint8_t*) hw.lifr_addr.sa_data, (uint8_t*) LLADDR(dl)))
+ 				{
+ 					dl->sdl_type = IFT_ETHER;
+ 					dl->sdl_alen = MAC_LENGTH;
+-					memcpy(LLADDR(dl), hw.lifr_addr.sa_data, MAC_LENGTH);
+ 				}
+ 				else
+ 				{
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c
+index c472a3fb0dd03ed98ff1417fae99b7d11dca1756..d451e17fc8ac20889db6318135ca2b193e4d7a03 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_net.c
+@@ -11,6 +11,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/ioctl/ioctl.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
++#include <darling/emulation/common/identity_mac.h>
+ 
+ extern void* memset(void* destination, int value, size_t length);
+ extern void* memcpy(void* destination, const void* source, size_t n);
+@@ -166,10 +167,12 @@ static int do_iflist(void* old, unsigned long* oldlen) {
+ 			if ((status = __real_ioctl(tmp_sock, LINUX_SIOCGIFHWADDR, &tmp)) < 0)
+ 				goto out;
+ 			// Consumers that look for a hardware address select the link entry by type
+-			// (Ethernet) and skip anything else; only Ethernet has an address to copy.
+-			if (tmp.lifr_hwaddr.sa_family == LINUX_ARPHRD_ETHER) {
++			// (Ethernet) and skip anything else; only Ethernet has an address. It is the
++			// per-prefix one, never the host adapter's (common/identity_mac.h).
++			if (tmp.lifr_hwaddr.sa_family == LINUX_ARPHRD_ETHER
++				&& darling_identity_mac(curr->lifr_name, name_len,
++					(const uint8_t*) tmp.lifr_hwaddr.sa_data, (uint8_t*) LLADDR(dl))) {
+ 				dl->sdl_type = BSD_IFT_ETHER;
+-				memcpy(LLADDR(dl), tmp.lifr_hwaddr.sa_data, MAC_LENGTH);
+ 			} else {
+ 				dl->sdl_type = (tmp.lifr_hwaddr.sa_family == LINUX_ARPHRD_LOOPBACK) ? BSD_IFT_LOOP : BSD_IFT_OTHER;
+ 				dl->sdl_alen = 0;

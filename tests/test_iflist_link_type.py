@@ -28,7 +28,9 @@ class InterfaceListLinkType(unittest.TestCase):
     def test_ethernet_gets_type_and_address(self):
         self.assertIn('#define BSD_IFT_ETHER 0x6', self.lines)
         self.assertIn('dl->sdl_type = BSD_IFT_ETHER;', self.lines)
-        self.assertIn('if (tmp.lifr_hwaddr.sa_family == LINUX_ARPHRD_ETHER) {', self.lines)
+        # The address is the per-prefix one (test_hardware_identifiers.py).
+        self.assertIn('if (tmp.lifr_hwaddr.sa_family == LINUX_ARPHRD_ETHER', self.lines)
+        self.assertIn('&& darling_identity_mac(curr->lifr_name, name_len,', self.lines)
 
     def test_other_links_have_no_address(self):
         self.assertIn('#define BSD_IFT_LOOP 0x18', self.lines)

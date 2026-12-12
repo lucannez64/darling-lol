@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 18:56:39 +0100
+Subject: fix(iokitd): publish per-prefix monitor serials in the EDID
+
+A monitor's EDID carries its serial number (bytes 12-15) and usually a
+serial descriptor (tag 0xFF), real hardware identifiers the monitor
+reports to every OS on the machine. iokitd now replaces both with
+stand-ins from a SHA-256 stream of the per-prefix identity salt and the
+monitor's own serials, and fixes the block checksum. Without a salt the
+serials are cleared.
+
+Forwarded: not-needed
+Signed-off-by: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+
+diff --git a/src/DisplayIdentity.h b/src/DisplayIdentity.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a38e682d72f1c8bfb6d57db42570a227dd1cacd2
+--- /dev/null
++++ b/src/DisplayIdentity.h
+@@ -0,0 +1,106 @@
++#ifndef DARLING_DISPLAY_IDENTITY_H
++#define DARLING_DISPLAY_IDENTITY_H
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "HostUSBDevices.h"
++
++// A monitor's EDID carries its serial twice: a 32-bit number at bytes 12-15 of
++// the base block and, on most monitors, a "display product serial number"
++// descriptor (tag 0xFF) with up to 13 characters. Both are real hardware
++// identifiers that the monitor reports to every OS on the machine, so iokitd
++// rewrites them before publishing the EDID. Vendor, product, date and every
++// other field stay as the monitor reports them.
++namespace DisplayIdentity {
++
++constexpr size_t kEdidBlock = 128;
++constexpr size_t kSerialOffset = 12;
++constexpr size_t kDescriptorOffsets[4] = { 54, 72, 90, 108 };
++constexpr size_t kDescriptorText = 5;
++constexpr size_t kDescriptorTextLength = 13;
++// The stream rewriteSerials needs: 4 bytes for the number, 13 per descriptor.
++constexpr size_t kStreamLength = 4 + 4 * kDescriptorTextLength;
++
++inline bool isSerialDescriptor(const uint8_t* d)
++{
++	return d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 0xff;
++}
++
++// The bytes of the base block that name this monitor: its serial number and
++// the text of each serial descriptor, in order. iokitd hashes them with the
++// salt, so one monitor keeps one stand-in in one prefix.
++inline std::vector<uint8_t> serialMaterial(const uint8_t* edid, size_t length)
++{
++	std::vector<uint8_t> out;
++	if (length < kEdidBlock)
++		return out;
++	out.insert(out.end(), edid + 8, edid + 16); // vendor, product, serial number
++	for (size_t offset : kDescriptorOffsets)
++		if (isSerialDescriptor(edid + offset))
++			out.insert(out.end(), edid + offset + kDescriptorText,
++				edid + offset + kDescriptorText + kDescriptorTextLength);
++	return out;
++}
++
++// Replaces the serial number and each serial descriptor's text in the base
++// block, then fixes its checksum. With a stream of kStreamLength bytes the
++// number becomes 4 stream bytes (0 stays 0, as on a monitor that reports none)
++// and each text keeps its length and character classes. Without a stream both
++// are cleared. False when the EDID has no full base block.
++inline bool rewriteSerials(uint8_t* edid, size_t length, const uint8_t* stream, size_t streamLength)
++{
++	if (length < kEdidBlock)
++		return false;
++	if (stream && streamLength < kStreamLength)
++		stream = nullptr;
++
++	uint8_t* number = edid + kSerialOffset;
++	bool hasNumber = number[0] || number[1] || number[2] || number[3];
++	for (size_t i = 0; i < 4; ++i)
++		number[i] = (hasNumber && stream) ? stream[i] : 0;
++	if (hasNumber && stream && !(number[0] || number[1] || number[2] || number[3]))
++		number[0] = 1;
++
++	size_t k = 0;
++	for (size_t offset : kDescriptorOffsets)
++	{
++		uint8_t* d = edid + offset;
++		if (!isSerialDescriptor(d))
++			continue;
++		uint8_t* text = d + kDescriptorText;
++		size_t used = 0;
++		while (used < kDescriptorTextLength && text[used] != 0x0a)
++			++used;
++		std::string real(reinterpret_cast<const char*>(text), used);
++		while (!real.empty() && real.back() == ' ')
++			real.pop_back();
++		std::string replacement;
++		if (stream)
++			replacement = HostUSBDevices::shapeSyntheticSerial(real,
++				stream + 4 + k * kDescriptorTextLength, kDescriptorTextLength);
++		// EDID text: the characters, a line feed, then space padding.
++		for (size_t i = 0; i < kDescriptorTextLength; ++i)
++		{
++			if (i < replacement.size())
++				text[i] = static_cast<uint8_t>(replacement[i]);
++			else if (i == replacement.size())
++				text[i] = 0x0a;
++			else
++				text[i] = 0x20;
++		}
++		++k;
++	}
++
++	uint8_t sum = 0;
++	for (size_t i = 0; i + 1 < kEdidBlock; ++i)
++		sum = static_cast<uint8_t>(sum + edid[i]);
++	edid[kEdidBlock - 1] = static_cast<uint8_t>(0x100 - sum);
++	return true;
++}
++
++} // namespace DisplayIdentity
++
++#endif
+diff --git a/src/IODisplayConnectX11.mm b/src/IODisplayConnectX11.mm
+index 17c7bb183209251e0028a964d52ef1e24b1c881e..1586b15e66c5f8f94d082dd6bc33c282926fe9e9 100644
+--- a/src/IODisplayConnectX11.mm
++++ b/src/IODisplayConnectX11.mm
+@@ -23,7 +23,50 @@
+ #include <IOKit/graphics/IOGraphicsTypes.h>
+ #include <CoreFoundation/CFByteOrder.h>
+ #include <dispatch/dispatch.h>
++#include <CommonCrypto/CommonDigest.h>
+ #include <cstdio>
++#include <cstring>
++#include <vector>
++#include "DisplayIdentity.h"
++#include "IOPlatformExpertDevice.h"
++
++// The EDID as published: the monitor's own, with its serial number and serial
++// text replaced by per-prefix stand-ins (DisplayIdentity.h). The stand-ins are a
++// SHA-256 stream of the identity salt, a fixed string and the monitor's
++// vendor, product and serials, so one monitor keeps one value in one prefix.
++// Without a salt the serials are cleared, since an unsalted hash of a
++// published algorithm maps back to the real values.
++static NSData* publishedEDID(const unsigned char* edid, unsigned long length)
++{
++	std::vector<uint8_t> copy(edid, edid + length);
++	std::vector<uint8_t> material = DisplayIdentity::serialMaterial(copy.data(), copy.size());
++	unsigned char salt[32];
++	std::vector<uint8_t> stream;
++	if (!material.empty() && identitySalt(salt))
++	{
++		static const char app[] = "darling-lol IODisplayConnect serial";
++		for (uint32_t block = 0; stream.size() < DisplayIdentity::kStreamLength; ++block)
++		{
++			const unsigned char counter[4] = {
++				static_cast<unsigned char>(block >> 24), static_cast<unsigned char>(block >> 16),
++				static_cast<unsigned char>(block >> 8), static_cast<unsigned char>(block),
++			};
++			CC_SHA256_CTX ctx;
++			CC_SHA256_Init(&ctx);
++			CC_SHA256_Update(&ctx, salt, sizeof(salt));
++			CC_SHA256_Update(&ctx, app, sizeof(app));
++			CC_SHA256_Update(&ctx, counter, sizeof(counter));
++			CC_SHA256_Update(&ctx, material.data(), static_cast<CC_LONG>(material.size()));
++			unsigned char digest[CC_SHA256_DIGEST_LENGTH];
++			CC_SHA256_Final(digest, &ctx);
++			stream.insert(stream.end(), digest, digest + sizeof(digest));
++		}
++		std::memset(salt, 0, sizeof(salt));
++	}
++	DisplayIdentity::rewriteSerials(copy.data(), copy.size(),
++		stream.empty() ? nullptr : stream.data(), stream.size());
++	return [NSData dataWithBytes: copy.data() length: copy.size()];
++}
+ 
+ Display* IODisplayConnectX11::m_display;
+ IORegistryEntry* IODisplayConnectX11::m_root;
+@@ -98,9 +141,14 @@ void IODisplayConnectX11::discoverDevices(ServiceRegistry* targetServiceRegistry
+ 				// Getting the EDID property of various virtual displays succeeds, but returns 0 length data
+ 				if (XRRGetOutputProperty(m_display, screen->outputs[i], edidAtom, 0, 100, FALSE, FALSE, AnyPropertyType, &actualType, &actualFormat, &nitems, &bytesAfter, &prop) == Success && nitems > 17)
+ 				{
+-					[props setObject: [NSData dataWithBytes: prop length: nitems]
++					// Every field below is read from the published copy, so the serial
++					// number agrees with the EDID and never carries the monitor's own.
++					NSData* published = publishedEDID(prop, nitems);
++					XFree(prop);
++					prop = (unsigned char*) [published bytes];
++					[props setObject: published
+ 							forKey: @(kIODisplayEDIDKey)];
+-					
++
+ 					uint32_t serial = CFSwapInt32LittleToHost(*(uint32_t*) (&prop[12]));
+ 					[props setObject: [NSNumber numberWithInt: serial]
+ 							forKey: @(kDisplaySerialNumber)];
