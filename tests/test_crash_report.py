@@ -311,6 +311,21 @@ class BuildTests(unittest.TestCase):
         self.assertIn('region=EUW', text)
         self.assertIn('https://auth.test/userinfo', text)
 
+    def test_escaped_json_account_fields_are_masked(self):
+        # Riot logs embed JSON payloads as strings, so keys arrive escaped (#449).
+        line = ('Got message {\\"puuid\\":\\"synthetic-puuid-1\\",\\"accountId\\":987654321,'
+                '\\"summonerId\\":\\"synthetic-sid\\",\\"gameName\\":\\"Synthetic Name\\",'
+                '\\"tagLine\\":\\"SYN1\\",\\"queueId\\":480} '
+                'GET /lol-summoner/v2/summoners/by-puuid/synthetic-puuid-2 '
+                'double {\\\\\\"riotId\\\\\\":\\\\\\"Synthetic#TAG\\\\\\"}')
+        masked = crash_report.mask_log_secrets(line)
+        for secret in ('synthetic-puuid-1', '987654321', 'synthetic-sid', 'Synthetic Name',
+                       'SYN1', 'synthetic-puuid-2', 'Synthetic#TAG'):
+            self.assertNotIn(secret, masked)
+        self.assertIn('\\"puuid\\":\\"<redacted>\\"', masked)
+        self.assertIn('\\"queueId\\":480', masked)
+        self.assertIn('/by-puuid/<redacted>', masked)
+
     def test_client_logs_can_be_left_out(self):
         self.add_client_logs()
         archive, manifest = self.build(include_client_logs=False)

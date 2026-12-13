@@ -72,10 +72,15 @@ CLIENT_LOG_TAIL_LINES = 3000
 LOG_SECRETS = (
     (re.compile(r'eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*'), '<jwt>'),
     (re.compile(r'(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}'), r'\1 <redacted>'),
-    (re.compile(r'(?i)(["\']?\b(?:[a-z_-]*token|password|passwd|secret|api[_-]?key|authorization|cookie|'
-                r'ssid|clid|csid|tdid|sub|puuid|account_?id|summoner_?id|game_?name|tag_?line|'
-                r'email|username)\b["\']?\s*[:=]\s*)("[^"]*"|\'[^\']*\'|[^\s,;&}\]]+)'),
-     r'\1"<redacted>"'),
+    # Keys may sit inside JSON that was itself logged as a string, so a quote
+    # can carry escape backslashes (\"puuid\":\"...\"); the value keeps them.
+    (re.compile(r'(?i)((?:\\*["\'])?\b(?:[a-z_-]*token|password|passwd|secret|api[_-]?key|authorization|'
+                r'cookie|ssid|clid|csid|tdid|sub|puuid|account_?id|summoner_?id|summoner_?name|'
+                r'game_?name|tag_?line|riot_?id|display_?name|internal_?name|pvpnet_?id|'
+                r'email|username)\b(?:\\*["\'])?\s*[:=]\s*)'
+                r'(?:(\\*)"[^"]*"|\'[^\']*\'|[^\s,;&}\]\\]+)'),
+     lambda match: '%s%s"<redacted>%s"' % (match.group(1), match.group(2) or '', match.group(2) or '')),
+    (re.compile(r'(?i)(\bpuuid/)[A-Za-z0-9_-]{8,}'), r'\1<redacted>'),
     (re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'), '<email>'),
     (re.compile(r'(://[^/:@\s]+:)[^/@\s]+@'), r'\1<redacted>@'),
 )
