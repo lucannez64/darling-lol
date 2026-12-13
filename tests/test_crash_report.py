@@ -60,6 +60,26 @@ class ProcessSnapshotTests(unittest.TestCase):
         self.assertIn('101\t100\tS\tmldr', text)
         self.assertNotIn('100\t1\tS\tsystemd', text)
 
+    def test_thread_states_list_wait_channels_of_live_processes(self):
+        task = self.proc / '101' / 'task'
+        for tid, state, wchan, comm in ((101, 'S', 'futex_wait_queue', 'mldr'),
+                                        (105, 'R', '0', 'CrRendererMain')):
+            folder = task / str(tid)
+            folder.mkdir(parents=True)
+            (folder / 'stat').write_text('%d (%s) %s 100 0 0\n' % (tid, comm, state))
+            (folder / 'wchan').write_text(wchan)
+            (folder / 'comm').write_text(comm + '\n')
+        rows = crash_report.process_snapshot(self.proc)
+        text = crash_report.thread_states(crash_report.relevant_processes(rows), self.proc)
+        self.assertIn('pid 101 mldr: 2 thread(s)', text)
+        self.assertIn('101\tS\tfutex_wait_queue\tmldr', text)
+        self.assertIn('105\tR\t-\tCrRendererMain', text)
+        self.assertNotIn('pid 102', text)  # zombies have no threads to read
+
+    def test_thread_states_explain_an_empty_session(self):
+        text = crash_report.thread_states([], self.proc)
+        self.assertIn('while the client is still stuck', text)
+
     def test_format_includes_everything_on_request(self):
         rows = crash_report.process_snapshot(self.proc)
         text = crash_report.format_processes(rows, crash_report.relevant_processes(rows),
@@ -197,6 +217,7 @@ class BuildTests(unittest.TestCase):
             self.assertIn('lol-report/README.txt', names)
             self.assertIn('lol-report/report.json', names)
             self.assertIn('lol-report/processes.txt', names)
+            self.assertIn('lol-report/threads.txt', names)
             self.assertIn('lol-report/logs/dserver.log.tail', names)
             self.assertIn('lol-report/logs/kernel.txt', names)
             self.assertIn('lol-report/coredumps.txt', names)
