@@ -329,18 +329,26 @@ class BuildTests(unittest.TestCase):
         self.assertIn('\\"accountId\\":\\"<redacted>\\"', masked)
 
     def test_masked_json_stays_valid_at_every_escape_depth(self):
-        inner = {'displayName': 'Alpha "SecretSuffix"', 'accountId': 987654321, 'queueId': 480}
-        once = json.dumps(inner)
-        twice = json.dumps({'payload': once})
-        for text in (once, twice, json.dumps({'payload': twice})):
-            masked = crash_report.mask_log_secrets(text)
-            self.assertNotIn('SecretSuffix', masked)
-            self.assertNotIn('987654321', masked)
-            decoded = json.loads(masked)
-            while isinstance(decoded, dict) and 'payload' in decoded:
-                decoded = json.loads(decoded['payload'])
-            self.assertEqual(decoded['displayName'], '<redacted>')
-            self.assertEqual(decoded['queueId'], 480)
+        # Escaped quotes inside a value, and a value that ends in a backslash.
+        for name in ('Alpha "SecretSuffix"', 'Alpha SecretSuffix\\', 'A\\"SecretSuffix\\\\'):
+            inner = {'displayName': name, 'accountId': 987654321, 'queueId': 480}
+            once = json.dumps(inner)
+            twice = json.dumps({'payload': once})
+            for text in (once, twice, json.dumps({'payload': twice})):
+                with self.subTest(name=name, text=text):
+                    masked = crash_report.mask_log_secrets(text)
+                    self.assertNotIn('SecretSuffix', masked)
+                    self.assertNotIn('987654321', masked)
+                    decoded = json.loads(masked)
+                    while isinstance(decoded, dict) and 'payload' in decoded:
+                        decoded = json.loads(decoded['payload'])
+                    self.assertEqual(decoded['displayName'], '<redacted>')
+                    self.assertEqual(decoded['queueId'], 480)
+
+    def test_unterminated_value_is_masked_to_the_end_of_the_line(self):
+        masked = crash_report.mask_log_secrets('puuid="abc SecretTail\nnext line')
+        self.assertNotIn('SecretTail', masked)
+        self.assertIn('\nnext line', masked)
 
     def test_bare_values_are_masked_through_backslashes(self):
         for line in ('password=abc\\def', 'password=\\secret'):

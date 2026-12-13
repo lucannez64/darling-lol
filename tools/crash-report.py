@@ -72,20 +72,6 @@ CLIENT_LOG_TAIL_LINES = 3000
 LOG_SECRETS = (
     (re.compile(r'eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*'), '<jwt>'),
     (re.compile(r'(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}'), r'\1 <redacted>'),
-    # Keys may sit inside JSON that was itself logged as a string, so a quote
-    # can carry escape backslashes (\"puuid\":\"...\"). A quoted value ends at
-    # the quote with its own escape depth, so escaped quotes inside it are
-    # masked too; the mask keeps that depth (or the key's, for a bare value)
-    # so the enclosing string stays valid.
-    (re.compile(r'(?i)(?P<prefix>(?:(?P<kesc>\\*)["\'])?\b(?:[a-z_-]*token|password|passwd|secret|'
-                r'api[_-]?key|authorization|cookie|ssid|clid|csid|tdid|sub|puuid|account_?id|'
-                r'summoner_?id|summoner_?name|game_?name|tag_?line|riot_?id|display_?name|'
-                r'internal_?name|pvpnet_?id|email|username)\b(?:\\*["\'])?\s*[:=]\s*)'
-                r'(?:(?P<vesc>\\*)".*?(?<!\\)(?P=vesc)"|\'[^\']*\'|[^\s,;&}\]]+)'),
-     lambda match: '%s%s"<redacted>%s"' % (
-         match.group('prefix'),
-         match.group('vesc') if match.group('vesc') is not None else (match.group('kesc') or ''),
-         match.group('vesc') if match.group('vesc') is not None else (match.group('kesc') or ''))),
     (re.compile(r'(?i)(\bpuuid/)[A-Za-z0-9_-]{8,}'), r'\1<redacted>'),
     (re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'), '<email>'),
     (re.compile(r'(://[^/:@\s]+:)[^/@\s]+@'), r'\1<redacted>@'),
@@ -273,8 +259,91 @@ def scrub(text, home=None, username=None, hostname=None):
 LABEL = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
 
 
+# A credential or account key, then its separator. Keys may sit inside JSON
+# that was itself logged as a string, so a quote can carry escape backslashes
+# (\"puuid\":\"...\"); the value that follows is found by quoted_value_end.
+SECRET_KEY = re.compile(
+    r'(?i)(?:(?P<kesc>\\*)["\'])?\b(?:[a-z_-]*token|password|passwd|secret|api[_-]?key|'
+    r'authorization|cookie|ssid|clid|csid|tdid|sub|puuid|account_?id|summoner_?id|'
+    r'summoner_?name|game_?name|tag_?line|riot_?id|display_?name|internal_?name|pvpnet_?id|'
+    r'email|username)\b(?:\\*["\'])?\s*[:=]\s*')
+OPEN_QUOTE = re.compile(r'(\\*)"')
+BARE_VALUE = re.compile(r'[^\s,;&}\]]+')
+SINGLE_QUOTED = re.compile(r"'[^'\n]*'")
+
+
+def quoted_value_end(text, start, opening):
+    """Index just past the quote that closes a value opened with `opening` backslashes.
+
+    A string escaped k times opens with m = 2**k - 1 backslashes before its
+    quote. Inside it, a run of n backslashes before a quote closes the value
+    when (n - m) is a multiple of 2(m + 1): the run is then m plus whole
+    escaped backslashes, not an escaped quote. Without a closing quote the
+    value runs to the end of the line, so nothing after it leaks.
+    """
+    unit = opening + 1
+    power_of_two = unit & (unit - 1) == 0
+    index = start
+    while index < len(text):
+        char = text[index]
+        if char == '\n':
+            return index
+        if char == '\\':
+            run_start = index
+            while index < len(text) and text[index] == '\\':
+                index += 1
+            run = index - run_start
+            if index < len(text) and text[index] == '"':
+                closes = (run >= opening and (run - opening) % (2 * unit) == 0
+                          if power_of_two else run == opening)
+                if closes:
+                    return index + 1
+                index += 1
+            continue
+        if char == '"' and opening == 0:
+            return index + 1
+        index += 1
+    return index
+
+
+def mask_key_values(text):
+    """Mask the value after each credential or account key.
+
+    The mask keeps the value's escape depth (or the key's, for a bare value)
+    so a masked JSON string still parses at every level.
+    """
+    out = []
+    position = 0
+    while True:
+        key = SECRET_KEY.search(text, position)
+        if key is None:
+            break
+        out.append(text[position:key.end()])
+        start = key.end()
+        quoted = OPEN_QUOTE.match(text, start)
+        if quoted is not None:
+            escape = quoted.group(1)
+            end = quoted_value_end(text, quoted.end(), len(escape))
+        else:
+            single = SINGLE_QUOTED.match(text, start)
+            bare = single or BARE_VALUE.match(text, start)
+            if bare is None:
+                position = start
+                continue
+            escape = key.group('kesc') or ''
+            end = bare.end()
+        out.append('%s"<redacted>%s"' % (escape, escape))
+        position = end
+    out.append(text[position:])
+    return ''.join(out)
+
+
 def mask_log_secrets(text):
-    for pattern, replacement in LOG_SECRETS:
+    jwt, bearer = LOG_SECRETS[0], LOG_SECRETS[1]
+    for pattern, replacement in (jwt, bearer):
+        text = pattern.sub(replacement, text)
+    text = mask_key_values(text)
+    for pattern, replacement in LOG_SECRETS[2:]:
         text = pattern.sub(replacement, text)
     return text
 
