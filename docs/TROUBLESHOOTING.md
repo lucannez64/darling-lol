@@ -2014,3 +2014,20 @@ This is intentional and only applies where the SDK cannot work: on an Intel host
 variable is never set, the SDK loads, and noise suppression behaves as usual. A crash
 here would mean the refusal stopped being applied, so `Intel MKL ERROR: CPU 0 is not
 supported` in the client's stderr is the signal to look for.
+
+## Voice effects are missing on a CPU without AVX2
+
+On a host CPU without AVX2 (Intel Sandy Bridge and Ivy Bridge, AMD FX and older) the
+launcher also asks dyld to refuse `libVoicemodUSDK`. That SDK, which the Riot Client
+loads when Play is clicked, runs AVX2 instructions without checking for them first,
+because every Mac that runs the presented macOS has AVX2. Darling reports the host's
+real AVX2 support everywhere, so nothing can make that code run: loading it killed
+`RiotClientServices` with `SIGILL` and the League client with it (issue #447). This is
+a hardware limit, so it applies under either presentation profile.
+
+With the refusal the client no longer loads the SDK, so voice-changer effects are
+unavailable; that the rest of the client, voice chat included, then works normally has
+not yet been confirmed on such a host. The launcher reads the `avx2` flag from
+`/proc/cpuinfo` and never sets the refusal on a CPU that lists it. A
+`LOLSIGFAIL ... sig=4` line naming `libVoicemodUSDK.dylib` would mean the refusal
+stopped being applied.

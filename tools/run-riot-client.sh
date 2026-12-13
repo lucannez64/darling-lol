@@ -90,6 +90,20 @@ export RCLOL_GPU_VRAM_MB="$gpu_vram"
 rclol_host_cpu_vendor() {
  awk -F': *' '/^vendor_id/ {print $2; exit}' "$1" 2>/dev/null
 }
+# Prints yes or no for whether the first flags line of a cpuinfo file lists avx2; prints
+# nothing when the file has no flags line. The kernel lists avx2 only when the OS also
+# saves the YMM state, so this is the usable feature, not just the CPUID bit.
+rclol_host_has_avx2() {
+ awk '/^flags[ \t]*:/ { for (i = 1; i <= NF; i++) if ($i == "avx2") { print "yes"; exit } print "no"; exit }' "$1" 2>/dev/null
+}
+# Appends one image name to the dyld deny list.
+rclol_deny_image() {
+ if [ -n "${RCLOL_DENY_IMAGES:-}" ]; then
+  export RCLOL_DENY_IMAGES="${RCLOL_DENY_IMAGES}:$1"
+ else
+  export RCLOL_DENY_IMAGES="$1"
+ fi
+}
 # Intel MKL, bundled inside some voice SDKs, identifies the CPU with cpuid and ships no
 # non-Intel fallback, because macOS never ran on AMD. On a host whose real vendor is not
 # GenuineIntel MKL therefore rejects the CPU and leaves the SDK uninitialised; its caller
@@ -101,11 +115,20 @@ rclol_host_cpu_vendor() {
 rclol_host_cpu_vendor_now=$(rclol_host_cpu_vendor "${RCLOL_CPUINFO:-/proc/cpuinfo}") ||
 	rclol_host_cpu_vendor_now=
 if [ -n "$rclol_host_cpu_vendor_now" ] && [ "$rclol_host_cpu_vendor_now" != GenuineIntel ]; then
- if [ -n "${RCLOL_DENY_IMAGES:-}" ]; then
-  export RCLOL_DENY_IMAGES="${RCLOL_DENY_IMAGES}:libkrisp-audio-sdk"
- else
-  export RCLOL_DENY_IMAGES="libkrisp-audio-sdk"
- fi
+ rclol_deny_image libkrisp-audio-sdk
+fi
+# The Voicemod SDK, which the Riot Client dlopens from RiotGamesApi.framework, runs AVX2
+# instructions with no cpuid check, because every Mac that runs the presented macOS has
+# AVX2. On a host without it (Sandy Bridge, Ivy Bridge, early AMD FX) RiotClientServices
+# dies with SIGILL when Play is clicked and takes the League client down with it (issue
+# #447). Darling reports the host's real AVX2 bit in every view (commpage, hw.optional,
+# the trapped cpuid leaves), so nothing can make that code run; refusing the load leaves
+# the client without voice effects instead. A hardware limit, so it does not depend on the
+# profile either. Fails open when the flags cannot be read.
+rclol_host_has_avx2_now=$(rclol_host_has_avx2 "${RCLOL_CPUINFO:-/proc/cpuinfo}") ||
+	rclol_host_has_avx2_now=
+if [ "$rclol_host_has_avx2_now" = no ]; then
+ rclol_deny_image libVoicemodUSDK
 fi
 # True when the host has a DRM card and every card is NVIDIA (vendor 0x10de), so not on
 # a hybrid laptop. $1 replaces /sys/class/drm in tests.
