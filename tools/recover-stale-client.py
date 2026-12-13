@@ -26,6 +26,8 @@ from pathlib import Path
 
 GAME_NAME = 'LeagueofLegends'
 WINDOW_CLASSES = ('leagueclientux', 'riot client', 'riotclientservices')
+# Named by run-riot-client.sh for RCLOL_WAYLAND_WINDOW_LOCK.
+WAYLAND_LOCK_GLOB = 'darling-lol-wayland-windows-*.lock'
 MIN_AGE_SECONDS = 60
 CLIENT_MARKERS = (
     '/Applications/League of Legends.app',
@@ -110,13 +112,60 @@ def game_running(proc_root=Path('/proc')):
     return False
 
 
+def wayland_client_window(runtime_dir=None, locks=Path('/proc/locks')):
+    """Return True when a native Wayland client window of any session is up.
+
+    With RCLOL_WAYLAND=1 the client windows are Wayland toplevels that X11
+    never lists. The Wayland shim holds a shared flock on the launcher's
+    $XDG_RUNTIME_DIR/darling-lol-wayland-windows-<pid>.lock while its process
+    has a toplevel, so a flock on such a file in /proc/locks is a window on
+    screen. Lock files that exist but cannot be checked count as a window.
+    """
+    if runtime_dir is None:
+        runtime_dir = os.environ.get('XDG_RUNTIME_DIR', '')
+    if not runtime_dir:
+        return False
+    wanted = set()
+    for lock in Path(runtime_dir).glob(WAYLAND_LOCK_GLOB):
+        try:
+            info = lock.stat()
+        except OSError:
+            continue
+        wanted.add((os.major(info.st_dev), os.minor(info.st_dev), info.st_ino))
+    if not wanted:
+        return False
+    try:
+        table = Path(locks).read_text()
+    except OSError:
+        return True
+    for line in table.splitlines():
+        fields = line.split()
+        if '->' in fields or 'FLOCK' not in fields:
+            continue
+        for field in fields:
+            parts = field.split(':')
+            if len(parts) != 3:
+                continue
+            try:
+                found = (int(parts[0], 16), int(parts[1], 16), int(parts[2]))
+            except ValueError:
+                continue
+            if found in wanted:
+                return True
+    return False
+
+
 def visible_client_window():
     """Return True when a managed client window is present.
 
+    A native Wayland window (RCLOL_WAYLAND=1) counts first: X11 cannot see it,
+    and without this check a live Wayland client would look stale (#436).
     A missing xprop/property or display is treated as 'cannot prove there is no
     window' so we do not kill a possibly working client. xprop exits zero and
     prints "not found" for a property the window manager did not set.
     """
+    if wayland_client_window():
+        return True
     try:
         listing = subprocess.check_output(
             ['xprop', '-root', '_NET_CLIENT_LIST'], text=True, timeout=5
