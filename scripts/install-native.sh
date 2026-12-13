@@ -427,16 +427,18 @@ keep_sudo_alive() {
   # Passwordless sudo needs no cached credential. `sudo -v` can still ask for
   # a password there: distrobox grants NOPASSWD only for the root runas, and
   # sudo's default verifypw=all wants every matching rule to be passwordless.
-  if sudo -n true 2>/dev/null; then
-    return 0
+  # A credential cached before the script started also passes `sudo -n true`
+  # but expires during the build, so the refresh loop runs either way; under
+  # NOPASSWD it is harmless.
+  if ! sudo -n true 2>/dev/null; then
+    sudo -v || fail 'sudo authentication failed.'
   fi
-  sudo -v || fail 'sudo authentication failed.'
   (
     while kill -0 "$$" 2>/dev/null; do
       sudo -n true 2>/dev/null || exit
       sleep 50
     done
-  ) &
+  ) </dev/null >/dev/null 2>&1 &
   SUDO_PID=$!
 }
 

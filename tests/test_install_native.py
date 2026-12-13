@@ -875,6 +875,8 @@ sudo() {{ {sudo_body} }}
 fail() {{ printf 'fail:%s\\n' "$1"; exit 1; }}
 keep_sudo_alive
 printf 'pid:%s\\n' "${{SUDO_PID:-none}}"
+[ -n "$SUDO_PID" ] && kill "$SUDO_PID" 2>/dev/null
+exit 0
 '''
         return run_sourced(snippet)
 
@@ -884,8 +886,16 @@ printf 'pid:%s\\n' "${{SUDO_PID:-none}}"
         result = self.run_keep_alive(
             'if [ "$1" = -v ]; then echo "sudo: A terminal is required" >&2; return 1; fi; return 0;')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('pid:none', result.stdout)
         self.assertNotIn('fail:', result.stdout)
+
+    def test_cached_credential_still_starts_refresh_loop(self):
+        # A ticket cached before the script started passes `sudo -n true`
+        # but expires during a long build (#446); keep refreshing it.
+        result = self.run_keep_alive(
+            'if [ "$1" = -v ]; then echo "unexpected -v" >&2; return 1; fi; return 0;')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r'pid:\d+')
+        self.assertNotIn('unexpected -v', result.stderr)
 
     def test_password_sudo_still_validates(self):
         result = self.run_keep_alive(
