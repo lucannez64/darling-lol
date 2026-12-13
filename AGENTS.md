@@ -44,16 +44,17 @@ python3 scripts/prepare.py --check-only --source /path/to/darling-src
 To judge a suite run, save the whole output to a file and read the summary
 back from it. Do not pipe the suite through `tail`: with stdout piped, Python
 block-buffers the test output while the `Ran ...`/`OK`/`FAILED` summary goes to
-stderr, so the summary can flush first and `tail` drops it.
+stderr, so the summary can flush first and `tail` drops it. The exit code goes
+in `rc`, not `status`, which is read-only in zsh.
 
 ```sh
 log=$(mktemp)
 echo "log=$log"
-status=0
-python3 -m unittest discover -s tests >"$log" 2>&1 || status=$?
-echo "exit=$status"
+rc=0
+python3 -m unittest discover -s tests >"$log" 2>&1 || rc=$?
+echo "exit=$rc"
 grep -E '^(Ran |OK|FAILED)' "$log" || true
-[ "$status" -eq 0 ]
+[ "$rc" -eq 0 ]
 ```
 
 Run the patch check when patches or pins change. Pass a prepared Darling
