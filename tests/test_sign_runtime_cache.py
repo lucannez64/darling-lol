@@ -54,11 +54,11 @@ class SignRuntimeCacheTests(unittest.TestCase):
         """Put an unsigned binary in place, as `cmake --install` does."""
         (self.tree / name).write_bytes(MACHO + build)
 
-    def sign(self):
+    def sign(self, *args):
         env = {**os.environ, 'DCC': str(self.dcc), 'RCODESIGN': str(self.rcodesign),
                'DARLING_SIGN_CACHE': str(self.cache)}
         result = subprocess.run(
-            ['sh', str(SIGNER), '--quiet', '--no-trust', '--allow-running', str(self.tree)],
+            ['sh', str(SIGNER), '--quiet', '--no-trust', '--allow-running', *args, str(self.tree)],
             capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
@@ -99,6 +99,21 @@ class SignRuntimeCacheTests(unittest.TestCase):
         self.assertIn('restored=0', output)
         self.assertFalse(listing.exists())
         self.assertNotIn('list:', output)
+
+    def test_list_is_cleared_when_the_cache_is_off(self):
+        for flag in ('--no-cache', '--force'):
+            with self.subTest(flag=flag):
+                self.install('libA.dylib', b'build 1')
+                self.sign()
+                self.install('libA.dylib', b'build 1')
+                self.sign()
+                listing = self.restored_list()
+                self.assertIsNotNone(listing)
+
+                self.install('libA.dylib', b'build 1')
+                output = self.sign(flag)
+                self.assertIn('restored=0', output)
+                self.assertFalse(listing.exists())
 
 
 if __name__ == '__main__':

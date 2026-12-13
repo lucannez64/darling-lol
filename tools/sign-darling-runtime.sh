@@ -153,17 +153,22 @@ trust_entries=$tmp/trust-entries
 : > "$trust_entries"
 
 # --- signed-copy cache ------------------------------------------------------
+cache_path=${DARLING_SIGN_CACHE:-}
+if [ -z "$cache_path" ]; then
+	if [ "$(id -u)" -eq 0 ]; then
+		cache_path=/var/cache/darling-lol/signed
+	else
+		cache_path=${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/darling-lol/signed
+	fi
+fi
+# Every real run rewrites or clears the restored-files list, cache or not, so a
+# list left by an earlier run never describes this one.
+list_root=""
+[ "$dry" -eq 0 ] && list_root=$cache_path
 cache_root=""
 # --force asks for a fresh signature, so it never restores a cached one.
 if [ "$cache" -eq 1 ] && [ "$dry" -eq 0 ] && [ "$force" -eq 0 ]; then
-	cache_root=${DARLING_SIGN_CACHE:-}
-	if [ -z "$cache_root" ]; then
-		if [ "$(id -u)" -eq 0 ]; then
-			cache_root=/var/cache/darling-lol/signed
-		else
-			cache_root=${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/darling-lol/signed
-		fi
-	fi
+	cache_root=$cache_path
 	# A copy restored from here is installed and trusted, so only a cache the
 	# caller alone can write is used.
 	if ! mkdir -p -m 0700 "$cache_root" 2>/dev/null || [ -L "$cache_root" ] ||
@@ -192,6 +197,7 @@ SIGN_SDK_SELECTED="$sdk_selected" \
 SIGN_NO_TRUST="$no_trust" \
 SIGN_QUIET="$quiet" \
 SIGN_CACHE_ROOT="$cache_root" \
+SIGN_LIST_ROOT="$list_root" \
 python3 - $roots <<'PY' || py_rc=$?
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -223,6 +229,7 @@ SDK_SELECTED = os.environ['SIGN_SDK_SELECTED'] == '1'
 NO_TRUST = os.environ['SIGN_NO_TRUST'] == '1'
 QUIET = os.environ['SIGN_QUIET'] == '1'
 CACHE_ROOT = os.environ['SIGN_CACHE_ROOT']
+LIST_ROOT = os.environ['SIGN_LIST_ROOT']
 
 
 def worker_count():
@@ -637,7 +644,9 @@ for root in sys.argv[1:]:
     # Name every file this run restored from the cache, even under --quiet, so a
     # restore that replaced a freshly installed binary can be traced (issue #444).
     restored_paths = sorted(res['new_index'][1] for res in results if res['restored'])
-    restored_list = os.path.join(cache_dir, 'restored') if cache_dir else ''
+    restored_list = ''
+    if LIST_ROOT:
+        restored_list = os.path.join(LIST_ROOT, hashlib.sha256(os.fsencode(root)).hexdigest()[:16], 'restored')
     if restored_list and not restored_paths:
         try:
             os.unlink(restored_list)
