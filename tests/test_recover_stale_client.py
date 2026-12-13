@@ -1,4 +1,5 @@
 """Test the opt-in partial client-tree recovery with fake /proc entries."""
+import fcntl
 import importlib.util
 import io
 import os
@@ -26,6 +27,10 @@ class RecoverStaleClientTests(unittest.TestCase):
         self.proc.mkdir()
         (self.proc / 'uptime').write_text('1000 0\n')
         self.prefix = self.root / '.darling'
+        # The X11 tests below must not see a live session's Wayland lock.
+        environment = patch.dict(os.environ, {'XDG_RUNTIME_DIR': str(self.root / 'run')})
+        environment.start()
+        self.addCleanup(environment.stop)
 
     def process(self, pid, comm, argv, env=None, executable=None, age=120, ppid=0):
         folder = self.proc / str(pid)
@@ -209,6 +214,33 @@ class RecoverStaleClientTests(unittest.TestCase):
                               'WM_CLASS(STRING) = "RiotClientServices", "RiotClientServices"\n',
                           ]):
             self.assertTrue(recover_stale_client.visible_client_window())
+
+    def wayland_lock(self):
+        runtime = self.root / 'run'
+        runtime.mkdir(exist_ok=True)
+        return runtime / 'darling-lol-wayland-windows-4242.lock'
+
+    def test_held_wayland_window_lock_is_a_visible_window(self):
+        # RCLOL_WAYLAND=1: the shim holds a shared flock while it has a toplevel (#436).
+        lock = self.wayland_lock()
+        with open(lock, 'w') as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.assertTrue(recover_stale_client.wayland_client_window())
+            with patch.object(recover_stale_client.subprocess, 'check_output',
+                              side_effect=AssertionError('X11 must not decide')):
+                self.assertTrue(recover_stale_client.visible_client_window())
+
+    def test_released_wayland_window_lock_is_no_window(self):
+        self.wayland_lock().write_text('')
+        self.assertFalse(recover_stale_client.wayland_client_window())
+
+    def test_no_runtime_dir_is_no_wayland_window(self):
+        self.assertFalse(recover_stale_client.wayland_client_window(runtime_dir=''))
+
+    def test_unreadable_locks_with_a_lock_file_is_inconclusive(self):
+        self.wayland_lock().write_text('')
+        self.assertTrue(recover_stale_client.wayland_client_window(
+            locks=self.root / 'missing-locks'))
 
 
 if __name__ == '__main__':
