@@ -176,6 +176,55 @@ def format_processes(rows, relevant, all_processes=False):
     return '\n'.join(lines) + '\n'
 
 
+THREADS_PER_PROCESS = 128
+
+
+def read_proc_text(path):
+    try:
+        return path.read_text(errors='replace').strip()
+    except OSError:
+        return None
+
+
+def thread_states(relevant, proc_root=Path('/proc')):
+    """Per-thread state and kernel wait channel of the runtime and client processes.
+
+    Read only from /proc: no ptrace, no debugger and no signal, so a hung client
+    is left exactly as it is. A thread that stays in the same wait channel across
+    two reports taken a few seconds apart is where a hang sits.
+    """
+    live = [row for row in relevant if row['state'] != 'Z']
+    lines = ['# thread states of the runtime and client processes (read from /proc)']
+    if not live:
+        lines.append('# no runtime or client process was running; for a hang, create the')
+        lines.append('# report while the client is still stuck, before closing it')
+        return '\n'.join(lines) + '\n'
+    lines.append('# a hang shows as threads that keep the same wait channel across two reports')
+    for row in live:
+        tasks = Path(proc_root) / str(row['pid']) / 'task'
+        try:
+            tids = sorted(int(entry.name) for entry in tasks.iterdir() if entry.name.isdigit())
+        except OSError as error:
+            lines.append('pid %d %s: threads unavailable (%s)' % (row['pid'], row['comm'], error.strerror))
+            continue
+        lines.append('pid %d %s: %d thread(s)' % (row['pid'], row['comm'], len(tids)))
+        lines.append('  tid\tstate\twchan\tcomm')
+        for tid in tids[:THREADS_PER_PROCESS]:
+            task = tasks / str(tid)
+            stat = read_proc_text(task / 'stat')
+            try:
+                state = stat.rsplit(')', 1)[1].split()[0] if stat else '?'
+            except IndexError:
+                state = '?'
+            wchan = read_proc_text(task / 'wchan')
+            comm = read_proc_text(task / 'comm')
+            lines.append('  %d\t%s\t%s\t%s' % (tid, state, wchan if wchan not in (None, '', '0') else '-',
+                                                comm if comm is not None else '?'))
+        if len(tids) > THREADS_PER_PROCESS:
+            lines.append('  ... %d more thread(s)' % (len(tids) - THREADS_PER_PROCESS))
+    return '\n'.join(lines) + '\n'
+
+
 def run_command(command, timeout=10):
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
@@ -351,6 +400,7 @@ def build(prefix, out_dir, launch_log=None, label=None, redact=True, all_process
 
     entries = {
         'processes.txt': format_processes(rows, relevant, all_processes),
+        'threads.txt': thread_states(relevant, proc_root),
         'logs/dserver.log.tail': (log_text if log_text is not None
                                   else '# unavailable: %s\n' % log_error),
         'logs/launch.log.tail': (launch_text if launch_text is not None
@@ -439,6 +489,8 @@ What is inside:
 - report.json: the doctor checks, host summary and process counts
 - processes.txt: the Darling runtime, Riot/League client and zombie processes;
   pass --all-processes to include every process owned by this user
+- threads.txt: state and kernel wait channel of each of their threads, read
+  from /proc; for a hang, create the report while the client is still stuck
 - logs/dserver.log.tail: the last %(lines)d lines of the runtime log
 - logs/launch.log.tail: the last lines the launcher wrote
 - logs/kernel.txt: graphics-related kernel messages
