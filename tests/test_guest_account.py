@@ -6,7 +6,9 @@ macOS records the user's full name and zsh, and darling now rewrites the files
 each time the container starts so existing prefixes follow. The group file
 lists the groups macOS has, with the user in the ones Setup Assistant gives
 the first account, and shellspawn gives each session those groups instead of
-the Linux account's.
+the Linux account's. The guest credentials of user sessions are uid 501 and
+the staff group, as for the first account on macOS; the Linux side keeps the
+Linux uid and gid.
 """
 from pathlib import Path
 import re
@@ -97,6 +99,14 @@ int main(void) {
 	assert(strcmp(name, "0123") == 0);
 ''')
 
+    def test_group_truncation_is_an_error(self):
+        self.run_formatters(r'''
+	struct passwd pw = account("pedro", "");
+	assert(formatGroup(buf, 4, &pw, 20) == -1);
+	int n = formatGroup(buf, sizeof(buf), &pw, 20);
+	assert(n > 0 && formatGroup(buf, n + 1, &pw, 1000) == -1);
+''')
+
     def group_file(self, gid):
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder) / 'group'
@@ -182,9 +192,33 @@ int main(void) {
 }
 ''')
 
+    def test_sessions_run_as_uid_501_in_staff(self):
+        source = self.source()
+        self.assertIn('#define GUEST_UID 501', source)
+        self.assertIn('#define GUEST_GID 20', source)
+        ids = function(source, 'setupIDs')
+        self.assertIn('int ids[2] = { GUEST_UID, GUEST_GID };', ids)
+        self.assertNotIn('g_originalUid', ids)
+
+        writer = function(source, 'writeAccountFiles')
+        self.assertIn('formatGroup(content, sizeof(content), pw, GUEST_GID)', writer)
+        self.assertIn('formatPasswd(content, sizeof(content), pw, GUEST_UID, GUEST_GID, files[i].kind)',
+                      writer)
+        # Files are still read from the Linux account and written as it.
+        self.assertIn('getpwuid(g_originalUid)', writer)
+
+    def test_linux_side_keeps_the_linux_ids(self):
+        source = self.source()
+        init = function(source, 'spawnInitProcess')
+        self.assertIn('snprintf(uid_str, sizeof(uid_str), "%d", g_originalUid);', init)
+        self.assertIn('snprintf(gid_str, sizeof(gid_str), "%d", g_originalGid);', init)
+        self.assertIn('execl(INSTALL_PREFIX "/bin/darlingserver", "darlingserver", '
+                      'prefix, uid_str, gid_str, pipefd_str,', init)
+
     def test_files_are_refreshed_when_the_container_starts(self):
         source = self.source()
         setup = function(source, 'setupPrefix')
+        self.assertLess(setup.index('setegid(g_originalGid)'), setup.index('seteuid(g_originalUid)'))
         self.assertIn('writeAccountFiles();', setup)
         self.assertNotIn('Darling User', source)
 
@@ -196,10 +230,56 @@ int main(void) {
     def test_writes_as_the_user_and_replace_files_atomically(self):
         source = self.source()
         writer = function(source, 'writeAccountFiles')
-        self.assertLess(writer.index('seteuid(g_originalUid);'), writer.index('writeFileIfChanged('))
-        self.assertIn('seteuid(euid);', writer)
-        # A missing Linux account must not stop the container from starting.
-        self.assertNotIn('exit(', writer)
+        self.assertLess(writer.index('seteuid(g_originalUid)'), writer.index('writeFileIfChanged('))
+        self.assertIn('seteuid(euid)', writer)
+
+    def test_failed_refresh_blocks_start_until_retry(self):
+        source = self.source()
+        helpers = ''.join(function(source, name) for name in
+                          ('keepServiceAccounts', 'writeFileIfChanged', 'writeAccountFiles'))
+        with tempfile.TemporaryDirectory() as folder:
+            etc = Path(folder) / 'private/etc'
+            etc.mkdir(parents=True)
+            (etc / 'master.passwd').write_text('x' * 8192)
+            (etc / 'group').write_text('_trustd:*:282:\n')
+            self.run_c(r'''
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <pwd.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define GUEST_LOGIN_SHELL "/bin/zsh"
+#define GUEST_UID 501
+#define GUEST_GID 20
+static char *prefix = "''' + folder + r'''";
+static uid_t g_originalUid;
+static gid_t g_originalGid;
+''' + self.formatters() + helpers + r'''
+int main(void) {
+	g_originalUid = getuid();
+	g_originalGid = getgid();
+	pid_t child = fork();
+	assert(child >= 0);
+	if (!child) {
+		writeAccountFiles();
+		_exit(0);
+	}
+	int status;
+	assert(waitpid(child, &status, 0) == child);
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE);
+	assert(unlink("''' + str(etc / 'master.passwd') + r'''") == 0);
+	writeAccountFiles();
+	return 0;
+}
+''')
+            for name in ('passwd', 'master.passwd'):
+                self.assertIn(':*:501:20:', (etc / name).read_text())
+            self.assertIn('_trustd:*:282:\n', (etc / 'group').read_text())
 
     def test_service_accounts_survive_the_rewrite(self):
         # The launcher adds trustd's account to all three files before Darling starts,
@@ -228,6 +308,7 @@ int main(void) {
                                       + added['group'] + '\n')
             self.run_c(r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -291,16 +372,31 @@ int main(void) {
         replace = function(self.source(), 'writeFileIfChanged')
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'group'
+            sentinel = Path(folder) / 'group.darling-tmp'
+            sentinel.write_text('other writer')
             self.run_c(r'''
+#define _GNU_SOURCE
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+static int fail, closes;
+static int close_stream(FILE *file) {
+	closes++;
+	return fclose(file);
+}
+#define fclose close_stream
+#define fwrite(p, s, n, f) (fail ? 0 : fwrite(p, s, n, f))
 ''' + replace + r'''
 int main(void) {
 	const char* path = "''' + str(path) + r'''";
 	struct stat first, second;
+	fail = 1;
+	assert(writeFileIfChanged(path, "partial") == -1);
+	assert(closes == 1 && access(path, F_OK) != 0);
+	fail = 0;
 	assert(writeFileIfChanged(path, "wheel:*:0:root\n") == 0);
 	assert(stat(path, &first) == 0);
 	assert(writeFileIfChanged(path, "wheel:*:0:root\n") == 0);
@@ -313,7 +409,8 @@ int main(void) {
 }
 ''')
             self.assertEqual(path.read_text(), 'staff:*:20:root\n')
-            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), ['group'])
+            self.assertEqual(sentinel.read_text(), 'other writer')
+            self.assertEqual(set(Path(folder).iterdir()), {path, sentinel})
 
 
 if __name__ == '__main__':

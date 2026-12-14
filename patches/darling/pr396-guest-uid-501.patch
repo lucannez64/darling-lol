@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 11:26:21 +0100
+Subject: Use guest account 501:20 only after refreshing the prefix files
+
+Origin: other, darling-lol pull request #396
+Forwarded: no
+Signed-off-by: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+
+diff --git a/src/startup/darling.c b/src/startup/darling.c
+index 97c5a7653a4332355537faaf2e5b349943218ed8..d62a7445271b7aa24a802277f22fdac85ec53ed6 100644
+--- a/src/startup/darling.c
++++ b/src/startup/darling.c
+@@ -48,6 +48,12 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ 
+ char *prefix;
+ uid_t g_originalUid, g_originalGid;
++
++// Only shellspawn and the guest account files use these credentials.
++// Linux file ownership and darlingserver's privilege drop use the host IDs.
++#define GUEST_UID 501
++#define GUEST_GID 20
++
+ bool g_fixPermissions = false;
+ char g_workingDirectory[4096];
+ 
+@@ -650,7 +656,7 @@ void setupWorkingDir(int sockfd)
+ 
+ void setupIDs(int sockfd)
+ {
+-	int ids[2] = { g_originalUid, g_originalGid };
++	int ids[2] = { GUEST_UID, GUEST_GID };
+ 	pushShellspawnCommandData(sockfd, SHELLSPAWN_SETUIDGID, ids, sizeof(ids));
+ }
+ 
+@@ -1145,21 +1151,21 @@ int formatGroup(char* buf, size_t len, const struct passwd* pw, int gid)
+ 		const char* members = macosGroups[i].members;
+ 		const char* user = macosGroups[i].user ? pw->pw_name : "";
+ 		const char* comma = (*members && *user) ? "," : "";
+-		int n = snprintf(buf + used, used < len ? len - used : 0, "%s:*:%d:%s%s%s\n",
++		int n = snprintf(buf + used, len - used, "%s:*:%d:%s%s%s\n",
+ 			macosGroups[i].name, macosGroups[i].gid, members, comma, user);
+ 
+-		if (n < 0)
+-			return n;
++		if (n < 0 || (size_t) n >= len - used)
++			return -1;
+ 		used += n;
+ 		primaryListed |= macosGroups[i].gid == gid;
+ 	}
+ 
+ 	if (!primaryListed)
+ 	{
+-		int n = snprintf(buf + used, used < len ? len - used : 0, "%s:*:%d:%s\n",
++		int n = snprintf(buf + used, len - used, "%s:*:%d:%s\n",
+ 			pw->pw_name, gid, pw->pw_name);
+-		if (n < 0)
+-			return n;
++		if (n < 0 || (size_t) n >= len - used)
++			return -1;
+ 		used += n;
+ 	}
+ 	return (int) used;
+@@ -1182,16 +1188,22 @@ static int writeFileIfChanged(const char* path, const char* content)
+ 			return 0;
+ 	}
+ 
+-	snprintf(tmp, sizeof(tmp), "%s.darling-tmp", path);
+-	file = fopen(tmp, "w");
+-	if (!file)
++	int n = snprintf(tmp, sizeof(tmp), "%s.darling-XXXXXX", path);
++	if (n < 0 || (size_t) n >= sizeof(tmp))
++		return -1;
++	int fd = mkstemp(tmp);
++	if (fd < 0)
+ 		return -1;
+-	if (fwrite(content, 1, len, file) != len || fclose(file) != 0)
++	file = fdopen(fd, "w");
++	if (!file)
+ 	{
++		close(fd);
+ 		unlink(tmp);
+ 		return -1;
+ 	}
+-	if (rename(tmp, path) != 0)
++	size_t written = fwrite(content, 1, len, file);
++	int closed = fclose(file);
++	if (written != len || closed != 0 || rename(tmp, path) != 0)
+ 	{
+ 		unlink(tmp);
+ 		return -1;
+@@ -1217,9 +1229,9 @@ static int keepServiceAccounts(char* content, size_t len, const char* path)
+ 	FILE* file = fopen(path, "r");
+ 
+ 	if (!file)
+-		return 0;
++		return errno == ENOENT ? 0 : -1;
+ 	got = fread(existing, 1, sizeof(existing) - 1, file);
+-	whole = !ferror(file) && fgetc(file) == EOF;
++	whole = fgetc(file) == EOF && !ferror(file);
+ 	fclose(file);
+ 	if (!whole)
+ 		return -1;
+@@ -1285,27 +1297,37 @@ void writeAccountFiles(void)
+ 	if (!pw)
+ 	{
+ 		fprintf(stderr, "Failed to find Linux /etc/passwd entry for current user\n");
+-		return;
++		exit(EXIT_FAILURE);
+ 	}
+ 
+-	setegid(g_originalGid);
+-	seteuid(g_originalUid);
++	if (setegid(g_originalGid) != 0 || seteuid(g_originalUid) != 0)
++	{
++		perror("Cannot switch to the prefix owner");
++		exit(EXIT_FAILURE);
++	}
+ 
+ 	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+ 	{
+ 		int n = files[i].kind == 2
+-			? formatGroup(content, sizeof(content), pw, g_originalGid)
+-			: formatPasswd(content, sizeof(content), pw, g_originalUid, g_originalGid, files[i].kind);
++			? formatGroup(content, sizeof(content), pw, GUEST_GID)
++			: formatPasswd(content, sizeof(content), pw, GUEST_UID, GUEST_GID, files[i].kind);
+ 
+-		snprintf(path, sizeof(path), "%s%s", prefix, files[i].path);
+-		if (n < 0 || (size_t) n >= sizeof(content) ||
++		int size = snprintf(path, sizeof(path), "%s%s", prefix, files[i].path);
++		if (size < 0 || (size_t) size >= sizeof(path) ||
++			n < 0 || (size_t) n >= sizeof(content) ||
+ 			keepServiceAccounts(content, sizeof(content), path) != 0 ||
+ 			writeFileIfChanged(path, content) != 0)
++		{
+ 			fprintf(stderr, "Failed to write %s within the prefix\n", files[i].path);
++			exit(EXIT_FAILURE);
++		}
+ 	}
+ 
+-	seteuid(euid);
+-	setegid(egid);
++	if (seteuid(euid) != 0 || setegid(egid) != 0)
++	{
++		perror("Cannot restore launcher credentials");
++		exit(EXIT_FAILURE);
++	}
+ }
+ 
+ void setupPrefix()
+@@ -1332,8 +1354,12 @@ void setupPrefix()
+ 
+ 	fprintf(stderr, "Setting up a new Darling prefix at %s\n", prefix);
+ 
+-	seteuid(g_originalUid);
+-	setegid(g_originalGid);
++	// Set the group while we still have permission to change it.
++	if (setegid(g_originalGid) != 0 || seteuid(g_originalUid) != 0)
++	{
++		perror("Cannot switch to the prefix owner");
++		exit(EXIT_FAILURE);
++	}
+ 
+ 	createDir(prefix);
+ 	strcpy(path, prefix);
