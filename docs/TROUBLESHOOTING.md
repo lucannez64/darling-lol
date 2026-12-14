@@ -32,8 +32,8 @@ Client, LeagueClient/LeagueClientUx and game (`r3dlog`) logs, and the Metal,
 signal, input-trace and game-switch logs from `/tmp` when they exist;
 `report.json` lists the client logs it looked for and did not find. Pass
 `--no-client-logs` to leave all of those out. It does not collect environment
-variables, masks credential-shaped command-line values, masks session tokens,
-account ids, game names and e-mail addresses in the client logs (even with
+variables, masks credential-shaped command-line values, masks recognized tokens,
+machine, session and account IDs, game names and e-mail addresses in log tails (even with
 `--no-redact`), and replaces your home directory, user name and host name
 unless you pass `--no-redact`. Other log text is copied verbatim, so skim the
 bundle before sharing it.

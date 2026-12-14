@@ -125,7 +125,8 @@ class HelperTests(unittest.TestCase):
 
     def test_qualified_credential_flags_in_both_formats(self):
         for flag in ('--remoting-auth-token', '--riotclient-auth-token',
-                     '--access_token', '--client-password', '--api-key', '--authToken'):
+                     '--access_token', '--client-password', '--api-key', '--authToken',
+                     '--machine-id', '--machineId', '--sessionId', '--remotingAuthToken'):
             for arguments in ([flag + '=synthetic-value'], [flag, 'synthetic-value']):
                 with self.subTest(arguments=arguments):
                     masked = crash_report.mask_argv(['LeagueClientUx', *arguments, '--region=EUW'])
@@ -336,6 +337,28 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(manifest['client_logs'], 'included')
         self.assertEqual(manifest['client_logs_missing'],
                          [crash_report.LEAGUE_LOGS + '/LeagueClient Logs/*_LeagueClientUx.log'])
+
+    def test_launcher_and_client_logs_mask_identifiers_even_without_path_redaction(self):
+        self.add_client_logs()
+        lines = (
+            "args { machineId: 'synthetic-machine', remotingAuthToken: 'synthetic-auth' }\n"
+            'voice remotingAuthToken: "synthetic-voice" sessionId: synthetic-session\n'
+            '--session-id=synthetic-flag --machine-id synthetic-split --region=EUW\n'
+            + json.dumps({'args': json.dumps({'machineId': 'synthetic-id',
+                                               'sessionId': 'synthetic-nested'})}) + '\n'
+            'Network service crashed or was terminated\n')
+        self.launch.write_text(lines)
+        client = self.prefix / 'Users/joe/Library/Logs/Riot Games/Riot Client/Riot Client.log'
+        client.write_text(lines)
+        for redact in (True, False):
+            with self.subTest(redact=redact):
+                archive, _ = self.build(redact=redact)
+                files = self.read_bundle(archive)
+                for name in ('launch.log.tail', 'riot-client/Riot Client.log.tail'):
+                    text = files['lol-report/logs/' + name]
+                    self.assertNotIn('synthetic-', text)
+                    self.assertIn('--region=EUW', text)
+                    self.assertIn('Network service crashed or was terminated', text)
 
     def test_client_log_secrets_are_masked_even_without_redaction(self):
         self.add_client_logs()

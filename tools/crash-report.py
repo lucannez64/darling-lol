@@ -48,7 +48,7 @@ PROCESS_NAMES = (
 # Credential names may be qualified, e.g. --riotclient-auth-token.
 SENSITIVE = re.compile(
     r'(?i)(?:^|[-_])(?:pass(?:word|wd)?|token|secret|api[-_]?key|'
-    r'auth(?:orization)?|credential|cookie|session|bearer)')
+    r'auth(?:orization)?|credential|cookie|session|bearer|machine[-_]?id|remotingAuthToken)')
 URL_USERINFO = re.compile(r'(://[^/:@\s]+:)[^/@\s]+@')
 
 # Client and diagnostic logs that reporters were asked for one at a time.
@@ -79,13 +79,13 @@ LOG_SECRETS = (
 
 
 def read_tail(path, limit=LOG_TAIL_LINES):
-    """Return the last lines without holding the whole log in memory."""
+    """Mask every log tail before optional path and host redaction."""
     try:
         with open(path, 'r', errors='replace') as handle:
             lines = deque(handle, maxlen=limit)
     except OSError as error:
         return None, str(error)
-    return ''.join(lines), None
+    return mask_log_secrets(''.join(lines)), None
 
 
 def mask_argv(arguments):
@@ -315,7 +315,8 @@ SECRET_KEY = re.compile(
     r'(?i)(?:(?P<kesc>\\*)["\'])?\b(?:[a-z_-]*token|password|passwd|secret|api[_-]?key|'
     r'authorization|cookie|ssid|clid|csid|tdid|sub|puuid|account_?id|summoner_?id|'
     r'summoner_?name|game_?name|tag_?line|riot_?id|display_?name|internal_?name|pvpnet_?id|'
-    r'email|username)\b(?:\\*["\'])?\s*[:=]\s*')
+    r'email|username|(?:machine|session)[_-]?id)\b(?:\\*["\'])?\s*[:=]\s*'
+    r'|--(?:(?:machine|session)[_-]?id|remoting[-_]?auth[-_]?token)[ \t]+')
 OPEN_QUOTE = re.compile(r'(\\*)"')
 BARE_VALUE = re.compile(r'[^\s,;&}\]]+')
 SINGLE_QUOTED = re.compile(r"'[^'\n]*'")
@@ -426,7 +427,7 @@ def client_logs(prefix, host_tmp=Path('/tmp'), limit=CLIENT_LOG_TAIL_LINES):
             stamp = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(path.stat().st_mtime))
             header = '# %s (modified %s, last %d lines)\n' % (path.name, stamp, limit)
             entries['logs/%s/%s.tail' % (folder, path.name)] = header + (
-                mask_log_secrets(text) if text is not None else '# unavailable: %s\n' % error)
+                text if text is not None else '# unavailable: %s\n' % error)
     for folder, root, names in (('guest-tmp', Path(prefix) / 'private/tmp', GUEST_TMP_LOGS),
                                 ('host-tmp', Path(host_tmp), HOST_TMP_LOGS)):
         for name in names:
@@ -435,7 +436,7 @@ def client_logs(prefix, host_tmp=Path('/tmp'), limit=CLIENT_LOG_TAIL_LINES):
                 continue
             text, error = read_tail(path, limit)
             entries['logs/%s/%s.tail' % (folder, name)] = (
-                mask_log_secrets(text) if text is not None else '# unavailable: %s\n' % error)
+                text if text is not None else '# unavailable: %s\n' % error)
     return entries, missing
 
 
@@ -590,8 +591,8 @@ What is inside:
   (report.json lists the client logs that were looked for and not found;
   --no-client-logs leaves all of these out)
 
-Environment variables are not collected. Session tokens, account ids, game
-names and e-mail addresses in the client logs are masked, even with
+Environment variables are not collected. Recognized tokens, machine, session
+and account IDs, game names and e-mail addresses in log tails are masked even with
 --no-redact. Credentials in command-line arguments
 (--token, --password, URL userinfo) are masked. Home directory, user name and
 host name are replaced with placeholders unless the bundle was created with
