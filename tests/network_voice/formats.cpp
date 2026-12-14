@@ -26,6 +26,8 @@ static bool negotiate(AudioUnitScope scope, AudioUnitElement bus, double rate)
     printf("AUHAL bus=%u rate=%.0f set=%d get=%d\n", bus, rate, (int)set, (int)get);
     return !set && !get && size == sizeof(result) && result.mSampleRate == rate &&
            result.mFormatID == format.mFormatID && result.mFormatFlags == format.mFormatFlags &&
+           result.mBytesPerPacket == format.mBytesPerPacket &&
+           result.mFramesPerPacket == format.mFramesPerPacket &&
            result.mChannelsPerFrame == 2 && result.mBytesPerFrame == 8 &&
            result.mBitsPerChannel == 32;
 }

@@ -140,6 +140,12 @@ int main() {
     assert(unit.ValidFormat(kAudioUnitScope_Input, 0, f));
     f.mSampleRate = 44100;
     assert(unit.ValidFormat(kAudioUnitScope_Output, 1, f));
+    auto invalid = f;
+    invalid.mBytesPerPacket = 0;
+    assert(!unit.ValidFormat(kAudioUnitScope_Output, 1, invalid));
+    invalid = f;
+    invalid.mFramesPerPacket = 2;
+    assert(!unit.ValidFormat(kAudioUnitScope_Output, 1, invalid));
     f.mBytesPerFrame = 4;
     assert(!unit.ValidFormat(kAudioUnitScope_Output, 1, f));
     f.mBytesPerPacket = 4;
