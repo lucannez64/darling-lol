@@ -447,14 +447,21 @@ def bundle_name(label=None):
 
 
 def default_launch_log(env):
-    """Launcher log written by desktop-run.sh, preferring the active workspace."""
-    candidates = []
+    """Newest launcher log: desktop-run.sh for menu launches, run.sh for terminal ones.
+
+    The active workspace wins over the checkout; inside one root the most
+    recently written log belongs to the launch being reported."""
+    roots = []
     workspace = env.get('DARLING_WORKSPACE')
     if workspace:
-        candidates.append(Path(workspace) / 'build/desktop-launch.log')
-    candidates.append(CHECKOUT / 'build/desktop-launch.log')
-    candidates.append(CHECKOUT / 'build/lol-launch.log')
-    return next((path for path in candidates if path.is_file()), candidates[0])
+        roots.append(Path(workspace))
+    roots.append(CHECKOUT)
+    for root in roots:
+        found = [path for path in (root / 'build/desktop-launch.log', root / 'build/lol-launch.log')
+                 if path.is_file()]
+        if found:
+            return max(found, key=lambda path: path.stat().st_mtime)
+    return roots[0] / 'build/desktop-launch.log'
 
 
 def build(prefix, out_dir, launch_log=None, label=None, redact=True, all_processes=False,

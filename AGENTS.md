@@ -79,7 +79,7 @@ guest probes; do not run the guest probes on your own.
 - `scripts/common.py` owns `REGIONS` and `LOCALES`. `scripts/install-native.sh`
   and `scripts/create-shortcuts.sh` keep copies of those lists in sync.
 - `scripts/run.sh` is a thin launcher: it accepts no arguments, reads
-  `RCLOL_GAMEMODE`, runs `configure.py`, and delegates to the rendered
+  `RCLOL_GAMEMODE` and `RCLOL_LAUNCH_LOG`, runs `configure.py`, and delegates to the rendered
   `build/runtime/tools/run-riot-client.sh`. Put launch behavior and flags in
   `tools/run-riot-client.sh`, not in `run.sh`.
 - `upstream/manifest.json` pins every upstream revision; `scripts/prepare.py`
@@ -114,7 +114,7 @@ guest probes; do not run the guest probes on your own.
 | `scripts/configure.py` | Render local paths, region and locale into `build/config.json` and `build/runtime/tools/*` |
 | `scripts/install-runtime.sh` | Install the paired per-user runtime overlays; never copies game files |
 | `scripts/update.sh` | After `git pull`: re-apply changed patches, rebuild and reinstall the runtime; report the FFmpeg ABI the AV wrappers are rebuilt against; stops a Toolbox container it started |
-| `scripts/run.sh` | Thin launcher: no arguments, optional `gamemoderun`, delegates to `run-riot-client.sh` |
+| `scripts/run.sh` | Thin launcher: no arguments, optional `gamemoderun`, terminal output copy in `build/lol-launch.log`, delegates to `run-riot-client.sh` |
 | `scripts/installer.sh` | Run Riot's installer inside the prefix for one region code |
 | `scripts/uninstall.sh` | Remove Riot software from the prefix; destructive; keeps the Darling runtime |
 | `scripts/clean-prefix.sh` | Back up and clean prefix logs/local config and regenerate synthetic platform identity; keeps runtime and game |
@@ -158,8 +158,8 @@ guest probes; do not run the guest probes on your own.
 
 `scripts/run.sh` takes no options. The launcher reads environment variables in
 `tools/run-riot-client.sh` (rendered to `build/runtime/tools/run-riot-client.sh`),
-`tools/session-supervisor.py`, `tools/exec-guest.py` and, for `RCLOL_GAMEMODE`,
-`scripts/run.sh`. The shortcut manager prints the full reference
+`tools/session-supervisor.py`, `tools/exec-guest.py` and, for `RCLOL_GAMEMODE`
+and `RCLOL_LAUNCH_LOG`, `scripts/run.sh`. The shortcut manager prints the full reference
 (`scripts/create-shortcuts.sh`); `docs/SETUP.md` and
 `docs/TROUBLESHOOTING.md` document individual flags and their failures.
 
@@ -169,6 +169,7 @@ guest probes; do not run the guest probes on your own.
 | `RCLOL_LOCALE` | configured locale | client language passed as `--locale` |
 | `RCLOL_PLATFORM_PROFILE` | `compat` | hardware presentation: `compat` or `host` |
 | `RCLOL_GAMEMODE` | `auto` | run under `gamemoderun` when installed; `0` disables |
+| `RCLOL_LAUNCH_LOG` | `1` | a terminal launch also writes its output to `build/lol-launch.log` for `tools/crash-report.py`; `0` disables |
 | `RCLOL_CLEAN_ON_EXIT` | `1` | `0` keeps the runtime running after the clients exit |
 | `RCLOL_STOP_AFTER_CLIENT_SECONDS` | `60` | stop after the last client window with no game |
 | `RCLOL_STOP_TOOLBOX` | `1` | `0` leaves the Toolbox container running after the session |

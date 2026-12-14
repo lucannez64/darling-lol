@@ -161,6 +161,21 @@ class HelperTests(unittest.TestCase):
             log.write_text('launcher output\n')
             self.assertEqual(crash_report.default_launch_log({'DARLING_WORKSPACE': folder}), log)
 
+    def test_default_launch_log_takes_newest_launch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder)
+            menu = workspace / 'build/desktop-launch.log'
+            terminal = workspace / 'build/lol-launch.log'
+            menu.parent.mkdir()
+            menu.write_text('menu launch\n')
+            terminal.write_text('terminal launch\n')
+            os.utime(menu, (1000, 1000))
+            os.utime(terminal, (2000, 2000))
+            env = {'DARLING_WORKSPACE': folder}
+            self.assertEqual(crash_report.default_launch_log(env), terminal)
+            os.utime(menu, (3000, 3000))
+            self.assertEqual(crash_report.default_launch_log(env), menu)
+
     def test_human_size(self):
         self.assertEqual(crash_report.human_size(512), '512 B')
         self.assertEqual(crash_report.human_size(2048), '2 KiB')

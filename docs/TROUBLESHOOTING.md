@@ -19,6 +19,12 @@ darling-lol --report                # ~/.cache/darling-lol/reports/*.tar.gz
 darling-lol --perf                  # frame pacing from the game's own logs
 ```
 
+When both stdout and stderr go to the terminal, `scripts/run.sh` also saves
+them in `build/lol-launch.log` (mode 0600), replacing the previous terminal
+log. Set `RCLOL_LAUNCH_LOG=0` to skip this copy. The report uses the most
+recently modified terminal or desktop log in the active workspace. Review
+logs for private information before sharing them.
+
 The crash bundle contains the doctor checks, the runtime/client/zombie process
 table, the runtime and launcher log tails, graphics kernel messages, display
 state and recent core dumps. It also includes the tails of the newest Riot
