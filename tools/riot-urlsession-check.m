@@ -3,22 +3,37 @@
 #import <dispatch/dispatch.h>
 #include <stdio.h>
 #include <string.h>
+#include <signal.h>
+#include <unistd.h>
+static void broken_pipe(int sig) {
+    const char message[] = "FAIL SIGPIPE\n";
+    write(STDERR_FILENO, message, sizeof(message) - 1);
+    _exit(128 + sig);
+}
 static NSString *probeURL;
 static NSString *failureURL;
 
-static int session_check(NSString *url, int cancelled) {
+enum ExpectedResponse { Payload, Cancelled, Refused, TLSAlert };
+static int session_check(NSString *url, enum ExpectedResponse expected) {
+    printf("SESSION_CHECK expected=%d\n", expected);
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block int ok = 0;
     __block int callbacks = 0;
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:[NSURL URLWithString:url] completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         __sync_add_and_fetch(&callbacks, 1);
-        if (cancelled == 1) ok = error && [error code] == NSURLErrorCancelled;
-        else if (cancelled == 2) ok = error != nil;
+        if (expected == Cancelled) ok = error && [error code] == NSURLErrorCancelled;
+        else if (expected == Refused) ok = error && [[error domain] isEqualToString:NSURLErrorDomain] &&
+                                         [error code] == NSURLErrorCannotConnectToHost;
+        else if (expected == TLSAlert) {
+            ok = error && [[error domain] isEqualToString:NSURLErrorDomain] &&
+                 [error code] == NSURLErrorSecureConnectionFailed;
+            if (!ok) printf("TLS unexpected error code=%ld\n", (long)[error code]);
+        }
         else ok = !error && [data length] == 18 && memcmp([data bytes], "darling-session-ok", 18) == 0 && [(NSHTTPURLResponse *)response statusCode] == 200;
         dispatch_semaphore_signal(sem);
     }];
     if (!task || [task state] != NSURLSessionTaskStateSuspended) return 1;
-    if (cancelled == 1) { [task cancel]; [task cancel]; }
+    if (expected == Cancelled) { [task cancel]; [task cancel]; }
     [task resume]; [task resume];
     if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC))) { printf("TIMEOUT\n"); return 2; }
     if (!ok || callbacks != 1 || [task state] != NSURLSessionTaskStateCompleted) {printf("FAIL callback=%d ok=%d\n",callbacks,ok);return 3;}
@@ -77,15 +92,30 @@ static int queue_check(void) {
     return 0;
 }
 int main(int argc, const char **argv) { @autoreleasepool {
- if (argc != 3) { puts("Usage: probe <loopback-success-url> <loopback-error-url>"); return 64; }
+ setvbuf(stdout, NULL, _IONBF, 0);
+ signal(SIGPIPE, broken_pipe);
+ if (argc == 3 && !strcmp(argv[1], "--refusal")) {
+     NSString *url = [NSString stringWithUTF8String:argv[2]];
+     // Repeated attempts expose premature writable callbacks on fresh sockets.
+     for (int i = 0; i < 32; ++i) {
+         if (session_check(url, Refused)) return 3;
+     }
+     puts("REFUSAL_PASS count=32");
+     return 0;
+ }
+ if (argc != 3 && argc != 4) { puts("Usage: probe <loopback-success-url> <loopback-error-url|--> [tls-alert-url]"); return 64; }
  probeURL = [NSString stringWithUTF8String:argv[1]];
  failureURL = [NSString stringWithUTF8String:argv[2]];
- for (int i=0;i<5;i++) if (session_check(probeURL,0)) return 1;
- if (session_check(probeURL,1)) return 2;
- if (session_check(failureURL,2)) return 3;
+ for (int i=0;i<5;i++) if (session_check(probeURL,Payload)) return 1;
+ if (session_check(probeURL,Cancelled)) return 2;
+ if (strcmp(argv[2], "--") && session_check(failureURL,Refused)) return 3;
+ if (argc == 4) {
+     if (session_check([NSString stringWithUTF8String:argv[3]],TLSAlert)) return 7;
+     puts("TLS_ALERT_PASS");
+ }
  [[NSURLSession sharedSession] finishTasksAndInvalidate];
  [[NSURLSession sharedSession] invalidateAndCancel];
- if (session_check(probeURL,0)) { puts("SHARED_SESSION_FAIL"); return 5; }
+ if (session_check(probeURL,Payload)) { puts("SHARED_SESSION_FAIL"); return 5; }
  puts("SHARED_SESSION_PASS: invalidation leaves singleton usable");
  if (queue_check()) { puts("QUEUE_FAIL"); return 6; }
  if (lifecycle_check(0) || lifecycle_check(1)) { puts("LIFECYCLE_FAIL"); return 4; }
