@@ -23,6 +23,13 @@ def added(path):
 
 
 class CFNetworkHTTPS(unittest.TestCase):
+    def test_connect_starts_before_run_loop_registration(self):
+        section = PATCH.read_text().split('@@ _SocketStreamConnect_NoLock(', 1)[1].split('\n@@', 1)[0]
+        current = '\n'.join(line[1:] for line in section.splitlines() if line.startswith((' ', '+')))
+        self.assertEqual(current.count('_CFTypeScheduleOnMultipleRunLoops('), 1)
+        self.assertLess(current.index('CFSocketConnectToAddress('),
+                        current.index('_CFTypeScheduleOnMultipleRunLoops('))
+
     def test_negotiated_streams_offer_tls12(self):
         lines = added('src/Stream/CFSocketStream.c')
         self.assertTrue(any('SSLSetProtocolVersionMax(security, kTLSProtocol12)' in line for line in lines))

@@ -68,10 +68,38 @@ index 91c0d0f..d6e3daf 100644
  			NULL,							// equal
  			NULL,							// hash
 diff --git a/src/Stream/CFSocketStream.c b/src/Stream/CFSocketStream.c
-index 05e8e4c..8d334e5 100644
+index 05e8e4c..b448e3f 100644
 --- a/src/Stream/CFSocketStream.c
 +++ b/src/Stream/CFSocketStream.c
-@@ -6277,7 +6277,11 @@ _SocketStreamSecuritySetInfo_NoLock(_CFSocketStreamContext* ctxt, CFDictionaryRe
+@@ -3147,12 +3147,12 @@ _SocketStreamConnect_NoLock(_CFSocketStreamContext* ctxt, CFDataRef address) {
+ 	Boolean result = FALSE;
+ 	CFArrayRef loops[3] = {ctxt->_readloops, ctxt->_writeloops, ctxt->_sharedloops};
+ 	
+-	/* Now schedule the socket on all loops and modes */
+-	for (i = 0; i < (sizeof(loops) / sizeof(loops[0])); i++)
+-		_CFTypeScheduleOnMultipleRunLoops(ctxt->_socket, loops[i]);
+-		
+ 	/* Start the connect */
+ 	if ((result = (CFSocketConnectToAddress(ctxt->_socket, address, -1.0) == kCFSocketSuccess))) {
++		/* Linux can report an unconnected socket writable. Register only
++		 * after connect starts so readiness belongs to this attempt. */
++		for (i = 0; i < (sizeof(loops) / sizeof(loops[0])); i++)
++			_CFTypeScheduleOnMultipleRunLoops(ctxt->_socket, loops[i]);
+ 		
+ 		memset(&ctxt->_error, 0, sizeof(ctxt->_error));
+ 		
+@@ -3168,10 +3168,6 @@ _SocketStreamConnect_NoLock(_CFSocketStreamContext* ctxt, CFDataRef address) {
+ 			ctxt->_error.domain = kCFStreamErrorDomainPOSIX;
+ 		}
+ 		
+-		/* Remove the socket from all the schedules. */
+-		for (i = 0; i < (sizeof(loops) / sizeof(loops[0])); i++)
+-			_CFTypeUnscheduleFromMultipleRunLoops(ctxt->_socket, loops[i]);
+-		
+ 		/* Invalidate the socket; never to be used again. */
+ 		_CFTypeInvalidate(ctxt->_socket);
+ 		
+@@ -6277,7 +6273,11 @@ _SocketStreamSecuritySetInfo_NoLock(_CFSocketStreamContext* ctxt, CFDictionaryRe
  		
  		/* Figure out the correct security level to set and set it. */
          value = CFDictionaryGetValue(settings, kCFStreamSSLLevel);
