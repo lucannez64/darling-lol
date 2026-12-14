@@ -23,6 +23,7 @@ sources in `tools/` and `scripts/`, never the generated copies.
 |---|---|
 | `run.sh` | Thin launch wrapper: takes no arguments, optionally uses `gamemoderun`, keeps a terminal launch's output in `build/lol-launch.log` (`RCLOL_LAUNCH_LOG=0` turns it off), delegates to the rendered `run-riot-client.sh`. |
 | `desktop-run.sh` | Menu entry: logs to `build/desktop-launch.log`, then runs `run.sh`. |
+| `watch-helper-exits.py` | Optional Linux observer for Riot Client helper roles, exit codes and signals. Run in a separate terminal before launch. |
 | `launch-shortcut.sh` | Menu first run: installs the client when missing, otherwise hands off to `desktop-run.sh`. |
 | `create-desktop-entry.sh` | Non-interactive launcher, icon and opt-in GNOME window entries. |
 | `create-shortcuts.sh` | Interactive shortcut manager: name, window entries, launch flags, icon and Toolbox target. |

@@ -38,6 +38,23 @@ machine, session and account IDs, game names and e-mail addresses in log tails (
 unless you pass `--no-redact`. Other log text is copied verbatim, so skim the
 bundle before sharing it.
 
+### Checking a Riot Client helper exit
+
+If the launcher reports that Chromium's network service crashed or was
+terminated, run `python3 scripts/watch-helper-exits.py` before the next
+launch. Wait for `Watching helper starts and exits`, then run `./scripts/run.sh`
+from a second terminal in the same checkout and container. Press Ctrl+C in
+the watcher terminal when done. The watcher prints timestamps, process IDs,
+helper roles and exit results. It does not print command lines or signal the
+client. Its output stays in that terminal and is separate from the crash report.
+
+Look for `role=network`. An `exit=` value is the process exit code and
+`signal=` is the terminating Linux signal number. The watcher needs Linux
+x86-64, Python with `pidfd_open` and kernel support for `PIDFD_INFO_EXIT`.
+It checks for helpers when Darling writes to `/tmp/rclol-game-decisions.log`
+and can miss short-lived processes. A missing line or unavailable status
+does not establish a clean exit.
+
 The doctor also warns about diagnostic switches left on (for example
 `/tmp/rclol-input-trace`, `/tmp/metal-debug-waits` or `RCLOL_*_TRACE`
 variables), non-default tuning files, `kernel.perf_event_paranoid > 2`, a
