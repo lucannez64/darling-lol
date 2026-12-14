@@ -18,6 +18,7 @@ STUB = '''#!/bin/sh
 printf '%s\\n' "$*" >> "${BUILD_STUB_LOG:?}"
 printf '%s\\n' "$PWD" >> "${BUILD_STUB_LOG:?}.pwd"
 case "$*" in
+  *llvm_tools.py*compilers*) printf '%s\\n' "${BUILD_STUB_CC:-/usr/bin/clang}" "${BUILD_STUB_CXX:-/usr/bin/clang++}" "${BUILD_STUB_CFLAGS:-}" "${BUILD_STUB_CXXFLAGS:-}"; exit "${BUILD_STUB_COMPILERS_STATUS:-0}" ;;
   *build-configure-stamp.py*check*) [ "${BUILD_STUB_STAMP_CURRENT:-0}" = 1 ] || exit 1 ;;
   *darling-build-stamp.py*check*) [ "${BUILD_STUB_BUILD_CURRENT:-0}" = 1 ] || exit 1 ;;
 esac
@@ -184,6 +185,67 @@ class BuildCacheWarningTests(unittest.TestCase):
         result = self.run_build()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(cache.exists())
+
+    def test_configures_with_the_resolved_clang(self):
+        self.env['BUILD_STUB_CC'] = '/opt/llvm/bin/clang-19'
+        self.env['BUILD_STUB_CXX'] = '/opt/llvm/bin/clang++-19'
+        result = self.run_build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        configure = [line for line in self.log.read_text().splitlines() if line.startswith('-S ')]
+        self.assertEqual(len(configure), 1, configure)
+        self.assertIn('-DCMAKE_C_COMPILER=/opt/llvm/bin/clang-19', configure[0])
+        self.assertIn('-DCMAKE_CXX_COMPILER=/opt/llvm/bin/clang++-19', configure[0])
+
+    def test_forwards_extra_compiler_flags_from_cc_and_cxx(self):
+        self.env['BUILD_STUB_CC'] = '/opt/llvm/bin/clang-19'
+        self.env['BUILD_STUB_CXX'] = '/opt/llvm/bin/clang++-19'
+        self.env['BUILD_STUB_CFLAGS'] = '--gcc-toolchain=/opt/gcc'
+        self.env['BUILD_STUB_CXXFLAGS'] = '-fcolor-diagnostics'
+        result = self.run_build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        configure = [line for line in self.log.read_text().splitlines() if line.startswith('-S ')]
+        self.assertEqual(len(configure), 1, configure)
+        self.assertIn('-DCMAKE_C_FLAGS=-O3 -march=native -mtune=generic -pipe --gcc-toolchain=/opt/gcc', configure[0])
+        self.assertIn('-DCMAKE_CXX_FLAGS=-O3 -march=native -mtune=generic -pipe -fcolor-diagnostics', configure[0])
+
+    def test_missing_clang_stops_before_cmake(self):
+        self.env['BUILD_STUB_COMPILERS_STATUS'] = '1'
+        result = self.run_build()
+        self.assertNotEqual(result.returncode, 0)
+        argv = self.log.read_text().splitlines()
+        self.assertFalse(any(line.startswith('-S ') for line in argv), argv)
+
+    def test_drops_a_cache_configured_with_gcc(self):
+        """Issue #409: a cache holding /usr/bin/cc must not survive the switch to clang."""
+        self.write_cache('CMAKE_C_COMPILER:FILEPATH=/nao/existe/cc',
+                         'CMAKE_CXX_COMPILER:FILEPATH=/nao/existe/c++')
+        detection = self.cache.parent / 'CMakeFiles/3.31.6'
+        detection.mkdir(parents=True)
+        (detection / 'CMakeCCompiler.cmake').write_text('set(CMAKE_C_COMPILER "/nao/existe/cc")\n')
+        target = self.cache.parent / 'CMakeFiles/keep.dir'
+        target.mkdir()
+        self.env['BUILD_STUB_STAMP_CURRENT'] = '1'
+        result = self.run_build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('reconfiguring with /usr/bin/clang / /usr/bin/clang++', result.stderr)
+        self.assertFalse(self.cache.exists())
+        self.assertFalse(detection.exists())
+        self.assertTrue(target.exists())
+
+    def test_keeps_a_cache_configured_with_the_same_clang(self):
+        folder = self.cache.parent.parent / 'toolchain'
+        folder.mkdir(parents=True)
+        for name in ('clang', 'clang++'):
+            (folder / name).write_text('#!/bin/sh\n')
+            (folder / (name + '-link')).symlink_to(folder / name)
+        self.write_cache(f'CMAKE_C_COMPILER:FILEPATH={folder}/clang-link',
+                         f'CMAKE_CXX_COMPILER:FILEPATH={folder}/clang++-link')
+        self.env['BUILD_STUB_CC'] = str(folder / 'clang')
+        self.env['BUILD_STUB_CXX'] = str(folder / 'clang++')
+        result = self.run_build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('reconfiguring with', result.stderr)
+        self.assertTrue(self.cache.exists())
 
 
 if __name__ == '__main__':

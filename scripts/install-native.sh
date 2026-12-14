@@ -36,6 +36,16 @@ readonly -a LOCALES=(
   vi_VN zh_CN zh_MY zh_TW
 )
 
+# Supported FFmpeg releases as 'release:avcodec/avformat/avutil/swresample' ABI
+# majors. FFmpeg 7 is what Debian 13 (trixie) ships; 8 and 9 are what Fedora,
+# Arch, Debian 14 and Ubuntu 26.04 ship. The AudioToolbox audio converter
+# compiles against all three (LIBAVCODEC_VERSION_MAJOR >= 61).
+FFMPEG_ABI_SETS=(
+  '7:61/61/59/5'
+  '8:62/62/60/6'
+  '9:63/63/61/7'
+)
+
 VERBOSE=0
 USE_TOOLBOX=0
 CONTAINER_INSTALL=0
@@ -43,7 +53,9 @@ INSIDE_TOOLBOX=0
 CONTAINER_BACKEND=''
 TOOLBOX_RELEASE=''
 # 1 when the hidden League/Riot Client window entries were requested
-# (--window-entries or DARLING_LOL_WINDOW_ENTRIES=1); never created by default.
+# (--window-entries or DARLING_LOL_WINDOW_ENTRIES=1); never created by default,
+# because they carry third-party product names (docs/COMPLIANCE.md).
+# --no-window-entries or DARLING_LOL_WINDOW_ENTRIES=0 turn them off again.
 WINDOW_ENTRIES=0
 if [[ ${DARLING_LOL_WINDOW_ENTRIES:-0} == 1 ]]; then WINDOW_ENTRIES=1; fi
 YES=0
@@ -61,6 +73,8 @@ LOCALE=''
 LOCALE_EXPLICIT=0
 BG_PID=''
 SUDO_PID=''
+DIGEST_CACHE=''
+WORKER_PIDS=()
 
 # Distrobox comes first: its init also creates /run/.toolboxenv, so only
 # CONTAINER_ID (set by distrobox create/enter) tells the two apart.
@@ -129,6 +143,18 @@ cleanup() {
   fi
   if [[ -n $SUDO_PID ]]; then
     kill "$SUDO_PID" 2>/dev/null || true
+  fi
+  if (( ${#WORKER_PIDS[@]} )); then
+    local worker_pid
+    for worker_pid in "${WORKER_PIDS[@]}"; do
+      kill_tree "$worker_pid"
+      wait "$worker_pid" 2>/dev/null || true
+    done
+    WORKER_PIDS=()
+  fi
+  if [[ -n $DIGEST_CACHE ]]; then
+    rm -f -- "$DIGEST_CACHE" 2>/dev/null || true
+    DIGEST_CACHE=''
   fi
   if [[ -t 1 ]]; then
     printf '\e[?25h'
@@ -269,6 +295,8 @@ Options:
       --window-entries  Also create hidden desktop entries that name and icon the
                       League client, game and Riot Client windows in the GNOME
                       overview (off by default; the launcher itself stays neutral)
+      --no-window-entries  Do not create them (the default); overrides
+                      DARLING_LOL_WINDOW_ENTRIES=1
   -h, --help          Show this help
 
 Environment:
@@ -292,6 +320,7 @@ parse_args() {
       -t|--toolbox) USE_TOOLBOX=1 ;;
       -y|--yes) YES=1 ;;
       --window-entries) WINDOW_ENTRIES=1 ;;
+      --no-window-entries) WINDOW_ENTRIES=0 ;;
       --no-confirm) NO_CONFIRM=1 ;;
       --region)
         (( $# >= 2 )) || fail '--region requires a value.'
@@ -323,6 +352,18 @@ parse_args() {
   fi
 }
 
+# The first error lines a failed step wrote to the log after byte offset $1. The
+# build runs make in parallel, so the compiler error that stopped it usually sits
+# far above the last lines, behind targets that kept building after it. Only
+# diagnostics count ("file:1:2: error: ..."): a Foundation warning that names a
+# selector such as range:error: is not an error.
+step_errors() {
+  local offset=$1
+  [[ -f $LOG ]] || return 0
+  tail -c +"$((offset + 1))" "$LOG" 2>/dev/null \
+    | grep -E -m 12 '(^|: )(fatal )?[Ee]rror: |^ERROR: |CMake Error|\*\*\* \[' || true
+}
+
 run() {
   local description=$1
   local rc=0
@@ -330,8 +371,12 @@ run() {
   local elapsed
   local frame=0
   local spin=0
+  local log_offset=0
+  local errors
 
   shift
+  # The log keeps earlier runs; only what this step writes counts as its errors.
+  if [[ -f $LOG ]]; then log_offset=$(wc -c <"$LOG"); fi
 
   if (( VERBOSE )); then
     printf '\n%s%s %s%s\n' "$BOLD$CYAN" "$ICON_INFO" "$description" "$RESET"
@@ -362,6 +407,10 @@ run() {
   if (( rc != 0 )); then
     printf '%s%s%s %s\n' "$RED" "$ICON_ERR" "$RESET" "$description" >&2
     if (( ! VERBOSE )); then
+      errors=$(step_errors "$log_offset")
+      if [[ -n $errors ]]; then
+        printf '\n%sFirst errors:%s\n%s\n' "$BOLD" "$RESET" "$errors" >&2
+      fi
       printf '\n%sLast log lines:%s\n' "$BOLD" "$RESET" >&2
       tail -n 25 "$LOG" >&2 || true
       printf '\nFull log: %s\n' "$LOG" >&2
@@ -378,16 +427,18 @@ keep_sudo_alive() {
   # Passwordless sudo needs no cached credential. `sudo -v` can still ask for
   # a password there: distrobox grants NOPASSWD only for the root runas, and
   # sudo's default verifypw=all wants every matching rule to be passwordless.
-  if sudo -n true 2>/dev/null; then
-    return 0
+  # A credential cached before the script started also passes `sudo -n true`
+  # but expires during the build, so the refresh loop runs either way; under
+  # NOPASSWD it is harmless.
+  if ! sudo -n true 2>/dev/null; then
+    sudo -v || fail 'sudo authentication failed.'
   fi
-  sudo -v || fail 'sudo authentication failed.'
   (
     while kill -0 "$$" 2>/dev/null; do
       sudo -n true 2>/dev/null || exit
       sleep 50
     done
-  ) &
+  ) </dev/null >/dev/null 2>&1 &
   SUDO_PID=$!
 }
 
@@ -455,13 +506,17 @@ detect_distribution() {
         [[ $ver_major =~ ^[0-9]+$ ]] && (( ver_major >= 26 )) ||
           fail 'Ubuntu 26.04 or newer is required (FFmpeg 8 or 9).'
       elif [[ $os_id == debian ]]; then
+        # Debian 13 (trixie) ships FFmpeg 7, which the AudioToolbox converter
+        # supports through its LIBAVCODEC_VERSION_MAJOR >= 61 path; 12
+        # (bookworm) ships FFmpeg 5, which it does not. verify_ffmpeg still
+        # checks the ABI set actually installed.
         if [[ $ver_major =~ ^[0-9]+$ ]]; then
-          (( ver_major >= 14 )) ||
-            fail 'Debian 14 (forky) or newer is required (FFmpeg 8 or 9).'
+          (( ver_major >= 13 )) ||
+            fail 'Debian 13 (trixie) or newer is required (FFmpeg 7, 8 or 9).'
         else
           case "$os_codename" in
-            forky|sid) ;;
-            *) fail 'Debian 14 (forky) or newer is required (FFmpeg 8 or 9).' ;;
+            trixie|forky|sid) ;;
+            *) fail 'Debian 13 (trixie) or newer is required (FFmpeg 7, 8 or 9).' ;;
           esac
         fi
       else
@@ -470,7 +525,7 @@ detect_distribution() {
       FAMILY=debian
       ;;
     *)
-      fail 'Supported distributions: Fedora 44+, Arch Linux (and Artix), Debian 14+ and Ubuntu 26.04+.'
+      fail 'Supported distributions: Fedora 44+, Arch Linux (and Artix), Debian 13+ and Ubuntu 26.04+.'
       ;;
   esac
 
@@ -478,7 +533,7 @@ detect_distribution() {
     fedora)
       PACKAGE_MANAGER=dnf
       PACKAGES=(
-        gcc gcc-c++ make cmake ninja-build clang lld llvm llvm-devel
+        gcc gcc-c++ make cmake clang lld llvm llvm-devel
         bison flex git git-lfs curl unzip ca-certificates
         python3 python3-pip python3-devel
         pkgconf-pkg-config glibc-devel glibc-devel.i686
@@ -513,12 +568,13 @@ detect_distribution() {
     debian)
       PACKAGE_MANAGER=apt-get
       PACKAGES=(
-        build-essential cmake make ninja-build clang lld llvm-dev llvm-runtime
+        build-essential cmake make clang lld llvm-dev llvm-runtime
         bison flex xz-utils libfuse-dev libudev-dev pkg-config libc6-dev-i386
         libcap2-bin git git-lfs curl unzip ca-certificates python3 python3-dev
-        python3-venv python3-pip libglu1-mesa-dev libcairo2-dev
-        libgl1-mesa-dev libtiff-dev libfreetype6-dev libxml2-dev
-        libegl1-mesa-dev libfontconfig1-dev libbsd-dev libxrandr-dev
+        python3-venv python3-pip 'libglu1-mesa-dev|libglu-dev' libcairo2-dev
+        'libgl1-mesa-dev|libgl-dev' libtiff-dev 'libfreetype-dev|libfreetype6-dev'
+        libxml2-dev
+        'libegl1-mesa-dev|libegl-dev' libfontconfig1-dev libbsd-dev libxrandr-dev
         libxcursor-dev libgif-dev libpulse-dev libavformat-dev
         libavcodec-dev libavutil-dev libswresample-dev libdbus-1-dev libxkbfile-dev
         libssl-dev libvulkan-dev libcurl4-openssl-dev libedit-dev
@@ -603,7 +659,8 @@ darling_footprint_kib() {
 }
 
 gib_display() {
-  awk -v kib="$1" 'BEGIN { printf "%.1f", kib / 1024 / 1024 }'
+  # The messages are English; keep a decimal point under locales such as es_ES.
+  LC_ALL=C awk -v kib="$1" 'BEGIN { printf "%.1f", kib / 1024 / 1024 }'
 }
 
 preflight() {
@@ -721,18 +778,98 @@ check_toolbox_support() {
   check_podman_storage_space
 }
 
+# RPM Fusion's ffmpeg-libs conflicts with Fedora's libav*-free libraries, so
+# the *-free-devel packages cannot be installed next to it (issue #399).
+# RPM Fusion's ffmpeg-devel ships the same pkg-config modules instead.
+fedora_has_rpmfusion_ffmpeg() {
+  [[ $FAMILY == fedora ]] && rpm -q ffmpeg-libs >/dev/null 2>&1
+}
+
+# Swap the Fedora *-free-devel FFmpeg packages for ffmpeg-devel when RPM
+# Fusion's ffmpeg-libs is installed. verify_ffmpeg still checks the ABI.
+use_installed_ffmpeg_devel() {
+  fedora_has_rpmfusion_ffmpeg || return 0
+  local package kept=()
+  for package in "${PACKAGES[@]}"; do
+    case "$package" in
+      libavcodec-free-devel|libavformat-free-devel|libavutil-free-devel|libswresample-free-devel) ;;
+      *) kept+=("$package") ;;
+    esac
+  done
+  PACKAGES=("${kept[@]}" ffmpeg-devel)
+}
+
+# 0 when $1 is an upstream FFmpeg release listed in FFMPEG_ABI_SETS.
+ffmpeg_release_supported() {
+  local set_entry
+  for set_entry in "${FFMPEG_ABI_SETS[@]}"; do
+    [[ ${set_entry%%:*} == "$1" ]] && return 0
+  done
+  return 1
+}
+
+# 'FFmpeg 7 (ABI 61), FFmpeg 8 (ABI 62) or FFmpeg 9 (ABI 63)' from the table.
+ffmpeg_supported_releases() {
+  local set_entry parts=() avcodec
+  for set_entry in "${FFMPEG_ABI_SETS[@]}"; do
+    avcodec=${set_entry#*:}
+    parts+=("FFmpeg ${set_entry%%:*} (ABI ${avcodec%%/*})")
+  done
+  local last=${parts[-1]}
+  unset 'parts[-1]'
+  if (( ${#parts[@]} )); then
+    local joined
+    printf -v joined '%s, ' "${parts[@]}"
+    printf '%s or %s\n' "${joined%, }" "$last"
+  else
+    printf '%s\n' "$last"
+  fi
+}
+
+# 0 when apt knows an installation candidate for package $1.
+apt_has_candidate() {
+  local candidate
+  candidate=$(LC_ALL=C apt-cache policy -- "$1" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)
+  [[ -n $candidate && $candidate != '(none)' ]]
+}
+
+# Debian renames development packages across releases: the Mesa stubs became
+# libgl-dev/libegl-dev/libglu-dev and libfreetype6-dev became libfreetype-dev,
+# with transitional packages that exist in some releases only. The Debian list
+# writes those as 'preferred|fallback' entries; keep the first name apt can
+# install so one list covers trixie, forky and sid. When apt knows none of the
+# alternatives, the first stays so apt-get names it in its own error.
+resolve_debian_alternatives() {
+  local package name resolved=() picked
+  for package in "${PACKAGES[@]}"; do
+    if [[ $package != *'|'* ]]; then
+      resolved+=("$package")
+      continue
+    fi
+    picked=''
+    while IFS= read -r name; do
+      [[ -n $name ]] || continue
+      if [[ -z $picked ]] && apt_has_candidate "$name"; then picked=$name; fi
+    done <<<"${package//|/$'\n'}"
+    if [[ -z $picked ]]; then picked=${package%%|*}; fi
+    resolved+=("$picked")
+  done
+  PACKAGES=("${resolved[@]}")
+}
+
 check_repo_ffmpeg() {
-  local candidate='' upstream='' major=''
+  local candidate='' upstream='' major='' devel=libavcodec-free-devel
 
   case "$FAMILY" in
     fedora)
-      candidate=$(dnf repoquery --latest-limit=1 --qf '%{version}' libavcodec-free-devel 2>/dev/null | head -n 1 || true)
+      if fedora_has_rpmfusion_ffmpeg; then devel=ffmpeg-devel; fi
+      candidate=$(sudo dnf repoquery --latest-limit=1 --qf '%{version}' "$devel" 2>/dev/null | head -n 1 || true)
       if [[ -z $candidate ]]; then
-        candidate=$(rpm -q --qf '%{VERSION}' libavcodec-free-devel 2>/dev/null || true)
+        candidate=$(rpm -q --qf '%{VERSION}' "$devel" 2>/dev/null || true)
       fi
       ;;
     debian)
-      candidate=$(apt-cache policy libavcodec-dev 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)
+      candidate=$(LC_ALL=C apt-cache policy libavcodec-dev 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)
       if [[ $candidate == '(none)' ]]; then candidate=''; fi
       ;;
   esac
@@ -740,8 +877,8 @@ check_repo_ffmpeg() {
   if [[ -n $candidate ]]; then
     upstream=${candidate#*:}
     major=${upstream%%.*}
-    if [[ $major =~ ^[0-9]+$ ]] && (( major != 8 && major != 9 )); then
-      fail "Unsupported repository FFmpeg version '$candidate' (major $major). Darling-LoL requires FFmpeg 8 (ABI 62) or FFmpeg 9 (ABI 63). Update your distribution repositories before running this installer."
+    if [[ $major =~ ^[0-9]+$ ]] && ! ffmpeg_release_supported "$major"; then
+      fail "Unsupported repository FFmpeg version '$candidate' (major $major). Darling-LoL requires $(ffmpeg_supported_releases). Update your distribution repositories before running this installer."
     fi
   fi
 }
@@ -775,15 +912,45 @@ verify_ffmpeg() {
     esac
   done
 
-  if [[ $avcodec_major == 62 && $avformat_major == 62 && $avutil_major == 60 && $swresample_major == 6 ]]; then
-    return 0
-  fi
+  # One entry per supported FFmpeg release: avcodec/avformat/avutil/swresample
+  # ABI majors. FFmpeg 7 (Debian 13 trixie) is accepted because the
+  # AudioToolbox converter takes its LIBAVCODEC_VERSION_MAJOR >= 61 path there.
+  local set_entry
+  for set_entry in "${FFMPEG_ABI_SETS[@]}"; do
+    if [[ "$avcodec_major/$avformat_major/$avutil_major/$swresample_major" == "${set_entry#*:}" ]]; then
+      return 0
+    fi
+  done
 
-  if [[ $avcodec_major == 63 && $avformat_major == 63 && $avutil_major == 61 && $swresample_major == 7 ]]; then
-    return 0
-  fi
+  local expected=()
+  for set_entry in "${FFMPEG_ABI_SETS[@]}"; do
+    expected+=("FFmpeg ${set_entry%%:*} (${set_entry#*:})")
+  done
+  local joined
+  printf -v joined '%s, ' "${expected[@]}"
+  fail "Incompatible or mismatched FFmpeg libraries detected (${summary[*]}). Darling-LoL requires a consistent ${joined%, } installation. Align your FFmpeg development packages without downgrading unrelated system packages.$hint"
+}
 
-  fail "Incompatible or mismatched FFmpeg libraries detected (${summary[*]}). Darling-LoL requires a consistent FFmpeg 8 (62/62/60/6) or FFmpeg 9 (63/63/61/7) installation. Align your FFmpeg development packages without downgrading unrelated system packages.$hint"
+# Prints one line when the detected FFmpeg major is not the newest supported
+# one. The Darling AV wrappers bake the DT_SONAME of the library they were
+# generated from (libavcodec.so.61 for FFmpeg 7), so a later FFmpeg major
+# upgrade on the host needs scripts/update.sh to rebuild them.
+report_ffmpeg_soname_pin() {
+  command -v pkg-config >/dev/null 2>&1 || return 0
+  local version major
+  version=$(pkg-config --modversion libavcodec 2>/dev/null || true)
+  major=${version%%.*}
+  [[ $major =~ ^[0-9]+$ ]] || return 0
+  local newest=0 release='' set_entry entry_major
+  for set_entry in "${FFMPEG_ABI_SETS[@]}"; do
+    entry_major=${set_entry#*:}
+    entry_major=${entry_major%%/*}
+    if (( entry_major > newest )); then newest=$entry_major; fi
+    if [[ $entry_major == "$major" ]]; then release=${set_entry%%:*}; fi
+  done
+  if [[ -n $release ]] && (( major < newest )); then
+    info "FFmpeg $release detected: the Darling AV wrappers will bind libav*.so.${major} and friends. After an FFmpeg major upgrade on this host, re-run scripts/update.sh to regenerate them."
+  fi
 }
 
 install_toolbox() {
@@ -794,7 +961,13 @@ install_toolbox() {
   local args=(--no-confirm --region "$REGION" --locale "$LOCALE")
   if (( YES )); then args+=(--yes); fi
   if (( VERBOSE )); then args+=(--verbose); fi
-  if (( WINDOW_ENTRIES )); then args+=(--window-entries); fi
+  # Pass the choice either way, so DARLING_LOL_WINDOW_ENTRIES inherited by the
+  # container cannot override a --no-window-entries given outside it.
+  if (( WINDOW_ENTRIES )); then
+    args+=(--window-entries)
+  else
+    args+=(--no-window-entries)
+  fi
 
   # Forward the desktop-entry choice only when set: the inner installer treats
   # unset as "prompt" and 0 as "suppress the prompt without creating an entry".
@@ -880,7 +1053,13 @@ show_banner() {
   printf '\n%s%sDarling-LoL installer%s\n' "$BOLD" "$CYAN" "$RESET"
   printf '%s%s%s\n' "$DIM" "$distribution" "$RESET"
   printf '%sRiot Client region: %s%s\n' "$DIM" "$region_note" "$RESET"
-  printf '%sRiot Client locale: %s%s\n\n' "$DIM" "$locale_note" "$RESET"
+  printf '%sRiot Client locale: %s%s\n' "$DIM" "$locale_note" "$RESET"
+  if (( WINDOW_ENTRIES )); then
+    printf '%sGNOME window entries: yes (the overview names the client and game windows)%s\n\n' \
+      "$DIM" "$RESET"
+  else
+    printf '%sGNOME window entries: no%s\n\n' "$DIM" "$RESET"
+  fi
   printf '%sBuild dependencies will be installed and Darling-LoL will be compiled from source.%s\n\n' "$DIM" "$RESET"
 }
 
@@ -1061,7 +1240,12 @@ confirm_arch_upgrade() {
 install_packages() {
   case "$FAMILY" in
     fedora)
-      sudo dnf install -y "${PACKAGES[@]}" || return $?
+      use_installed_ffmpeg_devel
+      local dnf_opts=(install -y)
+      if (( INSIDE_TOOLBOX )); then
+        dnf_opts+=(--setopt=install_weak_deps=False)
+      fi
+      sudo dnf "${dnf_opts[@]}" "${PACKAGES[@]}" || return $?
       ;;
     arch)
       if (( IS_OMARCHY )); then
@@ -1080,6 +1264,7 @@ install_packages() {
       sudo pacman "${pacman_opts[@]}" -- "${PACKAGES[@]}" || return $?
       ;;
     debian)
+      resolve_debian_alternatives
       sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${PACKAGES[@]}" || return $?
       ;;
   esac
@@ -1099,6 +1284,41 @@ prepare_python_env() {
     build/venv/bin/python -m pip install --disable-pip-version-check -r requirements.txt
 }
 
+prepare_signing_tools() {
+  if [[ ! -x $TARGET_DIR/tools/dc-codesign/dc-codesign && -f $TARGET_DIR/tools/dc-codesign/Makefile ]]; then
+    make -s -C "$TARGET_DIR/tools/dc-codesign" dc-codesign ||
+      warning 'dc-codesign did not build (it needs the OpenSSL headers); signing will retry later.'
+  fi
+  if [[ -f $TARGET_DIR/tools/install-rcodesign.sh ]]; then
+    sh "$TARGET_DIR/tools/install-rcodesign.sh" >/dev/null ||
+      warning 'rcodesign could not be prepared ahead of time; signing will retry later.'
+  fi
+  return 0
+}
+
+prepare_host_tools() {
+  local py_pid sign_pid py_rc=0
+  prepare_python_env &
+  py_pid=$!
+  WORKER_PIDS=("$py_pid")
+  prepare_signing_tools &
+  sign_pid=$!
+  WORKER_PIDS=("$py_pid" "$sign_pid")
+  wait "$py_pid" || py_rc=$?
+  WORKER_PIDS=("$sign_pid")
+  wait "$sign_pid" || true
+  WORKER_PIDS=()
+  return "$py_rc"
+}
+
+init_digest_cache() {
+  DIGEST_CACHE=$(mktemp -- "${TMPDIR:-/tmp}/darling-lol-checkout-digest.XXXXXXXX" 2>/dev/null) || DIGEST_CACHE=''
+  if [[ -n $DIGEST_CACHE ]]; then
+    rm -f -- "$DIGEST_CACHE"
+    export RCLOL_CHECKOUT_DIGEST_CACHE="$DIGEST_CACHE"
+  fi
+}
+
 configure_project() {
   cd "$TARGET_DIR" &&
     python3 scripts/configure.py \
@@ -1109,7 +1329,7 @@ configure_project() {
 
 compile_project() {
   cd "$TARGET_DIR" &&
-    sh scripts/build.sh
+    RCLOL_SKIP_PREFLIGHT=1 RCLOL_SKIP_CONFIGURE=1 sh scripts/build.sh
 }
 
 ensure_no_active_session() {
@@ -1134,12 +1354,20 @@ PY
 }
 
 install_system_components() {
-  cd "$TARGET_DIR" &&
-    sudo cmake --install build/darling-src/build
+  cd "$TARGET_DIR" || return $?
+  sudo cmake --install build/darling-src/build || return $?
+  if [[ -f build/runtime/tools/darling-install-stamp.py ]]; then
+    python3 build/runtime/tools/darling-install-stamp.py --root "$TARGET_DIR" record ||
+      warning 'Install stamp not recorded; the next update reinstalls the system components.'
+  fi
 }
 
 install_user_runtime() {
   cd "$TARGET_DIR" &&
+    RCLOL_SKIP_PREFLIGHT=1 \
+    RCLOL_SKIP_CONFIGURE=1 \
+    RCLOL_SKIP_CMAKE_SUBTARGETS=1 \
+    RCLOL_SKIP_DARLINGSERVER_INSTALL=1 \
     sh scripts/install-runtime.sh
 }
 
@@ -1187,6 +1415,10 @@ sign_sdk_runtime() {
   info 'Signing Darling system components'
   if sudo env RCODESIGN="$rcodesign_bin" sh "$TARGET_DIR/tools/sign-darling-runtime.sh" --sdk --quiet; then
     success 'Signing Darling system components'
+    if [[ -f $TARGET_DIR/build/runtime/tools/sdk-sign-stamp.py ]]; then
+      python3 "$TARGET_DIR/build/runtime/tools/sdk-sign-stamp.py" --root "$TARGET_DIR" --sdk "$sdk_dir" record ||
+        warning 'Signing stamp not recorded; the next update signs the system components again.'
+    fi
   else
     warning "Base Darling SDK signing failed; re-run: sudo env RCODESIGN=\"$rcodesign_bin\" sh tools/sign-darling-runtime.sh --sdk"
   fi
@@ -1435,9 +1667,11 @@ main() {
 
   command -v python3 >/dev/null 2>&1 || fail 'Python 3 is required.'
   run 'Checking FFmpeg compatibility' verify_ffmpeg
+  report_ffmpeg_soname_pin
   run 'Running project preflight checks' python3 "$TARGET_DIR/scripts/preflight.py"
-  run 'Preparing Python environment' prepare_python_env
+  run 'Preparing Python and signing tools' prepare_host_tools
   run 'Configuring Darling-LoL' configure_project
+  init_digest_cache
   run 'Building Darling-LoL (this may take a while)' compile_project
   ensure_no_active_session
   run 'Installing Darling system components' install_system_components

@@ -4,6 +4,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -11,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(shutil.which('c++'), 'C++ compiler required')
 class AirReflectionMetadataTest(unittest.TestCase):
     def test_values_are_not_reinterpreted_as_keys(self):
-        patch = (ROOT / 'patches/metal--deps--indium.patch').read_text()
+        patch = patch_file('metal--deps--indium').read_text()
         section = patch.split('+    // Preserve AIR reflection metadata', 1)[1]
         section = section.split('\n+\n \n \t//\n \t// analyze parameters', 1)[0]
         scan = '\n'.join(line[1:] for line in section.splitlines() if line.startswith('+'))

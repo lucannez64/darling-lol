@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 23:40:22 +0200
+Subject: Extract tested runtime compatibility fixes from #41
+
+Origin: other, darling-lol pull request #44 (merged as a6c119ed0e34)
+Forwarded: no
+
+diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
+index fcff4616f90e51b56a0543cee031108b30add786..e2a8d5ef8853d5f15eec00dc6a78ae5806d66071 100644
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -927,15 +927,22 @@ kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size
+ };
+ 
+ kern_return_t mach_vm_page_info(vm_map_t map, mach_vm_address_t address, vm_page_info_flavor_t flavor, vm_page_info_t info, mach_msg_type_number_t* count) {
+-	dtape_stub_unsafe();
++	// Page accounting is not implemented; let the caller handle unsupported queries.
++	if (count) *count = 0;
++	return KERN_NOT_SUPPORTED;
+ };
+ 
+ kern_return_t mach_vm_page_query(vm_map_t map, mach_vm_offset_t offset, int* disposition, int* ref_count) {
+-	dtape_stub_unsafe();
++	// Page accounting is not implemented; let the caller handle unsupported queries.
++	if (disposition) *disposition = 0;
++	if (ref_count) *ref_count = 0;
++	return KERN_NOT_SUPPORTED;
+ };
+ 
+ kern_return_t mach_vm_page_range_query(vm_map_t map, mach_vm_offset_t address, mach_vm_size_t size, mach_vm_address_t dispositions_addr, mach_vm_size_t* dispositions_count) {
+-	dtape_stub_unsafe();
++	// Page accounting is not implemented; let the caller handle unsupported queries.
++	if (dispositions_count) *dispositions_count = 0;
++	return KERN_NOT_SUPPORTED;
+ };
+ 
+ kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection) {
+@@ -1063,7 +1070,8 @@ region_info_out:
+ 			return kr;
+ 		};
+ 		default:
+-			dtape_stub_unsafe("Unimplemented flavor");
++			if (object_name) *object_name = IP_NULL;
++			return KERN_INVALID_ARGUMENT;
+ 	}
+ };
+ 
+diff --git a/duct-tape/src/stubs.c b/duct-tape/src/stubs.c
+index 242c6da5c6ddd35459352cbf82e1a8551ad1f7b2..39a8c8d27d53e54ec8fd6f8584ad64b08e33f9ed 100644
+--- a/duct-tape/src/stubs.c
++++ b/duct-tape/src/stubs.c
+@@ -225,7 +225,9 @@ kern_return_t kext_request(host_priv_t hostPriv, uint32_t clientLogSpec, vm_offs
+ };
+ 
+ uint32_t PE_i_can_has_debugger(uint32_t* something) {
+-	dtape_stub_unsafe();
++	// No kernel debugger capability is provided by this runtime.
++	if (something) *something = 0;
++	return 0;
+ };
+ 
+ bool work_interval_port_type_render_server(mach_port_name_t port_name) {
+diff --git a/duct-tape/src/task.c b/duct-tape/src/task.c
+index b77187decb5423dab27c3768cb29201c6a0a2f86..7ef2800aa92d994e0c70cb5496f3437086d2e870 100644
+--- a/duct-tape/src/task.c
++++ b/duct-tape/src/task.c
+@@ -587,7 +587,7 @@ kern_return_t task_restartable_ranges_synchronize(task_t task) {
+ };
+ 
+ kern_return_t task_set_exc_guard_behavior(task_t task, task_exc_guard_behavior_t behavior) {
+-	dtape_stub_unsafe();
++	return KERN_NOT_SUPPORTED;
+ };
+ 
+ kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_info_in, mach_msg_type_number_t task_info_count) {
+@@ -595,7 +595,8 @@ kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_
+ };
+ 
+ kern_return_t task_set_phys_footprint_limit(task_t task, int new_limit_mb, int* old_limit_mb) {
+-	dtape_stub_unsafe();
++	if (old_limit_mb) *old_limit_mb = 0;
++	return KERN_NOT_SUPPORTED;
+ };
+ 
+ kern_return_t task_set_state(task_t task, int flavor, thread_state_t state, mach_msg_type_number_t state_count) {
+diff --git a/duct-tape/src/thread.c b/duct-tape/src/thread.c
+index e14fe792828c2dbf954de11fb82d208f9755c031..a6cdb2c8c673f8fd6898622a65d3f21ac91261e2 100644
+--- a/duct-tape/src/thread.c
++++ b/duct-tape/src/thread.c
+@@ -800,7 +800,7 @@ thread_set_state(
+ 				s64.dr6 = s->dr6;
+ 				s64.dr7 = s->dr7;
+ 
+-				return thread_set_state(thread, x86_DEBUG_STATE64, (thread_state_t) &s,
++				return thread_set_state(thread, x86_DEBUG_STATE64, (thread_state_t) &s64,
+ 						x86_DEBUG_STATE64_COUNT);
+ 			}
+ 			case x86_DEBUG_STATE64:
+@@ -1311,7 +1311,7 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
+ 		};
+ 
+ 		default:
+-			dtape_stub_unsafe("Unimplemented flavor");
++			return KERN_INVALID_ARGUMENT;
+ 	}
+ };
+ 

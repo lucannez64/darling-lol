@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:58:08 +0100
+Subject: darlingserver: fix AppleImage4 bundle ID and wired_size in
+ kext_info.c
+
+Origin: other, darling-lol pull request #339 (merged as 611fa6b2dd97)
+Forwarded: no
+
+diff --git a/duct-tape/src/kext_info.c b/duct-tape/src/kext_info.c
+index 6dd46c4321e9bd5e7b742f478962043e129f2abc..dd52b1a4532a08b8e02bdaa907b616d7ff681f74 100644
+--- a/duct-tape/src/kext_info.c
++++ b/duct-tape/src/kext_info.c
+@@ -195,7 +195,7 @@ static const dtape_kext_entry_t k_macos_14_7_mbp16_1_kexts[] = {
+ 		4, { 8, 6, 4, 1 }
+ 	},
+ 	{
+-		13, "com.apple.driver.AppleImage4", "5.0.0", "5.0.0",
++		13, "com.apple.security.AppleImage4", "5.0.0", "5.0.0",
+ 		"/System/Library/Extensions/AppleImage4.kext", "Contents/MacOS/AppleImage4",
+ 		0x02c000u, 0x020000u, 4u,
+ 		DTAPE_KEXT_FLAG_PRELINKED,
+@@ -1629,7 +1629,7 @@ static void dtape_serialize_kext_dict(dtape_xml_buf_t* b, size_t index, const dt
+ 	uint32_t load_size = is_interface ? 0u : k->load_size;
+ 	uint64_t exec_addr = is_interface ? 0ULL : load_addr;
+ 	uint32_t exec_size = is_interface ? 0u : k->exec_size;
+-	uint32_t wired_size = (is_interface || load_size <= 0x1000u) ? 0u : (load_size - 0x1000u);
++	uint32_t wired_size = load_size;
+ 	uint8_t uuid[16];
+ 	dtape_kext_uuid_bytes(k, uuid);
+ 

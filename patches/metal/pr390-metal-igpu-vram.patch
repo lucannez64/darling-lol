@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:32:11 +0100
+Subject: fix(compat): the UHD 630 no longer takes the 5500M's VRAM in Metal
+
+Origin: other, darling-lol pull request #390 (merged as add69c56aa51)
+Forwarded: no
+
+diff --git a/private-include/Metal/MTLDeviceInfo.h b/private-include/Metal/MTLDeviceInfo.h
+index 447c1860bca428208694398e0202bf12e9aba246..aeb63263b8ceeadae48c71c34b22275d15cc2f64 100644
+--- a/private-include/Metal/MTLDeviceInfo.h
++++ b/private-include/Metal/MTLDeviceInfo.h
+@@ -118,6 +118,9 @@ static inline std::string metalNameFromVulkanName(const char* vulkanName) {
+ 	return rawTrimmed.empty() ? std::string(kFallbackName) : rawTrimmed;
+ }
+ 
++// The MacBookPro16,1's integrated GPU.
++static constexpr const char* kMacIntegratedGpuName = "Intel UHD Graphics 630";
++
+ // DARLING_METAL_GPU_NAME (used verbatim when non-empty) wins over the Vulkan name.
+ // With DARLING_METAL_MAC_GPU_NAME=1: the MacBookPro16,1 GPU iokitd and system_profiler
+ // present the host's card as, by Vulkan vendor ID: Intel as its UHD Graphics 630, the
+@@ -127,7 +130,7 @@ static inline const char* macGpuName(uint32_t vendorID) {
+ 	switch (vendorID) {
+ 	case 0x1002:
+ 	case 0x10de: return "AMD Radeon Pro 5500M";
+-	case 0x8086: return "Intel UHD Graphics 630";
++	case 0x8086: return kMacIntegratedGpuName;
+ 	default: return nullptr;
+ 	}
+ }
+@@ -233,7 +236,7 @@ static inline std::vector<HostCard> hostCards() {
+ static inline const char* macGpuName(uint32_t vendorID, uint32_t deviceID, const std::vector<HostCard>& cards) {
+ 	for (const HostCard& card : cards) {
+ 		if (card.vendor == vendorID && card.device == deviceID) {
+-			return presentedAsIntegrated(card, cards) ? "Intel UHD Graphics 630" : macGpuName(vendorID);
++			return presentedAsIntegrated(card, cards) ? kMacIntegratedGpuName : macGpuName(vendorID);
+ 		}
+ 	}
+ 	return macGpuName(vendorID);
+@@ -292,6 +295,20 @@ static inline uint64_t workingSetBytes(const Heap* heaps, size_t count, bool sha
+ 	return total;
+ }
+ 
++// The UHD Graphics 630's shared memory on a MacBookPro16,1: system_profiler's
++// "VRAM (Dynamic, Max): 1536 MB", as tools/darling-system_profiler.sh prints it.
++static constexpr uint64_t kMacIntegratedWorkingSet = 1536ull * 1024ull * 1024ull;
++
++// The working set to report. DARLING_METAL_VRAM_MB is the Radeon Pro 5500M's VRAM, so it
++// does not apply to a device reported under the UHD Graphics 630's name (reportedMacName
++// is the Mac GPU name the device reports, nullptr when it reports another name).
++static inline uint64_t reportedWorkingSet(const char* reportedMacName, uint64_t vramOverride, uint64_t hostWorkingSet) {
++	if (reportedMacName && std::strcmp(reportedMacName, kMacIntegratedGpuName) == 0) {
++		return kMacIntegratedWorkingSet;
++	}
++	return vramOverride != 0 ? vramOverride : hostWorkingSet;
++}
++
+ // Apple's MTLGPUFamily values (from macOS <Metal/MTLDevice.h>).
+ // An x86-64 Mac GPU (e.g. MacBookPro16,1 Radeon Pro 5500M on macOS 14) supports
+ // the Mac, Common, Mac Catalyst and Metal 3 families, and never supports Apple
+diff --git a/src/Metal/MTLDevice.mm b/src/Metal/MTLDevice.mm
+index 5391eb0da169ec600bba664bdf2e7baa638968bf..f0b6f3224c7cab7beb10bf838ebf5acd790a861e 100644
+--- a/src/Metal/MTLDevice.mm
++++ b/src/Metal/MTLDevice.mm
+@@ -216,9 +216,8 @@ std::string MTLDebugReflectionFor(void* pso)
+ 		}
+ 		workingSet = MTLDeviceInfo::workingSetBytes(heaps, count, _sharesSystemMemory);
+ 	}
+-	if (vramOverride != 0) {
+-		workingSet = vramOverride;
+-	}
++	const bool nameOverridden = nameOverride && nameOverride[0] != '\0';
++	workingSet = MTLDeviceInfo::reportedWorkingSet(nameOverridden ? nullptr : mac, vramOverride, workingSet);
+ 	// 1 GiB was the previous fixed value; keep it when Vulkan reports nothing usable.
+ 	_workingSetSize = workingSet != 0 ? workingSet : (1ull << 30);
+ }

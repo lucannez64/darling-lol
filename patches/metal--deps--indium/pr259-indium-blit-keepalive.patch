@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 00:13:30 +0100
+Subject: fix(indium): keep blit operands alive until the command buffer
+ completes
+
+Origin: other, darling-lol pull request #259 (merged as a5e67f673507)
+Forwarded: no
+
+diff --git a/private-include/indium/blit-command-encoder.private.hpp b/private-include/indium/blit-command-encoder.private.hpp
+index ae31d390ed1a3a034c0ca080ca452d8ebe221e61..934c63fbafc9b17630f37fdee57ade0e900fd295 100644
+--- a/private-include/indium/blit-command-encoder.private.hpp
++++ b/private-include/indium/blit-command-encoder.private.hpp
+@@ -22,6 +22,9 @@ namespace Indium {
+ 		// destination textures that need presentation synchronization (drawables)
+ 		std::vector<std::shared_ptr<Texture>> _readWriteTextures;
+ 
++		// Metal keeps blit operands alive until the command buffer completes, so callers may release them right after encoding
++		std::vector<std::shared_ptr<void>> _keepAlive;
++
+ 		void noteDestination(const std::shared_ptr<Texture>& destination);
+ 
+ 		void copy(const std::shared_ptr<Texture>& source, size_t sourceSlice, size_t sourceLevel, Origin sourceOrigin, const std::shared_ptr<Texture>& destination, size_t destinationSlice, size_t destinationLevel, Origin destinationOrigin, size_t sliceCount, size_t levelCount, Size size);
+diff --git a/src/indium/blit-command-encoder.cpp b/src/indium/blit-command-encoder.cpp
+index 89930f7c47387fa6ae7efc341fafb5346f890564..a89b8e4a35b90e6546d653b470970b73fb0a42f9 100644
+--- a/src/indium/blit-command-encoder.cpp
++++ b/src/indium/blit-command-encoder.cpp
+@@ -37,6 +37,8 @@ Indium::PrivateBlitCommandEncoder::~PrivateBlitCommandEncoder() {
+ };
+ 
+ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Buffer>& source, size_t sourceOffset, const std::shared_ptr<Buffer>& destination, size_t destinationOffset, size_t size) {
++	_keepAlive.push_back(source);
++	_keepAlive.push_back(destination);
+ 	auto cmdbuf = _privateCommandBuffer.lock();
+ 	auto* privateSource = dynamic_cast<PrivateBuffer*>(source.get());
+ 	auto* privateDest = dynamic_cast<PrivateBuffer*>(destination.get());
+@@ -53,6 +55,8 @@ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Buffer>& sour
+ };
+ 
+ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Buffer>& source, size_t sourceOffset, size_t sourceBytesPerRow, size_t sourceBytesPerImage, Size sourceSize, const std::shared_ptr<Texture>& destination, size_t destinationSlice, size_t destinationLevel, Origin destinationOrigin, BlitOption options) {
++	_keepAlive.push_back(source);
++	_keepAlive.push_back(destination);
+ 	noteDestination(destination);
+ 	auto cmdbuf = _privateCommandBuffer.lock();
+ 	auto* privateSource = dynamic_cast<PrivateBuffer*>(source.get());
+@@ -121,6 +125,8 @@ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Buffer>& sour
+ };
+ 
+ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Texture>& source, size_t sourceSlice, size_t sourceLevel, Origin sourceOrigin, Size sourceSize, const std::shared_ptr<Buffer>& destination, size_t destinationOffset, size_t destinationBytesPerRow, size_t destinationBytesPerImage, BlitOption options) {
++	_keepAlive.push_back(source);
++	_keepAlive.push_back(destination);
+ 	auto cmdbuf = _privateCommandBuffer.lock();
+ 	auto* privateSource = dynamic_cast<PrivateTexture*>(source.get());
+ 	auto* privateDest = dynamic_cast<PrivateBuffer*>(destination.get());
+@@ -178,6 +184,8 @@ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Texture>& sou
+ };
+ 
+ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Texture>& source, size_t sourceSlice, size_t sourceLevel, Origin sourceOrigin, const std::shared_ptr<Texture>& destination, size_t destinationSlice, size_t destinationLevel, Origin destinationOrigin, size_t sliceCount, size_t levelCount, Size size) {
++	_keepAlive.push_back(source);
++	_keepAlive.push_back(destination);
+ 	noteDestination(destination);
+ 	auto cmdbuf = _privateCommandBuffer.lock();
+ 	auto* privateSource = dynamic_cast<PrivateTexture*>(source.get());
+@@ -317,6 +325,7 @@ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Texture>& sou
+ };
+ 
+ void Indium::PrivateBlitCommandEncoder::fillBuffer(const std::shared_ptr<Buffer>& buffer, Range<size_t> range, uint8_t value) {
++	_keepAlive.push_back(buffer);
+ 	auto cmdbuf = _privateCommandBuffer.lock();
+ 	auto* privateBuffer = dynamic_cast<PrivateBuffer*>(buffer.get());
+ 	uint32_t value32 =
+@@ -340,6 +349,7 @@ void Indium::PrivateBlitCommandEncoder::fillBuffer(const std::shared_ptr<Buffer>
+ };
+ 
+ void Indium::PrivateBlitCommandEncoder::generateMipmapsForTexture(const std::shared_ptr<Texture>& texture) {
++	_keepAlive.push_back(texture);
+ 	noteDestination(texture);
+ 	auto* privateTexture = dynamic_cast<PrivateTexture*>(texture.get());
+ 	auto cmdbuf = _privateCommandBuffer.lock();

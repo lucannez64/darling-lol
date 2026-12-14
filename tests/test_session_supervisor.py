@@ -994,6 +994,112 @@ class ManagedWindowTests(unittest.TestCase):
         self.assertIsNone(supervisor.managed_client_window(run))
 
 
+def x11_listing(window_class):
+    """A fake xprop: one window of window_class, or no window when it is None."""
+    def run(command, **_kwargs):
+        class Result:
+            stdout = ''
+        if '_NET_CLIENT_LIST' in command:
+            Result.stdout = '_NET_CLIENT_LIST(WINDOW): window id # ' + ('0x1' if window_class else '')
+        else:
+            Result.stdout = 'WM_CLASS(STRING) = "%s"' % window_class
+        return Result()
+    return run
+
+
+class WaylandWindowLockTests(unittest.TestCase):
+    """RCLOL_WAYLAND=1 client windows are seen through the shim's flock (issue #436)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.lock = Path(self.tmp.name) / 'darling-lol-wayland-windows-1.lock'
+        self.lock.write_text('')
+
+    def held_by_child(self):
+        """Hold a shared flock from another process, like a guest client with a window."""
+        child = subprocess.Popen(
+            [sys.executable, '-c', 'import fcntl, sys\n'
+             'fd = open(sys.argv[1])\nfcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)\n'
+             'print("held", flush=True)\nsys.stdin.read()', str(self.lock)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.stdin.close)
+        self.assertEqual(child.stdout.readline().strip(), 'held')
+        return child
+
+    def locks_line(self, path, kind='FLOCK', waiter=False):
+        info = os.stat(path)
+        return '1: %s%s  ADVISORY  READ  4242 %02x:%02x:%d 0 EOF\n' % (
+            '-> ' if waiter else '', kind, os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+
+    @unittest.skipUnless(Path('/proc/locks').is_file(), 'needs /proc/locks')
+    def test_a_held_lock_is_a_window_and_its_release_is_not(self):
+        self.assertIs(supervisor.wayland_client_window(self.lock), False)
+        child = self.held_by_child()
+        self.assertIs(supervisor.wayland_client_window(self.lock), True)
+        child.stdin.close()
+        child.wait()
+        self.assertIs(supervisor.wayland_client_window(self.lock), False)
+
+    def test_only_a_flock_on_this_file_counts(self):
+        other = Path(self.tmp.name) / 'other.lock'
+        other.write_text('')
+        locks = Path(self.tmp.name) / 'locks'
+        locks.write_text(self.locks_line(other) + self.locks_line(self.lock, kind='POSIX') +
+                         self.locks_line(self.lock, waiter=True))
+        self.assertIs(supervisor.wayland_client_window(self.lock, locks), False)
+        locks.write_text(self.locks_line(other) + self.locks_line(self.lock))
+        self.assertIs(supervisor.wayland_client_window(self.lock, locks), True)
+
+    def test_unreadable_state_is_unknown(self):
+        locks = Path(self.tmp.name) / 'locks'
+        locks.write_text('')
+        self.assertIsNone(supervisor.wayland_client_window(None, locks))
+        self.assertIsNone(supervisor.wayland_client_window(Path(self.tmp.name) / 'missing.lock', locks))
+        self.assertIsNone(supervisor.wayland_client_window(self.lock, Path(self.tmp.name) / 'no-locks'))
+
+    def test_either_side_with_a_window_counts(self):
+        locks = Path(self.tmp.name) / 'locks'
+        locks.write_text(self.locks_line(self.lock))
+        self.assertIs(supervisor.client_windows(x11_listing(None), self.lock, locks), True)
+        locks.write_text('')
+        self.assertIs(supervisor.client_windows(x11_listing('riot client'), self.lock, locks), True)
+        self.assertIs(supervisor.client_windows(x11_listing(None), self.lock, locks), False)
+
+    def test_an_unknown_side_without_a_window_never_stops(self):
+        locks = Path(self.tmp.name) / 'locks'
+        locks.write_text('')
+        self.assertIsNone(supervisor.client_windows(x11_listing(None), self.lock, Path(self.tmp.name) / 'no'))
+
+        def no_xprop(_command, **_kwargs):
+            raise OSError('xprop missing')
+        self.assertIsNone(supervisor.client_windows(no_xprop, self.lock, locks))
+
+    def test_without_a_lock_only_x11_is_read(self):
+        self.assertIs(supervisor.client_windows(x11_listing(None)), False)
+        self.assertIs(supervisor.client_windows(x11_listing('leagueclientux')), True)
+
+    def test_idle_stop_fires_after_the_wayland_window_closes(self):
+        locks = Path(self.tmp.name) / 'locks'
+        locks.write_text(self.locks_line(self.lock))
+        windows = supervisor.client_windows(x11_listing(None), self.lock, locks)
+        seen, since, stop = supervisor.idle_decision(False, None, 100.0, windows, False, 60)
+        self.assertEqual((seen, since, stop), (True, None, False))
+        locks.write_text('')
+        windows = supervisor.client_windows(x11_listing(None), self.lock, locks)
+        seen, since, stop = supervisor.idle_decision(seen, since, 110.0, windows, False, 60)
+        self.assertEqual((since, stop), (110.0, False))
+        self.assertTrue(supervisor.idle_decision(seen, since, 171.0, windows, False, 60)[2])
+
+    def test_main_removes_the_lock_file(self):
+        with mock.patch.object(supervisor, 'run_supervised', return_value=0) as run:
+            self.assertEqual(supervisor.main(['--prefix', self.tmp.name, '--wayland-window-lock',
+                                              str(self.lock), '--', 'true']), 0)
+        self.assertEqual(run.call_args.kwargs['wayland_lock'], self.lock)
+        self.assertFalse(self.lock.exists())
+
+
 
 
 class FailureReportingTests(unittest.TestCase):

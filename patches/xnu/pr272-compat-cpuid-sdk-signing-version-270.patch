@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 00:13:28 +0100
+Subject: fix(compat): align Intel CPUID leaves, sign base SDK, and normalize
+ SystemVersion.plist
+
+Origin: other, darling-lol pull request #272 (merged as 666b7cbed6f7)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c
+index 2d3bdde1accc7dcdf53d9a61508fcf53f3e5b70f..8947ec1516e037822f35c5cbc268019701081281 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c
+@@ -134,6 +134,7 @@ struct rclol_site {
+ };
+ static struct rclol_site g_sites[RCLOL_MAX_SITES];
+ static int g_site_count = 0;
++static int g_log_enabled = 0;
+ static int g_log_fd = -1;
+ 
+ // ---------------------------------------------------------------------------
+@@ -146,6 +147,8 @@ static long rclol_sys(long nr, long a1, long a2, long a3, long a4, long a5, long
+ 
+ static int rclol_open_log(void)
+ {
++	if (!g_log_enabled)
++		return -1;
+ 	if (g_log_fd >= 0)
+ 		return g_log_fd;
+ 	long fd = rclol_sys(__NR_openat, -100 /*AT_FDCWD*/, (long) RCLOL_CPUID_LOG_PATH,
+@@ -300,6 +303,16 @@ static uint32_t rclol_brand_word(uint32_t offset)
+ 	return value;
+ }
+ 
++/* Intel CPUID.01H:EBX[23:16] is the 1-based maximum addressable logical
++ * processor ID count (power of two >= threads; 16 for 6c/12t i7-9750H). */
++static uint32_t rclol_max_logical_ids(uint32_t threads)
++{
++	uint32_t count = 1u;
++	while (count < threads && count < 128u)
++		count <<= 1;
++	return count;
++}
++
+ void rclol_cpuid_trace_spoof(uint32_t leaf, uint32_t subleaf,
+ 	uint32_t* eax, uint32_t* ebx, uint32_t* ecx, uint32_t* edx)
+ {
+@@ -315,8 +328,8 @@ void rclol_cpuid_trace_spoof(uint32_t leaf, uint32_t subleaf,
+ 		break;
+ 	case 0x00000001u:
+ 		*eax = id->signature;
+-		/* Brand index 0, CLFLUSH line size 8 (64 bytes), full thread count. */
+-		*ebx = (*ebx & 0xff000000u) | ((id->threads - 1) << 16) | (8u << 8);
++		/* Brand index 0, CLFLUSH line size 8 (64 bytes), 1-based max logical IDs. */
++		*ebx = (*ebx & 0xff000000u) | (rclol_max_logical_ids(id->threads) << 16) | (8u << 8);
+ 		/* The identity part's feature word. It is a superset of the host's
+ 		 * (the host AMD leaf 1 EDX lacks only DS, SS and TM), so nothing the
+ 		 * host really has is lost. machdep.cpu.features reports the same
+@@ -345,16 +358,24 @@ void rclol_cpuid_trace_spoof(uint32_t leaf, uint32_t subleaf,
+ 		break;
+ 	}
+ 	case 0x80000006u:
+-		*ecx = ((id->l2_kb & 0xffffu) << 16) | 0x4001u;
+-		*edx = (((id->l3_kb / 512u) & 0x3fffu) << 18) | 0x0000f001u;
++		/* Intel Extended L2 Cache Features: EAX/EBX/EDX are 0; ECX holds
++		 * L2 size in KiB (bits 31:16), 4-way associativity (0x4 in bits
++		 * 15:12) and 64-byte line size (0x40 in bits 7:0). */
++		*eax = 0;
++		*ebx = 0;
++		*ecx = ((id->l2_kb & 0xffffu) << 16) | 0x4040u;
++		*edx = 0;
+ 		break;
+ 	case 0x80000007u:
+ 		*edx &= 0x00000100u; /* invariant TSC only */
+ 		break;
+ 	case 0x80000008u:
++		/* Intel Virtual/Physical Address Sizes: EBX is extended feature flags
++		 * (0 on Coffee Lake-H), and ECX/EDX are reserved (0). */
+ 		*eax = (id->phys_bits & 0xffu) | ((id->virt_bits & 0xffu) << 8);
+-		*ebx = (id->cores - 1) | ((id->threads - 1) << 8);
++		*ebx = 0;
+ 		*ecx = 0;
++		*edx = 0;
+ 		break;
+ 	default:
+ 		break;
+@@ -402,21 +423,23 @@ bool rclol_cpuid_trace_handle(struct linux_siginfo* info, struct linux_ucontext*
+ 	r->rip += 2;  // skip the two-byte `0f a2`
+ 
+ 	unsigned long n = site->hits++;
+-	if (n < RCLOL_LOG_FIRST_N) {
+-		char line[192];
+-		__simple_snprintf(line, sizeof(line),
+-			"cpuid t=%llu tid=%ld site=0x%lx off=0x%lx in[eax=0x%x ecx=0x%x] "
+-			"out[eax=0x%x ebx=0x%x ecx=0x%x edx=0x%x] n=%lu\n",
+-			rclol_monotonic_ns(), rclol_gettid(), cookie,
+-			cookie - RCLOL_IMAGE_TEXT_BASE, in_eax, in_ecx,
+-			oa, ob, oc, od, n);
+-		rclol_write_str(line);
+-	} else if (n == RCLOL_LOG_FIRST_N) {
+-		char line[96];
+-		__simple_snprintf(line, sizeof(line),
+-			"cpuid-trace: site=0x%lx reached %d hits; counting only from here\n",
+-			cookie, RCLOL_LOG_FIRST_N);
+-		rclol_write_str(line);
++	if (g_log_enabled) {
++		if (n < RCLOL_LOG_FIRST_N) {
++			char line[192];
++			__simple_snprintf(line, sizeof(line),
++				"cpuid t=%llu tid=%ld site=0x%lx off=0x%lx in[eax=0x%x ecx=0x%x] "
++				"out[eax=0x%x ebx=0x%x ecx=0x%x edx=0x%x] n=%lu\n",
++				rclol_monotonic_ns(), rclol_gettid(), cookie,
++				cookie - RCLOL_IMAGE_TEXT_BASE, in_eax, in_ecx,
++				oa, ob, oc, od, n);
++			rclol_write_str(line);
++		} else if (n == RCLOL_LOG_FIRST_N) {
++			char line[96];
++			__simple_snprintf(line, sizeof(line),
++				"cpuid-trace: site=0x%lx reached %d hits; counting only from here\n",
++				cookie, RCLOL_LOG_FIRST_N);
++			rclol_write_str(line);
++		}
+ 	}
+ 
+ 	return true;
+@@ -724,6 +747,7 @@ void rclol_cpuid_trace_setup(void)
+ 	if (ffd < 0 && !compat)
+ 		return;
+ 	if (ffd >= 0) {
++		g_log_enabled = 1;
+ 		long got = rclol_sys(__NR_read, ffd, (long) contents, (long) sizeof(contents) - 1, 0, 0, 0);
+ 		rclol_sys(__NR_close, ffd, 0, 0, 0, 0, 0);
+ 		if (got < 0)

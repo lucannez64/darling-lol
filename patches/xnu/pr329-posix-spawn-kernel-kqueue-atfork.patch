@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 18:48:39 +0100
+Subject: xnu: reset libsystem_kernel's own libkqueue copy in posix_spawn child
+
+Origin: other, darling-lol pull request #329 (merged as 64cd4d85bd68)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+index dd675730eb79e9440e380bdf2655de40b69c840c..b76039135cc8786fa5ad1b6d37b192987a00fdf4 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -70,6 +70,16 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
+ 		close_internal(pipe[0]);
+ 
+ 		_libkernel_functions->posix_spawn_child();
++#ifndef VARIANT_DYLD
++		/* darling-lol: libSystem.B.dylib links its own copy of libkqueue, so
++		 * posix_spawn_child()'s kqueue_atfork() only resets libSystem's copy.
++		 * Reset libsystem_kernel's own kq_mtx, registry_mtx and kqmap now that
++		 * _malloc_fork_child() has run, before file actions call sys_dup2(). */
++		{
++			extern void kqueue_atfork(void);
++			kqueue_atfork();
++		}
++#endif
+ 
+ no_fork:
+ 		if (desc && desc->attrp)

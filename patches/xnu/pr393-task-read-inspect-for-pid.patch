@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:37:07 +0100
+Subject: fix(compat): ps stops printing "Unimplemented syscall (539)": add
+ task_read_for_pid and task_inspect_for_pid
+
+Origin: other, darling-lol pull request #393 (merged as 485db2055381)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/proc_info.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/proc_info.h
+index acd83d8ae04a759e29bc65c7f311f7616d3267e6..d82a48a3946e8d9f21fb191714f5363ea7dd7401 100644
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/proc_info.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/proc_info.h
+@@ -6,4 +6,9 @@
+ long sys_proc_info(uint32_t callnum, int32_t pid, uint32_t flavor,
+ 		uint64_t arg, void* buffer, int32_t bufsize);
+ 
++// BSD task_read_for_pid (539) and task_inspect_for_pid (538): 0 or -errno,
++// and *t always receives a port name (MACH_PORT_NULL on failure).
++long sys_task_read_for_pid(uint32_t target_tport, int32_t pid, uint32_t* t);
++long sys_task_inspect_for_pid(uint32_t target_tport, int32_t pid, uint32_t* t);
++
+ #endif // LINUX_PROC_INFO_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+index c8672bbb7874f5ddeb6ab53981a4843ad60bcfcc..207ce1c74de8d0daef760dfe4f09568d0ab4ef1d 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+@@ -493,4 +493,6 @@ void* __bsd_syscall_table[600] = {
+ 	[517] = sys_fclonefileat,
+ 	[521] = sys_abort_with_payload,
+ 	[524] = sys_setattrlistat,
++	[538] = sys_task_inspect_for_pid,
++	[539] = sys_task_read_for_pid,
+ };
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+index fee2434478dd55455b7be4c74228fc57b12b57ac..cfc610e9e58def0d00527c9ced9badf12b6f5bc9 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+@@ -49,6 +49,25 @@ extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
+ extern int strncmp (const char * str1, const char * str2, __SIZE_TYPE__ num);
+ extern char *strchr(char *str, int character);
+ 
++static long task_flavor_for_pid_result(int code)
++{
++	// darlingserver returns the XNU errno (positive); a negative code is an
++	// internal RPC failure with a Linux errno.
++	if (code < 0)
++		return errno_linux_to_bsd(code);
++	return code ? -code : 0;
++}
++
++long sys_task_read_for_pid(uint32_t target_tport, int32_t pid, uint32_t* t)
++{
++	return task_flavor_for_pid_result(dserver_rpc_task_read_for_pid(target_tport, pid, t));
++}
++
++long sys_task_inspect_for_pid(uint32_t target_tport, int32_t pid, uint32_t* t)
++{
++	return task_flavor_for_pid_result(dserver_rpc_task_inspect_for_pid(target_tport, pid, t));
++}
++
+ long sys_proc_info(uint32_t callnum, int32_t pid, uint32_t flavor,
+ 		uint64_t arg, void* buffer, int32_t bufsize)
+ {

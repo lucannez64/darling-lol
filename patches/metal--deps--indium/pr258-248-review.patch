@@ -1,0 +1,552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:43:53 +0100
+Subject: fix(metal): #248 review fixes and swapchain semaphore retirement for
+ NVIDIA
+
+Origin: other, darling-lol pull request #258 (merged as a08b143f17f3)
+Forwarded: no
+
+diff --git a/private-include/indium/device.private.hpp b/private-include/indium/device.private.hpp
+index ae3de73d5cba9c10f32a2149af271ac410d4234e..9422de25404cd00e8376c502e7440f9cea9534b2 100644
+--- a/private-include/indium/device.private.hpp
++++ b/private-include/indium/device.private.hpp
+@@ -176,4 +176,11 @@ namespace Indium {
+ 		std::atomic<uint32_t> _pipelineCacheUnsaved {0};
+ 		std::atomic<uint64_t> _pipelineCacheLastSaveNs {0};
+ 	};
++
++	// darling-lol: binary semaphores (swapchain acquire and presentation) are not destroyed when their last reference
++	// dies, because their signal, or the present's wait on them, can still be pending (issue #252). See device.cpp.
++	// Free functions, so the PrivateDevice layout stays unchanged.
++	void noteBinarySemaphoreSignalPending(VkSemaphore semaphore); // after a successful vkAcquireNextImageKHR
++	void noteBinarySemaphoreWaited(VkSemaphore semaphore);        // once a queue submission waits on it
++	void fenceRetiringBinarySemaphores(VkDevice device, VkQueue queue); // caller holds graphicsQueueMutex()
+ };
+diff --git a/private-include/indium/memory-pool.private.hpp b/private-include/indium/memory-pool.private.hpp
+index 02c8341caa0ebc8626cf4d05ab13fa4d54fb99c1..4c3b3a1cda1c394eb2a47dfd5558440ca567d236 100644
+--- a/private-include/indium/memory-pool.private.hpp
++++ b/private-include/indium/memory-pool.private.hpp
+@@ -75,7 +75,7 @@ namespace Indium {
+ 				std::chrono::steady_clock::time_point created;
+ 				bool image = false;
+ 				int frames = 0;
+-				void* stack[12];
++				void* stack[12] = {}; // backtrace() can fill fewer frames; the whole array is copied
+ 			};
+ 
+ 			// " image`symbol+0x.. image+0x.." for each saved frame
+@@ -247,10 +247,13 @@ namespace Indium {
+ 					s.origins.erase(it);
+ 				}
+ 				if (!mapped) return; // the CPU never had a pointer into it
+-				const size_t page = (size_t) getpagesize();
+-				const uintptr_t start = (uintptr_t) mapped;
+-				const size_t length = (size_t) ((size + page - 1) / page * page);
+-				const bool reserved = start % page == 0 && MemoryPool::Debug::reserve(mapped, length);
++				// vkMapMemory only guarantees minMemoryMapAlignment, so the mapping can start inside a page: reserve every
++				// page it touched (the reservation still never replaces a page something else maps)
++				const uintptr_t page = (uintptr_t) getpagesize();
++				const uintptr_t start = (uintptr_t) mapped & ~(page - 1);
++				const uintptr_t end = ((uintptr_t) mapped + (uintptr_t) size + page - 1) & ~(page - 1);
++				const size_t length = (size_t) (end - start);
++				const bool reserved = MemoryPool::Debug::reserve((void*) start, length);
+ 				char frames[1536];
+ 				MemoryPool::Debug::describe(origin, frames, sizeof(frames));
+ 				const double age = known ? std::chrono::duration<double>(std::chrono::steady_clock::now() - origin.created).count() : -1;
+@@ -314,7 +317,7 @@ namespace Indium {
+ 					Debug::log("pool owner 0x%llx registered twice: a resource got a recycled handle before the previous owner's memory was released\n",
+ 						(unsigned long long) owner);
+ 				}
+-				Debug::Origin origin;
++				Debug::Origin origin {};
+ 				origin.created = std::chrono::steady_clock::now();
+ 				origin.image = image;
+ 				origin.frames = backtrace(origin.stack, 12);
+diff --git a/src/indium-kit/layer.cpp b/src/indium-kit/layer.cpp
+index 6a5fde8915c7d7a2131dcf6157f15e0ca0f9f699..754b5b9b650d06e4afadbb60d90c13e6996bc2cc 100644
+--- a/src/indium-kit/layer.cpp
++++ b/src/indium-kit/layer.cpp
+@@ -226,6 +226,9 @@ std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable() {
+ 		return nullptr;
+ 	}
+ 
++	// until a submission waits on it, the acquire signal stays pending even if the drawable is dropped (issue #252)
++	Indium::noteBinarySemaphoreSignalPending(binarySemaphore->semaphore);
++
+ 	return std::make_shared<IndiumKit::PrivateDrawable>(shared_from_this(), _swapchain, index, _imageViews[index], _images[index], binarySemaphore, _width, _height, _pixelFormat);
+ };
+ 
+diff --git a/src/indium/command-buffer.cpp b/src/indium/command-buffer.cpp
+index 8e9e2b78b0093f5d84bc8feb39ee582b22f1c5bc..8f072bda4a228248f4e5b59ea384effa9799232a 100644
+--- a/src/indium/command-buffer.cpp
++++ b/src/indium/command-buffer.cpp
+@@ -465,6 +465,7 @@ void flushSubmitBatchLocked() {
+ 	Indium::DynamicVK::beginDiagnosticCapture(Indium::globalInstance);
+ 	if (Indium::DynamicVK::vkQueueSubmit2(device->graphicsQueue(), 1, &info, VK_NULL_HANDLE) != VK_SUCCESS) abort();
+ 	statSubmits.fetch_add(1, std::memory_order_relaxed);
++	Indium::fenceRetiringBinarySemaphores(device->device(), device->graphicsQueue()); // under the queue mutex
+ 	Indium::DynamicVK::endDiagnosticCapture(false);
+ 	Indium::count("batchedSubmits", 1);
+ 	Indium::count("batchedCommandBuffers", items.size());
+@@ -739,6 +740,7 @@ void Indium::PrivateCommandBuffer::commit() {
+ 
+ 		if (extraWaitSema) {
+ 			extraWaitSemaphores.push_back(extraWaitSema);
++			Indium::noteBinarySemaphoreWaited(extraWaitSema->semaphore);
+ 			VkSemaphoreSubmitInfo extraWaitInfo {};
+ 			extraWaitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+ 			extraWaitInfo.semaphore = extraWaitSema->semaphore;
+@@ -882,6 +884,7 @@ void Indium::PrivateCommandBuffer::commit() {
+ 		// TODO
+ 		abort();
+ 	}
++	Indium::fenceRetiringBinarySemaphores(_privateDevice->device(), _privateDevice->graphicsQueue()); // under the queue mutex
+ 
+ 	if (frameSample) frameSample->submitted.store(frameIntervalNow(), std::memory_order_release);
+ 	if (submitTime != 0) {
+diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+index 36f664528f8f885a11adc31543583507376a25f8..aaf69c3f38e04d4858c5a652c95ca3a30b878ba2 100644
+--- a/src/indium/device.cpp
++++ b/src/indium/device.cpp
+@@ -1025,9 +1025,11 @@ void Indium::PrivateDevice::savePipelineCache() {
+ 
+ namespace {
+ void destroyRetiringTimelines(VkDevice device); // with the timeline semaphore pool, below
++void destroyRetiringBinarySemaphores(VkDevice device, VkQueue queue); // with putBinarySemaphore, below
+ }
+ 
+ Indium::PrivateDevice::~PrivateDevice() {
++	destroyRetiringBinarySemaphores(_device, _graphicsQueue);
+ 	if (_pipelineCache) {
+ 		savePipelineCache();
+ 		if (DynamicVK::vkDestroyPipelineCache.isAvailable()) {
+@@ -1427,18 +1429,34 @@ void destroySignalledTimelines(TimelineRetirement& retirement) {
+ 	retirement.count.store(list.size(), std::memory_order_relaxed);
+ }
+ 
++// bounded host wait for one timeline value; false on timeout or a lost device. Never called with the retirement mutex held.
++bool waitTimelineSignal(VkDevice device, VkSemaphore semaphore, uint64_t value, uint64_t timeoutNanoseconds) {
++	VkSemaphoreWaitInfo info {};
++	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
++	info.semaphoreCount = 1;
++	info.pSemaphores = &semaphore;
++	info.pValues = &value;
++	return Indium::DynamicVK::vkWaitSemaphores(device, &info, timeoutNanoseconds) == VK_SUCCESS;
++}
++
+ void retireTimelineSemaphore(VkDevice device, VkSemaphore semaphore, uint64_t lastSignal) {
+ 	auto& retirement = timelineRetirement();
+-	std::lock_guard<std::mutex> lock(retirement.mutex);
++	std::unique_lock<std::mutex> lock(retirement.mutex);
+ 	destroySignalledTimelines(retirement);
+ 	if (timelineSignalled(device, semaphore, lastSignal)) {
+ 		Indium::DynamicVK::vkDestroySemaphore(device, semaphore, nullptr);
+ 		return;
+ 	}
+-	// a lost device never signals: leaking the handle is harmless, destroying it is not
+ 	if (retirement.waiting.size() >= 4096) {
+-		if (Indium::MemoryPool::Debug::enabled()) Indium::MemoryPool::Debug::log("timeline semaphore 0x%llx leaked: 4096 destroys already wait for their signal\n", (unsigned long long) (uintptr_t) semaphore);
+-		return;
++		// backpressure: a bounded wait for this signal, outside the mutex. A handle still pending after it (a lost device
++		// never signals) stays tracked past the cap, so a later retry or the device teardown still owns it.
++		lock.unlock();
++		if (waitTimelineSignal(device, semaphore, lastSignal, 100'000'000)) {
++			Indium::DynamicVK::vkDestroySemaphore(device, semaphore, nullptr);
++			return;
++		}
++		lock.lock();
++		if (Indium::MemoryPool::Debug::enabled()) Indium::MemoryPool::Debug::log("timeline semaphore 0x%llx kept past the cap: 4096 destroys already wait for their signal\n", (unsigned long long) (uintptr_t) semaphore);
+ 	}
+ 	retirement.waiting.push_back(RetiringTimelineSemaphore { device, semaphore, lastSignal, std::chrono::steady_clock::now() });
+ 	retirement.count.store(retirement.waiting.size(), std::memory_order_relaxed);
+@@ -1462,17 +1480,43 @@ void retryTimelineRetirement() {
+ 	destroySignalledTimelines(retirement);
+ }
+ 
+-// device teardown: nothing will be submitted or waited for any more
++// device teardown: nothing new is submitted, but the last signal of a waiting handle may still be pending. Wait (bounded,
++// outside the mutex) for those signals, destroy the handles whose signal landed and leak the rest: destroying a
++// semaphore that a submitted batch will still signal is invalid usage, leaking it at teardown is harmless.
+ void destroyRetiringTimelines(VkDevice device) {
+ 	auto& retirement = timelineRetirement();
+-	std::lock_guard<std::mutex> lock(retirement.mutex);
+-	auto& list = retirement.waiting;
+-	list.erase(std::remove_if(list.begin(), list.end(), [device](const RetiringTimelineSemaphore& entry) {
+-		if (entry.device != device) return false;
+-		Indium::DynamicVK::vkDestroySemaphore(entry.device, entry.semaphore, nullptr);
+-		return true;
+-	}), list.end());
+-	retirement.count.store(list.size(), std::memory_order_relaxed);
++	std::vector<RetiringTimelineSemaphore> mine;
++	{
++		std::lock_guard<std::mutex> lock(retirement.mutex);
++		auto& list = retirement.waiting;
++		auto split = std::stable_partition(list.begin(), list.end(), [device](const RetiringTimelineSemaphore& entry) {
++			return entry.device != device;
++		});
++		mine.assign(split, list.end());
++		list.erase(split, list.end());
++		retirement.count.store(list.size(), std::memory_order_relaxed);
++	}
++	if (mine.empty()) return;
++	std::vector<VkSemaphore> semaphores;
++	std::vector<uint64_t> values;
++	for (const auto& entry : mine) {
++		semaphores.push_back(entry.semaphore);
++		values.push_back(entry.lastSignal);
++	}
++	VkSemaphoreWaitInfo info {};
++	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
++	info.semaphoreCount = static_cast<uint32_t>(semaphores.size());
++	info.pSemaphores = semaphores.data();
++	info.pValues = values.data();
++	Indium::DynamicVK::vkWaitSemaphores(device, &info, 1'000'000'000); // all of them, 1 s at most
++	for (const auto& entry : mine) {
++		if (timelineSignalled(entry.device, entry.semaphore, entry.lastSignal)) {
++			Indium::DynamicVK::vkDestroySemaphore(entry.device, entry.semaphore, nullptr);
++		} else if (Indium::MemoryPool::Debug::enabled()) {
++			Indium::MemoryPool::Debug::log("timeline semaphore 0x%llx leaked at device teardown: its last signal (%llu) never landed\n",
++				(unsigned long long) (uintptr_t) entry.semaphore, (unsigned long long) entry.lastSignal);
++		}
++	}
+ }
+ }
+ 
+@@ -1552,8 +1596,154 @@ Indium::BinarySemaphore Indium::PrivateDevice::getBinarySemaphore(bool exportabl
+ 	return BinarySemaphore { shared_from_this(), semaphore };
+ };
+ 
++namespace {
++// darling-lol (issue #252): a binary semaphore used to be destroyed as soon as its last reference died. By then its
++// signal could still be pending (a presentation semaphore is signalled in the same batch as the completion timeline,
++// and signals within a batch land in any order), the present could still be waiting on it, or, for a drawable dropped
++// before it was rendered to, the swapchain acquire could still be signalling it. The NVIDIA proprietary driver then
++// writes the payload into freed memory: Xid 31, MMU fault from the HOST engine, and the game exits.
++//
++// A released semaphore now waits in `pending`. The next queue submission (see fenceRetiringBinarySemaphores) adds an
++// empty batch with a fence that first waits on any acquire signal nobody consumed. A fence covers every queue
++// operation submitted before it, so once it signals the semaphores are idle; they are still kept for one more fence
++// generation as a margin for the present. One fence per device is in flight at a time, so this adds at most one
++// empty submission per completed fence.
++struct BinaryRetirement {
++	struct PerDevice {
++		std::vector<VkSemaphore> pending;      // released, no fence submitted since
++		std::vector<VkSemaphore> pendingWaits; // part of `pending` whose acquire signal no submission waited on
++		VkFence fence = VK_NULL_HANDLE;        // in flight, covers `fenced`
++		std::vector<VkSemaphore> fenced;
++		std::vector<VkSemaphore> aged;         // their fence signalled; destroyed when the next one does
++	};
++	std::mutex mutex;
++	std::unordered_set<VkSemaphore> unwaited; // acquired into, not yet waited on by any submission
++	std::unordered_map<VkDevice, PerDevice> devices;
++};
++
++BinaryRetirement& binaryRetirement() {
++	static auto* retirement = new BinaryRetirement; // never destroyed, like the timeline retirement
++	return *retirement;
++}
++
++// caller holds the retirement mutex; appends the semaphores that can now be destroyed
++void reapBinarySemaphores(VkDevice device, BinaryRetirement::PerDevice& entry, std::vector<VkSemaphore>& destroy) {
++	if (entry.fence == VK_NULL_HANDLE) return;
++	if (Indium::DynamicVK::vkWaitForFences(device, 1, &entry.fence, VK_TRUE, 0) != VK_SUCCESS) return;
++	Indium::DynamicVK::vkDestroyFence(device, entry.fence, nullptr);
++	entry.fence = VK_NULL_HANDLE;
++	destroy.insert(destroy.end(), entry.aged.begin(), entry.aged.end());
++	entry.aged = std::move(entry.fenced);
++	entry.fenced.clear();
++}
++
++// caller holds the retirement mutex and the graphics queue mutex (or is the device destructor)
++VkFence submitBinaryRetirementFence(VkDevice device, VkQueue queue, const std::vector<VkSemaphore>& waits) {
++	VkFenceCreateInfo fenceInfo {};
++	fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
++	VkFence fence = VK_NULL_HANDLE;
++	if (Indium::DynamicVK::vkCreateFence(device, &fenceInfo, nullptr, &fence) != VK_SUCCESS) return VK_NULL_HANDLE;
++
++	std::vector<VkSemaphoreSubmitInfo> waitInfos;
++	for (auto semaphore : waits) {
++		VkSemaphoreSubmitInfo waitInfo {};
++		waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
++		waitInfo.semaphore = semaphore;
++		waitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++		waitInfos.push_back(waitInfo);
++	}
++	VkSubmitInfo2 info {};
++	info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
++	info.waitSemaphoreInfoCount = static_cast<uint32_t>(waitInfos.size());
++	info.pWaitSemaphoreInfos = waitInfos.data();
++	if (Indium::DynamicVK::vkQueueSubmit2(queue, 1, &info, fence) != VK_SUCCESS) {
++		Indium::DynamicVK::vkDestroyFence(device, fence, nullptr);
++		return VK_NULL_HANDLE;
++	}
++	return fence;
++}
++
++void destroyRetiringBinarySemaphores(VkDevice device, VkQueue queue) {
++	auto& retirement = binaryRetirement();
++	BinaryRetirement::PerDevice entry;
++	{
++		std::lock_guard<std::mutex> lock(retirement.mutex);
++		auto it = retirement.devices.find(device);
++		if (it == retirement.devices.end()) return;
++		entry = std::move(it->second);
++		retirement.devices.erase(it);
++		for (auto semaphore : entry.pending) retirement.unwaited.erase(semaphore);
++	}
++	std::vector<VkFence> fences;
++	if (entry.fence != VK_NULL_HANDLE) fences.push_back(entry.fence);
++	if (!entry.pending.empty()) {
++		VkFence last = submitBinaryRetirementFence(device, queue, entry.pendingWaits);
++		if (last == VK_NULL_HANDLE) fences.clear(); // cannot prove the pending ones idle: leak them all below
++		else fences.push_back(last);
++	}
++	bool idle = !fences.empty() || entry.pending.empty();
++	if (!fences.empty()) {
++		idle = Indium::DynamicVK::vkWaitForFences(device, static_cast<uint32_t>(fences.size()), fences.data(), VK_TRUE, 1'000'000'000) == VK_SUCCESS;
++	}
++	if (!idle) {
++		if (Indium::MemoryPool::Debug::enabled()) {
++			Indium::MemoryPool::Debug::log("%zu binary semaphores leaked at device teardown: their retirement fence never signalled\n",
++				entry.aged.size() + entry.fenced.size() + entry.pending.size());
++		}
++		return; // destroying them, or the in-flight fences, would be the same use-after-free
++	}
++	for (auto fence : fences) Indium::DynamicVK::vkDestroyFence(device, fence, nullptr);
++	for (const auto* list : { &entry.aged, &entry.fenced, &entry.pending }) {
++		for (auto semaphore : *list) Indium::DynamicVK::vkDestroySemaphore(device, semaphore, nullptr);
++	}
++}
++}
++
++void Indium::noteBinarySemaphoreSignalPending(VkSemaphore semaphore) {
++	auto& retirement = binaryRetirement();
++	std::lock_guard<std::mutex> lock(retirement.mutex);
++	retirement.unwaited.insert(semaphore);
++}
++
++void Indium::noteBinarySemaphoreWaited(VkSemaphore semaphore) {
++	auto& retirement = binaryRetirement();
++	std::lock_guard<std::mutex> lock(retirement.mutex);
++	retirement.unwaited.erase(semaphore);
++}
++
++void Indium::fenceRetiringBinarySemaphores(VkDevice device, VkQueue queue) {
++	auto& retirement = binaryRetirement();
++	std::vector<VkSemaphore> destroy;
++	{
++		std::lock_guard<std::mutex> lock(retirement.mutex);
++		auto it = retirement.devices.find(device);
++		if (it == retirement.devices.end()) return;
++		auto& entry = it->second;
++		reapBinarySemaphores(device, entry, destroy);
++		if (entry.fence == VK_NULL_HANDLE && (!entry.pending.empty() || !entry.aged.empty())) {
++			entry.fence = submitBinaryRetirementFence(device, queue, entry.pendingWaits);
++			if (entry.fence != VK_NULL_HANDLE) {
++				entry.fenced = std::move(entry.pending);
++				entry.pending.clear();
++				entry.pendingWaits.clear();
++			}
++		}
++	}
++	for (auto semaphore : destroy) DynamicVK::vkDestroySemaphore(device, semaphore, nullptr);
++}
++
+ void Indium::PrivateDevice::putBinarySemaphore(const BinarySemaphore& semaphore) {
+-	DynamicVK::vkDestroySemaphore(_device, semaphore.semaphore, nullptr);
++	// never vkDestroySemaphore() here directly: its signal may still be pending (see BinaryRetirement)
++	auto& retirement = binaryRetirement();
++	std::vector<VkSemaphore> destroy;
++	{
++		std::lock_guard<std::mutex> lock(retirement.mutex);
++		auto& entry = retirement.devices[_device];
++		reapBinarySemaphores(_device, entry, destroy);
++		entry.pending.push_back(semaphore.semaphore);
++		if (retirement.unwaited.erase(semaphore.semaphore) != 0) entry.pendingWaits.push_back(semaphore.semaphore);
++	}
++	for (auto semaphore : destroy) DynamicVK::vkDestroySemaphore(_device, semaphore, nullptr);
+ };
+ 
+ std::shared_ptr<Indium::BinarySemaphore> Indium::PrivateDevice::getWrappedBinarySemaphore(bool exportable) {
+diff --git a/src/indium/dynamic-vk.cpp b/src/indium/dynamic-vk.cpp
+index 2895194dd537090b99218c00150bb2bda40b162d..d2b592419f0c143bc96413628dcdd69a17f89977 100644
+--- a/src/indium/dynamic-vk.cpp
++++ b/src/indium/dynamic-vk.cpp
+@@ -28,6 +28,11 @@ static Indium::DynamicVK::DynamicFunctionBase* const eagerlyResolvedFunctions[]
+ 	&Indium::DynamicVK::vkDestroyPipelineCache,
+ 	&Indium::DynamicVK::vkGetPipelineCacheData,
+ 	&Indium::DynamicVK::vkDestroyDevice,
++	// device teardown also retires the deferred binary semaphores (see destroyRetiringBinarySemaphores)
++	&Indium::DynamicVK::vkCreateFence,
++	&Indium::DynamicVK::vkQueueSubmit2,
++	&Indium::DynamicVK::vkWaitForFences,
++	&Indium::DynamicVK::vkDestroyFence,
+ };
+ 
+ #ifdef DARLING
+diff --git a/src/iridium/air.cpp b/src/iridium/air.cpp
+index c8b2ef4cc96135d2e56a694cd195fc40402280b3..2d02945fbadf5c7b6d9bfea88ad5295a1610f367 100644
+--- a/src/iridium/air.cpp
++++ b/src/iridium/air.cpp
+@@ -341,8 +341,23 @@ static bool isLayoutFreeStorage(Iridium::SPIRV::StorageClass storageClass) {
+ 	return storageClass == StorageClass::Private || storageClass == StorageClass::Function || storageClass == StorageClass::Workgroup;
+ }
+ 
++// Number of zero indices that lead from `from` to `to` through first array elements, first structure
++// members and first vector components (all at offset zero), or -1 when `to` does not start `from`.
++static int leadingElementDepth(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID from, Iridium::SPIRV::ResultID to) {
++	using namespace Iridium::SPIRV;
++	int depth = 0;
++	for (auto current = from; current != to; ++depth) {
++		auto type = builder.reverseLookupType(current);
++		if (type && (type->backingType == Type::BackingType::Array || type->backingType == Type::BackingType::Vector)) current = type->targetType;
++		else if (type && type->backingType == Type::BackingType::Structure && !type->structureMembers.empty()) current = type->structureMembers[0].id;
++		else return -1;
++	}
++	return depth;
++}
++
+ // AIR reads and writes the leading scalar or vector of a local or global aggregate through the
+-// aggregate's own (opaque) pointer. SPIR-V wants the access chain to that element spelled out.
++// aggregate's own (opaque) pointer, a scalar possibly being the first lane of a leading vector.
++// SPIR-V wants the access chain to that element spelled out.
+ // Returns `pointer` unchanged when it already points at `valueType` or does not start with one.
+ static Iridium::SPIRV::ResultID leadingElementPointer(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID pointer, LLVMTypeRef llvmValueType) {
+ 	using namespace Iridium::SPIRV;
+@@ -353,14 +368,8 @@ static Iridium::SPIRV::ResultID leadingElementPointer(Iridium::SPIRV::Builder& b
+ 	auto pointerType = builder.reverseLookupType(builder.lookupResultType(pointer));
+ 	if (!pointerType || !isLayoutFreeStorage(pointerType->pointerStorageClass)) return pointer;
+ 	auto valueType = llvmTypeToSPIRVType(builder, llvmValueType);
+-	size_t depth = 0;
+-	for (auto current = pointerType->targetType; current != valueType; ++depth) {
+-		auto type = builder.reverseLookupType(current);
+-		if (type && type->backingType == Type::BackingType::Array) current = type->targetType;
+-		else if (type && type->backingType == Type::BackingType::Structure && !type->structureMembers.empty()) current = type->structureMembers[0].id;
+-		else return pointer;
+-	}
+-	if (depth == 0) return pointer;
++	const int depth = leadingElementDepth(builder, pointerType->targetType, valueType);
++	if (depth <= 0) return pointer;
+ 	auto elementPointer = builder.declareType(Type(Type::PointerTag {}, pointerType->pointerStorageClass, valueType, 8));
+ 	auto result = builder.encodeAccessChain(elementPointer, pointer, std::vector<ResultID>(depth, builder.declareConstantScalar<int32_t>(0)));
+ 	builder.setResultType(result, elementPointer);
+@@ -523,9 +532,13 @@ static Iridium::SPIRV::ResultID llvmValueToResultID(Iridium::SPIRV::Builder& bui
+                     for (unsigned i=2;i<DynamicLLVM::LLVMGetNumOperands(llvmValue);++i) indices.push_back(llvmValueToResultID(builder,DynamicLLVM::LLVMGetOperand(llvmValue,i)));
+                     // The selected member has the layout mode its global or local was declared with.
+                     LayoutFreeScope layoutFree(isLayoutFreeStorage(baseType.pointerStorageClass));
+-                    // An access chain cannot reinterpret the base as another aggregate.
+-                    if (llvmTypeToSPIRVType(builder,DynamicLLVM::LLVMGetGEPSourceElementType(llvmValue)) != baseType.targetType)
++                    // An access chain cannot reinterpret the base as another aggregate; a source type at offset
++                    // zero of the declared one (its first member, element or lane) is reached with zero indices.
++                    const int leading = leadingElementDepth(builder, baseType.targetType,
++                        llvmTypeToSPIRVType(builder,DynamicLLVM::LLVMGetGEPSourceElementType(llvmValue)));
++                    if (leading < 0)
+                         throw ImpossibleResultID("Constant AIR GEP reinterprets its base: " + describeLLVMValue(llvmValue));
++                    indices.insert(indices.begin(), leading, builder.declareConstantScalar<int32_t>(0));
+                     auto element = llvmTypeToSPIRVType(builder,gepElementType(llvmValue));
+                     auto pointer = builder.declareType(Type(Type::PointerTag{},baseType.pointerStorageClass,element,8));
+                     auto result = indices.empty() ? base : builder.encodeAccessChain(pointer,base,indices);
+@@ -641,6 +654,7 @@ namespace SPIRVOp {
+ 	constexpr uint16_t Fwidth = 209;
+ 	constexpr uint16_t ControlBarrier = 224;
+ 	constexpr uint16_t Kill = 252;
++	constexpr uint16_t CopyLogical = 400;
+ };
+ 
+ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID resultType, Iridium::FunctionType stage, Iridium::SPIRV::ResultID& result) {
+@@ -1439,7 +1453,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+ 			auto load = builder.encodeLoad(uvec3Type, globalInvocationIdVar);
+ 			auto typeInst = *builder.reverseLookupType(type);
+ 			auto target = load;
+-			auto resultType = type;
++			auto resultType = uvec3Type;
+ 
+ 			// it's not clear what should happen with less than 3-component vectors (at least i can't find any documentation on it);
+ 			// they could either be restricted to fewer dimensions (i.e. only X or only X and Y)
+@@ -1456,6 +1470,25 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+ 				resultType = uvec2Type;
+ 			}
+ 
++			const size_t width = typeInst.backingType == SPIRV::Type::BackingType::Vector
++				? builder.reverseLookupType(typeInst.targetType)->scalarWidth : typeInst.scalarWidth;
++			if (width != 32) {
++				// ushort variants, as for thread_position_in_threadgroup below
++				auto narrowType = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, width, false));
++				if (typeInst.backingType == SPIRV::Type::BackingType::Vector) {
++					narrowType = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, typeInst.entryCount, narrowType, typeInst.size, typeInst.alignment));
++				}
++				target = builder.encodeRawOp(SPIRVOp::UConvert, narrowType, { target });
++				resultType = narrowType;
++			}
++
++			// AIR integers are typed signed, like thread_position_in_threadgroup below: a select or phi mixing the
++			// two builtins needs one type
++			if (resultType != type) {
++				target = builder.encodeBitcast(type, target);
++				resultType = type;
++			}
++
+ 			builder.associateExistingResultID(target, llparamVal);
+ 			builder.setResultType(target, resultType);
+ 		} else if (kind == "air.thread_position_in_threadgroup" || kind == "air.threadgroup_position_in_grid") {
+@@ -1978,7 +2011,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+ 					auto origTypeID = builder.lookupResultType(tmp2);
+ 					auto origType = *builder.reverseLookupType(origTypeID);
+                     auto sourceType=llvmTypeToSPIRVType(builder,DynamicLLVM::LLVMGetGEPSourceElementType(inst));
+-                    if(origType.targetType!=sourceType){origType.targetType=sourceType;origTypeID=builder.declareType(origType);tmp2=builder.encodeBitcast(origTypeID,tmp2);builder.setResultType(tmp2,origTypeID);}
++                    // A logical pointer cannot be bitcast: a source type at offset zero of the pointee (its first
++                    // member, element or lane) is reached with leading zero indices instead.
++                    int leading=0;
++                    if(origType.targetType!=sourceType&&origType.pointerStorageClass!=SPIRV::StorageClass::PhysicalStorageBuffer)
++                        leading=leadingElementDepth(builder,origType.targetType,sourceType);
++                    if(origType.targetType!=sourceType&&leading<=0){leading=0;origType.targetType=sourceType;origTypeID=builder.declareType(origType);tmp2=builder.encodeBitcast(origTypeID,tmp2);builder.setResultType(tmp2,origTypeID);}
+ 					type.pointerStorageClass = origType.pointerStorageClass;
+ 					auto resultType = builder.declareType(type);
+ 					auto origTypeTarget = *builder.reverseLookupType(origType.targetType);
+@@ -1988,6 +2026,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+                         if (DynamicLLVM::LLVMGetValueKind(firstIndex) != LLVMConstantIntValueKind || DynamicLLVM::LLVMConstIntGetZExtValue(firstIndex) != 0)
+                             throw std::runtime_error("Logical AIR GEP requires a zero initial index");
+                         indices.erase(indices.begin());
++                        indices.insert(indices.begin(),leading,builder.declareConstantScalar<int32_t>(0));
+                         auto result=indices.empty() ? tmp2 : builder.encodeAccessChain(resultType,tmp2,indices);
+                         builder.associateExistingResultID(result,reinterpret_cast<uintptr_t>(inst));
+                         builder.setResultType(result,resultType);
+@@ -2036,8 +2075,21 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+ 					}
+ 
+                     op = leadingElementPointer(builder, op, targetType);
+-                    // Opaque LLVM pointers may be used with more than one load type.
+                     auto currentPointer=*builder.reverseLookupType(builder.lookupResultType(op));
++                    if (currentPointer.targetType != type && isLayoutFreeStorage(currentPointer.pointerStorageClass)) {
++                        // a whole aggregate of a layout-free variable: load its declared type, then copy it into
++                        // the explicitly laid out type the rest of the function uses
++                        SPIRV::ResultID layoutFreeType;
++                        { LayoutFreeScope layoutFree(true); layoutFreeType = llvmTypeToSPIRVType(builder, targetType); }
++                        if (layoutFreeType == currentPointer.targetType) {
++                            auto loaded = builder.encodeLoad(layoutFreeType, op, alignment);
++                            auto resID = builder.encodeRawOp(SPIRVOp::CopyLogical, type, { loaded });
++                            builder.associateExistingResultID(resID, reinterpret_cast<uintptr_t>(inst));
++                            builder.setResultType(resID, type);
++                            break;
++                        }
++                    }
++                    // Opaque LLVM pointers may be used with more than one load type.
+                     if(currentPointer.targetType!=type){auto pointer=builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag{},currentPointer.pointerStorageClass,type,8));op=builder.encodeBitcast(pointer,op);builder.setResultType(op,pointer);}
+ 					auto resID = builder.encodeLoad(type, op, alignment);
+ 
+@@ -2051,6 +2103,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+ 					auto llptr = DynamicLLVM::LLVMGetOperand(inst, 1);
+ 					auto val = llvmValueToResultID(builder, llval);
+ 					auto ptr = leadingElementPointer(builder, llvmValueToResultID(builder, llptr), DynamicLLVM::LLVMTypeOf(llval));
++					auto pointerType = builder.reverseLookupType(builder.lookupResultType(ptr));
++					auto valueType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(llval));
++					if (pointerType && pointerType->targetType != valueType && isLayoutFreeStorage(pointerType->pointerStorageClass)) {
++						// a whole aggregate into a layout-free variable: copy it into the declared type first
++						SPIRV::ResultID layoutFreeType;
++						{ LayoutFreeScope layoutFree(true); layoutFreeType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(llval)); }
++						if (layoutFreeType == pointerType->targetType) val = builder.encodeRawOp(SPIRVOp::CopyLogical, layoutFreeType, { val });
++					}
+ 
+ 					// TODO: also handle runtime arrays properly here
+ 

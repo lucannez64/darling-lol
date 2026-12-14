@@ -30,6 +30,8 @@ def facts(**overrides):
         'prefix': '/tmp/prefix',
         'prefix_exists': True,
         'prefix_launchd': True,
+        'runtime_dev': {'kind': 'link', 'target': '/Volumes/SystemRoot/dev'},
+        'overlay_stamp': {'path': '/home/user/darling-lol/build/runtime/overlay-stamp.json', 'found': True},
         'prefix_socket': True,
         'prefix_state': {'pid': 0, 'state': 'absent', 'stale_markers': 0},
         'psr': '0',
@@ -40,6 +42,7 @@ def facts(**overrides):
         'core_limit': '0',
         'environment': {},
         'trace_env': [],
+        'window_entries': [],
         'switches': {'diagnostic': [], 'tuning': []},
         'tools': {},
     }
@@ -92,6 +95,51 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(doctor.check_session(x11)[0], 'ok')
         bare = facts(session={'type': '', 'desktop': '', 'display': '', 'wayland_display': ''})
         self.assertEqual(doctor.check_session(bare)[0], 'warn')
+
+    def test_desktop_reports_gnome_and_its_window_entries(self):
+        gnome = facts(session={'type': 'wayland', 'desktop': 'ubuntu:GNOME',
+                               'display': ':0', 'wayland_display': 'wayland-0'})
+        status, message = doctor.check_desktop(gnome)
+        self.assertEqual(status, 'ok')
+        self.assertIn('no window entries', message)
+
+        installed = dict(gnome, window_entries=['darling-league-client.desktop',
+                                                'darling-riot-client.desktop'])
+        status, message = doctor.check_desktop(installed)
+        self.assertEqual(status, 'ok')
+        self.assertIn('2 window entries', message)
+
+    def test_desktop_warns_about_window_entries_outside_gnome(self):
+        stale = facts(window_entries=['darling-league-client.desktop'])
+        status, message = doctor.check_desktop(stale)
+        self.assertEqual(status, 'warn')
+        self.assertIn('only work in GNOME', message)
+        self.assertIn('--no-window-entries', message)
+
+        self.assertEqual(doctor.check_desktop(facts())[0], 'ok')
+        unknown = facts(session={'type': 'x11', 'desktop': '', 'display': ':0',
+                                 'wayland_display': ''})
+        self.assertIn('unknown session', doctor.check_desktop(unknown)[1])
+
+    def test_window_entries_are_read_from_the_data_home(self):
+        with tempfile.TemporaryDirectory(prefix='doctor window entries ') as folder:
+            home = Path(folder)
+            applications = home / '.local/share/applications'
+            applications.mkdir(parents=True)
+            self.assertEqual(doctor.window_entries({'HOME': str(home)}), [])
+            (applications / 'darling-riot-client.desktop').write_text('[Desktop Entry]\n')
+            (applications / 'darling-league-client.desktop').write_text('[Desktop Entry]\n')
+            # Reported in WINDOW_ENTRY_FILES order, never the directory's.
+            self.assertEqual(doctor.window_entries({'HOME': str(home)}),
+                             ['darling-league-client.desktop', 'darling-riot-client.desktop'])
+
+            # desktop-entry.py ignores XDG_DATA_HOME, so the doctor must too.
+            data_home = home / 'data'
+            (data_home / 'applications').mkdir(parents=True)
+            self.assertEqual(
+                doctor.window_entries({'HOME': str(home), 'XDG_DATA_HOME': str(data_home)}),
+                ['darling-league-client.desktop', 'darling-riot-client.desktop'])
+            self.assertEqual(doctor.window_entries({}), [])
 
     def test_mangohud_is_a_failure(self):
         self.assertEqual(doctor.check_hud(facts(environment={'MANGOHUD': '1'}))[0], 'fail')
@@ -276,6 +324,45 @@ class HybridAndSwitchTests(unittest.TestCase):
         self.assertEqual(status, 'warn')
         self.assertIn('/tmp/metal-gpu', message)
 
+    def test_toolbox_nvidia_egl_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker, container, host = root / 'toolboxenv', root / 'container', root / 'host'
+            where = lambda: doctor.nvidia_egl_location(marker, container, host)
+            self.assertEqual(where(), 'not-toolbox')
+            marker.touch()
+            self.assertEqual(where(), 'missing')
+            (host / 'usr/lib64').mkdir(parents=True)
+            (host / 'usr/lib64/libEGL_nvidia.so.0').touch()
+            self.assertEqual(where(), 'host')
+            (container / 'usr/lib/x86_64-linux-gnu').mkdir(parents=True)
+            (container / 'usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0').touch()
+            self.assertEqual(where(), 'container-library')
+            (container / 'usr/share/glvnd/egl_vendor.d').mkdir(parents=True)
+            (container / 'usr/share/glvnd/egl_vendor.d/10_nvidia.json').touch()
+            self.assertEqual(where(), 'container')
+
+    def test_toolbox_nvidia_egl_reports_a_host_only_library(self):
+        check = doctor.check_toolbox_nvidia_egl
+        self.assertEqual(check(facts(gpus=[NVIDIA]))[0], 'ok')
+        self.assertEqual(check(facts(nvidia_egl='host'))[0], 'ok')
+        self.assertEqual(check(facts(gpus=[NVIDIA], nvidia_egl='container'))[0], 'ok')
+        status, message = check(facts(gpus=[NVIDIA], nvidia_egl='container-library'))
+        self.assertEqual(status, 'ok')
+        self.assertIn('without a glvnd manifest', message)
+        status, message = check(facts(gpus=[NVIDIA], nvidia_egl='host'))
+        self.assertEqual(status, 'warn')
+        self.assertIn('only on the host side', message)
+        self.assertIn('must also exist in the container', message)
+        status, message = check(facts(gpus=[NVIDIA], nvidia_egl='missing'))
+        self.assertEqual(status, 'warn')
+        self.assertIn('llvmpipe', message)
+
+    def test_toolbox_nvidia_egl_skips_hybrid_hosts_like_the_launcher(self):
+        status, message = doctor.check_toolbox_nvidia_egl(facts(gpus=[INTEL, NVIDIA], nvidia_egl='host'))
+        self.assertEqual(status, 'ok')
+        self.assertIn('Not an NVIDIA-only host', message)
+
     def test_switches_report_diagnostics_before_tuning(self):
         self.assertEqual(doctor.check_switches(facts())[0], 'ok')
         traced = facts(switches={'diagnostic': ['rclol-input-trace'], 'tuning': ['rclol-core-isolation']})
@@ -382,6 +469,130 @@ class RuntimeDirTests(unittest.TestCase):
             self.assertEqual(doctor.runtime_dir({'DARLING_WORKSPACE': '/nonexistent'}),
                              Path('/nonexistent/usr-local/libexec/darling'))
             self.assertEqual(doctor.runtime_dir({}), Path('/usr/local/libexec/darling'))
+
+
+class RuntimeDevTests(unittest.TestCase):
+    """<runtime>/dev must be Darling's link to the host /dev (issue #404)."""
+
+    def state(self, make):
+        with tempfile.TemporaryDirectory() as folder:
+            make(Path(folder) / 'dev')
+            return doctor.runtime_dev_state(folder)
+
+    def test_states(self):
+        self.assertEqual(self.state(lambda dev: dev.symlink_to('/Volumes/SystemRoot/dev')),
+                         {'kind': 'link', 'target': '/Volumes/SystemRoot/dev'})
+        # a link that only resolves inside the guest still reads as a link
+        self.assertEqual(self.state(lambda dev: dev.symlink_to('/nonexistent/dev'))['kind'], 'link')
+        self.assertEqual(self.state(lambda dev: dev.mkdir())['kind'], 'dir')
+        self.assertEqual(self.state(lambda dev: dev.write_text(''))['kind'], 'file')
+        self.assertEqual(self.state(lambda dev: None)['kind'], 'missing')
+
+    def test_the_installed_link_passes(self):
+        status, message = doctor.check_runtime_dev(facts(runtime_dir='/usr/local/libexec/darling'))
+        self.assertEqual(status, 'ok', message)
+        status, _ = doctor.check_runtime_dev(facts(runtime_dev={'kind': 'link', 'target': '/Volumes/SystemRoot/dev/'}))
+        self.assertEqual(status, 'ok')
+
+    def test_a_directory_fails_with_the_relink_commands(self):
+        status, message = doctor.check_runtime_dev(facts(runtime_dir='/usr/local/libexec/darling',
+                                                         runtime_dev={'kind': 'dir', 'target': ''}))
+        self.assertEqual(status, 'fail')
+        self.assertIn('/usr/local/libexec/darling/dev is a directory', message)
+        self.assertIn('/dev/shm', message)
+        self.assertIn('sudo rm -rf /usr/local/libexec/darling/dev && '
+                      'sudo ln -s /Volumes/SystemRoot/dev /usr/local/libexec/darling/dev', message)
+
+    def test_a_workspace_runtime_needs_no_sudo(self):
+        status, message = doctor.check_runtime_dev(facts(runtime_dir='/home/u/ws/usr-local/libexec/darling',
+                                                         runtime_dev={'kind': 'missing', 'target': ''}))
+        self.assertEqual(status, 'fail')
+        self.assertIn('is missing', message)
+        self.assertNotIn('sudo', message)
+
+    def test_a_dev_left_in_the_prefix_fails_after_relinking(self):
+        # Issue #432: the prefix is the overlay's upper layer, so its `dev` hides the link.
+        status, message = doctor.check_runtime_dev(facts(runtime_dir='/usr/local/libexec/darling',
+                                                         prefix='/home/u/.darling',
+                                                         prefix_dev={'kind': 'dir', 'target': ''}))
+        self.assertEqual(status, 'fail')
+        self.assertIn('/home/u/.darling/dev in the prefix hides', message)
+        self.assertIn('random_device got EOF', message)
+        self.assertIn('`sudo rm -rf -- /home/u/.darling/dev`', message)
+
+    def test_a_prefix_dev_with_spaces_is_shell_quoted(self):
+        status, message = doctor.check_runtime_dev(facts(runtime_dir='/usr/local/libexec/darling',
+                                                         prefix='/home/u/Darling Prefix',
+                                                         prefix_dev={'kind': 'dir', 'target': ''}))
+        self.assertEqual(status, 'fail')
+        self.assertIn("`sudo rm -rf -- '/home/u/Darling Prefix/dev'`", message)
+
+    def test_a_prefix_dev_is_cleared_with_the_relink(self):
+        status, message = doctor.check_runtime_dev(facts(runtime_dir='/usr/local/libexec/darling',
+                                                         prefix='/home/u/.darling',
+                                                         runtime_dev={'kind': 'dir', 'target': ''},
+                                                         prefix_dev={'kind': 'file', 'target': ''}))
+        self.assertEqual(status, 'fail')
+        self.assertIn('`sudo rm -rf -- /home/u/.darling/dev && sudo rm -rf /usr/local/libexec/darling/dev && '
+                      'sudo ln -s /Volumes/SystemRoot/dev /usr/local/libexec/darling/dev`', message)
+
+    def test_gather_reads_the_prefix_dev(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / 'dev').mkdir()
+            self.assertEqual(doctor.runtime_dev_state(folder)['kind'], 'dir')
+        source = (Path(__file__).resolve().parents[1] / 'tools/doctor.py').read_text()
+        self.assertIn("'prefix_dev': runtime_dev_state(prefix)", source)
+
+    def test_a_link_elsewhere_fails(self):
+        status, message = doctor.check_runtime_dev(facts(runtime_dev={'kind': 'link', 'target': '/dev'}))
+        self.assertEqual(status, 'fail')
+        self.assertIn('links to /dev', message)
+
+    def test_skipped_before_the_runtime_is_installed(self):
+        status, _ = doctor.check_runtime_dev(facts(prefix_launchd=False, runtime_dev={'kind': 'dir', 'target': ''}))
+        self.assertEqual(status, 'ok')
+
+
+class OverlayStampTests(unittest.TestCase):
+    """Issue #417: an interrupted update left the 16.23-crashing Metal overlay installed."""
+
+    def test_installed_overlays_pass(self):
+        self.assertEqual(doctor.check_overlays(facts())[0], 'ok')
+
+    def test_missing_stamp_warns_and_names_the_update(self):
+        status, message = doctor.check_overlays(facts(overlay_stamp={'path': '/c/build/runtime/overlay-stamp.json',
+                                                                     'found': False}))
+        self.assertEqual(status, 'warn')
+        self.assertIn('/c/build/runtime/overlay-stamp.json', message)
+        self.assertIn('scripts/update.sh', message)
+
+    def test_skipped_before_the_runtime_is_installed(self):
+        status, _ = doctor.check_overlays(facts(prefix_launchd=False, overlay_stamp={'path': '', 'found': False}))
+        self.assertEqual(status, 'ok')
+
+    def test_stamp_is_found_next_to_the_rendered_copy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            checkout = Path(folder)
+            rendered = checkout / 'build/runtime/tools/doctor.py'
+            rendered.parent.mkdir(parents=True)
+            rendered.write_text('')
+            missing = doctor.checkout_file({}, doctor.OVERLAY_STAMP, rendered)
+            self.assertEqual(missing, checkout / doctor.OVERLAY_STAMP)
+            self.assertFalse(missing.is_file())
+            (checkout / doctor.OVERLAY_STAMP).write_text('{}')
+            self.assertEqual(doctor.checkout_file({}, doctor.OVERLAY_STAMP, rendered),
+                             checkout / doctor.OVERLAY_STAMP)
+
+    def test_gather_reports_the_workspace_stamp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder) / 'workspace'
+            (workspace / doctor.OVERLAY_STAMP).parent.mkdir(parents=True)
+            (workspace / doctor.OVERLAY_STAMP).write_text('{}')
+            data = doctor.gather(prefix=Path(folder), env={'DARLING_WORKSPACE': str(workspace)},
+                                 host_tmp=Path(folder), which=lambda name: None,
+                                 perf_probe=lambda: 'ok')
+            self.assertEqual(data['overlay_stamp'], {'path': str(workspace / doctor.OVERLAY_STAMP),
+                                                     'found': True})
 
 
 class GpuAndVulkanTests(unittest.TestCase):
@@ -575,6 +786,57 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(document['tool'], 'darling-lol doctor')
             self.assertIn('checks', document)
             self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+
+
+class GameModeTests(unittest.TestCase):
+    RULE = 'polkit.addRule(function (action, subject) { if (subject.isInGroup("gamemode")) {} });\n'
+
+    def state(self, *, which='/usr/games/gamemoderun', rule=True, group=None, user='miki',
+              gids=(1000,), env=None):
+        with tempfile.TemporaryDirectory() as folder:
+            rules = Path(folder)
+            if rule:
+                (rules / 'gamemode.rules').write_text(self.RULE)
+            (rules / 'other.rules').write_text('polkit.addRule(function () {});\n')
+            return doctor.gamemode_state(env or {'USER': user}, lambda name: which, rules_dirs=(rules,),
+                                         group=group, user=user, process_gids=gids)
+
+    def test_user_outside_the_required_group_is_warned_with_the_fix(self):
+        state = self.state(group={'gid': 974, 'members': []})
+        self.assertEqual((state['rule_requires_group'], state['group_exists'], state['member']),
+                         (True, True, False))
+        status, message = doctor.check_gamemode(facts(gamemode=state))
+        self.assertEqual(status, 'warn')
+        self.assertIn('sudo usermod -aG gamemode $USER', message)
+        self.assertIn('RCLOL_GAMEMODE=0', message)
+
+    def test_member_of_the_group_is_ok(self):
+        state = self.state(group={'gid': 974, 'members': ['miki']}, gids=(1000, 974))
+        self.assertEqual(doctor.check_gamemode(facts(gamemode=state))[0], 'ok')
+
+    def test_member_added_after_login_is_told_to_log_in_again(self):
+        state = self.state(group={'gid': 974, 'members': ['miki']}, gids=(1000,))
+        status, message = doctor.check_gamemode(facts(gamemode=state))
+        self.assertEqual(status, 'warn')
+        self.assertIn('log out and back in', message)
+
+    def test_no_group_rule_or_no_group_is_ok(self):
+        # Distributions whose policy authorizes the active session need no group.
+        without_rule = self.state(rule=False, group={'gid': 974, 'members': []})
+        self.assertEqual(doctor.check_gamemode(facts(gamemode=without_rule))[0], 'ok')
+        without_group = self.state(group=False)
+        self.assertFalse(without_group['group_exists'])
+        self.assertEqual(doctor.check_gamemode(facts(gamemode=without_group))[0], 'ok')
+
+    def test_not_installed_or_disabled_is_ok(self):
+        missing = self.state(which=None)
+        self.assertEqual(missing['gamemoderun'], '')
+        self.assertIn('not installed', doctor.check_gamemode(facts(gamemode=missing))[1])
+        disabled = self.state(group={'gid': 974, 'members': []}, env={'RCLOL_GAMEMODE': '0'})
+        self.assertEqual(doctor.check_gamemode(facts(gamemode=disabled)),
+                         ('ok', 'GameMode disabled (RCLOL_GAMEMODE=0)'))
+        # Older fact sets without the key stay valid.
+        self.assertEqual(doctor.check_gamemode(facts())[0], 'ok')
 
 
 if __name__ == '__main__':

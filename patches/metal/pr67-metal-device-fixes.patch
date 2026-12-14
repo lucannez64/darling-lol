@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 17:31:14 +0200
+Subject: Metal: device edge-case fixes and a MacBookPro16,1 GPU name for Riot
+
+Origin: other, darling-lol pull request #67 (merged as d37745246029)
+Forwarded: no
+
+diff --git a/private-include/Metal/MTLDepthStencilInternal.h b/private-include/Metal/MTLDepthStencilInternal.h
+index 3c239ff599e3a8ec0292f2775e11952270c378c0..0a7136c6184de02d78d0f9b2293808af6513838c 100644
+--- a/private-include/Metal/MTLDepthStencilInternal.h
++++ b/private-include/Metal/MTLDepthStencilInternal.h
+@@ -19,7 +19,9 @@
+ - (instancetype)initWithState:(std::shared_ptr<Indium::DepthStencilState>)state device:(id<MTLDevice>)device label:(NSString*)label;
+ #endif
+ @end
++#if DARLING_METAL_ENABLED
+ // Direct access for the encoders: the property getter is a message send that returns the shared_ptr by value.
+ const std::shared_ptr<Indium::DepthStencilState>& MTLDepthStencilGetIndium(id object);
++#endif
+ 
+ #endif
+diff --git a/private-include/Metal/MTLDeviceInfo.h b/private-include/Metal/MTLDeviceInfo.h
+index 4626c232b0bd6706d860c5a58dc149577002f52d..64aaf156cb8919ad38ad42e443a5105bca73f878 100644
+--- a/private-include/Metal/MTLDeviceInfo.h
++++ b/private-include/Metal/MTLDeviceInfo.h
+@@ -16,6 +16,8 @@ namespace MTLDeviceInfo {
+ 
+ // Used when neither the cleaned nor the raw Vulkan name has any characters.
+ static constexpr const char* kFallbackName = "Darling Indium Device";
++// A real Mac never reports registry ID 0, and apps use it as a key for the device.
++static constexpr uint64_t kDefaultRegistryID = 0x100000439ULL;
+ 
+ static inline bool isSpace(char c) {
+ 	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+@@ -95,10 +97,26 @@ static inline std::string metalNameFromVulkanName(const char* vulkanName) {
+ }
+ 
+ // DARLING_METAL_GPU_NAME (used verbatim when non-empty) wins over the Vulkan name.
+-static inline std::string resolveName(const char* overrideName, const char* vulkanName) {
++// With DARLING_METAL_MAC_GPU_NAME=1: the GPU from the host's vendor that the MacBookPro16,1
++// iokitd reports shipped with, by Vulkan vendor ID. nullptr for other vendors (NVIDIA), which
++// keep their own name so apps never take another vendor's driver paths.
++static inline const char* macGpuName(uint32_t vendorID) {
++	switch (vendorID) {
++	case 0x1002: return "AMD Radeon Pro 5500M";
++	case 0x8086: return "Intel UHD Graphics 630";
++	default: return nullptr;
++	}
++}
++
++// DARLING_METAL_GPU_NAME wins, then the Mac GPU name (when enabled and known), then the
++// cleaned Vulkan name.
++static inline std::string resolveName(const char* overrideName, const char* vulkanName, const char* macName = nullptr) {
+ 	if (overrideName && overrideName[0] != '\0') {
+ 		return overrideName;
+ 	}
++	if (macName && macName[0] != '\0') {
++		return macName;
++	}
+ 	return metalNameFromVulkanName(vulkanName);
+ }
+ 
+diff --git a/src/Metal/MTLDevice.mm b/src/Metal/MTLDevice.mm
+index a80a62548308a586eeca2c547518c8bb2efdd82d..2c4560893e6bbefd39b099104b9289bde47c2316 100644
+--- a/src/Metal/MTLDevice.mm
++++ b/src/Metal/MTLDevice.mm
+@@ -174,16 +174,27 @@ std::string MTLDebugReflectionFor(void* pso)
+ 	// Overrides are read once per process.
+ 	static const char* const nameOverride = getenv("DARLING_METAL_GPU_NAME");
+ 	static const uint64_t vramOverride = MTLDeviceInfo::parseMegabytes(getenv("DARLING_METAL_VRAM_MB"));
++	static const bool macName = [] {
++		const char* value = getenv("DARLING_METAL_MAC_GPU_NAME");
++		return value && value[0] == '1' && value[1] == '\0';
++	}();
+ 
+-	std::string vulkanName = _device->name();
+-	_name = [[NSString alloc] initWithUTF8String: MTLDeviceInfo::resolveName(nameOverride, vulkanName.c_str()).c_str()];
++	auto priv = dynamic_cast<Indium::PrivateDevice*>(_device.get());
++	std::string vulkanName;
++	try {
++		vulkanName = _device ? _device->name() : "";
++	} catch (...) {
++		vulkanName = "";
++	}
++	const char* mac = macName && priv ? MTLDeviceInfo::macGpuName(priv->properties().vendorID) : nullptr;
++	_name = [[NSString alloc] initWithUTF8String: MTLDeviceInfo::resolveName(nameOverride, vulkanName.c_str(), mac).c_str()];
+ 	if (_name == nil) {
+ 		_name = [[NSString alloc] initWithUTF8String: MTLDeviceInfo::kFallbackName];
+ 	}
+ 
+ 	uint64_t workingSet = 0;
+ 	_sharesSystemMemory = NO;
+-	if (auto priv = dynamic_cast<Indium::PrivateDevice*>(_device.get())) {
++	if (priv) {
+ 		const VkPhysicalDeviceType type = priv->properties().deviceType;
+ 		_sharesSystemMemory = type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || type == VK_PHYSICAL_DEVICE_TYPE_CPU;
+ 		const VkPhysicalDeviceMemoryProperties memory = priv->memoryProperties();
+@@ -273,7 +284,7 @@ std::string MTLDebugReflectionFor(void* pso)
+ - (BOOL)isRemovable { return NO; }
+ - (BOOL)isHeadless { return NO; }
+ - (NSString*)name { return _name; }
+-- (uint64_t)registryID { return 0; }
++- (uint64_t)registryID { return MTLDeviceInfo::kDefaultRegistryID; }
+ - (BOOL)supportsFamily: (NSUInteger)family { return YES; }
+ - (BOOL)supportsFeatureSet: (NSUInteger)featureSet { return YES; }
+ - (BOOL)supportsTextureSampleCount: (NSUInteger)sampleCount { return sampleCount <= 4; }
+@@ -421,7 +432,9 @@ std::string MTLDebugReflectionFor(void* pso)
+ - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor*)descriptor
+ {
+     if (!descriptor) return nil;
+-    auto state = _device->newDepthStencilState([descriptor asIndiumDescriptor]);
++    std::shared_ptr<Indium::DepthStencilState> state;
++    try { state = _device->newDepthStencilState([descriptor asIndiumDescriptor]); }
++    catch (...) { return nil; }
+     if (!state) return nil;
+     return [[MTLDepthStencilStateInternal alloc] initWithState:state device:self label:descriptor.label];
+ }
+@@ -443,7 +456,9 @@ std::string MTLDebugReflectionFor(void* pso)
+     desc.lodMaxClamp = descriptor.lodMaxClamp;
+     desc.supportArgumentBuffers = descriptor.supportArgumentBuffers;
+     desc.compareFunction = static_cast<Indium::CompareFunction>(descriptor.compareFunction);
+-    auto sampler = _device->newSamplerState(desc);
++    std::shared_ptr<Indium::SamplerState> sampler;
++    try { sampler = _device->newSamplerState(desc); }
++    catch (...) { return nil; }
+     if (!sampler) return nil;
+     return [[MTLSamplerStateInternal alloc] initWithSampler:sampler device:self label:descriptor.label];
+ }
+diff --git a/src/Metal/MTLTexture.mm b/src/Metal/MTLTexture.mm
+index 822c11221362d8ab5547b90fba90390ac6a12c2d..186b8c0e20ab5f126a8fe0da4ff88f2e232f7ac7 100644
+--- a/src/Metal/MTLTexture.mm
++++ b/src/Metal/MTLTexture.mm
+@@ -21,7 +21,8 @@ static void MTLDebugReplaceRegion(id<MTLTexture> texture, MTLRegion region, NSUI
+ 		if (FILE* log = fopen("/tmp/metal-trace.log", "a")) {
+ 			const unsigned char* b = (const unsigned char*) bytes;
+ 			unsigned long nonZero = 0;
+-			size_t probe = std::min<size_t>(4096, (size_t) region.size.width * 4);
++			// Every pixel format takes at least one byte per pixel, so the first `width` bytes lie inside the first row.
++			size_t probe = std::min<size_t>(4096, (size_t) region.size.width);
+ 			for (size_t i = 0; i < probe; ++i) if (b[i]) ++nonZero;
+ 			fprintf(log, "replaceRegion tex=%p %lux%lu fmt=%lu level=%lu region=(%lu,%lu %lux%lu) firstBytesNonZero=%lu/%zu took=%.1fms\n", texture,
+ 				(unsigned long) texture.width, (unsigned long) texture.height, (unsigned long) texture.pixelFormat, (unsigned long) level,
+diff --git a/src/Metal/MTLVertexDescriptor.mm b/src/Metal/MTLVertexDescriptor.mm
+index aa7fe054de367350d58a35deacff8c38aafdcacf..0a016c63f0503f3ba19bf33908085c1b6c2803da 100644
+--- a/src/Metal/MTLVertexDescriptor.mm
++++ b/src/Metal/MTLVertexDescriptor.mm
+@@ -260,8 +260,8 @@ static void MTLVertexAttributeArrayRevokeItems(MTLVertexAttributeDescriptorArray
+     if (index >= 31) [NSException raise:NSRangeException format:@"Vertex descriptor index %lu exceeds 30", (unsigned long)index];
+     MTLVertexBufferLayoutDescriptor* old = _items[index];
+     _items[index] = [descriptor retain];
+-    [old release];
+     MTLVertexBufferLayoutArrayRetireItem(self, old);
++    [old release];
+     const uint32_t bit = 1u << index;
+     if (descriptor) _present |= bit; else _present &= ~bit;
+     if (descriptor && object_getClass(descriptor) == [MTLVertexBufferLayoutDescriptor class]) _concrete |= bit; else _concrete &= ~bit;
+@@ -322,8 +322,8 @@ static void MTLVertexAttributeArrayRevokeItems(MTLVertexAttributeDescriptorArray
+     if (index >= 31) [NSException raise:NSRangeException format:@"Vertex descriptor index %lu exceeds 30", (unsigned long)index];
+     MTLVertexAttributeDescriptor* old = _items[index];
+     _items[index] = [descriptor retain];
+-    [old release];
+     MTLVertexAttributeArrayRetireItem(self, old);
++    [old release];
+     const uint32_t bit = 1u << index;
+     if (descriptor) _present |= bit; else _present &= ~bit;
+     if (descriptor && object_getClass(descriptor) == [MTLVertexAttributeDescriptor class]) _concrete |= bit; else _concrete &= ~bit;

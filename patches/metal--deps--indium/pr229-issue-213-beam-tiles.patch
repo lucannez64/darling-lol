@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 20:28:37 +0100
+Subject: fix(indium): render-target barriers flush depth, so light beams stop
+ dropping out in squares
+
+Origin: other, darling-lol pull request #229 (merged as 3156e37b8d6b)
+Forwarded: no
+
+diff --git a/src/indium/render-command-encoder.cpp b/src/indium/render-command-encoder.cpp
+index 4210d15c9ebca6bf952303fb9b41ff3da693573d..3d854728341e3d3ec0e45b3bc88caaaa637b4012 100644
+--- a/src/indium/render-command-encoder.cpp
++++ b/src/indium/render-command-encoder.cpp
+@@ -202,12 +202,16 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
+         _depthRoot = texture;
+         while (auto parent = std::dynamic_pointer_cast<PrivateTexture>(_depthRoot->parentTexture())) _depthRoot = parent;
+     }
+-    // League uses fragment-to-fragment barriers for texture/render-target scope.
++    // League uses fragment-to-fragment barriers for texture/render-target scope. The render-target scope covers the
++    // depth attachment too (see memoryBarrier), and a barrier inside the pass must fit this self-dependency, so the
++    // depth-test stages and depth access belong here as well.
+     VkSubpassDependency dependency {};
+     dependency.srcSubpass = dependency.dstSubpass = 0;
+-    dependency.srcStageMask = dependency.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
++    dependency.srcStageMask = dependency.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
++        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+     dependency.srcAccessMask = dependency.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+-        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
++        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
++        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+     dependency.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+     dependencies.push_back(dependency);
+ 
+@@ -1225,10 +1229,17 @@ void Indium::PrivateRenderCommandEncoder::memoryBarrier(size_t scope, RenderStag
+     auto buf = _privateCommandBuffer.lock();
+     VkMemoryBarrier barrier {};
+     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
++    // Metal's render-target scope covers every attachment, depth included. Soft-particle effects (the light beams on
++    // Howling Abyss) sample the depth that earlier draws in this pass wrote; without flushing depth writes the sampler
++    // reads stale 8x8 depth tiles and the effect drops out in squares (issue #213).
+     if (scope & 3) barrier.srcAccessMask |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+-    if (scope & 4) barrier.srcAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
++    if (scope & 4) barrier.srcAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
++        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+     barrier.dstAccessMask = barrier.srcAccessMask;
++    // attachment writes are read back through textures
++    if (scope & 4) barrier.dstAccessMask |= VK_ACCESS_SHADER_READ_BIT;
+     VkPipelineStageFlags stages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+-    if (scope & 4) stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
++    if (scope & 4) stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
++        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+     DynamicVK::vkCmdPipelineBarrier(buf->commandBuffer(), stages, stages, VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, nullptr, 0, nullptr);
+ }

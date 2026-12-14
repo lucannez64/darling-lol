@@ -11,7 +11,7 @@ sources in `tools/` and `scripts/`, never the generated copies.
 | `install-native.sh` | Full native or `--toolbox` install: dependencies, build, runtime and optional desktop entries. Main installer and option reference. |
 | `build.sh` | Preflight, configure, fetch/apply the pinned patches and build incrementally. |
 | `install-runtime.sh` | Install the paired per-user runtime overlays; never copies game files. |
-| `update.sh` | After `git pull`: re-apply changed patches, rebuild and reinstall the runtime; stops a Toolbox container it started. |
+| `update.sh` | After `git pull`: re-apply changed patches, rebuild and reinstall the runtime; reports the FFmpeg ABI the AV wrappers are rebuilt against; stops a Toolbox container it started. |
 | `installer.sh` | Run Riot's installer inside the prefix for one region code. |
 | `uninstall.sh` | Remove Riot software from the prefix so the installer can start clean; destructive, keeps the Darling runtime. |
 | `clean-prefix.sh` | Back up and clean local Riot/League logs, `machine.cfg` and client session data/caches, and regenerate synthetic platform identity; keeps runtime and game. |
@@ -35,7 +35,7 @@ sources in `tools/` and `scripts/`, never the generated copies.
 |---|---|
 | `validate.py` | Audit tracked source, rendered Python/shell syntax, pinned revisions and patches. |
 | `prepare.py` | Fetch pinned Darling sources and apply patches; `--check-only` validates applicability. |
-| `patchkit.py` | Patch-stack status, hunk/manifest verification, single-file resplice and overlay install/rollback ledger. |
+| `patchkit.py` | Patch-stack status, hunk/manifest verification, single-file resplice, patch queue (`pq split/import/export`) and overlay install/rollback ledger. |
 | `configure.py` | Render local paths, region and locale into `build/config.json` and `build/runtime/tools/*`. |
 | `agent-context.py` | Print the `AGENTS.md` index and verify its paths, scripts and launch flags still exist. |
 
@@ -60,6 +60,8 @@ sources in `tools/` and `scripts/`, never the generated copies.
 | File | What it does |
 |---|---|
 | `common.py` | `ROOT`, `REGIONS`, `LOCALES` and the config/render helpers used by `configure.py`, `prepare.py` and `validate.py`. |
+| `patchseries.py` | Reads a component's `patch` or `series` and composes a series into its combined diff without the upstream source. |
+| `patchqueue.py` | `patchkit.py pq`: one Git commit per patch on `pq/<name>`; see `docs/PATCH_QUEUE.md`. |
 
 Runtime launch logic, the session supervisor, `exec-guest.py` and the desktop
 entry generator live in `tools/` and are documented in `AGENTS.md` and

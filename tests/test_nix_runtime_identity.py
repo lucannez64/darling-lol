@@ -25,7 +25,7 @@ class RuntimeIdentityTests(unittest.TestCase):
         (self.guest / 'RuntimeFrameworks').mkdir()
         (self.guest / 'RuntimeLibraries/test.dylib').write_bytes(b'\xcf\xfa\xed\xfe' + b'fixture')
         (self.guest / 'libDarlingXShm.dylib').write_bytes(b'\xcf\xfa\xed\xfe' + b'fixture')
-        audio = self.guest / 'Library/Audio/Plug-Ins/Components/DarlingRiotAudio.component/Contents/MacOS/CoreAudio'
+        audio = self.prefix / 'System/Library/Components/CoreAudio.component/Contents/MacOS/CoreAudio'
         audio.parent.mkdir(parents=True)
         audio.write_bytes(b'\xcf\xfa\xed\xfe' + b'fixture')
         spec = importlib.util.spec_from_file_location('validation_fixture', self.root / 'tools/validate-riot-runtime.py')
@@ -81,7 +81,7 @@ class RuntimeIdentityTests(unittest.TestCase):
         self.assertNotEqual(self.state('check').returncode, 0)
 
     def test_audio_component_loss_invalidates_readiness(self):
-        shutil.rmtree(self.guest / 'Library')
+        shutil.rmtree(self.prefix / 'System/Library/Components')
         self.assertNotEqual(self.state('check').returncode, 0)
 
     def test_launcher_execute_permission_loss_invalidates_readiness(self):

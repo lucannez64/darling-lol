@@ -1,0 +1,683 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:19:07 +0100
+Subject: perf(runtime): lazy-load EGL and FFmpeg, install CoreAudio.component
+ at its system path
+
+Origin: other, darling-lol pull request #381 (merged as 5581d100e45c)
+Forwarded: no
+
+diff --git a/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp b/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp
+index fc4016e605bc5b4b9f115e3b2e40d52d551c6846..57574e068288574ce2abc4610a40a484ef0b5ab8 100644
+--- a/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp
++++ b/src/CoreAudio/AudioToolbox/AudioConverterImpl.cpp
+@@ -23,7 +23,10 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ #include <cstring>
+ #include <cassert>
+ #include <iostream>
++#include <atomic>
++#include <mutex>
+ #include <sstream>
++#include <dlfcn.h>
+ #include "stub.h"
+ 
+ extern "C" {
+@@ -34,6 +37,133 @@ extern "C" {
+ 
+ static constexpr int ENCODER_FRAME_SAMPLES = 1024;
+ 
++namespace {
++struct FfmpegApi {
++	decltype(&::av_strerror) av_strerror = nullptr;
++	decltype(&::av_samples_get_buffer_size) av_samples_get_buffer_size = nullptr;
++	decltype(&::av_samples_alloc) av_samples_alloc = nullptr;
++	decltype(&::av_malloc) av_malloc = nullptr;
++	decltype(&::av_free) av_free = nullptr;
++	decltype(&::av_freep) av_freep = nullptr;
++	decltype(&::av_opt_set_int) av_opt_set_int = nullptr;
++#ifdef HAVE_AV_FRAME_ALLOC
++	decltype(&::av_frame_alloc) av_frame_alloc = nullptr;
++	decltype(&::av_frame_free) av_frame_free = nullptr;
++	decltype(&::av_frame_unref) av_frame_unref = nullptr;
++#else
++	decltype(&::avcodec_alloc_frame) avcodec_alloc_frame = nullptr;
++	decltype(&::avcodec_free_frame) avcodec_free_frame = nullptr;
++	decltype(&::avcodec_get_frame_defaults) avcodec_get_frame_defaults = nullptr;
++#endif
++	decltype(&::avcodec_find_decoder) avcodec_find_decoder = nullptr;
++	decltype(&::avcodec_find_encoder) avcodec_find_encoder = nullptr;
++	decltype(&::avcodec_alloc_context3) avcodec_alloc_context3 = nullptr;
++	decltype(&::avcodec_free_context) avcodec_free_context = nullptr;
++	decltype(&::avcodec_open2) avcodec_open2 = nullptr;
++	decltype(&::avcodec_flush_buffers) avcodec_flush_buffers = nullptr;
++	decltype(&::avcodec_fill_audio_frame) avcodec_fill_audio_frame = nullptr;
++	decltype(&::avcodec_send_packet) avcodec_send_packet = nullptr;
++	decltype(&::avcodec_receive_frame) avcodec_receive_frame = nullptr;
++	decltype(&::avcodec_send_frame) avcodec_send_frame = nullptr;
++	decltype(&::avcodec_receive_packet) avcodec_receive_packet = nullptr;
++	decltype(&::av_init_packet) av_init_packet = nullptr;
++	decltype(&::av_packet_unref) av_packet_unref = nullptr;
++	decltype(&::swr_alloc) swr_alloc = nullptr;
++	decltype(&::swr_init) swr_init = nullptr;
++	decltype(&::swr_free) swr_free = nullptr;
++	decltype(&::swr_convert) swr_convert = nullptr;
++	decltype(&::swr_get_out_samples) swr_get_out_samples = nullptr;
++};
++
++/* g_ff is written once, under g_ff_mutex, before g_ff_ready is released; it is
++ * read only after an acquire load of g_ff_ready returned true. */
++FfmpegApi g_ff;
++std::atomic<bool> g_ff_ready{false};
++std::mutex g_ff_mutex;
++
++void closeFfmpegHandles(void* h_util, void* h_codec, void* h_swr)
++{
++	if (h_swr)
++		dlclose(h_swr);
++	if (h_codec)
++		dlclose(h_codec);
++	if (h_util)
++		dlclose(h_util);
++}
++
++template <typename Fn>
++bool loadFfmpegSym(void* handle, const char* name, Fn& out)
++{
++	out = reinterpret_cast<Fn>(dlsym(handle, name));
++	return out != nullptr;
++}
++
++/* Load the native FFmpeg wrappers lazily on first AudioConverter::create() so
++ * processes that only link AudioToolbox for AudioUnit/AUHAL do not pull four
++ * /usr/lib/native/lib*.dylib bridges into dyld at process startup. The table
++ * is published only when every symbol resolves; a failed attempt releases its
++ * handles and leaves the next AudioConverter::create() free to retry. */
++bool ensureFfmpeg()
++{
++	if (g_ff_ready.load(std::memory_order_acquire))
++		return true;
++	std::lock_guard<std::mutex> guard(g_ff_mutex);
++	if (g_ff_ready.load(std::memory_order_relaxed))
++		return true;
++
++	void* h_util = dlopen("/usr/lib/native/libavutil.dylib", RTLD_NOW | RTLD_LOCAL);
++	void* h_codec = dlopen("/usr/lib/native/libavcodec.dylib", RTLD_NOW | RTLD_LOCAL);
++	void* h_swr = dlopen("/usr/lib/native/libswresample.dylib", RTLD_NOW | RTLD_LOCAL);
++	if (!h_util || !h_codec || !h_swr) {
++		closeFfmpegHandles(h_util, h_codec, h_swr);
++		return false;
++	}
++	FfmpegApi api;
++	bool ok = true;
++	ok &= loadFfmpegSym(h_util, "av_strerror", api.av_strerror);
++	ok &= loadFfmpegSym(h_util, "av_samples_get_buffer_size", api.av_samples_get_buffer_size);
++	ok &= loadFfmpegSym(h_util, "av_samples_alloc", api.av_samples_alloc);
++	ok &= loadFfmpegSym(h_util, "av_malloc", api.av_malloc);
++	ok &= loadFfmpegSym(h_util, "av_free", api.av_free);
++	ok &= loadFfmpegSym(h_util, "av_freep", api.av_freep);
++	ok &= loadFfmpegSym(h_util, "av_opt_set_int", api.av_opt_set_int);
++#ifdef HAVE_AV_FRAME_ALLOC
++	ok &= loadFfmpegSym(h_util, "av_frame_alloc", api.av_frame_alloc);
++	ok &= loadFfmpegSym(h_util, "av_frame_free", api.av_frame_free);
++	ok &= loadFfmpegSym(h_util, "av_frame_unref", api.av_frame_unref);
++#else
++	ok &= loadFfmpegSym(h_codec, "avcodec_alloc_frame", api.avcodec_alloc_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_free_frame", api.avcodec_free_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_get_frame_defaults", api.avcodec_get_frame_defaults);
++#endif
++	ok &= loadFfmpegSym(h_codec, "avcodec_find_decoder", api.avcodec_find_decoder);
++	ok &= loadFfmpegSym(h_codec, "avcodec_find_encoder", api.avcodec_find_encoder);
++	ok &= loadFfmpegSym(h_codec, "avcodec_alloc_context3", api.avcodec_alloc_context3);
++	ok &= loadFfmpegSym(h_codec, "avcodec_free_context", api.avcodec_free_context);
++	ok &= loadFfmpegSym(h_codec, "avcodec_open2", api.avcodec_open2);
++	ok &= loadFfmpegSym(h_codec, "avcodec_flush_buffers", api.avcodec_flush_buffers);
++	ok &= loadFfmpegSym(h_codec, "avcodec_fill_audio_frame", api.avcodec_fill_audio_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_send_packet", api.avcodec_send_packet);
++	ok &= loadFfmpegSym(h_codec, "avcodec_receive_frame", api.avcodec_receive_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_send_frame", api.avcodec_send_frame);
++	ok &= loadFfmpegSym(h_codec, "avcodec_receive_packet", api.avcodec_receive_packet);
++	ok &= loadFfmpegSym(h_codec, "av_init_packet", api.av_init_packet);
++	ok &= loadFfmpegSym(h_codec, "av_packet_unref", api.av_packet_unref);
++	ok &= loadFfmpegSym(h_swr, "swr_alloc", api.swr_alloc);
++	ok &= loadFfmpegSym(h_swr, "swr_init", api.swr_init);
++	ok &= loadFfmpegSym(h_swr, "swr_free", api.swr_free);
++	ok &= loadFfmpegSym(h_swr, "swr_convert", api.swr_convert);
++	ok &= loadFfmpegSym(h_swr, "swr_get_out_samples", api.swr_get_out_samples);
++	if (!ok) {
++		closeFfmpegHandles(h_util, h_codec, h_swr);
++		return false;
++	}
++	g_ff = api;
++	g_ff_ready.store(true, std::memory_order_release);
++	return true;
++}
++} // namespace
++
+ // http://blinkingblip.wordpress.com/
+ 
+ static void throwFFMPEGError(int errnum, const char* function)
+@@ -41,7 +171,7 @@ static void throwFFMPEGError(int errnum, const char* function)
+ 	char buf[256];
+ 	std::stringstream ss;
+ 
+-	if (av_strerror(errnum, buf, sizeof(buf)) == 0)
++	if (g_ff.av_strerror && g_ff.av_strerror(errnum, buf, sizeof(buf)) == 0)
+ 		ss << function << ": " << buf;
+ 	else
+ 		ss << function << ": unknown error";
+@@ -59,8 +189,8 @@ AudioConverter::AudioConverter(const AudioStreamBasicDescription* inSourceFormat
+ void AudioConverter::flush()
+ {
+ 	TRACE();
+-	avcodec_flush_buffers(m_decoder);
+-	avcodec_flush_buffers(m_encoder);
++	g_ff.avcodec_flush_buffers(m_decoder);
++	g_ff.avcodec_flush_buffers(m_encoder);
+ 	//avcodec_close(m_encoder);
+ }
+ 
+@@ -72,6 +202,8 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
+     *out = nullptr;
+     if (!inSourceFormat || !inDestinationFormat)
+         return paramErr;
++    if (!ensureFfmpeg())
++        return paramErr;
+ 	
+ 	// TODO: non-interleaved audio
+ 
+@@ -90,8 +222,8 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
+ 		return paramErr;
+ 	}
+ 
+-	codecIn = avcodec_find_decoder(idIn);
+-	codecOut = avcodec_find_encoder(idOut);
++	codecIn = g_ff.avcodec_find_decoder(idIn);
++	codecOut = g_ff.avcodec_find_encoder(idOut);
+ 
+ 	if (!codecIn || !codecOut)
+ 	{
+@@ -101,7 +233,7 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
+ 
+ 	*out = new AudioConverter(inSourceFormat, inDestinationFormat);
+ 
+-	(*out)->m_decoder = cIn = avcodec_alloc_context3(codecIn);
++	(*out)->m_decoder = cIn = g_ff.avcodec_alloc_context3(codecIn);
+ 	
+ 	if (inSourceFormat->mFormatID == kAudioFormatLinearPCM)
+ 	{
+@@ -120,7 +252,7 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
+ #endif
+ 	}
+ 	
+-	if (avcodec_open2((*out)->m_decoder, codecIn, nullptr) < 0)
++	if (g_ff.avcodec_open2((*out)->m_decoder, codecIn, nullptr) < 0)
+ 	{
+ 		delete *out;
+         *out = nullptr;
+@@ -130,7 +262,7 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
+ 	}
+ 
+ 	// The encoder will be initialized after we process the first packet
+-	(*out)->m_encoder = cOut = avcodec_alloc_context3(codecOut);
++	(*out)->m_encoder = cOut = g_ff.avcodec_alloc_context3(codecOut);
+ 	(*out)->m_codecIn = codecIn;
+ 	(*out)->m_codecOut = codecOut;
+ 
+@@ -164,7 +296,7 @@ void AudioConverter::initEncoder()
+ 	std::cout << "\tFormat: 0x" << std::hex << m_encoder->sample_fmt << std::dec << std::endl;
+ #endif
+ 	
+-	err = avcodec_open2(m_encoder, m_codecOut, 0);
++	err = g_ff.avcodec_open2(m_encoder, m_codecOut, 0);
+ 	if (err < 0)
+ 		throwFFMPEGError(err, "avcodec_open2() encoder");
+ 	
+@@ -175,9 +307,9 @@ void AudioConverter::initEncoder()
+ void AudioConverter::allocateBuffers()
+ {
+ #ifdef HAVE_AV_FRAME_ALLOC
+-	m_audioFrame = av_frame_alloc();
++	m_audioFrame = g_ff.av_frame_alloc();
+ #else
+-	m_audioFrame = avcodec_alloc_frame();
++	m_audioFrame = g_ff.avcodec_alloc_frame();
+ #endif
+ 	
+ 	m_audioFrame->nb_samples = ENCODER_FRAME_SAMPLES;
+@@ -187,12 +319,12 @@ void AudioConverter::allocateBuffers()
+ #if LIBAVCODEC_VERSION_MAJOR >= 61
+ 	m_audioFrame->ch_layout.order = m_encoder->ch_layout.order;
+ 	m_audioFrame->ch_layout.nb_channels = m_encoder->ch_layout.nb_channels;
+-	int audioSampleBuffer_size = av_samples_get_buffer_size(nullptr, m_encoder->ch_layout.nb_channels, m_audioFrame->nb_samples, m_encoder->sample_fmt, 0);
++	int audioSampleBuffer_size = g_ff.av_samples_get_buffer_size(nullptr, m_encoder->ch_layout.nb_channels, m_audioFrame->nb_samples, m_encoder->sample_fmt, 0);
+ #else
+ 	m_audioFrame->channel_layout = m_encoder->channel_layout;
+-	int audioSampleBuffer_size = av_samples_get_buffer_size(nullptr, m_encoder->channels, m_audioFrame->nb_samples, m_encoder->sample_fmt, 0);
++	int audioSampleBuffer_size = g_ff.av_samples_get_buffer_size(nullptr, m_encoder->channels, m_audioFrame->nb_samples, m_encoder->sample_fmt, 0);
+ #endif
+-	void* audioSampleBuffer = (uint8_t*) av_malloc(audioSampleBuffer_size);
++	void* audioSampleBuffer = (uint8_t*) g_ff.av_malloc(audioSampleBuffer_size);
+ 
+ 	if (!audioSampleBuffer)
+ 	{
+@@ -202,10 +334,10 @@ void AudioConverter::allocateBuffers()
+ 
+ 	// Setup the data pointers in the AVFrame
+ #if LIBAVCODEC_VERSION_MAJOR >= 61
+-	if (int err = avcodec_fill_audio_frame(m_audioFrame, m_encoder->ch_layout.nb_channels, m_encoder->sample_fmt,
++	if (int err = g_ff.avcodec_fill_audio_frame(m_audioFrame, m_encoder->ch_layout.nb_channels, m_encoder->sample_fmt,
+ 		(const uint8_t*) audioSampleBuffer, audioSampleBuffer_size, 0 ); err < 0)
+ #else
+-	if (int err = avcodec_fill_audio_frame(m_audioFrame, m_encoder->channels, m_encoder->sample_fmt,
++	if (int err = g_ff.avcodec_fill_audio_frame(m_audioFrame, m_encoder->channels, m_encoder->sample_fmt,
+ 		(const uint8_t*) audioSampleBuffer, audioSampleBuffer_size, 0 ); err < 0)
+ #endif
+ 	{
+@@ -217,14 +349,14 @@ void AudioConverter::allocateBuffers()
+ AudioConverter::~AudioConverter()
+ {
+ 	TRACE();
+-	if (m_decoder)
+-		avcodec_free_context(&m_decoder);
+-	if (m_encoder)
+-		avcodec_free_context(&m_encoder);
+-	if (m_audioFrame)
+-		av_free(m_audioFrame);
+-	if (m_resampler)
+-		swr_free(&m_resampler);
++	if (m_decoder && g_ff.avcodec_free_context)
++		g_ff.avcodec_free_context(&m_decoder);
++	if (m_encoder && g_ff.avcodec_free_context)
++		g_ff.avcodec_free_context(&m_encoder);
++	if (m_audioFrame && g_ff.av_free)
++		g_ff.av_free(m_audioFrame);
++	if (m_resampler && g_ff.swr_free)
++		g_ff.swr_free(&m_resampler);
+ }
+ 
+ template <typename T> OSStatus setPropertyT(UInt32 inPropertyDataSize, T* localProperty, const void* propertySource)
+@@ -343,17 +475,17 @@ void AudioConverter::setupResampler(const AVFrame* frame)
+ 	if (m_resampler != nullptr)
+ 		throw std::logic_error("Resampler already created");
+ 	
+-	m_resampler = swr_alloc();
++	m_resampler = g_ff.swr_alloc();
+ 	m_targetFormat = CACodecSampleFormat(&m_destinationFormat);
+ 	
+-	av_opt_set_int(m_resampler, "in_channel_layout", CAChannelCountToLayout(m_sourceFormat.mChannelsPerFrame), 0);
+-	av_opt_set_int(m_resampler, "out_channel_layout", CAChannelCountToLayout(m_destinationFormat.mChannelsPerFrame), 0);
+-	av_opt_set_int(m_resampler, "in_channels", m_sourceFormat.mChannelsPerFrame, 0);
+-	av_opt_set_int(m_resampler, "out_channels", m_destinationFormat.mChannelsPerFrame, 0);
+-	av_opt_set_int(m_resampler, "in_sample_rate", frame->sample_rate, 0);
+-	av_opt_set_int(m_resampler, "out_sample_rate", m_destinationFormat.mSampleRate, 0);
+-	av_opt_set_int(m_resampler, "in_sample_fmt", frame->format, 0);
+-	av_opt_set_int(m_resampler, "out_sample_fmt", m_targetFormat, 0);
++	g_ff.av_opt_set_int(m_resampler, "in_channel_layout", CAChannelCountToLayout(m_sourceFormat.mChannelsPerFrame), 0);
++	g_ff.av_opt_set_int(m_resampler, "out_channel_layout", CAChannelCountToLayout(m_destinationFormat.mChannelsPerFrame), 0);
++	g_ff.av_opt_set_int(m_resampler, "in_channels", m_sourceFormat.mChannelsPerFrame, 0);
++	g_ff.av_opt_set_int(m_resampler, "out_channels", m_destinationFormat.mChannelsPerFrame, 0);
++	g_ff.av_opt_set_int(m_resampler, "in_sample_rate", frame->sample_rate, 0);
++	g_ff.av_opt_set_int(m_resampler, "out_sample_rate", m_destinationFormat.mSampleRate, 0);
++	g_ff.av_opt_set_int(m_resampler, "in_sample_fmt", frame->format, 0);
++	g_ff.av_opt_set_int(m_resampler, "out_sample_fmt", m_targetFormat, 0);
+ 
+ #ifdef DEBUG_AUDIOCONVERTER
+ 	std::cout << "RESAMPLER:\n";
+@@ -367,7 +499,7 @@ void AudioConverter::setupResampler(const AVFrame* frame)
+ 	m_encoderOutput.open("/tmp/encoder.out.raw", std::ios_base::binary | std::ios_base::out);
+ #endif
+ 	
+-	err = swr_init(m_resampler);
++	err = g_ff.swr_init(m_resampler);
+ 	if (err < 0)
+ 		throwFFMPEGError(err, "swr_init()");
+ }
+@@ -378,11 +510,11 @@ OSStatus AudioConverter::fillComplex(AudioConverterComplexInputDataProc dataProc
+ 	AVFrame* srcaudio;
+ 
+ #ifdef HAVE_AV_FRAME_ALLOC
+-	srcaudio = av_frame_alloc();
+-	av_frame_unref(srcaudio);
++	srcaudio = g_ff.av_frame_alloc();
++	g_ff.av_frame_unref(srcaudio);
+ #else
+-	srcaudio = avcodec_alloc_frame();
+-	avcodec_get_frame_defaults(srcaudio);
++	srcaudio = g_ff.avcodec_alloc_frame();
++	g_ff.avcodec_get_frame_defaults(srcaudio);
+ #endif
+ 	
+ 	try
+@@ -412,7 +544,7 @@ OSStatus AudioConverter::fillComplex(AudioConverterComplexInputDataProc dataProc
+ 					if (m_avpktOutUsed >= m_avpktOut.size)
+ 					{
+ 						m_avpktOutUsed = 0;
+-						av_packet_unref(&m_avpktOut);
++						g_ff.av_packet_unref(&m_avpktOut);
+ 					}
+ 				}
+ 				else
+@@ -428,18 +560,18 @@ OSStatus AudioConverter::fillComplex(AudioConverterComplexInputDataProc dataProc
+ end:
+ 		
+ #ifdef HAVE_AV_FRAME_ALLOC
+-		av_frame_free(&srcaudio);
++		g_ff.av_frame_free(&srcaudio);
+ #else
+-		avcodec_free_frame(&srcaudio);
++		g_ff.avcodec_free_frame(&srcaudio);
+ #endif
+ 	}
+ 	catch (const std::exception& e)
+ 	{
+ 		std::cerr << "AudioConverter::fillComplex(): Exception: " << e.what();
+ #ifdef HAVE_AV_FRAME_ALLOC
+-		av_frame_free(&srcaudio);
++		g_ff.av_frame_free(&srcaudio);
+ #else
+-		avcodec_free_frame(&srcaudio);
++		g_ff.avcodec_free_frame(&srcaudio);
+ #endif
+ 		return ioErr;
+ 	}
+@@ -447,9 +579,9 @@ end:
+ 	{
+ 		std::cerr << "AudioConverter::fillComplex(): OSStatus error: " << err;
+ #ifdef HAVE_AV_FRAME_ALLOC
+-		av_frame_free(&srcaudio);
++		g_ff.av_frame_free(&srcaudio);
+ #else
+-		avcodec_free_frame(&srcaudio);
++		g_ff.avcodec_free_frame(&srcaudio);
+ #endif
+ 		return err;
+ 	}
+@@ -486,7 +618,7 @@ bool AudioConverter::feedDecoder(AudioConverterComplexInputDataProc dataProc, vo
+ 		m_avpkt.data += err;
+ #else
+ 		#warning TODO: test this new avcodec decoder code
+-		err = avcodec_send_packet(m_decoder, &m_avpkt);
++		err = g_ff.avcodec_send_packet(m_decoder, &m_avpkt);
+ 
+ 		if (err < 0) {
+ 			if (err == AVERROR(EAGAIN)) {
+@@ -502,7 +634,7 @@ bool AudioConverter::feedDecoder(AudioConverterComplexInputDataProc dataProc, vo
+ 			m_avpkt.size = 0;
+ 		}
+ 
+-		err = avcodec_receive_frame(m_decoder, srcaudio);
++		err = g_ff.avcodec_receive_frame(m_decoder, srcaudio);
+ 
+ 		if (err < 0) {
+ 			gotFrame = false;
+@@ -530,7 +662,7 @@ bool AudioConverter::feedDecoder(AudioConverterComplexInputDataProc dataProc, vo
+ #endif
+ 			
+ 			// Resample PCM
+-			err = swr_convert(m_resampler, nullptr, 0, (const uint8_t**)&srcaudio->data[0], srcaudio->nb_samples);
++			err = g_ff.swr_convert(m_resampler, nullptr, 0, (const uint8_t**)&srcaudio->data[0], srcaudio->nb_samples);
+ 			if (err < 0)
+ 				throwFFMPEGError(err, "swr_convert()");
+ 		}
+@@ -559,14 +691,14 @@ bool AudioConverter::feedEncoder()
+ 	const size_t bytesPerFrame = m_destinationFormat.mChannelsPerFrame * bytesPerSample;
+ 	const size_t requiredBytes = bytesPerFrame * ENCODER_FRAME_SAMPLES;
+ 
+-	while (m_audioFramePrebuf.size() < requiredBytes && (avail = swr_get_out_samples(m_resampler, 0)) > 0)
++	while (m_audioFramePrebuf.size() < requiredBytes && (avail = g_ff.swr_get_out_samples(m_resampler, 0)) > 0)
+ 	{
+-		av_samples_alloc(&output, &out_linesize, m_destinationFormat.mChannelsPerFrame,
++		g_ff.av_samples_alloc(&output, &out_linesize, m_destinationFormat.mChannelsPerFrame,
+ 			avail, m_encoder->sample_fmt, 0);
+ 
+-		if ((avail = swr_convert(m_resampler, &output, avail, nullptr, 0)) < 0)
++		if ((avail = g_ff.swr_convert(m_resampler, &output, avail, nullptr, 0)) < 0)
+ 		{
+-			av_freep(&output);
++			g_ff.av_freep(&output);
+ 			throwFFMPEGError(err, "swr_convert()");
+ 		}
+ 
+@@ -576,10 +708,10 @@ bool AudioConverter::feedEncoder()
+ #endif
+ 
+ 		m_audioFramePrebuf.push(output, avail * bytesPerFrame);
+-		av_freep(&output);
++		g_ff.av_freep(&output);
+ 	}
+ 
+-	av_init_packet(&m_avpktOut);
++	g_ff.av_init_packet(&m_avpktOut);
+ 	m_avpktOut.data = 0;
+ 	m_avpktOut.size = 0;
+ 	m_avpktOutUsed = 0;
+@@ -588,7 +720,7 @@ bool AudioConverter::feedEncoder()
+ 	{
+ 		try
+ 		{
+-			err = avcodec_fill_audio_frame(m_audioFrame, m_destinationFormat.mChannelsPerFrame,
++			err = g_ff.avcodec_fill_audio_frame(m_audioFrame, m_destinationFormat.mChannelsPerFrame,
+ 					m_targetFormat, m_audioFramePrebuf.data(), requiredBytes, 0);
+ 			
+ 			if (err < 0)
+@@ -600,7 +732,7 @@ bool AudioConverter::feedEncoder()
+ 				throwFFMPEGError(err, "avcodec_encode_audio2()");
+ #else
+ 			#warning TODO: test this new avcodec encoder code
+-			err = avcodec_send_frame(m_encoder, m_audioFrame);
++			err = g_ff.avcodec_send_frame(m_encoder, m_audioFrame);
+ 
+ 			if (err < 0) {
+ 				if (err == AVERROR(EAGAIN)) {
+@@ -613,7 +745,7 @@ bool AudioConverter::feedEncoder()
+ 				}
+ 			}
+ 
+-			err = avcodec_receive_packet(m_encoder, &m_avpkt);
++			err = g_ff.avcodec_receive_packet(m_encoder, &m_avpkt);
+ 
+ 			if (err < 0) {
+ 				gotFrame = false;
+diff --git a/src/CoreAudio/AudioToolbox/CMakeLists.txt b/src/CoreAudio/AudioToolbox/CMakeLists.txt
+index a71b9608cf1e8a9e503bd2abde78778e1b96698c..dcb29a10aaf2517aab9fce2d96fa70999eb3d6c4 100644
+--- a/src/CoreAudio/AudioToolbox/CMakeLists.txt
++++ b/src/CoreAudio/AudioToolbox/CMakeLists.txt
+@@ -44,10 +44,6 @@ add_framework(AudioToolbox
+ 		CoreAudio
+ 		CoreServices
+ 		objc
+-		avformat
+-		swresample
+-		avcodec
+-		avutil
+ )
+ 
+ add_framework(AudioUnit
+diff --git a/src/frameworks/OpenGL/OpenGL.c b/src/frameworks/OpenGL/OpenGL.c
+index 7dd45b17e356979d6d07e2e82a756ed664281cf9..86c48e56883448f837bfe85e3e8eed08336e4b36 100644
+--- a/src/frameworks/OpenGL/OpenGL.c
++++ b/src/frameworks/OpenGL/OpenGL.c
+@@ -280,7 +280,6 @@ static inline int attribute_has_argument(CGLPixelFormatAttribute attr) {
+ __attribute__((constructor))
+ static void _CGLInitialize(void)
+ {
+-    ensure_native_egl();
+     g_displays = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+ }
+ 
+@@ -299,23 +298,34 @@ static int attributes_count(const CGLPixelFormatAttribute *attrs) {
+  * things, so X11 registration and per-connection lookups must not replace it. */
+ static int wayland_mode;
+ static struct _CGLDisplay wayland_cgl_display;
++static void *registered_native_display;
++/* The native display the cached default EGL display was created for, and the
++ * default it replaced, kept so CGLDestroyWindow can release surfaces made on it. */
++static void *default_native_display;
++static EGLDisplay retired_display;
++static pthread_mutex_t default_display_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+ CGLError CGLRegisterNativeDisplay(void *native_display) {
+     if (wayland_mode)
+         return kCGLNoError;
+ 
+-    ensure_native_egl();
+-    display = x11EGLDisplay(native_display);
+-
+-    if (display == EGL_NO_DISPLAY) {
+-        return kCGLBadConnection;
++    /* Defer dlopen(/usr/lib/native/libEGL.dylib) until an OpenGL/CGL context
++     * or surface is actually requested, so Metal-only processes never load
++     * libEGL.dylib just from AppKit display initialization. */
++    pthread_mutex_lock(&default_display_mutex);
++    registered_native_display = native_display;
++    /* A default chosen for another X11 connection must not outlive the new
++     * registration: drop it so ensureDefaultDisplay() selects this one. Existing
++     * contexts keep their own egl_display for cleanup. */
++    if (!wayland_mode && display != EGL_NO_DISPLAY && display != NULL &&
++        default_native_display != native_display) {
++        retired_display = display;
++        display = EGL_NO_DISPLAY;
++        config = NULL;
++        num_config = 0;
++        default_native_display = NULL;
+     }
+-
+-    p_eglInitialize(display, NULL, NULL);
+-    chooseDefaultConfig(display, &config, &num_config, "CGLRegisterNativeDisplay");
+-
+-    p_eglBindAPI(EGL_OPENGL_API);
+-
++    pthread_mutex_unlock(&default_display_mutex);
+     return kCGLNoError;
+ }
+ 
+@@ -367,6 +377,7 @@ CGLError CGLRegisterNativeWaylandDisplay(void *wl_display) {
+     if (!p_eglBindAPI(EGL_OPENGL_API))
+         return waylandDisplayFailed(p_eglGetError ? (EGLint) p_eglGetError() : 0);
+ 
++    pthread_mutex_lock(&default_display_mutex);
+     display = disp;
+     config = cfg;
+     num_config = count;
+@@ -374,6 +385,7 @@ CGLError CGLRegisterNativeWaylandDisplay(void *wl_display) {
+     wayland_cgl_display.config = cfg;
+     wayland_cgl_display.num_config = count;
+     wayland_mode = 1;
++    pthread_mutex_unlock(&default_display_mutex);
+ 
+     const char *vendor = p_eglQueryString ? p_eglQueryString(disp, EGL_VENDOR) : NULL;
+     fprintf(stderr, "darling-wayland: EGL on the Wayland display (vendor %s)\n", vendor ? vendor : "?");
+@@ -389,16 +401,27 @@ int CGLUsesWaylandDisplay(void) {
+  * display==0/config==0 and CGLCreateContext always failed. Lazily initialise a
+  * default EGL display so context creation can proceed. */
+ static void ensureDefaultDisplay(void) {
+-    ensure_native_egl();
+     if (wayland_mode)
+         return;
+-    if (display != EGL_NO_DISPLAY && display != NULL && config != NULL)
++    pthread_mutex_lock(&default_display_mutex);
++    if (wayland_mode || (display != EGL_NO_DISPLAY && display != NULL && config != NULL)) {
++        pthread_mutex_unlock(&default_display_mutex);
++        return;
++    }
++
++    ensure_native_egl();
++    if (!p_eglInitialize || !p_eglChooseConfig || !p_eglBindAPI) {
++        pthread_mutex_unlock(&default_display_mutex);
+         return;
++    }
+ 
+-    void *nativeDisplay=_CGSNativeDisplay(CGSMainConnectionID());
+-    EGLDisplay disp = x11EGLDisplay(nativeDisplay?nativeDisplay:EGL_DEFAULT_DISPLAY);
++    void *nativeDisplay = registered_native_display
++        ? registered_native_display
++        : _CGSNativeDisplay(CGSMainConnectionID());
++    EGLDisplay disp = x11EGLDisplay(nativeDisplay ? nativeDisplay : EGL_DEFAULT_DISPLAY);
+     if (disp == EGL_NO_DISPLAY) {
+         fprintf(stderr, "M58DG ensureDefaultDisplay: eglGetDisplay(DEFAULT)=NO_DISPLAY (p_eglGetDisplay=%p)\n", (void*) p_eglGetDisplay);
++        pthread_mutex_unlock(&default_display_mutex);
+         return;
+     }
+ 
+@@ -410,8 +433,10 @@ static void ensureDefaultDisplay(void) {
+     if (m58dg_ini && m58dg_ch && cfg != NULL) {
+         display = disp;
+         config = cfg;
++        default_native_display = nativeDisplay;
+         p_eglBindAPI(EGL_OPENGL_API);
+     }
++    pthread_mutex_unlock(&default_display_mutex);
+ }
+ 
+ static struct _CGLDisplay* getCGLDisplay(CGSConnectionID cid)
+@@ -473,6 +498,10 @@ CGLError CGLSetSurface(CGLContextObj gl, CGSConnectionID cid, CGSWindowID wid, C
+ }
+ 
+ CGLWindowRef CGLGetWindow(void *native_window) {
++    ensureDefaultDisplay();
++    if (!display || !config || !p_eglCreateWindowSurface) {
++        return NULL;
++    }
+ 
+     EGLNativeWindowType window = (EGLNativeWindowType) native_window;
+     EGLSurface surface = p_eglCreateWindowSurface(display, config, window, NULL);
+@@ -508,6 +537,7 @@ static CGLWindowRef waylandWindowWithAlpha(void *native_window) {
+ CGLWindowRef CGLGetWindowWithAlpha(void *native_window, unsigned long visual_id) {
+     if (wayland_mode)
+         return waylandWindowWithAlpha(native_window);
++    ensureDefaultDisplay();
+     static EGLint const alpha_attribute_list[] = {
+         EGL_RED_SIZE, 1,
+         EGL_GREEN_SIZE, 1,
+@@ -538,9 +568,13 @@ CGLWindowRef CGLGetWindowWithAlpha(void *native_window, unsigned long visual_id)
+ 
+ CGL_EXPORT void CGLDestroyWindow(CGLWindowRef window) {
+     /* CGLGetWindow returns NULL when eglCreateWindowSurface fails. */
+-    if (window == NULL)
++    if (window == NULL || !p_eglDestroySurface)
++        return;
++    /* A surface made before a re-registration belongs to the retired default. */
++    if (display && p_eglDestroySurface(display, (EGLSurface) window))
+         return;
+-    p_eglDestroySurface(display, (EGLSurface) window);
++    if (retired_display && retired_display != display)
++        p_eglDestroySurface(retired_display, (EGLSurface) window);
+ }
+ 
+ CGL_EXPORT CGLError CGLContextMakeCurrentAndAttachToWindow(CGLContextObj context, CGLWindowRef window) {
+@@ -591,14 +625,14 @@ CGLError CGLSetVirtualScreen(CGLContextObj context, GLint screen) {
+ }
+ 
+ CGLError CGLSetCurrentContext(CGLContextObj context) {
+-    ensure_native_egl();
+     pthread_key_t key = get_current_context_key();
+     CGLContextObj old = pthread_getspecific(key);
+     EGLDisplay currentDisplay = context ? context->egl_display : old ? old->egl_display : display;
+-    if (!p_eglMakeCurrent)
+-        return kCGLBadConnection;
+     if (!context && !old && !currentDisplay)
+         return kCGLNoError;
++    ensure_native_egl();
++    if (!p_eglMakeCurrent)
++        return kCGLBadConnection;
+ 
+     EGLBoolean success;
+     if (context != NULL) {
+@@ -1221,10 +1255,15 @@ CGLError CGLSetParameter(CGLContextObj context, CGLContextParameter parameter, c
+         GLint v = *value;
+         /* eglSwapInterval applies to the surface current on this thread, so the
+          * cached value only stands for this context while it is current. */
+-        if (context && context->swap_interval_requested && context->swap_interval == v &&
++        if (!context)
++            return kCGLBadContext;
++        if (context->swap_interval_requested && context->swap_interval == v &&
+             CGLGetCurrentContext() == context)
+             return kCGLNoError;
+-        EGLBoolean success = p_eglSwapInterval(display, v);
++        EGLDisplay swapDisplay = context->egl_display ? context->egl_display : display;
++        if (!swapDisplay || !p_eglSwapInterval)
++            return kCGLBadConnection;
++        EGLBoolean success = p_eglSwapInterval(swapDisplay, v);
+         if (success) {
+             context->swap_interval = v;
+             context->swap_interval_requested = 1;

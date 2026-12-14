@@ -1,3 +1,9 @@
+> [!CAUTION]
+>
+> # Riot bans accounts that play through Darling-LoL
+>
+> **Every account you log in with on this machine can be permanently banned, new ones included, even in the tutorial or vs AI.** Riot's macOS integrity check flags Darling on every session, and it cannot be fixed for now. Only use accounts you accept to lose.
+
 <div align="center">
   <img width="150" height="150" alt="darling-lol" src="darling-lol.png" />
   <h3>Darling-LoL</h3>
@@ -19,7 +25,7 @@
 > - **DO NOT play ranked.**
 > - **DO NOT use your main account.**
 >
-> _Note: Currently triggering 3-Day Suspensions ("UNSUPPORTED_THIRD_PARTY_TOOLS"). DON'T USE IT RN._
+> _Note: Riot's penalty is "UNSUPPORTED_THIRD_PARTY_TOOLS", from 3-day suspensions to permanent bans of every account used on the machine. DON'T USE IT RN._
 >
 > **3. Continuity:** If discontinued, patches remain available under their upstream licenses, and the original integration tooling under GPL-3.0.
 >
@@ -35,7 +41,7 @@ This is a development snapshot, not a finished launcher. The Riot and League cli
 
 - **Performance:** On a Ryzen 5 5500 / RX 6600, ARAM averages about **118–135 FPS** (slowest 10-second stretches around 106–119; higher figures with Hyprland's direct scanout off). Fights were 70–80 FPS before the 2026-10-13/14 work, versus 170–190 on Windows.
 - **Not yet measured:** the effect of the memory changes on client RAM.
-- **Not validated:** a fresh checkout on another machine, end to end.
+- **Validated on a second machine (2026-12-10):** a fresh checkout at `152173b`, build, install and Riot Client launch on Omarchy (Arch), Ryzen 7 1700X, RX 580. Sign-in, the League download and a played match there are still pending, so it is not yet in the compatibility matrix.
 - Details: [docs/STATUS.md](docs/STATUS.md) (manual ARAM run and current status) and [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) (real machines and measured frame times). `darling-lol --doctor` and `darling-lol --perf` (available through the Nix launcher) produce the data for a new row. On native and manual installs, run the equivalent commands `python3 tools/doctor.py` and `python3 tools/perf-baseline.py`.
 
 ### What's included
@@ -65,7 +71,7 @@ This is a development snapshot, not a finished launcher. The Riot and League cli
 
 Installs dependencies, configures the build environment and compiles Darling-LoL. Requires at least **50 GiB** of disk space in total; a previous build/prefix already on disk counts toward it only when it is on the same filesystem as the checkout.
 
-Supported distributions: Fedora 44+, Arch Linux (including Artix), Debian 14+, Ubuntu 26.04+. Hosts outside this list (for example Ubuntu 24.04 and its derivatives) can still install through a Fedora Toolbox container with `--toolbox`.
+Supported distributions: Fedora 44+, Arch Linux (including Artix), Debian 13+ (trixie), Ubuntu 26.04+. Hosts outside this list (for example Ubuntu 24.04 and its derivatives) can still install through a Fedora Toolbox container with `--toolbox`.
 
 ```bash
 git clone https://github.com/lucannez64/darling-lol

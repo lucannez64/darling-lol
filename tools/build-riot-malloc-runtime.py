@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Build an isolated optimized allocator and its native integrity check."""
 from pathlib import Path
+import os
 import shlex
 import subprocess
 import shutil
+import sys
 
 root = Path(__file__).resolve().parent.parent
 build = root / "build/darling-src/build"
@@ -32,6 +34,8 @@ subprocess.run(link, cwd=component, check=True)
 candidate = root / "build/riot-malloc-check-runtime"
 candidate.mkdir(exist_ok=True)
 shutil.copy2(root / "build/riot-libsystem_malloc.dylib", candidate / "libsystem_malloc.dylib")
+if os.environ.get("RCLOL_SKIP_PROBES") == "1":
+    sys.exit(0)
 
 probe_flags = {}
 for line in (build / "src/frameworks/CoreVideo/CMakeFiles/CoreVideo.dir/flags.make").read_text().splitlines():

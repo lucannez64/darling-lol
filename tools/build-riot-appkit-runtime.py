@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Rebuild NSWindow's tracking dispatch against the configured AppKit build."""
 from pathlib import Path
+import os
 import shlex
 import subprocess
+import sys
 
 project = Path(__file__).resolve().parent.parent
 framework = project / 'build/darling-src/build/src/external/cocotron/AppKit'
@@ -21,6 +23,8 @@ for name in ['NSResponder', 'NSApplication', 'NSWindow', 'NSDisplay', 'NSView', 
     link[link.index(f'CMakeFiles/AppKit.dir/{name}.m.o')] = str(obj)
 link[link.index('-o') + 1] = str(project / 'build/riot-AppKit')
 subprocess.run(link, cwd=framework, check=True)
+if os.environ.get('RCLOL_SKIP_PROBES') == '1':
+    sys.exit(0)
 for name in ['riot-event-coalescing-check', 'riot-scroll-event-check', 'riot-appkit-pump-check', 'riot-window-layout-check', 'riot-runloop-idle-check']:
     probe = project / f'build/{name}.o'
     subprocess.run(['clang', *flags['C_DEFINES'], *flags['C_INCLUDES'], *flags['C_FLAGS'],

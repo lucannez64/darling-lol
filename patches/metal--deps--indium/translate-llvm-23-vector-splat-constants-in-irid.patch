@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 22:05:05 +0200
+Subject: Translate LLVM 23 vector splat constants in Iridium
+
+Origin: other, darling-lol commit 3e76087dbed8
+Forwarded: no
+
+diff --git a/src/iridium/air.cpp b/src/iridium/air.cpp
+index 24423e3c83f7544a381887d3f7bd057227b161ef..9f6663b5f3f0304c52254b83f94315d717644c04 100644
+--- a/src/iridium/air.cpp
++++ b/src/iridium/air.cpp
+@@ -304,6 +304,34 @@ static Iridium::SPIRV::ResultID llvmValueToResultID(Iridium::SPIRV::Builder& bui
+ 		}
+ 	}
+ 
++	// LLVM 23 represents vector splats (e.g. `<3 x float> zeroinitializer`) as vector-typed ConstantInt/ConstantFP values
++	// rather than ConstantAggregateZero/ConstantDataVector. Declare the scalar and splat it into a composite.
++	if ((kind == LLVMConstantIntValueKind || kind == LLVMConstantFPValueKind) && typeKind == LLVMVectorTypeKind) {
++		auto elementType = DynamicLLVM::LLVMGetElementType(type);
++		auto elementKind = DynamicLLVM::LLVMGetTypeKind(elementType);
++		ResultID element = ResultIDInvalid;
++		if (kind == LLVMConstantIntValueKind) {
++			auto val = DynamicLLVM::LLVMConstIntGetZExtValue(llvmValue);
++			auto width = DynamicLLVM::LLVMGetIntTypeWidth(elementType);
++			element = width == 1 ? builder.declareConstantBool(val != 0) : ((width <= 32) ? builder.declareConstantScalar<int32_t>(val) : builder.declareConstantScalar<int64_t>(val));
++		} else {
++			LLVMBool losesInfo = false;
++			auto val = DynamicLLVM::LLVMConstRealGetDouble(llvmValue, &losesInfo);
++			switch (elementKind) {
++				case LLVMFloatTypeKind: element = builder.declareConstantScalar<float>(val); break;
++				case LLVMDoubleTypeKind: element = builder.declareConstantScalar<double>(val); break;
++				case LLVMHalfTypeKind: {
++					Iridium::Float16 tmp = val;
++					element = builder.declareConstantScalar<const Iridium::Float16*>(&tmp);
++				} break;
++				default:
++					throw ImpossibleResultID("Unsupported LLVM value: " + describeLLVMValue(llvmValue));
++			}
++		}
++		std::vector<ResultID> vals(DynamicLLVM::LLVMGetVectorSize(type), element);
++		return builder.declareConstantComposite(llvmTypeToSPIRVType(builder, type), vals);
++	}
++
+ 	switch (kind) {
+         case LLVMGlobalVariableValueKind: {
+             auto initializer = DynamicLLVM::LLVMGetInitializer(llvmValue);

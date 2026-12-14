@@ -40,6 +40,8 @@ class PreflightFixture(unittest.TestCase):
 esac'''.replace('LLVM_BINDIR', str(self.llvm_bindir)))
         self.stub('llvm-objdump', 'exit 0')
         self.stub('llvm-nm', 'exit 0')
+        self.clang('clang', 23)
+        self.clang('clang++', 23)
         self.stub('cmake', 'echo "cmake version 3.31.6"')
         self.stub('git', 'case "$*" in "lfs version") echo "git-lfs/3.7.0 (GitHub; linux amd64)";; esac')
         self.vulkan([('1.3.289', 'Test GPU', True)])
@@ -60,13 +62,21 @@ esac'''.replace('LLVM_BINDIR', str(self.llvm_bindir)))
                   " --summary) printf '%s\\n' " + ' '.join(f"'{line}'" for line in summary) + ';;\n'
                   " *) printf '%s\\n' " + ' '.join(f"'{line}'" for line in features) + ';;\nesac')
 
+    def clang(self, name, major, folder=None):
+        """Stub a compiler whose predefined macros say clang `major`."""
+        return self.stub(name, "printf '#define __clang__ 1\\n#define __clang_major__ %s\\n' "
+                         + str(major), folder)
+
+    def gcc(self, name, folder=None):
+        return self.stub(name, "printf '#define __GNUC__ 15\\n'", folder)
+
     def stub(self, name, body, folder=None):
         path = (folder or self.bin) / name
         path.write_text('#!/bin/sh\nset -eu\n' + body + '\n')
         path.chmod(0o755)
         return path
 
-    def preflight(self, *arguments, kernel=KERNEL, display=':0', wayland=None):
+    def preflight(self, *arguments, kernel=KERNEL, display=':0', wayland=None, extra=None):
         env = dict(os.environ, PATH=str(self.bin),
                    RCLOL_PREFLIGHT_KERNEL_RELEASE=kernel,
                    RCLOL_PREFLIGHT_SOURCE=str(Path(self.tmp.name) / 'not fetched'))
@@ -76,6 +86,9 @@ esac'''.replace('LLVM_BINDIR', str(self.llvm_bindir)))
             env['DISPLAY'] = display
         if wayland is not None:
             env['WAYLAND_DISPLAY'] = wayland
+        env.pop('CC', None)
+        env.pop('CXX', None)
+        env.update(extra or {})
         return subprocess.run([sys.executable, str(PREFLIGHT), *arguments], env=env,
                               text=True, capture_output=True, timeout=120)
 
@@ -142,6 +155,81 @@ esac'''.replace('LLVM_BINDIR', str(self.llvm_bindir)))
         self.assertIn('FAIL llvm', result.stdout)
         self.assertIn('llvm-config not found', result.stdout)
         self.assertIn('llvm-dev', result.stdout)
+
+
+    def test_missing_clang_stops_before_cmake_falls_back_to_cc(self):
+        (self.bin / 'clang').unlink()
+        self.gcc('cc')
+        result = self.preflight()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('FAIL clang', result.stdout)
+        self.assertIn('Install clang', result.stdout)
+
+
+    def test_versioned_clang_is_found(self):
+        (self.bin / 'clang').unlink()
+        (self.bin / 'clang++').unlink()
+        self.clang('clang-19', 19)
+        self.clang('clang++-19', 19)
+        result = self.preflight()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('clang-19 (clang 19)', result.stdout)
+
+
+    def test_cc_pointing_at_gcc_is_reported(self):
+        gcc = self.gcc('gcc')
+        result = self.preflight(extra={'CC': str(gcc)})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('FAIL clang', result.stdout)
+        self.assertIn(f'CC={gcc} is not clang', result.stdout)
+
+
+    def test_cc_naming_clang_is_honored(self):
+        custom = self.clang('my-clang', 22)
+        result = self.preflight(extra={'CC': 'my-clang'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f'CC={custom} (clang 22)', result.stdout)
+
+
+    def test_cc_compiler_arguments_are_probed_and_emitted(self):
+        marker = Path(self.tmp.name) / 'probe-args'
+        custom = self.stub(
+            'my-clang',
+            f'printf "%s\\n" "$*" > "{marker}"\n'
+            'printf "#define __clang__ 1\\n#define __clang_major__ 22\\n"',
+        )
+        env = dict(os.environ, PATH=str(self.bin), CC='my-clang --gcc-toolchain=/opt/gcc')
+        env.pop('CXX', None)
+        result = subprocess.run(
+            [sys.executable, str(PREFLIGHT.parent.parent / 'tools/llvm_tools.py'), 'compilers'],
+            env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            str(custom), str(self.bin / 'clang++'), '--gcc-toolchain=/opt/gcc', '',
+        ])
+        self.assertIn('--gcc-toolchain=/opt/gcc', marker.read_text())
+
+
+    def test_discovered_compilers_from_relative_path_are_absolute(self):
+        env = dict(os.environ, PATH='.')
+        env.pop('CC', None)
+        env.pop('CXX', None)
+        result = subprocess.run(
+            [sys.executable, str(PREFLIGHT.parent.parent / 'tools/llvm_tools.py'), 'compilers'],
+            cwd=str(self.bin), env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines, [str(self.bin / 'clang'), str(self.bin / 'clang++')])
+        self.assertTrue(all(os.path.isabs(line) for line in lines))
+
+
+    def test_clang_older_than_darling_minimum_stops(self):
+        self.clang('clang', 10)
+        result = self.preflight()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Clang 11 or newer', result.stdout)
 
 
     def test_old_cmake_stops_the_setup(self):
@@ -271,7 +359,7 @@ esac''')
         self.assertTrue(report['ok'])
         names = {check['check'] for check in report['checks']}
         self.assertTrue({'python', 'cmake', 'git-lfs', 'lfs-pointer', 'kernel', 'llvm',
-                         'llvm-tools', 'vulkan', 'x11'} <= names)
+                         'llvm-tools', 'clang', 'vulkan', 'x11'} <= names)
         self.assertTrue(all('required' in check and 'detail' in check for check in report['checks']))
 
 

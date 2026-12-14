@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 13:59:49 +0200
+Subject: fix(nvidia): CPU readback, native resize signals and bounded
+ completion polling
+
+Origin: other, darling-lol pull request #29 (merged as 2e2a741911ca)
+Forwarded: no
+
+diff --git a/private-include/indium/completion-spin.private.hpp b/private-include/indium/completion-spin.private.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..962fdadaa38bff7b01c41aa6ecd5c3b4f5b84546
+--- /dev/null
++++ b/private-include/indium/completion-spin.private.hpp
+@@ -0,0 +1,18 @@
++#pragma once
++#include <cstdint>
++
++namespace Indium {
++// A malformed override uses the vendor default. Saturation bounds both CPU use
++// and the microseconds-to-nanoseconds conversion, even for arbitrarily long input.
++inline uint64_t completionSpinBudget(uint32_t vendorID, const char* overrideValue) {
++    const uint64_t fallback = vendorID == 0x10de ? 2000000 : 0;
++    if (!overrideValue || !*overrideValue) return fallback;
++    uint64_t microseconds = 0;
++    for (const char* p = overrideValue; *p; ++p) {
++        if (*p < '0' || *p > '9') return fallback;
++        microseconds = microseconds * 10 + (*p - '0');
++        if (microseconds > 10000) microseconds = 10000;
++    }
++    return microseconds * 1000;
++}
++}
+diff --git a/private-include/indium/device.private.hpp b/private-include/indium/device.private.hpp
+index be7dbdc8f114bf9f8bfdf8aaacf5e10fc11ae2c3..1f4bd5a318189877777dab0642fbbf73ba76c9c7 100644
+--- a/private-include/indium/device.private.hpp
++++ b/private-include/indium/device.private.hpp
+@@ -31,6 +31,7 @@ namespace Indium {
+ 		std::vector<std::shared_ptr<Buffer>> _scratchFree;
+ 		std::mutex _eventLoopMutex;
+ 		std::mutex _pollingMutex;
++		uint64_t _completionSpinNanoseconds = 0;
+ 
+ 		// these are stored separately (rather than in a single structure)
+ 		// so that we can easily copy them individually in the event loop polling function.
+diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+index 78b77aee43a4bba2c5c66abaa71e4c43944213f7..4da420af18dee19ab61b2a662c1d1e6a11877054 100644
+--- a/src/indium/device.cpp
++++ b/src/indium/device.cpp
+@@ -1,3 +1,6 @@
++#include <chrono>
++#include <cstdio>
++#include <indium/completion-spin.private.hpp>
+ #include <indium/device.private.hpp>
+ #include <indium/submit-thread.private.hpp>
+ #include <indium/command-encoder.private.hpp>
+@@ -349,6 +352,13 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
+ {	Indium::SubmitThread::ensureStarted();
+ 
+ 	DynamicVK::vkGetPhysicalDeviceProperties(_physicalDevice, &_properties);
++    _completionSpinNanoseconds = completionSpinBudget(_properties.vendorID, nullptr);
++    if (FILE* file = fopen("/tmp/metal-wait-spin-us", "r")) {
++        char value[64] = {};
++        if (fscanf(file, "%63s", value) == 1)
++            _completionSpinNanoseconds = completionSpinBudget(_properties.vendorID, value);
++        fclose(file);
++    }
+ 
+ 	std::vector<VkQueueFamilyProperties> queueFamilies;
+ 	uint32_t count = 0;
+@@ -712,6 +722,26 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
+ 
+ 	lock.unlock();
+ 
++    // NVIDIA's blocking timeline wait can wake 1-2 ms after completion. Poll
++    // briefly while work is pending; an idle device should block immediately.
++    if (_completionSpinNanoseconds && timeoutNanoseconds && semaphores.size() > 1) {
++        const auto started = std::chrono::steady_clock::now();
++        const auto deadline = started + std::chrono::nanoseconds(
++            std::min(_completionSpinNanoseconds, timeoutNanoseconds));
++        bool anyReady = false;
++        do {
++            for (size_t i = 0; i < semaphores.size() && !anyReady; ++i) {
++                uint64_t count = 0;
++                anyReady = DynamicVK::vkGetSemaphoreCounterValue(_device, semaphores[i], &count) == VK_SUCCESS && count >= values[i];
++            }
++            if (anyReady) break;
++            __builtin_ia32_pause();
++        } while (std::chrono::steady_clock::now() < deadline);
++        const uint64_t elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - started).count();
++        timeoutNanoseconds = anyReady ? 0 : timeoutNanoseconds - std::min(timeoutNanoseconds, elapsed);
++    }
++
+ 	VkSemaphoreWaitInfo info {};
+ 	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+ 	info.semaphoreCount = semaphores.size();

@@ -15,6 +15,7 @@ them and exits 0 when the configure step can be skipped. A missing cache, an
 unreadable checkout or an unknown section is always a change.
 """
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -50,11 +51,27 @@ def cache_digest(root):
         return None
 
 
+def env_digest():
+    """Digest of build-option environment overrides consumed by scripts/build.sh."""
+    values = (
+        ('RCLOL_DARLING_COMPONENTS', 'cli,gui_frameworks,gui_stubs'),
+        ('RCLOL_SKIP_LEGACY_LIBRESSL', 'ON'),
+        ('RCLOL_SKIP_OPENJDK', 'ON'),
+        ('RCLOL_FAST_STUBS', 'ON'),
+    )
+    payload = '\0'.join(
+        '%s=%s' % (name, os.environ.get(name) or default)
+        for name, default in values
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def collect(root):
     return {
         'tree': checkout_digest(root),
         'script': script_digest(root),
         'cache': cache_digest(root),
+        'env': env_digest(),
     }
 
 

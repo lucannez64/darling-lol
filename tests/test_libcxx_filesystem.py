@@ -10,6 +10,7 @@ tools/build-riot-cxx-runtime.py recompiles those objects for the -O3 overlay.
 """
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -101,6 +102,108 @@ class OverlayBuilder(unittest.TestCase):
     def test_main_builds_the_filesystem_objects(self):
         text = (ROOT / 'tools/build-riot-cxx-runtime.py').read_text()
         self.assertIn('build("libcxx", ("cxx_obj.dir", "cxx_fs_obj.dir"), "cxx.dir", "riot-libc++.1.dylib")', text)
+
+    def test_reuses_cmake_o3_artifact_when_requested_and_flags_match(self):
+        builder = load_builder()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            folder = root / 'build/darling-src/build/src/external/libcxx'
+            source = root / 'build/darling-src/src/external/libcxx'
+            t1, t2, t3, t4 = 1_000_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000
+            valid_flags = (
+                'CXX_DEFINES = -DX=1\nCXX_INCLUDES = -Iinclude\n'
+                'CXX_FLAGS = -O3 -march=native -mtune=generic -std=c++11\n'
+            )
+            for object_dir in ('cxx_obj.dir', 'cxx_fs_obj.dir'):
+                flags_path = folder / 'CMakeFiles' / object_dir / 'flags.make'
+                flags_path.parent.mkdir(parents=True)
+                flags_path.write_text(valid_flags)
+                os.utime(flags_path, ns=(t1, t1))
+            src_file = source / 'src/vector.cpp'
+            src_file.parent.mkdir(parents=True)
+            src_file.write_text('// vector\n')
+            os.utime(src_file, ns=(t1, t1))
+            header_file = source / 'include/vector'
+            header_file.parent.mkdir(parents=True)
+            header_file.write_text('// header\n')
+            os.utime(header_file, ns=(t1, t1))
+
+            cmake_obj = folder / 'CMakeFiles/cxx_obj.dir/src/vector.cpp.o'
+            cmake_obj.parent.mkdir(parents=True, exist_ok=True)
+            cmake_obj.write_bytes(b'obj')
+            os.utime(cmake_obj, ns=(t2, t2))
+            dep_content = f'{cmake_obj}: {src_file} {header_file}\n'
+            cmake_dep = folder / 'CMakeFiles/cxx_obj.dir/src/vector.cpp.o.d'
+            cmake_dep.write_text(dep_content)
+            os.utime(cmake_dep, ns=(t2, t2))
+
+            (folder / 'CMakeFiles/cxx.dir').mkdir()
+            link_file = folder / 'CMakeFiles/cxx.dir/link.txt'
+            link_file.write_text(
+                'clang++ -dynamiclib -o libc++.1.dylib CMakeFiles/cxx_obj.dir/src/vector.cpp.o\n')
+            os.utime(link_file, ns=(t1, t1))
+            cmake_out = folder / 'libc++.1.dylib'
+            cmake_out.write_bytes(b'cmake-o3-dylib')
+            os.utime(cmake_out, ns=(t3, t3))
+
+            fallback_stamp = root / 'build/riot-cxx-libcxx-build.json'
+            fallback_stamp.parent.mkdir(parents=True, exist_ok=True)
+            fallback_stamp.write_text('{"fingerprint": "stale"}\n')
+            jobs = [('cxx_obj.dir', 'src/vector.cpp', root / 'build/riot-opt-libcxx-src_vector.cpp.o')]
+
+            def ready():
+                return builder.cmake_optimized_ready(
+                    folder,
+                    source,
+                    {d: builder.read_flags(folder, d) for d in ('cxx_obj.dir', 'cxx_fs_obj.dir')},
+                    'cxx.dir',
+                    cmake_out,
+                    jobs,
+                )
+
+            with mock.patch.object(builder, 'root', root), \
+                    mock.patch.object(builder.riot_build_gate, 'wait_until_free'), \
+                    mock.patch.object(builder.subprocess, 'run') as run_mock, \
+                    mock.patch.dict(os.environ, {'RCLOL_REUSE_CMAKE_CXX': '1'}):
+                self.assertTrue(ready())
+                builder.build('libcxx', ('cxx_obj.dir', 'cxx_fs_obj.dir'), 'cxx.dir', 'riot-libc++.1.dylib')
+                run_mock.assert_not_called()
+                self.assertEqual((root / 'build/riot-libc++.1.dylib').read_bytes(), b'cmake-o3-dylib')
+                self.assertFalse(fallback_stamp.exists())
+
+                # Trailing -O0 overrides -O3 and must not reuse the CMake output.
+                cxx_flags_file = folder / 'CMakeFiles/cxx_obj.dir/flags.make'
+                cxx_flags_file.write_text('CXX_FLAGS = -O3 -march=native -mtune=generic -O0\n')
+                os.utime(cxx_flags_file, ns=(t1, t1))
+                self.assertFalse(ready())
+                cxx_flags_file.write_text(valid_flags)
+                os.utime(cxx_flags_file, ns=(t1, t1))
+                self.assertTrue(ready())
+
+                # A newer header invalidates reuse; restoring its mtime restores reuse.
+                os.utime(header_file, ns=(t4, t4))
+                self.assertFalse(ready())
+                os.utime(header_file, ns=(t1, t1))
+                self.assertTrue(ready())
+
+                # Missing depfile fails closed; restoring it restores reuse.
+                cmake_dep.unlink()
+                self.assertFalse(ready())
+                cmake_dep.write_text(dep_content)
+                os.utime(cmake_dep, ns=(t2, t2))
+                self.assertTrue(ready())
+
+                # Newer link.txt invalidates reuse; restoring its mtime restores reuse.
+                os.utime(link_file, ns=(t4, t4))
+                self.assertFalse(ready())
+                os.utime(link_file, ns=(t1, t1))
+                self.assertTrue(ready())
+
+                # A newer source invalidates reuse and forces fallback recompilation/relink.
+                os.utime(src_file, ns=(t4, t4))
+                self.assertFalse(ready())
+                builder.build('libcxx', ('cxx_obj.dir', 'cxx_fs_obj.dir'), 'cxx.dir', 'riot-libc++.1.dylib')
+                self.assertEqual(run_mock.call_count, 2)
 
 
 if __name__ == '__main__':

@@ -86,6 +86,50 @@ fi
 case "$memory_bytes" in ''|*[!0-9]*) ;; *) export RCLOL_MEMORY_BYTES="$memory_bytes";; esac
 export RCLOL_GPU_NAME="$gpu_name"
 export RCLOL_GPU_VRAM_MB="$gpu_vram"
+# The host CPU vendor from a cpuinfo file. $1 replaces /proc/cpuinfo in tests.
+rclol_host_cpu_vendor() {
+ awk -F': *' '/^vendor_id/ {print $2; exit}' "$1" 2>/dev/null
+}
+# Prints yes or no for whether the first flags line of a cpuinfo file lists avx2; prints
+# nothing when the file has no flags line. The kernel lists avx2 only when the OS also
+# saves the YMM state, so this is the usable feature, not just the CPUID bit.
+rclol_host_has_avx2() {
+ awk '/^flags[ \t]*:/ { for (i = 1; i <= NF; i++) if ($i == "avx2") { print "yes"; exit } print "no"; exit }' "$1" 2>/dev/null
+}
+# Appends one image name to the dyld deny list.
+rclol_deny_image() {
+ if [ -n "${RCLOL_DENY_IMAGES:-}" ]; then
+  export RCLOL_DENY_IMAGES="${RCLOL_DENY_IMAGES}:$1"
+ else
+  export RCLOL_DENY_IMAGES="$1"
+ fi
+}
+# Intel MKL, bundled inside some voice SDKs, identifies the CPU with cpuid and ships no
+# non-Intel fallback, because macOS never ran on AMD. On a host whose real vendor is not
+# GenuineIntel MKL therefore rejects the CPU and leaves the SDK uninitialised; its caller
+# ignores that failure and corrupts memory, aborting the process (issue #443). This does not
+# depend on which identity the profile presents, so it applies under profile=host as well,
+# where the same MKL build fails just the same. Fails open when the vendor cannot be read.
+# RCLOL_DENY_IMAGES is the generic mechanism in dyld; image names are policy, so they live
+# here.
+rclol_host_cpu_vendor_now=$(rclol_host_cpu_vendor "${RCLOL_CPUINFO:-/proc/cpuinfo}") ||
+	rclol_host_cpu_vendor_now=
+if [ -n "$rclol_host_cpu_vendor_now" ] && [ "$rclol_host_cpu_vendor_now" != GenuineIntel ]; then
+ rclol_deny_image libkrisp-audio-sdk
+fi
+# The Voicemod SDK, which the Riot Client dlopens from RiotGamesApi.framework, runs AVX2
+# instructions with no cpuid check, because every Mac that runs the presented macOS has
+# AVX2. On a host without it (Sandy Bridge, Ivy Bridge, early AMD FX) RiotClientServices
+# dies with SIGILL when Play is clicked and takes the League client down with it (issue
+# #447). Darling reports the host's real AVX2 bit in every view (commpage, hw.optional,
+# the trapped cpuid leaves), so nothing can make that code run; refusing the load leaves
+# the client without voice effects instead. A hardware limit, so it does not depend on the
+# profile either. Fails open when the flags cannot be read.
+rclol_host_has_avx2_now=$(rclol_host_has_avx2 "${RCLOL_CPUINFO:-/proc/cpuinfo}") ||
+	rclol_host_has_avx2_now=
+if [ "$rclol_host_has_avx2_now" = no ]; then
+ rclol_deny_image libVoicemodUSDK
+fi
 # True when the host has a DRM card and every card is NVIDIA (vendor 0x10de), so not on
 # a hybrid laptop. $1 replaces /sys/class/drm in tests.
 host_gpus_all_nvidia() {
@@ -206,20 +250,74 @@ export RCLOL_CDN_IPV4_ONLY="${RCLOL_CDN_IPV4_ONLY:-1}"
 # Guest services started by ensure-darling-root-certificates.py inherit this environment.
 # When NVIDIA is the only active DRM GPU and Mesa's software ICD (lvp_icd) is
 # installed alongside nvidia_icd.json, pin the NVIDIA Vulkan ICD so the loader
-# cannot enumerate llvmpipe ahead of the presenting GPU (issue #127).
-if [ -z "${VK_DRIVER_FILES:-}" ] && [ -z "${VK_ICD_FILENAMES:-}" ]; then
- if host_gpus_all_nvidia; then
-  has_sw_icd=0
-  for sw in /usr/share/vulkan/icd.d/lvp_icd*.json /etc/vulkan/icd.d/lvp_icd*.json; do
-   [ -r "$sw" ] && { has_sw_icd=1; break; }
-  done
-  if [ "$has_sw_icd" = 1 ] &&
-     nvicd=$(nvidia_64bit_icd /usr/share/vulkan/icd.d /etc/vulkan/icd.d); then
-   export VK_DRIVER_FILES="$nvicd"
-   export VK_ICD_FILENAMES="$nvicd"
-  fi
+# cannot enumerate llvmpipe ahead of the presenting GPU (issue #127). Inside
+# Toolbox ($1 exists) the driver can live only on the host side, under $2/usr or
+# $2/etc; that ICD is pinned whether or not lvp is installed, because the
+# container's loader would not see it at all (issue #361). $3 is the container
+# root ('' for /) and $4 replaces /sys/class/drm in tests.
+pin_nvidia_vulkan_icd() {
+ [ -z "${VK_DRIVER_FILES:-}" ] && [ -z "${VK_ICD_FILENAMES:-}" ] || return 0
+ host_gpus_all_nvidia "$4" || return 0
+ has_sw_icd=0
+ for sw in "$3"/usr/share/vulkan/icd.d/lvp_icd*.json "$3"/etc/vulkan/icd.d/lvp_icd*.json; do
+  [ -r "$sw" ] && { has_sw_icd=1; break; }
+ done
+ # nvidia_64bit_icd skips the 32-bit manifests (issue #385).
+ pinned=$(nvidia_64bit_icd "$3"/usr/share/vulkan/icd.d "$3"/etc/vulkan/icd.d) || pinned=
+ if [ -z "$pinned" ] && [ -f "$1" ]; then
+  pinned=$(nvidia_64bit_icd "$2"/usr/share/vulkan/icd.d "$2"/etc/vulkan/icd.d) && has_sw_icd=1 || pinned=
  fi
-fi
+ [ "$has_sw_icd" = 1 ] && [ -n "$pinned" ] || return 0
+ export VK_DRIVER_FILES="$pinned"
+ export VK_ICD_FILENAMES="$pinned"
+}
+# Prints the first library named $1 under the container root $2, then the host root $3.
+find_nvidia_library() {
+ for libroot in "$2" "$3"; do
+  for libdir in usr/lib64 usr/lib/x86_64-linux-gnu usr/lib; do
+   [ -r "$libroot/$libdir/$1" ] && { printf '%s\n' "$libroot/$libdir/$1"; return 0; }
+  done
+ done
+ return 1
+}
+# --- Toolbox NVIDIA EGL manifests (issue #361) ---
+# Inside Toolbox the NVIDIA EGL vendor library can exist only under /run/host. The
+# privileged darling executable drops LD_LIBRARY_PATH, so a manifest with a bare library
+# name does not load there: OpenGL falls back to llvmpipe and the Vulkan drawable import
+# fails on the loading screen. Write private manifests with absolute library paths and
+# point glvnd and the NVIDIA platform loader at them. Arguments as in
+# pin_nvidia_vulkan_icd; $5 is the private directory for the manifests.
+# Nothing changes outside Toolbox, on a host that is not all NVIDIA, when any EGL
+# manifest variable is set, or when the container has its own NVIDIA manifest and library.
+write_nvidia_egl_manifests() {
+ [ -f "$1" ] && [ -n "$5" ] || return 0
+ [ -z "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" ] && [ -z "${__EGL_VENDOR_LIBRARY_DIRS:-}" ] || return 0
+ [ -z "${__EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES:-}" ] && [ -z "${__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS:-}" ] || return 0
+ host_gpus_all_nvidia "$4" || return 0
+ if find_nvidia_library libEGL_nvidia.so.0 "$3" /nonexistent >/dev/null; then
+  for manifest in "$3"/usr/share/glvnd/egl_vendor.d/*nvidia*.json "$3"/etc/glvnd/egl_vendor.d/*nvidia*.json; do
+   [ -r "$manifest" ] && return 0
+  done
+ fi
+ egl_vendor=$(find_nvidia_library libEGL_nvidia.so.0 "$3" "$2") || return 0
+ (umask 077; mkdir -p "$5") || return 0
+ printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' "$egl_vendor" >"$5/vendor.json"
+ # The platform list replaces the system one, so it is exported only when it covers the
+ # X11 window the game draws into (xcb or xlib); wayland stays in it when found too.
+ platforms=
+ x11_platform=0
+ for platform in wayland:libnvidia-egl-wayland.so.1 xcb:libnvidia-egl-xcb.so.1 xlib:libnvidia-egl-xlib.so.1; do
+  platform_library=$(find_nvidia_library "${platform#*:}" "$3" "$2") || continue
+  printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' "$platform_library" >"$5/${platform%%:*}.json"
+  platforms="${platforms:+$platforms:}$5/${platform%%:*}.json"
+  case $platform in xcb:*|xlib:*) x11_platform=1 ;; esac
+ done
+ export __EGL_VENDOR_LIBRARY_FILENAMES="$5/vendor.json"
+ [ "$x11_platform" = 0 ] || export __EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES="$platforms"
+}
+pin_nvidia_vulkan_icd /run/.toolboxenv /run/host '' /sys/class/drm
+write_nvidia_egl_manifests /run/.toolboxenv /run/host '' /sys/class/drm \
+ "${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/darling-lol-nvidia-egl}"
 # On GNOME/Mutter Wayland, Xwayland writes its auth cookie under XDG_RUNTIME_DIR
 # (.mutter-Xwaylandauth.*), a new one at every login. Export the newest one before any
 # helper can start Darling so launchd and iokitd inherit XAUTHORITY. Nothing is copied
@@ -284,6 +382,25 @@ case "$guest_home" in
  "$prefix"/*) guest_path=/${guest_home#"$prefix"/} ;;
  *) echo "RIOT_GUEST_HOME must be inside DPREFIX" >&2; exit 1 ;;
 esac
+# One line naming the desktop session, so a launch log carries it without being
+# asked for. The clients and the game reach the host through Xwayland unless
+# RCLOL_WAYLAND=1 moves the client windows to the compositor, so a Wayland
+# session without an X11 display cannot show them. GNOME is named because its
+# window entries (scripts/create-shortcuts.sh) and the Mutter limits below apply
+# to it only.
+session_desktop=${XDG_CURRENT_DESKTOP:-unknown}
+session_type=${XDG_SESSION_TYPE:-unknown}
+echo "session: $session_desktop ($session_type)" >&2
+if [ "$session_type" = wayland ] && [ -z "${DISPLAY:-}" ] && [ "${RCLOL_WAYLAND:-0}" != 1 ]; then
+ echo "WARNING: Wayland session without DISPLAY: the Riot Client and the League client need Xwayland, which GNOME starts by default. Start it, or set RCLOL_WAYLAND=1 for the experimental native Wayland client windows (see docs/SETUP.md)." >&2
+fi
+case "$session_desktop" in
+ *GNOME*|*gnome*)
+  if [ "${RCLOL_WAYLAND:-0}" = 1 ]; then
+   echo "session: on GNOME a client window cannot take focus without recent user input, and Mutter offers no tearing control, so \"VSync off\" does not reach native Wayland windows. RCLOL_WAYLAND=game keeps the clients on Xwayland." >&2
+  fi
+  ;;
+esac
 # Experimental native Wayland, off by default. RCLOL_WAYLAND=1 covers the game window and the
 # League client and Riot Client windows (scope all); RCLOL_WAYLAND=game covers the game window
 # only (scope game), and the clients stay on Xwayland. The game process loads
@@ -303,11 +420,12 @@ case "$wayland_mode" in
  *) echo "wayland: RCLOL_WAYLAND=$wayland_mode is not 0, 1 or game; treating it as 0" >&2; wayland_mode=0 ;;
 esac
 # Only the values below reach the guest; an inherited value must not survive a launch without them.
-unset RCLOL_WAYLAND_SOCKET RCLOL_WAYLAND_ACTIVATION_TOKEN RCLOL_WAYLAND_SCOPE
+unset RCLOL_WAYLAND_SOCKET RCLOL_WAYLAND_ACTIVATION_TOKEN RCLOL_WAYLAND_SCOPE RCLOL_WAYLAND_WINDOW_LOCK
 wayland_socket=
 wayland_library=
 wayland_token=
 wayland_scope=
+wayland_window_lock=
 if [ "$wayland_mode" != 0 ]; then
  wayland_path=$(wayland_socket_path "${WAYLAND_DISPLAY:-}" "${XDG_RUNTIME_DIR:-}")
  if [ -S "$wayland_path" ]; then
@@ -318,12 +436,18 @@ if [ "$wayland_mode" != 0 ]; then
   if [ "$wayland_mode" = 1 ]; then
    wayland_scope=all
    echo "wayland: experimental native Wayland for the game and client windows (socket $wayland_path)" >&2
-   # The supervisor finds client windows through X11 _NET_CLIENT_LIST, where Wayland windows never appear,
-   # so its window idle stop would end the session about a minute after launch.
-   if [ "${RCLOL_STOP_AFTER_CLIENT_SECONDS:-60}" != 0 ]; then
-    echo "wayland: the client-window idle stop cannot see Wayland windows; it is off for this session" >&2
+   # Wayland windows never appear in X11 _NET_CLIENT_LIST, where the supervisor looks for client windows.
+   # The Wayland shim holds a shared flock on this file while its process has a window, and the supervisor
+   # reads that from /proc/locks; without it the session would outlive a closed client until a manual
+   # `darling shutdown` (#436). $$ becomes the supervisor, which removes the file when the session ends.
+   wayland_window_lock="${XDG_RUNTIME_DIR:-}/darling-lol-wayland-windows-$$.lock"
+   if [ -z "${XDG_RUNTIME_DIR:-}" ] || ! (umask 077; : >"$wayland_window_lock") 2>/dev/null; then
+    wayland_window_lock=
+    if [ "${RCLOL_STOP_AFTER_CLIENT_SECONDS:-60}" != 0 ]; then
+     echo "wayland: no window lock file in XDG_RUNTIME_DIR; the client-window idle stop is off for this session" >&2
+    fi
+    RCLOL_STOP_AFTER_CLIENT_SECONDS=0
    fi
-   RCLOL_STOP_AFTER_CLIENT_SECONDS=0
   else
    wayland_scope=game
    echo "wayland: experimental native Wayland for the game window (socket $wayland_path)" >&2
@@ -457,6 +581,17 @@ if ! mkdir -p "$MESA_SHADER_CACHE_DIR" 2>/dev/null || [ ! -w "$MESA_SHADER_CACHE
 	mkdir -p "$MESA_SHADER_CACHE_DIR" 2>/dev/null || true
 fi
 export MESA_SHADER_CACHE_DIR
+# NVIDIA's GL and Vulkan drivers keep their shader cache in __GL_SHADER_DISK_CACHE_PATH,
+# else below $XDG_CACHE_HOME or $HOME/.cache/nvidia. Inside the guest $HOME is
+# /Users/<user>, so mkdir("/Users/<user>/.cache/nvidia/") fails and the driver silently
+# runs without a disk cache: every start recompiles every shader and pipeline. Use the
+# same host cache root as Mesa; the driver creates GLCache/ below it. A value set by the
+# user is kept.
+if [ -z "${__GL_SHADER_DISK_CACHE_PATH-}" ]; then
+	__GL_SHADER_DISK_CACHE_PATH=$cache_root/nvidia
+	mkdir -p "$__GL_SHADER_DISK_CACHE_PATH" 2>/dev/null || true
+fi
+export __GL_SHADER_DISK_CACHE_PATH
 # NVIDIA proprietary driver: limit pre-rendered frames.
 export __GL_MaxFramesAllowed="${__GL_MaxFramesAllowed:-1}"
 # Threaded optimizations stay off: with them, NVIDIA 580 (the last branch for
@@ -553,7 +688,8 @@ fi
 
 exec python3 "$runner_dir/session-supervisor.py" --prefix "$prefix" \
   --darling "${darling_bin:-darling}" --runtime-at-start "$runtime_at_start" \
-  --guest-log "$prefix_dir$guest_path/Library/Logs/Riot Games/Riot Client" -- \
+  --guest-log "$prefix_dir$guest_path/Library/Logs/Riot Games/Riot Client" \
+  ${wayland_window_lock:+--wayland-window-lock "$wayland_window_lock"} -- \
   python3 "$runner_dir/exec-guest.py" env -u ELECTRON_RUN_AS_NODE -u DYLD_INSERT_LIBRARIES \
   -u DYLD_LIBRARY_PATH -u DYLD_FRAMEWORK_PATH EGL_PLATFORM=x11 \
   MAC_CHROMIUM_TMPDIR="${MAC_CHROMIUM_TMPDIR:-/private/tmp}" \
@@ -567,6 +703,7 @@ exec python3 "$runner_dir/session-supervisor.py" --prefix "$prefix" \
   ${wayland_socket:+RCLOL_WAYLAND_SCOPE="$wayland_scope"} \
   ${wayland_socket:+DARLING_WAYLAND_LIBRARY="$wayland_library"} \
   ${wayland_token:+RCLOL_WAYLAND_ACTIVATION_TOKEN="$wayland_token"} \
+  ${wayland_window_lock:+RCLOL_WAYLAND_WINDOW_LOCK="$wayland_window_lock"} \
   "$darling_bin" "$A" --region="${RCLOL_REGION:-@REGION@}" --locale="${RCLOL_LOCALE:-@LOCALE@}" \
     "$@" \
     --log-dir="$guest_path/Library/Logs/Riot Games/Riot Client"

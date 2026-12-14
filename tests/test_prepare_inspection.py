@@ -9,6 +9,10 @@ import tempfile
 import unittest
 from itertools import islice
 from unittest.mock import patch
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import patchseries  # noqa: E402
 
 
 def load_prepare(*names, **extra):
@@ -18,7 +22,8 @@ def load_prepare(*names, **extra):
     body = [node for node in tree.body
             if (isinstance(node, ast.FunctionDef) and node.name in names)
             or (isinstance(node, ast.Assign)
-                and any(getattr(target, 'id', '') == 'LFS_POINTER' for target in node.targets))]
+                and any(getattr(target, 'id', '') in ('LFS_POINTER', 'SUBMODULE_SKIP_FETCH')
+                        for target in node.targets))]
     namespace = {'subprocess': subprocess, 'Path': Path, 'os': os, **extra}
     exec(compile(ast.Module(body=body, type_ignores=[]), 'prepare.py', 'exec'), namespace)
     return namespace
@@ -27,7 +32,7 @@ def load_prepare(*names, **extra):
 @unittest.skipUnless(shutil.which('git'), 'Git required')
 class PreparationInspectionTests(unittest.TestCase):
     def setUp(self):
-        self.namespace = load_prepare('submodules', 'pointers', 'repair')
+        self.namespace = load_prepare('submodules', 'uses_lfs', 'pointers', 'repair')
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -43,9 +48,231 @@ class PreparationInspectionTests(unittest.TestCase):
     def test_failed_status_inspection_stops_repair(self):
         child = self.root / 'child'
         child.mkdir()
-        self.namespace.update(submodules=lambda _root: [child], pointers=lambda _repo: [])
+        self.namespace.update(submodules=lambda _root: [child], uses_lfs=lambda _repo: False,
+                              pointers=lambda _repo: [])
         with self.assertRaises(subprocess.CalledProcessError):
             self.namespace['repair'](self.root)
+
+    def test_repair_skips_pointers_when_repo_has_no_lfs(self):
+        called = []
+        self.namespace.update(
+            submodules=lambda _root: [],
+            uses_lfs=lambda _repo: False,
+            pointers=lambda repo: called.append(repo) or [],
+        )
+        self.namespace['repair'](self.root, repos=[self.root])
+        self.assertEqual(called, [])
+
+    def test_uses_lfs_detects_gitattributes_lfsconfig_and_fails_closed(self):
+        uses_lfs = self.namespace['uses_lfs']
+        # Non-git directory fails closed (True) so pointers() still surfaces errors.
+        self.assertTrue(uses_lfs(self.root))
+
+        repo = self.root / 'repo'
+        repo.mkdir()
+        # The scrubbed environment uses_lfs reads with: an inherited GIT_INDEX_FILE
+        # (a hook runs the suite) would stage the fixture into the caller's index.
+        env = self.namespace['git_environment']()
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=env)
+        self.assertFalse(uses_lfs(repo))
+
+        (repo / 'sub').mkdir()
+        (repo / 'sub/.gitattributes').write_text('*.dylib filter=lfs diff=lfs merge=lfs -text\n')
+        subprocess.run(['git', '-C', str(repo), 'add', 'sub/.gitattributes'], check=True, env=env)
+        self.assertTrue(uses_lfs(repo))
+
+        repo2 = self.root / 'repo2'
+        repo2.mkdir()
+        (repo2 / '.lfsconfig').write_text('[lfs]\n')
+        self.assertTrue(uses_lfs(repo2))
+
+
+class FetchPathspecsTests(unittest.TestCase):
+    def setUp(self):
+        tree = ast.parse((Path(__file__).resolve().parents[1] / 'scripts/prepare.py').read_text())
+        names = ('fetch_pathspecs', 'git_environment', 'git_run')
+        body = [node for node in tree.body
+                if (isinstance(node, ast.FunctionDef) and node.name in names)
+                or (isinstance(node, ast.Assign)
+                    and any(getattr(target, 'id', '') == 'SUBMODULE_SKIP_FETCH'
+                            for target in node.targets))]
+        self.namespace = {'subprocess': subprocess, 'os': os}
+        exec(compile(ast.Module(body=body, type_ignores=[]), 'prepare.py', 'exec'), self.namespace)
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.checkout = Path(self.temporary.name)
+        (self.checkout / '.gitmodules').write_text(
+            '[submodule "src/external/xnu"]\n\tpath = src/external/xnu\n'
+            '[submodule "src/external/WebCore"]\n\tpath = src/external/WebCore\n'
+            '[submodule "src/external/JavaScriptCore"]\n\tpath = src/external/JavaScriptCore\n'
+            '[submodule "src/external/WTF"]\n\tpath = src/external/WTF\n'
+            '[submodule "src/external/bmalloc"]\n\tpath = src/external/bmalloc\n'
+            '[submodule "src/external/gnutar"]\n\tpath = src/external/gnutar\n'
+            '[submodule "src/external/python"]\n\tpath = src/external/python\n'
+            '[submodule "src/external/python_modules"]\n\tpath = src/external/python_modules\n'
+            '[submodule "src/external/pyobjc"]\n\tpath = src/external/pyobjc\n'
+            '[submodule "src/external/ruby"]\n\tpath = src/external/ruby\n'
+            '[submodule "src/external/perl"]\n\tpath = src/external/perl\n'
+            '[submodule "src/external/libffi"]\n\tpath = src/external/libffi\n'
+            '[submodule "src/external/libressl-2.2.9"]\n\tpath = src/external/libressl-2.2.9\n'
+            '[submodule "src/external/libressl-2.5.5"]\n\tpath = src/external/libressl-2.5.5\n'
+            '[submodule "src/external/libressl-2.6.5"]\n\tpath = src/external/libressl-2.6.5\n'
+            '[submodule "src/external/openjdk"]\n\tpath = src/external/openjdk\n'
+        )
+
+    def test_unused_optional_submodules_are_skipped_unless_restored(self):
+        clean = {
+            'RCLOL_FETCH_ALL_SUBMODULES': '',
+            'RCLOL_DARLING_COMPONENTS': '',
+            'RCLOL_SKIP_LEGACY_LIBRESSL': '',
+            'RCLOL_SKIP_OPENJDK': '',
+        }
+        with patch.dict(os.environ, clean, clear=False):
+            self.assertEqual(self.namespace['fetch_pathspecs'](self.checkout),
+                             ['src/external/xnu', 'src/external/WTF', 'src/external/ruby'])
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'stock'}):
+            self.assertEqual(
+                self.namespace['fetch_pathspecs'](self.checkout),
+                ['src/external/xnu', 'src/external/WTF', 'src/external/python',
+                 'src/external/python_modules', 'src/external/pyobjc',
+                 'src/external/ruby', 'src/external/perl', 'src/external/libffi'],
+            )
+        with patch.dict(os.environ, {**clean,
+                                     'RCLOL_SKIP_LEGACY_LIBRESSL': 'OFF',
+                                     'RCLOL_SKIP_OPENJDK': 'OFF'}):
+            self.assertEqual(
+                self.namespace['fetch_pathspecs'](self.checkout),
+                ['src/external/xnu', 'src/external/WTF', 'src/external/ruby',
+                 'src/external/libressl-2.2.9', 'src/external/libressl-2.5.5',
+                 'src/external/libressl-2.6.5', 'src/external/openjdk'],
+            )
+        with patch.dict(os.environ, {**clean, 'RCLOL_FETCH_ALL_SUBMODULES': '1'}):
+            self.assertEqual(len(self.namespace['fetch_pathspecs'](self.checkout)), 16)
+
+    def test_component_gated_submodules_follow_cmake_components(self):
+        clean = {
+            'RCLOL_FETCH_ALL_SUBMODULES': '',
+            'RCLOL_DARLING_COMPONENTS': '',
+            'RCLOL_SKIP_LEGACY_LIBRESSL': '',
+            'RCLOL_SKIP_OPENJDK': '',
+        }
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'all'}):
+            self.assertEqual(
+                self.namespace['fetch_pathspecs'](self.checkout),
+                ['src/external/xnu', 'src/external/JavaScriptCore',
+                 'src/external/WTF', 'src/external/bmalloc', 'src/external/gnutar',
+                 'src/external/python', 'src/external/python_modules',
+                 'src/external/pyobjc', 'src/external/ruby', 'src/external/perl',
+                 'src/external/libffi'],
+            )
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'cli_extra'}):
+            self.assertEqual(
+                self.namespace['fetch_pathspecs'](self.checkout),
+                ['src/external/xnu', 'src/external/WTF', 'src/external/gnutar'],
+            )
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'jsc'}):
+            self.assertEqual(
+                self.namespace['fetch_pathspecs'](self.checkout),
+                ['src/external/xnu', 'src/external/JavaScriptCore',
+                 'src/external/WTF', 'src/external/bmalloc'],
+            )
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'webkit'}):
+            self.assertEqual(
+                self.namespace['fetch_pathspecs'](self.checkout),
+                ['src/external/xnu', 'src/external/WTF', 'src/external/bmalloc',
+                 'src/external/ruby'],
+            )
+
+    def test_component_semicolons_and_cmake_false_values_match_cmake(self):
+        clean = {
+            'RCLOL_FETCH_ALL_SUBMODULES': '',
+            'RCLOL_DARLING_COMPONENTS': '',
+            'RCLOL_SKIP_LEGACY_LIBRESSL': '',
+            'RCLOL_SKIP_OPENJDK': '',
+        }
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'cli;python'}):
+            semicolon = self.namespace['fetch_pathspecs'](self.checkout)
+        with patch.dict(os.environ, {**clean, 'RCLOL_DARLING_COMPONENTS': 'cli,python'}):
+            comma = self.namespace['fetch_pathspecs'](self.checkout)
+        self.assertEqual(semicolon, comma)
+        self.assertEqual(
+            semicolon,
+            ['src/external/xnu', 'src/external/WTF', 'src/external/python',
+             'src/external/python_modules', 'src/external/pyobjc',
+             'src/external/libffi'],
+        )
+        for false_value in ('N', 'n', 'IGNORE', 'FOO-NOTFOUND'):
+            with self.subTest(value=false_value), patch.dict(
+                os.environ,
+                {**clean,
+                 'RCLOL_SKIP_LEGACY_LIBRESSL': false_value,
+                 'RCLOL_SKIP_OPENJDK': false_value},
+            ):
+                self.assertEqual(
+                    self.namespace['fetch_pathspecs'](self.checkout),
+                    ['src/external/xnu', 'src/external/WTF', 'src/external/ruby',
+                     'src/external/libressl-2.2.9', 'src/external/libressl-2.5.5',
+                     'src/external/libressl-2.6.5', 'src/external/openjdk'],
+                )
+
+
+SOURCE = Path(__file__).resolve().parents[1] / 'build/darling-src'
+
+
+@unittest.skipUnless(shutil.which('git') and (SOURCE / '.git').exists(),
+                     'prepared Darling checkout required')
+class SkippedSubmoduleLinkTests(unittest.TestCase):
+    """A tracked source symlink into a skipped submodule breaks a fresh build (issue #404)."""
+
+    def test_no_tracked_source_link_points_into_a_skipped_submodule(self):
+        ns = load_prepare('SUBMODULE_SKIP_FETCH', 'fetch_pathspecs')
+        with patch.dict(os.environ, {'RCLOL_FETCH_ALL_SUBMODULES': '1'}, clear=False):
+            all_submodules = set(ns['fetch_pathspecs'](SOURCE))
+        clean = {
+            'RCLOL_FETCH_ALL_SUBMODULES': '',
+            'RCLOL_DARLING_COMPONENTS': '',
+            'RCLOL_SKIP_LEGACY_LIBRESSL': '',
+            'RCLOL_SKIP_OPENJDK': '',
+        }
+        with patch.dict(os.environ, clean, clear=False):
+            fetched = set(ns['fetch_pathspecs'](SOURCE))
+        skipped = sorted(all_submodules - fetched)
+        # prepare.py's scrubbed environment: a hook's GIT_INDEX_FILE must not pick the index.
+        git_run = ns['git_run']
+
+        def scan_links(repo, base_rel, *ls_args):
+            listing = git_run(['git', '-C', str(repo), 'ls-files', '-s', *ls_args],
+                              text=True, capture_output=True, check=True).stdout
+            links = []
+            for line in listing.splitlines():
+                meta, path = line.split('\t', 1)
+                mode, blob, _ = meta.split(' ')
+                if mode == '120000':
+                    links.append((path, blob))
+            if not links:
+                return []
+            targets = git_run(
+                ['git', '-C', str(repo), 'cat-file', '--batch'],
+                input=''.join(blob + '\n' for _, blob in links).encode(),
+                capture_output=True, check=True).stdout
+            found = []
+            offset = 0
+            for path, _ in links:
+                header_end = targets.index(b'\n', offset)
+                size = int(targets[offset:header_end].split()[2])
+                target = targets[header_end + 1:header_end + 1 + size].decode()
+                offset = header_end + 1 + size + 1
+                full_path = os.path.join(base_rel, path) if base_rel else path
+                resolved = os.path.normpath(os.path.join(os.path.dirname(full_path), target))
+                if any(resolved == s or resolved.startswith(s + '/') for s in skipped):
+                    found.append(f'{full_path} -> {resolved}')
+            return found
+
+        offenders = scan_links(SOURCE, '', '--', 'src')
+        for sub in sorted(fetched):
+            if (SOURCE / sub / '.git').exists():
+                offenders.extend(scan_links(SOURCE / sub, sub))
+        self.assertEqual(offenders, [])
 
 
 @unittest.skipUnless(shutil.which('git') and shutil.which('git-lfs'),
@@ -147,7 +374,7 @@ class HistoricalPatchesTests(unittest.TestCase):
         self.applied = self.repo / 'build/applied-patches'
         self.namespace = load_prepare(
             'history_texts', 'previous_patches', ROOT=self.repo, applied=self.applied,
-            render=lambda text: text.replace('@X@', 'x'))
+            render=lambda text: text.replace('@X@', 'x'), combined_path=patchseries.combined_path)
 
     def git(self, *args):
         return subprocess.check_output(['git', '-C', str(self.repo), *args], text=True).strip()

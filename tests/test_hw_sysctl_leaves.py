@@ -11,6 +11,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 EMULATION = 'darling/src/libsystem_kernel/emulation'
@@ -57,7 +61,7 @@ OPTIONAL = {
 
 
 def added_lines(path):
-    patch = (ROOT / 'patches/xnu.patch').read_text()
+    patch = patch_file('xnu').read_text()
     section = patch.split(f'diff --git a/{path} b/{path}\n', 1)[1].split('\ndiff --git ', 1)[0]
     return '\n'.join(line[1:] for line in section.splitlines()
                      if line.startswith('+') and not line.startswith('+++'))
@@ -71,7 +75,7 @@ def function(source, signature):
 
 def patched_lines(path):
     """Added and context lines: the table heads are upstream context."""
-    patch = (ROOT / 'patches/xnu.patch').read_text()
+    patch = patch_file('xnu').read_text()
     section = patch.split(f'diff --git a/{path} b/{path}\n', 1)[1].split('\ndiff --git ', 1)[0]
     return '\n'.join(line[1:] for line in section.splitlines()
                      if line.startswith(('+', ' ')) and not line.startswith('+++'))
@@ -95,7 +99,7 @@ def private_oids():
     repository; the host check (tools/riot-host-sysctl-cpu-check.c) walks the
     complete compiled table for duplicates.
     """
-    patch = (ROOT / 'patches/xnu.patch').read_text()
+    patch = patch_file('xnu').read_text()
     section = patch.split(f'diff --git a/{SYSCTL_HW} b/{SYSCTL_HW}\n', 1)[1].split('\ndiff --git ', 1)[0]
     values = {}
     previous = None

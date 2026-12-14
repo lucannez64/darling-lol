@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 15:29:47 +0100
+Subject: xnu, iokitd: expose kern.bootargs and register IOPlatformExpertDevice
+ in IODeviceTree
+
+Origin: other, darling-lol pull request #344 (merged as d06fc95987e0)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+index 01b4168ce3e336efd045dc0c7abec320e8d498a7..cffcbe294498b41857bd4a218c80b71f60307527 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+@@ -27,6 +27,7 @@ enum {
+ 	_KERN_HV_VMM_PRESENT,
+ 	_KERN_OSVARIANT_STATUS,
+ 	_KERN_OSRELEASETYPE,
++	_KERN_BOOTARGS,
+ 
+ 	_KERN_SEMMNS = 1000,
+ };
+@@ -53,6 +54,7 @@ static sysctl_handler(handle_osrevision);
+ static sysctl_handler(handle_hv_vmm_present);
+ static sysctl_handler(handle_osvariant_status);
+ static sysctl_handler(handle_osreleasetype);
++static sysctl_handler(handle_bootargs);
+ 
+ extern int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* buflen);
+ extern int _sysctl_procargs(int pid, char* buf, unsigned long* buflen);
+@@ -86,6 +88,7 @@ const struct known_sysctl sysctls_kern[] = {
+ 	{ .oid = _KERN_HV_VMM_PRESENT, .type = CTLTYPE_INT, .exttype = "I", .name = "hv_vmm_present", .handler = handle_hv_vmm_present },
+ 	{ .oid = _KERN_OSVARIANT_STATUS, .type = CTLTYPE_QUAD, .exttype = "Q", .name = "osvariant_status", .handler = handle_osvariant_status },
+ 	{ .oid = _KERN_OSRELEASETYPE, .type = CTLTYPE_STRING, .exttype = "S", .name = "osreleasetype", .handler = handle_osreleasetype },
++	{ .oid = _KERN_BOOTARGS, .type = CTLTYPE_STRING, .exttype = "S", .name = "bootargs", .handler = handle_bootargs },
+ 	{ .oid = KERN_SYSV, .type = CTLTYPE_NODE, .exttype = "", .name = "sysv", .subctls = sysctls_kern_sysv },
+ 	{ .oid = -1 }
+ };
+@@ -389,3 +392,8 @@ static sysctl_handler(handle_osreleasetype) {
+ 	copyout_string("RELEASE", (char*)old, oldlen);
+ 	return 0;
+ }
++
++static sysctl_handler(handle_bootargs) {
++	copyout_string("", (char*)old, oldlen);
++	return 0;
++}

@@ -72,10 +72,7 @@ CLIENT_LOG_TAIL_LINES = 3000
 LOG_SECRETS = (
     (re.compile(r'eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*'), '<jwt>'),
     (re.compile(r'(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}'), r'\1 <redacted>'),
-    (re.compile(r'(?i)(["\']?\b(?:[a-z_-]*token|password|passwd|secret|api[_-]?key|authorization|cookie|'
-                r'ssid|clid|csid|tdid|sub|puuid|account_?id|summoner_?id|game_?name|tag_?line|'
-                r'email|username)\b["\']?\s*[:=]\s*)("[^"]*"|\'[^\']*\'|[^\s,;&}\]]+)'),
-     r'\1"<redacted>"'),
+    (re.compile(r'(?i)(\bpuuid/)[A-Za-z0-9_-]{8,}'), r'\1<redacted>'),
     (re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'), '<email>'),
     (re.compile(r'(://[^/:@\s]+:)[^/@\s]+@'), r'\1<redacted>@'),
 )
@@ -176,6 +173,55 @@ def format_processes(rows, relevant, all_processes=False):
     return '\n'.join(lines) + '\n'
 
 
+THREADS_PER_PROCESS = 128
+
+
+def read_proc_text(path):
+    try:
+        return path.read_text(errors='replace').strip()
+    except OSError:
+        return None
+
+
+def thread_states(relevant, proc_root=Path('/proc')):
+    """Per-thread state and kernel wait channel of the runtime and client processes.
+
+    Read only from /proc: no ptrace, no debugger and no signal, so a hung client
+    is left exactly as it is. A thread that stays in the same wait channel across
+    two reports taken a few seconds apart is where a hang sits.
+    """
+    live = [row for row in relevant if row['state'] != 'Z']
+    lines = ['# thread states of the runtime and client processes (read from /proc)']
+    if not live:
+        lines.append('# no runtime or client process was running; for a hang, create the')
+        lines.append('# report while the client is still stuck, before closing it')
+        return '\n'.join(lines) + '\n'
+    lines.append('# a hang shows as threads that keep the same wait channel across two reports')
+    for row in live:
+        tasks = Path(proc_root) / str(row['pid']) / 'task'
+        try:
+            tids = sorted(int(entry.name) for entry in tasks.iterdir() if entry.name.isdigit())
+        except OSError as error:
+            lines.append('pid %d %s: threads unavailable (%s)' % (row['pid'], row['comm'], error.strerror))
+            continue
+        lines.append('pid %d %s: %d thread(s)' % (row['pid'], row['comm'], len(tids)))
+        lines.append('  tid\tstate\twchan\tcomm')
+        for tid in tids[:THREADS_PER_PROCESS]:
+            task = tasks / str(tid)
+            stat = read_proc_text(task / 'stat')
+            try:
+                state = stat.rsplit(')', 1)[1].split()[0] if stat else '?'
+            except IndexError:
+                state = '?'
+            wchan = read_proc_text(task / 'wchan')
+            comm = read_proc_text(task / 'comm')
+            lines.append('  %d\t%s\t%s\t%s' % (tid, state, wchan if wchan not in (None, '', '0') else '-',
+                                                comm if comm is not None else '?'))
+        if len(tids) > THREADS_PER_PROCESS:
+            lines.append('  ... %d more thread(s)' % (len(tids) - THREADS_PER_PROCESS))
+    return '\n'.join(lines) + '\n'
+
+
 def run_command(command, timeout=10):
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
@@ -262,8 +308,91 @@ def scrub(text, home=None, username=None, hostname=None):
 LABEL = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
 
 
+# A credential or account key, then its separator. Keys may sit inside JSON
+# that was itself logged as a string, so a quote can carry escape backslashes
+# (\"puuid\":\"...\"); the value that follows is found by quoted_value_end.
+SECRET_KEY = re.compile(
+    r'(?i)(?:(?P<kesc>\\*)["\'])?\b(?:[a-z_-]*token|password|passwd|secret|api[_-]?key|'
+    r'authorization|cookie|ssid|clid|csid|tdid|sub|puuid|account_?id|summoner_?id|'
+    r'summoner_?name|game_?name|tag_?line|riot_?id|display_?name|internal_?name|pvpnet_?id|'
+    r'email|username)\b(?:\\*["\'])?\s*[:=]\s*')
+OPEN_QUOTE = re.compile(r'(\\*)"')
+BARE_VALUE = re.compile(r'[^\s,;&}\]]+')
+SINGLE_QUOTED = re.compile(r"'[^'\n]*'")
+
+
+def quoted_value_end(text, start, opening):
+    """Index just past the quote that closes a value opened with `opening` backslashes.
+
+    A string escaped k times opens with m = 2**k - 1 backslashes before its
+    quote. Inside it, a run of n backslashes before a quote closes the value
+    when (n - m) is a multiple of 2(m + 1): the run is then m plus whole
+    escaped backslashes, not an escaped quote. Without a closing quote the
+    value runs to the end of the line, so nothing after it leaks.
+    """
+    unit = opening + 1
+    power_of_two = unit & (unit - 1) == 0
+    index = start
+    while index < len(text):
+        char = text[index]
+        if char == '\n':
+            return index
+        if char == '\\':
+            run_start = index
+            while index < len(text) and text[index] == '\\':
+                index += 1
+            run = index - run_start
+            if index < len(text) and text[index] == '"':
+                closes = (run >= opening and (run - opening) % (2 * unit) == 0
+                          if power_of_two else run == opening)
+                if closes:
+                    return index + 1
+                index += 1
+            continue
+        if char == '"' and opening == 0:
+            return index + 1
+        index += 1
+    return index
+
+
+def mask_key_values(text):
+    """Mask the value after each credential or account key.
+
+    The mask keeps the value's escape depth (or the key's, for a bare value)
+    so a masked JSON string still parses at every level.
+    """
+    out = []
+    position = 0
+    while True:
+        key = SECRET_KEY.search(text, position)
+        if key is None:
+            break
+        out.append(text[position:key.end()])
+        start = key.end()
+        quoted = OPEN_QUOTE.match(text, start)
+        if quoted is not None:
+            escape = quoted.group(1)
+            end = quoted_value_end(text, quoted.end(), len(escape))
+        else:
+            single = SINGLE_QUOTED.match(text, start)
+            bare = single or BARE_VALUE.match(text, start)
+            if bare is None:
+                position = start
+                continue
+            escape = key.group('kesc') or ''
+            end = bare.end()
+        out.append('%s"<redacted>%s"' % (escape, escape))
+        position = end
+    out.append(text[position:])
+    return ''.join(out)
+
+
 def mask_log_secrets(text):
-    for pattern, replacement in LOG_SECRETS:
+    jwt, bearer = LOG_SECRETS[0], LOG_SECRETS[1]
+    for pattern, replacement in (jwt, bearer):
+        text = pattern.sub(replacement, text)
+    text = mask_key_values(text)
+    for pattern, replacement in LOG_SECRETS[2:]:
         text = pattern.sub(replacement, text)
     return text
 
@@ -351,6 +480,7 @@ def build(prefix, out_dir, launch_log=None, label=None, redact=True, all_process
 
     entries = {
         'processes.txt': format_processes(rows, relevant, all_processes),
+        'threads.txt': thread_states(relevant, proc_root),
         'logs/dserver.log.tail': (log_text if log_text is not None
                                   else '# unavailable: %s\n' % log_error),
         'logs/launch.log.tail': (launch_text if launch_text is not None
@@ -439,6 +569,8 @@ What is inside:
 - report.json: the doctor checks, host summary and process counts
 - processes.txt: the Darling runtime, Riot/League client and zombie processes;
   pass --all-processes to include every process owned by this user
+- threads.txt: state and kernel wait channel of each of their threads, read
+  from /proc; for a hang, create the report while the client is still stuck
 - logs/dserver.log.tail: the last %(lines)d lines of the runtime log
 - logs/launch.log.tail: the last lines the launcher wrote
 - logs/kernel.txt: graphics-related kernel messages

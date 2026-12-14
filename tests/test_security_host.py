@@ -8,12 +8,16 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def added_file(patch, path):
-    sections = (ROOT / patch).read_text().split('diff --git ')
+    sections = patch_file(patch).read_text().split('diff --git ')
     section = next(s for s in sections if s.startswith('a/' + path + ' b/'))
     return '\n'.join(line[1:] for line in section.splitlines()
                      if line.startswith('+') and not line.startswith('+++')) + '\n'
@@ -59,6 +63,18 @@ class SecurityHostTests(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertEqual(added_file(patch, path), expected)
 
+    def test_libxml_include_stays_outside_extern_c(self):
+        # libxml2 built with ICU (Ubuntu 24.04 and derivatives) includes
+        # <unicode/ucnv.h> from encoding.h, which defines C++ templates;
+        # inside an extern "C" block those fail with "templates must have
+        # C++ linkage". cs_verify.cpp is the only C++ consumer of the header.
+        source = added_file('patches/darlingserver.patch', 'src/cs_verify.cpp')
+        start = source.index('extern "C" {')
+        close = source.index('\n}', start)
+        include = '#include <darlingserver/dc_entitlements.h>'
+        self.assertNotIn(include, source[start:close])
+        self.assertIn(include, source[close:])
+
     def test_plist_policy(self):
         flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'libxml-2.0'], text=True).split()
         result = self.compile_run((ROOT / 'tests/security/host_entitlements.c').read_text(), flags)
@@ -98,7 +114,7 @@ class SecurityHostTests(unittest.TestCase):
             data[4096:4124] = struct.pack('<7I', 0xfeedface, 7, 3, 2, 0, 0, 0)
             return data + image
 
-        section = next(s for s in (ROOT / 'patches/darling.patch').read_text().split('diff --git ')
+        section = next(s for s in patch_file('darling').read_text().split('diff --git ')
                        if s.startswith('a/src/startup/mldr/mldr.c b/'))
         source = '\n'.join(l[1:] for l in section.splitlines() if l.startswith('+') and not l.startswith('+++')) + '\n'
         state = added_file('patches/darlingserver.patch', 'include/darlingserver/cs_state.h')

@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 15:34:13 +0100
+Subject: fix(compat): implement proc_listpids from the guest process list
+
+Origin: other, darling-lol pull request #319 (merged as 13793bed5759)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
+index 4bcdfa8fb2f2dd749e1a6cfec0b96e996184b4e7..973127fd8e1e34d52bf264ccb4c04193b5497072 100644
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
+@@ -11,7 +11,7 @@ void skip_stat_elems(char** buf, int count);
+ // The macOS process name: the basename of the process's executable, truncated to
+ // fit `size` (a NUL is always written). Linux's comm is "mldr" for every Darling
+ // process, which macOS never reports. Returns false for processes darlingserver
+-// does not know (host processes); callers then keep the Linux comm.
++// does not know (host processes) so KERN_PROC_* omits them.
+ bool darling_process_name(int pid, char* out, unsigned long size);
+ 
+ #endif // _SYSCTL_PROC_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
+index ec2ecc0e52e0a295815baddcb87a33e8b01b24b4..009ca4b72041009d91e342862f22b63e34ee4a5d 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
+@@ -143,11 +143,11 @@ bool darling_process_name(int pid, char* out, unsigned long size)
+ 	if (size == 0)
+ 		return false;
+ 	// The Mach-O executable darlingserver recorded for the process...
+-	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) == 0) {
+-		path[sizeof(path) - 1] = '\0';
+-		base = path_basename(path);
+-	}
+-	// ...or, when it has none (a process that has not exec'd a Mach-O through it), argv[0]:
++	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) != 0)
++		return false; // darlingserver does not know it: host process or already gone
++	path[sizeof(path) - 1] = '\0';
++	base = path_basename(path);
++	// ...or, when a registered guest has none yet, argv[0]:
+ 	// mldr rewrites the Linux command line to the guest's.
+ 	if (*base == '\0') {
+ 		char cmdpath[48];
+@@ -257,8 +257,10 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
+ 
+ 	// comm
+ 	READELEM();
++	// Leave out what has no guest Mach-O name (a host process, or mldr before its
++	// exec): its Linux comm is not something a Mac process list ever contains.
+ 	if (!darling_process_name(kinfo->kinfo.kp_proc.p_pid, kinfo->kinfo.kp_proc.p_comm, sizeof(kinfo->kinfo.kp_proc.p_comm)))
+-		strncpy(kinfo->kinfo.kp_proc.p_comm, elem, sizeof(kinfo->kinfo.kp_proc.p_comm));
++		goto retnull;
+ 
+ 	// process state
+ 	READELEM();
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+index 6ba89a3344b553dbf922a5134347aaa21311d5ee..136171b5509e5a466f0ef13ab18e2e89004e8368 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+@@ -7,6 +7,7 @@
+ #include <mach/vm_prot.h>
+ #include <stdbool.h>
+ #include <sys/proc.h>
++#include <sys/sysctl.h>
+ #include <stddef.h>
+ 
+ #include <darling/emulation/common/base.h>
+@@ -35,6 +36,10 @@
+ #define LINUX_PR_SET_NAME 15
+ 
+ static long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int32_t bufsize);
++static long _proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int32_t bufsize);
++extern int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* buflen);
++extern void* malloc(__SIZE_TYPE__ len);
++extern void free(void* ptr);
+ 
+ extern __SIZE_TYPE__ strlen(const char *s);
+ extern void *memset(void *s, int c, __SIZE_TYPE__ n);
+@@ -115,7 +120,8 @@ long sys_proc_info(uint32_t callnum, int32_t pid, uint32_t flavor,
+ 					flavor);
+ 			return -ENOTSUP;
+ 		}
+-		case 1: // proc_listpids
++		case 1: // proc_listpids: pid carries the type, flavor the typeinfo
++			return _proc_listpids((uint32_t) pid, flavor, buffer, bufsize);
+ 		default:
+ 			__simple_printf("sys_proc_info(): Unsupported callnum: %d\n",
+ 					callnum);
+@@ -123,6 +129,94 @@ long sys_proc_info(uint32_t callnum, int32_t pid, uint32_t flavor,
+ 	}
+ }
+ 
++/*
++ * proc_listpids(): the same guest processes sysctl KERN_PROC_ALL reports, so
++ * every pid it returns resolves through proc_pidinfo/proc_name to the guest's
++ * Mach-O name (never mldr or a host process). Like xnu, a NULL buffer returns
++ * the size needed with room for 20 more pids, and pids come newest first.
++ */
++static long _proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int32_t bufsize)
++{
++	struct kinfo_proc* procs = NULL;
++	unsigned long len = 0;
++	int ret, attempt, nprocs, i, count = 0, max;
++	int* out = (int*) buffer;
++
++	if (type < PROC_ALL_PIDS || type > PROC_KDBG_ONLY)
++		return -EINVAL;
++	if (bufsize < 0)
++		return -EINVAL;
++
++	for (attempt = 0; attempt < 4; attempt++)
++	{
++		len = 0;
++		ret = _sysctl_proc(KERN_PROC_ALL, 0, NULL, &len);
++		if (ret < 0)
++			return ret;
++		len += 8 * sizeof(struct kinfo_proc);
++		procs = (struct kinfo_proc*) malloc(len);
++		if (procs == NULL)
++			return -ENOMEM;
++		ret = _sysctl_proc(KERN_PROC_ALL, 0, procs, &len);
++		if (ret != -ENOSPC)
++			break;
++		free(procs);
++		procs = NULL;
++	}
++	if (procs == NULL)
++		return -ENOMEM;
++	if (ret < 0)
++	{
++		free(procs);
++		return ret;
++	}
++
++	nprocs = (int) (len / sizeof(struct kinfo_proc));
++	if (buffer == NULL)
++	{
++		free(procs);
++		return (nprocs + 20) * (long) sizeof(int);
++	}
++
++	max = bufsize / (int32_t) sizeof(int);
++	// /proc lists pids in ascending order; allproc is newest first.
++	for (i = nprocs - 1; i >= 0 && count < max; i--)
++	{
++		const struct kinfo_proc* kp = &procs[i];
++		bool match;
++
++		switch (type)
++		{
++			case PROC_ALL_PIDS:
++				match = true;
++				break;
++			case PROC_PGRP_ONLY:
++				match = kp->kp_eproc.e_pgid == (pid_t) typeinfo;
++				break;
++			case PROC_TTY_ONLY:
++				match = (kp->kp_proc.p_flag & P_CONTROLT) && kp->kp_eproc.e_tdev == (dev_t) typeinfo;
++				break;
++			case PROC_UID_ONLY:
++				match = kp->kp_eproc.e_ucred.cr_uid == (uid_t) typeinfo;
++				break;
++			case PROC_RUID_ONLY:
++				match = kp->kp_eproc.e_pcred.p_ruid == (uid_t) typeinfo;
++				break;
++			case PROC_PPID_ONLY:
++				match = kp->kp_eproc.e_ppid == (pid_t) typeinfo;
++				break;
++			default: // PROC_KDBG_ONLY: no process is kdebug-enabled here
++				match = false;
++				break;
++		}
++		if (match)
++			out[count++] = kp->kp_proc.p_pid;
++	}
++
++	free(procs);
++	return count * (long) sizeof(int);
++}
++
+ static bool parse_smaps_firstline(
+ 	const char* line,
+ 	uint64_t* pri_address,

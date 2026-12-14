@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 16:04:11 +0100
+Subject: iokitd: expose read-only IODeviceTree:/options from host UEFI Secure
+ Boot state
+
+Origin: other, darling-lol pull request #347 (merged as 06420562a390)
+Forwarded: no
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 40a44e948b7c2c3fc5c6c867de477a1a23e24db9..70479c53280051697b5eec8ad2a202521a742398 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -41,6 +41,7 @@ set(iokitd_sources
+ 	src/PowerSources.mm
+ 	src/PowerAssertionsX11.mm
+ 	src/IOPlatformExpertDevice.mm
++	src/IODTNVRAM.mm
+ 	src/IOGraphicsAccelerator.mm
+ 	src/IOEthernetInterface.mm
+ 	src/IOPMrootDomain.mm
+diff --git a/src/HostSecureBoot.h b/src/HostSecureBoot.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..847d5eba0f094de7909aaaf2ac63cd7be4e1362d
+--- /dev/null
++++ b/src/HostSecureBoot.h
+@@ -0,0 +1,76 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#ifndef IOKITD_HOST_SECURE_BOOT_H
++#define IOKITD_HOST_SECURE_BOOT_H
++
++// Plain C++ helper that reads the Linux host's UEFI SecureBoot efivar and maps
++// it to the 1-byte AppleSecureBootPolicy value exposed under IODeviceTree:/options.
++// Kept free of Objective-C/IOKit headers so host unit tests can compile it directly.
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++namespace HostSecureBoot {
++
++static constexpr const char* kEfivarRelPath =
++	"/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
++
++static constexpr uint8_t kPolicyDisabled = 0x00;
++static constexpr uint8_t kPolicyFull = 0x02;
++
++// Read one Linux efivar file: 4-byte UEFI attribute header followed by a 1-byte
++// SecureBoot boolean (1 = enabled, 0 = disabled). Returns 1 if enabled, 0 if
++// disabled, or -1 if the file cannot be read or is truncated.
++static inline int readEfivarEnabled(const std::string& path)
++{
++	FILE* file = std::fopen(path.c_str(), "rb");
++	if (!file)
++		return -1;
++	uint8_t buf[5] = {};
++	size_t got = std::fread(buf, 1, sizeof(buf), file);
++	std::fclose(file);
++	if (got < sizeof(buf))
++		return -1;
++	return buf[4] == 1 ? 1 : 0;
++}
++
++// Map the host's real UEFI Secure Boot state to AppleSecureBootPolicy:
++// 0x02 when the host booted with UEFI Secure Boot enabled, 0x00 otherwise.
++// Checks the host root (RCLOL_SYSTEM_ROOT, else /Volumes/SystemRoot) first,
++// then /sys directly, matching IOGraphicsAcceleratorIds::hostCards().
++static inline uint8_t policyByteForSystemRoot(const char* rootEnv, bool allowDirectSys = true)
++{
++	std::string hostRoot = (rootEnv && *rootEnv) ? std::string(rootEnv) : std::string("/Volumes/SystemRoot");
++	int state = readEfivarEnabled(hostRoot + kEfivarRelPath);
++	if (state < 0 && allowDirectSys)
++		state = readEfivarEnabled(kEfivarRelPath);
++	return state == 1 ? kPolicyFull : kPolicyDisabled;
++}
++
++static inline uint8_t hostPolicyByte()
++{
++	return policyByteForSystemRoot(std::getenv("RCLOL_SYSTEM_ROOT"), true);
++}
++
++} // namespace HostSecureBoot
++
++#endif
+diff --git a/src/IODTNVRAM.h b/src/IODTNVRAM.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..489e64ebf5c11b17d7f3cf083fd063c77cccccd1
+--- /dev/null
++++ b/src/IODTNVRAM.h
+@@ -0,0 +1,40 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#ifndef IOKITD_IODTNVRAM_H
++#define IOKITD_IODTNVRAM_H
++
++#include "IOService.h"
++#include "ServiceRegistry.h"
++
++// Read-only IODeviceTree:/options node (IODTNVRAM) reflecting local host boot
++// state (empty boot-args and AppleSecureBootPolicy derived from the host's
++// real UEFI SecureBoot efivar).
++class IODTNVRAM : public IOService
++{
++public:
++	const char* className() const override;
++	NSDictionary* matchingDictionary() override;
++	NSDictionary* getProperties() override;
++	bool conformsTo(const char* className) override;
++
++	static void registerSelf(ServiceRegistry* targetServiceRegistry);
++};
++
++#endif
+diff --git a/src/IODTNVRAM.mm b/src/IODTNVRAM.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb97cc0262f342b0226294dc9cecc2c03e300dd6
+--- /dev/null
++++ b/src/IODTNVRAM.mm
+@@ -0,0 +1,63 @@
++/*
++ This file is part of Darling.
++
++ Copyright (C) 2026 Darling developers
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#include "IODTNVRAM.h"
++#include "HostSecureBoot.h"
++#import <Foundation/NSData.h>
++#import <Foundation/NSDictionary.h>
++#import <Foundation/NSString.h>
++
++const char* IODTNVRAM::className() const
++{
++	return "IODTNVRAM";
++}
++
++NSDictionary* IODTNVRAM::matchingDictionary()
++{
++	return @{
++		@"IOProviderClass": @"IODTNVRAM",
++		@"IOClass": @"IODTNVRAM",
++	};
++}
++
++NSDictionary* IODTNVRAM::getProperties()
++{
++	static const uint8_t policy = HostSecureBoot::hostPolicyByte();
++	NSData* policyData = [NSData dataWithBytes: &policy length: sizeof(policy)];
++	return @{
++		@"boot-args": @"",
++		@"94b73556-2197-4702-82a8-3e1337dafbfb:AppleSecureBootPolicy": policyData,
++	};
++}
++
++bool IODTNVRAM::conformsTo(const char* className)
++{
++	if (std::strcmp(className, "IODTNVRAM") == 0)
++		return true;
++	return IOService::conformsTo(className);
++}
++
++void IODTNVRAM::registerSelf(ServiceRegistry* targetServiceRegistry)
++{
++	static IODTNVRAM* nvram = new IODTNVRAM;
++
++	targetServiceRegistry->registerService(nvram);
++	nvram->registerInPlane(kIOServicePlane, "options", IORegistryEntry::root());
++	nvram->registerInPlane(kIODeviceTreePlane, "options", IORegistryEntry::root());
++}
+diff --git a/src/main.mm b/src/main.mm
+index 8614ea72902c5ca2936b1dedc798caba10d29bb1..d2d7ead2df0c69ff0916ae9e3b18b9b07db36318 100644
+--- a/src/main.mm
++++ b/src/main.mm
+@@ -35,6 +35,7 @@
+ #include "IOGraphicsAccelerator.h"
+ #include "IOEthernetInterface.h"
+ #include "IOPlatformExpertDevice.h"
++#include "IODTNVRAM.h"
+ #include "IOPMrootDomain.h"
+ 
+ extern "C" {
+@@ -153,6 +154,7 @@ static void discoverAllDevices()
+ 	IORegistryEntry::root();
+ 	IODisplayConnectX11::discoverDevices(registry);
+ 	IOPlatformExpertDevice::registerSelf(registry);
++	IODTNVRAM::registerSelf(registry);
+ 	IOGraphicsAccelerator::registerSelf(registry);
+ 	IOEthernetInterface::registerSelf(registry);
+ 	IOSurfaceRoot::registerSelf(registry);

@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 22:54:50 +0200
+Subject: Merge tested runtime, GPU reporting, certificate, and frame-wait
+ fixes
+
+Origin: other, darling-lol pull request #43 (merged as 5dd00ed1aea5)
+Forwarded: no
+
+diff --git a/private-include/indium/submit-thread.private.hpp b/private-include/indium/submit-thread.private.hpp
+index 57b6ffa1cbba63422b65d8bcd499c7fbc61c79ab..06ccdaf93c4513d2faff4a5ca0b29504bfe41cb5 100644
+--- a/private-include/indium/submit-thread.private.hpp
++++ b/private-include/indium/submit-thread.private.hpp
+@@ -14,6 +14,8 @@
+ 
+ #include <condition_variable>
+ #include <deque>
++#include <cstdint>
++#include <limits>
+ #include <functional>
+ #include <mutex>
+ #include <thread>
+@@ -27,6 +29,9 @@ namespace Indium {
+ 			std::condition_variable idle;
+ 			std::deque<std::function<void()>> queue;
+ 			size_t active = 0;
++			uint64_t posted = 0, completed = 0;
++			size_t drainWaiters = 0;
++			uint64_t drainTarget = std::numeric_limits<uint64_t>::max();
+ 			bool started = false;
+ 			const bool enabled = access("/tmp/metal-submit-thread", F_OK) == 0;
+ 		};
+@@ -42,8 +47,10 @@ namespace Indium {
+ 				{
+ 					std::lock_guard<std::mutex> lock(mutex);
+ 					done = true;
++					// The waiter may destroy this stack token as soon as it sees done.
++					// Finish notifying while the token's mutex still protects its lifetime.
++					condvar.notify_all();
+ 				}
+-				condvar.notify_all();
+ 			}
+ 			// blocks until the task carrying this token has finished (counting the block under `site`)
+ 			void wait(const char* site) {
+@@ -80,7 +87,8 @@ namespace Indium {
+ 				{
+ 					std::lock_guard<std::mutex> lock(s.mutex);
+ 					--s.active;
+-					if (s.queue.empty() && s.active == 0) s.idle.notify_all();
++					++s.completed;
++					if (s.drainWaiters && s.completed >= s.drainTarget) s.idle.notify_all();
+ 				}
+ 			}
+ 		}
+@@ -105,6 +113,7 @@ namespace Indium {
+ 				// mutex as the worker's wait to avoid losing that transition.
+ 				needsWake = s.active == 0 && s.queue.empty();
+ 				s.queue.push_back(std::move(task));
++				++s.posted;
+ 			}
+ 			if (needsWake) s.wake.notify_one();
+ 		}
+@@ -137,6 +146,7 @@ namespace Indium {
+ 				// mutex as the worker's wait to avoid losing that transition.
+ 				needsWake = s.active == 0 && s.queue.empty();
+ 				s.queue.push_back(std::move(task));
++				++s.posted;
+ 			}
+ 			if (needsWake) s.wake.notify_one();
+ 		}
+@@ -153,7 +163,13 @@ namespace Indium {
+ 			auto& s = state();
+ 			if (onWorker()) return;
+ 			std::unique_lock<std::mutex> lock(s.mutex);
+-			Waits::blockOn(site, s.idle, lock, [&] { return s.queue.empty() && s.active == 0; });
++			const uint64_t target = s.posted;
++			if (s.completed >= target) return;
++			++s.drainWaiters;
++			if (target < s.drainTarget) s.drainTarget = target;
++			// FIFO completion is sufficient: later producers must not extend this wait.
++			Waits::blockOn(site, s.idle, lock, [&] { return s.completed >= target; });
++			if (--s.drainWaiters == 0) s.drainTarget = std::numeric_limits<uint64_t>::max();
+ 		}
+ 	}
+ }
+diff --git a/src/indium/command-buffer.cpp b/src/indium/command-buffer.cpp
+index aaa1acbbbd8e12ed15552bf99e738fe25d20784a..fc9d682f7f3ca7755e5bbac82682c9a0d1ecb680 100644
+--- a/src/indium/command-buffer.cpp
++++ b/src/indium/command-buffer.cpp
+@@ -529,7 +529,7 @@ void refreshBindingReuse() {
+     if ((calls.fetch_add(1,std::memory_order_relaxed) & 63)==0)
+         bindingReuse.store(access("/tmp/metal-no-binding-reuse",F_OK)!=0,std::memory_order_relaxed);
+ }
+-// OFF by default (round-3 behaviour: a presenting commit waits for the whole worker queue with drain()). Guest flag file
++// Frame-end drain waits for a snapshot of queued work. The opt-in guest flag file
+ // /tmp/metal-present-dispatch-wait (checked once per process) makes the frame-end sync narrower: the caller waits only
+ // until this commit's own task has run (its present dispatch, and by FIFO order every replay queued before it), not for
+ // tasks queued after it. Round 4 had this on by default; that round regressed in matches, so it is opt-in now.
+@@ -569,7 +569,7 @@ void Indium::PrivateCommandBuffer::commit() {
+ 			token.wait("presentDispatchWait");
+ 			return;
+ 		}
+-		// Default (round 3): post first, then check the flag file and wait for the whole worker queue.
++		// Post first, then wait for the work already queued; later producers cannot extend this wait.
+ 		SubmitThread::post([self]() {
+ 			AsyncEncode::PoolScope pool;
+ 			self->commit();

@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -225,6 +226,25 @@ def runtime_dir(env=None):
     return next((candidate for candidate in candidates if candidate.is_dir()), candidates[0])
 
 
+# Darling's install links <runtime>/dev to the host's /dev, seen from the guest at this path.
+GUEST_HOST_DEV = '/Volumes/SystemRoot/dev'
+
+
+def runtime_dev_state(runtime):
+    """What <runtime>/dev is: the link Darling installs, or something that replaced it."""
+    dev = Path(runtime) / 'dev'
+    if dev.is_symlink():
+        try:
+            return {'kind': 'link', 'target': os.readlink(dev)}
+        except OSError:
+            return {'kind': 'link', 'target': ''}
+    if dev.is_dir():
+        return {'kind': 'dir', 'target': ''}
+    if dev.exists():
+        return {'kind': 'file', 'target': ''}
+    return {'kind': 'missing', 'target': ''}
+
+
 # Built by the runtime build when the host Wayland packages exist (docs/SETUP.md).
 WAYLAND_LIBRARY = Path('build/libdarling-wayland.so')
 
@@ -237,16 +257,30 @@ def wayland_socket_path(env):
     return '%s/%s' % (env.get('XDG_RUNTIME_DIR', ''), display or 'wayland-0')
 
 
-def wayland_library(env, here=None):
-    """Where the runtime build puts libdarling-wayland.so: the workspace, or the checkout around this file."""
+def checkout_file(env, relative, here=None):
+    """`relative` under the workspace or the checkout around this file, the first that has it."""
     here = Path(here or __file__).resolve()
     roots = [Path(env['DARLING_WORKSPACE'])] if env.get('DARLING_WORKSPACE') else []
-    # tools/doctor.py -> checkout (parents[1]); build/runtime/tools/doctor.py -> checkout (parents[3]).
-    roots += [parent for index, parent in enumerate(here.parents) if index in (1, 3)]
+    # build/runtime/tools/doctor.py -> checkout (parents[3]); tools/doctor.py -> checkout (parents[1]).
+    if here.parts[-4:-1] == ('build', 'runtime', 'tools') and len(here.parents) > 3:
+        roots.append(here.parents[3])
+    roots += [parent for index, parent in enumerate(here.parents)
+              if index in (1, 3) and parent not in roots]
     for root in roots:
-        if (root / WAYLAND_LIBRARY).is_file():
-            return root / WAYLAND_LIBRARY
-    return (roots[0] if roots else here.parent) / WAYLAND_LIBRARY
+        if (root / relative).is_file():
+            return root / relative
+    return (roots[0] if roots else here.parent) / relative
+
+
+def wayland_library(env, here=None):
+    """Where the runtime build puts libdarling-wayland.so: the workspace, or the checkout around this file."""
+    return checkout_file(env, WAYLAND_LIBRARY, here)
+
+
+# install-runtime.sh records this stamp only after every overlay was rebuilt, installed and
+# signed. Without it the prefix still holds the overlays of an older update, which is how
+# League 16.23 kept crashing at the loading screen after an interrupted update (issue #417).
+OVERLAY_STAMP = Path('build/runtime/overlay-stamp.json')
 
 
 def wayland_facts(env):
@@ -352,6 +386,55 @@ def trust_store(env):
     return next((str(path) for path in candidates if path.exists()), '')
 
 
+# The hidden window entries scripts/create-shortcuts.sh installs. gnome-shell
+# matches a window to its entry by StartupWMClass; no other session can, so
+# entries left behind outside GNOME do nothing. Kept in step with
+# tools/desktop-entry.py.
+WINDOW_ENTRY_FILES = (
+    'darling-league-client.desktop',
+    'darling-league-game.desktop',
+    'darling-riot-client.desktop',
+)
+
+
+def window_entries(env):
+    """The names of the installed window entries, in WINDOW_ENTRY_FILES order.
+
+    tools/desktop-entry.py always writes them under ~/.local/share/applications,
+    whatever XDG_DATA_HOME says, so look in the same place.
+    """
+    if not env.get('HOME'):
+        return []
+    folder = Path(env['HOME']) / '.local/share/applications'
+    return [name for name in WINDOW_ENTRY_FILES if (folder / name).is_file()]
+
+
+NVIDIA_EGL_LIBDIRS = ('usr/lib64', 'usr/lib/x86_64-linux-gnu', 'usr/lib')
+
+
+def nvidia_egl_location(marker=Path('/run/.toolboxenv'), container_root=Path('/'),
+                        host_root=Path('/run/host')):
+    """Where libEGL_nvidia.so.0 lives inside Toolbox, as the launcher sees it (issue #361).
+
+    'container': the container has the library and its own glvnd manifest, so the launcher
+    leaves EGL alone. 'container-library': the library without a manifest; the launcher
+    writes one with the container path. 'host': only under /run/host; the launcher writes a
+    manifest with that path. 'missing': neither. Outside Toolbox this is 'not-toolbox'.
+    """
+    if not Path(marker).exists():
+        return 'not-toolbox'
+    container_root, host_root = Path(container_root), Path(host_root)
+
+    def has_library(root):
+        return any((root / libdir / 'libEGL_nvidia.so.0').exists() for libdir in NVIDIA_EGL_LIBDIRS)
+
+    if has_library(container_root):
+        manifests = [path for folder in ('usr/share/glvnd/egl_vendor.d', 'etc/glvnd/egl_vendor.d')
+                     for path in (container_root / folder).glob('*nvidia*.json')]
+        return 'container' if manifests else 'container-library'
+    return 'host' if has_library(host_root) else 'missing'
+
+
 def rootless_namespace(proc_root=Path('/proc')):
     """True in a rootless user namespace (Toolbox, the Nix runtime).
 
@@ -392,6 +475,49 @@ def configured_prefix(env, roots=None):
     return Path.home() / '.darling'
 
 
+GAMEMODE_RULES_DIRS = (Path('/etc/polkit-1/rules.d'), Path('/usr/share/polkit-1/rules.d'))
+GAMEMODE_GROUP_RULE = 'isInGroup("gamemode")'
+
+
+def gamemode_state(env, which, rules_dirs=GAMEMODE_RULES_DIRS, group=None, user=None,
+                   process_gids=None):
+    """How GameMode will behave for the launcher's `gamemoderun`, read-only.
+
+    gamemoded changes the CPU governor and split-lock mitigation through
+    pkexec helpers. Distributions that ship gamemode.rules only authorize
+    the `gamemode` group for them (the shipped policy denies even the active
+    session), so a user outside that group gets "Not authorized" for every
+    change while games still run under GameMode.
+    """
+    state = {'setting': env.get('RCLOL_GAMEMODE', 'auto'), 'gamemoderun': which('gamemoderun') or '',
+             'rule_requires_group': False, 'group_exists': False, 'member': False, 'active': False}
+    if not state['gamemoderun']:
+        return state
+    for folder in rules_dirs:
+        try:
+            files = sorted(Path(folder).glob('*.rules'))
+        except OSError:
+            continue
+        if any(GAMEMODE_GROUP_RULE in read_text(path) for path in files):
+            state['rule_requires_group'] = True
+            break
+    if group is None:
+        try:
+            import grp
+            entry = grp.getgrnam('gamemode')
+            group = {'gid': entry.gr_gid, 'members': list(entry.gr_mem)}
+        except (ImportError, KeyError):
+            group = None
+    if not group:  # no `gamemode` group (False: tests say so explicitly)
+        return state
+    user = user or env.get('USER') or env.get('LOGNAME') or ''
+    gids = set(os.getgroups() if process_gids is None else process_gids)
+    state['group_exists'] = True
+    state['active'] = group['gid'] in gids
+    state['member'] = state['active'] or user in group['members']
+    return state
+
+
 def gather(prefix=None, env=None, proc_root=Path('/proc'), sys_root=Path('/sys'), which=None,
            host_tmp=Path('/tmp'), perf_probe=probe_perf_event_open):
     """Collect facts once; checks below only interpret them and stay testable."""
@@ -410,6 +536,7 @@ def gather(prefix=None, env=None, proc_root=Path('/proc'), sys_root=Path('/sys')
 
     socket = prefix / '.darlingserver.sock'
     runtime_bin = runtime_dir(env)
+    overlay_stamp = checkout_file(env, OVERLAY_STAMP)
     return {
         'host': {
             'distro': release.get('PRETTY_NAME') or platform.system(),
@@ -432,11 +559,16 @@ def gather(prefix=None, env=None, proc_root=Path('/proc'), sys_root=Path('/sys')
         'disk': {'free': free_disk, 'free_gib': gib(free_disk)},
         'gpus': read_gpus(sys_root, proc_root),
         'vulkan_icds': vulkan_icds(env),
+        'nvidia_egl': nvidia_egl_location(),
         'prefix': str(prefix),
         'workspace': env.get('DARLING_WORKSPACE', ''),
         'runtime_dir': str(runtime_bin),
         'prefix_exists': prefix.is_dir(),
         'prefix_launchd': (runtime_bin / 'sbin/launchd').is_file(),
+        'runtime_dev': runtime_dev_state(runtime_bin),
+        # Darling mounts the prefix as the overlay's upper layer in its own mount namespace,
+        # so the host sees only what the guest wrote: a `dev` here hides <runtime>/dev.
+        'prefix_dev': runtime_dev_state(prefix),
         'prefix_socket': socket.exists(),
         'prefix_state': prefix_state(prefix, proc_root),
         'psr': read_text(sys_root / 'module/i915/parameters/enable_psr').strip(),
@@ -445,12 +577,15 @@ def gather(prefix=None, env=None, proc_root=Path('/proc'), sys_root=Path('/sys')
         'platform_identity': platform_identity_state(prefix) if prefix.is_dir() else 'missing',
         'trust_store': trust_store(env),
         'rootless_namespace': rootless_namespace(proc_root),
+        'window_entries': window_entries(env),
         'core_limit': _core_limit(),
         'environment': {key: env[key] for key in ENV_ALLOWLIST if key in env},
         'trace_env': sorted(key for key, value in env.items() if value and TRACE_ENV.match(key)),
         'switches': active_switches(prefix, host_tmp),
         'wayland': wayland_facts(env),
+        'overlay_stamp': {'path': str(overlay_stamp), 'found': overlay_stamp.is_file()},
         'tools':{name: which(name) for name in ('xprop', 'xdpyinfo', 'vulkaninfo', 'dmesg', 'coredumpctl')},
+        'gamemode': gamemode_state(env, which),
     }
 
 
@@ -546,6 +681,29 @@ def check_vulkan(facts):
     return 'ok', names
 
 
+def check_toolbox_nvidia_egl(facts):
+    location = facts.get('nvidia_egl', 'not-toolbox')
+    if location == 'not-toolbox':
+        return 'ok', 'Not inside Toolbox'
+    # The launcher acts only when every DRM card is NVIDIA (host_gpus_all_nvidia).
+    vendors = {gpu.get('vendor_id') for gpu in facts['gpus'] if gpu.get('vendor_id')}
+    if vendors != {'0x10de'}:
+        return 'ok', 'Not an NVIDIA-only host; the launcher leaves EGL alone'
+    guide = 'see docs/TROUBLESHOOTING.md, "NVIDIA in Toolbox"'
+    if location == 'host':
+        return 'warn', ('The NVIDIA EGL vendor library is only on the host side (/run/host). The launcher '
+                        'writes an EGL manifest with its absolute path, but NVIDIA\'s own libraries load '
+                        'their dependencies by bare name, so matching NVIDIA userspace (same driver '
+                        'version) must also exist in the container; ' + guide)
+    if location == 'container-library':
+        return 'ok', ('NVIDIA EGL vendor library inside the container without a glvnd manifest; the '
+                      'launcher writes one with its absolute path')
+    if location == 'missing':
+        return 'warn', ('No NVIDIA EGL vendor library (libEGL_nvidia.so.0) in the container or under '
+                        '/run/host: OpenGL falls back to llvmpipe and the game cannot present; ' + guide)
+    return 'ok', 'NVIDIA EGL vendor library inside the container'
+
+
 def check_session(facts):
     session = facts['session']
     kind = (session['type'] or '').lower()
@@ -556,6 +714,23 @@ def check_session(facts):
     if session['display']:
         return 'ok', 'X11 (%s)' % session['display']
     return 'warn', 'No X11 DISPLAY; start the launcher from a desktop session'
+
+
+def check_desktop(facts):
+    """The desktop environment. Only GNOME can use the hidden window entries."""
+    desktop = facts['session']['desktop'] or 'unknown'
+    entries = facts.get('window_entries') or []
+    if 'gnome' in desktop.lower():
+        if entries:
+            return 'ok', 'GNOME (%s); %d window entries name the client windows' % (
+                desktop, len(entries))
+        return 'ok', ('GNOME (%s); no window entries '
+                      '(scripts/create-shortcuts.sh adds them)' % desktop)
+    if entries:
+        return 'warn', ('%s session; the %d installed window entries only work in GNOME '
+                        '(remove them with scripts/create-shortcuts.sh --no-window-entries)'
+                        % (desktop, len(entries)))
+    return 'ok', '%s session; GNOME window entries not used' % desktop
 
 
 def check_wayland(facts):
@@ -676,6 +851,55 @@ def check_prefix(facts):
     return 'ok', facts['prefix']
 
 
+def check_overlays(facts):
+    """Warn when the last update did not finish installing the per-user overlays."""
+    if not facts.get('prefix_launchd'):
+        return 'ok', 'Runtime not installed yet'
+    stamp = facts.get('overlay_stamp') or {}
+    if stamp.get('found'):
+        return 'ok', 'Overlays of this checkout are installed'
+    return 'warn', ('No overlay stamp at %s: the last update did not finish installing the runtime '
+                    'overlays, so the game may run older Metal and AppKit overlays than this checkout. '
+                    'Run `sh scripts/update.sh --verbose` from this checkout and let it finish; a full '
+                    'overlay rebuild can take several minutes' % stamp.get('path', OVERLAY_STAMP))
+
+
+def check_runtime_dev(facts):
+    """Inside Darling /dev is <runtime>/dev, which must be the host's /dev (issue #404).
+
+    Without it there is no /dev/shm, so IOSurfaces fall back to private memory: the Riot
+    Client's GPU process draws every frame where the window cannot see it (a black or white
+    window), and without /dev/dri Mesa cannot reach the GPU.
+    """
+    if not facts.get('prefix_launchd'):
+        return 'ok', 'Runtime not installed yet'
+    dev = str(Path(facts.get('runtime_dir', '/usr/local/libexec/darling')) / 'dev')
+    state = facts.get('runtime_dev') or {'kind': 'missing', 'target': ''}
+    sudo = 'sudo ' if dev.startswith('/usr/') else ''
+    # Issue #432: a `dev` in the prefix, often left by a broken <runtime>/dev, is the
+    # overlay's upper layer and still hides the link after relinking: the guest then reads
+    # empty files, and the installer stops with `random_device got EOF`.
+    prefix_dev = str(Path(facts.get('prefix', '~/.darling')) / 'dev')
+    shadowed = (facts.get('prefix_dev') or {'kind': 'missing'})['kind'] != 'missing'
+    clear = '%srm -rf -- %s' % (sudo, shlex.quote(prefix_dev))
+    if state['kind'] == 'link' and state['target'].rstrip('/') == GUEST_HOST_DEV:
+        if shadowed:
+            return 'fail', ('%s in the prefix hides the runtime /dev link, so the guest reads empty '
+                            'files instead of the host /dev (the installer stops with `random_device '
+                            'got EOF`); close the clients, then run `%s`' % (prefix_dev, clear))
+        return 'ok', '%s links to the host /dev' % dev
+    fix = ('close the clients, then run `%s%srm -rf %s && %sln -s %s %s`'
+           % (clear + ' && ' if shadowed else '', sudo, dev, sudo, GUEST_HOST_DEV, dev))
+    found = {
+        'link': 'links to %s' % (state['target'] or 'an unreadable target'),
+        'dir': 'is a directory',
+        'file': 'is a regular file',
+        'missing': 'is missing',
+    }[state['kind']]
+    return 'fail', ('%s %s instead of linking to %s, so Darling has no /dev/shm or /dev/dri: client '
+                    'windows stay black or white and the GPU is not used; %s' % (dev, found, GUEST_HOST_DEV, fix))
+
+
 def check_runtime(facts):
     state = facts['prefix_state']
     if state['state'] == 'running':
@@ -692,6 +916,26 @@ def check_stale_markers(facts):
     return 'ok', 'No stale runtime markers'
 
 
+def check_gamemode(facts):
+    state = facts.get('gamemode') or {}
+    if state.get('setting') == '0':
+        return 'ok', 'GameMode disabled (RCLOL_GAMEMODE=0)'
+    if not state.get('gamemoderun'):
+        return 'ok', 'gamemoderun not installed; the launcher runs without GameMode'
+    if state.get('rule_requires_group') and state.get('group_exists'):
+        if not state.get('member'):
+            return 'warn', (
+                'The launcher runs under GameMode, but its polkit rule only lets the `gamemode` '
+                'group change the CPU governor and split-lock mitigation, and this user is not in '
+                'it: gamemoded logs "Not authorized" and applies neither. Run '
+                '`sudo usermod -aG gamemode $USER` and log out and back in, or set '
+                'RCLOL_GAMEMODE=0; see docs/TROUBLESHOOTING.md')
+        if not state.get('active'):
+            return 'warn', ('This user was added to the `gamemode` group, but this session predates '
+                            'it: log out and back in so GameMode can change the CPU governor')
+    return 'ok', 'GameMode is used (%s)' % state['gamemoderun']
+
+
 CHECKS = (
     ('kernel', 'Kernel', check_kernel),
     ('memory', 'Memory', check_memory),
@@ -699,7 +943,9 @@ CHECKS = (
     ('gpu', 'GPU driver', check_gpu),
     ('vulkan', 'Vulkan driver', check_vulkan),
     ('hybrid', 'Hybrid graphics', check_hybrid),
+    ('toolbox_nvidia_egl', 'Toolbox NVIDIA EGL', check_toolbox_nvidia_egl),
     ('session', 'Display session', check_session),
+    ('desktop', 'Desktop environment', check_desktop),
     ('wayland', 'Experimental Wayland game window', check_wayland),
     ('hud', 'Overlay layer', check_hud),
     ('switches', 'Diagnostic switches', check_switches),
@@ -707,9 +953,12 @@ CHECKS = (
     ('psr', 'Panel self-refresh', check_psr),
     ('perf_event_paranoid', 'Perf event access', check_perf_event_paranoid),
     ('perf_event_open', 'Perf event syscall', check_perf_event_open),
+    ('gamemode', 'GameMode', check_gamemode),
     ('platform_identity', 'Platform identity', check_platform_identity),
     ('runtime_signing', 'Runtime signing', check_runtime_signing),
     ('prefix', 'Darling prefix', check_prefix),
+    ('runtime_dev', 'Darling /dev', check_runtime_dev),
+    ('overlays', 'Runtime overlays', check_overlays),
     ('runtime', 'Darling runtime', check_runtime),
     ('markers', 'Runtime markers', check_stale_markers),
 )
@@ -789,8 +1038,9 @@ def render(facts, results):
     lines.append('darling-lol doctor - %s' % host['distro'])
     lines.append('  kernel %s  python %s  %s' % (host['kernel'], host['python'], host['arch']))
     results_by_id = {result['id']: result for result in results}
-    for key in ('gpu', 'vulkan', 'session', 'memory', 'disk'):
-        lines.append('  %-8s %s' % (results_by_id[key]['title'] + ':', results_by_id[key]['message']))
+    for key in ('gpu', 'vulkan', 'session', 'desktop', 'memory', 'disk'):
+        if key in results_by_id:
+            lines.append('  %-8s %s' % (results_by_id[key]['title'] + ':', results_by_id[key]['message']))
     lines.append('')
     for result in results:
         if result['status'] == 'ok':

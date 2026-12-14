@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:10:48 +0100
+Subject: fix(compat): stub GCMouse symbols for 16.24 game client
+
+Origin: other, darling-lol pull request #430 (merged as 71e96f9de6d8)
+Forwarded: no
+
+diff --git a/src/frameworks/GameController/src/GameController.m b/src/frameworks/GameController/src/GameController.m
+index 2b7f46824a9661e672156f7bcfd3a6c621c949f8..740f15fc084bd592281f116bd5cb607a853d9852 100644
+--- a/src/frameworks/GameController/src/GameController.m
++++ b/src/frameworks/GameController/src/GameController.m
+@@ -184,3 +184,8 @@ NSString * const GCHapticsLocalityRightTrigger = @"RightTrigger";
+ RCLOL_NIL_STUB_CLASS(GCDualSenseGamepad)
+ RCLOL_NIL_STUB_CLASS(GCDualShockGamepad)
+ RCLOL_NIL_STUB_CLASS(GCXboxGamepad)
++
++/* darling-lol: mouse symbols linked by League of Legends 16.24+. */
++NSString * const GCMouseDidConnectNotification = @"GCMouseDidConnectNotification";
++NSString * const GCMouseDidDisconnectNotification = @"GCMouseDidDisconnectNotification";
++RCLOL_NIL_STUB_CLASS(GCMouse)

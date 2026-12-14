@@ -106,7 +106,7 @@ mig_jobs=[('mach/task-x86_64-User.c',project/'build/riot-kernel-task-x86_64-User
           ('mach/mach_vm-x86_64-User.c',project/'build/riot-kernel-mach_vm-x86_64-User.o',
            ['-Dmach_vm_region_recurse=__darling_rpc_mach_vm_region_recurse'])]
 # Descriptor-leak regression probes, relinked against the repaired kernel.
-PROBES=('riot-task-info-check','riot-kqueue-lifetime-check','riot-kqueue-stack-check','riot-workqueue-reuse-check','riot-dispatch-fd-check','riot-kqueue-dispatch2-check','riot-syscall-fastpath-check','riot-select-backoff-check','riot-vnode-close-check','riot-rpc-signal-mask-check','riot-fileport-lifetime-check','riot-kqueue-timer-check','riot-cancel-rpc-check','riot-runloop-wake-check')
+PROBES=() if os.environ.get('RCLOL_SKIP_PROBES')=='1' else ('riot-task-info-check','riot-kqueue-lifetime-check','riot-kqueue-stack-check','riot-workqueue-reuse-check','riot-dispatch-fd-check','riot-kqueue-dispatch2-check','riot-syscall-fastpath-check','riot-select-backoff-check','riot-vnode-close-check','riot-rpc-signal-mask-check','riot-fileport-lifetime-check','riot-kqueue-timer-check','riot-cancel-rpc-check','riot-runloop-wake-check')
 # Locate every object slot this build replaces (and assert each is unique)
 # before compiling; everything else is linked from the configured tree.
 replaced=set()

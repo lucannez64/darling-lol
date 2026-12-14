@@ -27,10 +27,10 @@ GUEST_VALIDATION_INPUTS = (
         ('LaunchServices', 'A'))),
     'RuntimeFrameworks/AppKit.framework/Versions/C/Resources/Backends/X11.backend/Contents/MacOS/X11',
     'RuntimeFrameworks/OpenGL.framework/Versions/A/Libraries/libGL.dylib',
-    'Library/Audio/Plug-Ins/Components/DarlingRiotAudio.component/Contents/MacOS/CoreAudio',
 )
 PREFIX_VALIDATION_INPUTS = (
     'usr/lib/system/libsystem_kernel.dylib',
+    'System/Library/Components/CoreAudio.component/Contents/MacOS/CoreAudio',
     'System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libvDSP.dylib',
     'System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/LaunchServices',
     'System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/CarbonCore.framework/Versions/A/CarbonCore',

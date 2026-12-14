@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 14 Oct 2026 16:48:34 +0200
+Subject: Cut Darling overhead in League fights and add passive match capture
+
+Origin: other, darling-lol commit 4370f375cdd5
+Forwarded: no
+
+diff --git a/duct-tape/src/host.c b/duct-tape/src/host.c
+index a841dfdd339b0811f9aa100284cb9c01edc29aa3..9fe8bb4bdd8c2f2559c9fd18b4de8dc07f1318f6 100644
+--- a/duct-tape/src/host.c
++++ b/duct-tape/src/host.c
+@@ -28,6 +28,64 @@ long sysconf(int name);
+ #define _SC_NPROCESSORS_CONF 83
+ #define _SC_NPROCESSORS_ONLN 84
+ 
++// Linux file access for the SMT topology read (manual prototypes, as for sysconf above)
++int open(const char* pathname, int flags, ...);
++long read(int fd, void* buf, unsigned long count);
++int close(int fd);
++
++// darling-lol: host_info used to report physical_cpu == logical_cpu, which
++// tells the guest there is no SMT. Read the sibling count of cpu0 from sysfs
++// and divide; on any failure keep the logical count. The per-CPU package/core
++// scan in the guest-side sysctl_hw.c is more precise, but host_info has no
++// other source for the physical count.
++static uint32_t host_smt_siblings(void) {
++	static uint32_t cached;
++	char buf[64];
++	uint32_t count = 0;
++	long n;
++
++	if (cached != 0) {
++		return cached;
++	}
++
++	int fd = open("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", 0 /* O_RDONLY */);
++	if (fd < 0) {
++		return 1;
++	}
++	n = read(fd, buf, sizeof(buf) - 1);
++	close(fd);
++	if (n <= 0) {
++		return 1;
++	}
++	buf[n] = 0;
++
++	// a list like "0,6" or "0-3": count one CPU per element, ranges as ranges
++	const char* s = buf;
++	while (*s >= '0' && *s <= '9') {
++		unsigned long first = 0, last;
++		while (*s >= '0' && *s <= '9') {
++			first = first * 10 + (unsigned long)(*s++ - '0');
++		}
++		last = first;
++		if (*s == '-') {
++			++s;
++			last = 0;
++			while (*s >= '0' && *s <= '9') {
++				last = last * 10 + (unsigned long)(*s++ - '0');
++			}
++		}
++		if (last >= first && last - first < 4096) {
++			count += (uint32_t)(last - first + 1);
++		}
++		if (*s == ',') {
++			++s;
++		}
++	}
++
++	cached = (count != 0) ? count : 1;
++	return cached;
++}
++
+ static void cache_sysinfo(void* context) {
+ 	struct sysinfo* cached_sysinfo = context;
+ 
+@@ -73,11 +131,16 @@ kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t info, mac
+ 
+ 			// if there's room for the modern structure, fill in some additional info
+ 			if (*count >= HOST_BASIC_INFO_COUNT) {
+-				// TODO: properly differentiate physical vs. logical cores
++				uint32_t siblings = host_smt_siblings();
+ 				dtape_stub_safe("modern HOST_BASIC_INFO");
+ 				basic_info->cpu_threadtype = CPU_THREADTYPE_NONE;
+-				basic_info->physical_cpu = basic_info->avail_cpus;
+-				basic_info->physical_cpu_max = basic_info->max_cpus;
++				// darling-lol: physical cores, not logical CPUs (the guest
++				// sizes worker pools off physical_cpu and libmalloc derives
++				// its SMT sharing from the commpage's physical/logical pair).
++				basic_info->physical_cpu = (siblings != 0 && basic_info->avail_cpus % siblings == 0)
++					? basic_info->avail_cpus / siblings : basic_info->avail_cpus;
++				basic_info->physical_cpu_max = (siblings != 0 && basic_info->max_cpus % siblings == 0)
++					? basic_info->max_cpus / siblings : basic_info->max_cpus;
+ 				basic_info->logical_cpu = basic_info->avail_cpus;
+ 				basic_info->logical_cpu_max = basic_info->max_cpus;
+ 
+diff --git a/internal-include/darlingserver/message.hpp b/internal-include/darlingserver/message.hpp
+index e68cd287af6a1586e1b35110344da36cb6c95542..fd46ab8120f48d650e5634c6f427bae2b4ff5596 100644
+--- a/internal-include/darlingserver/message.hpp
++++ b/internal-include/darlingserver/message.hpp
+@@ -172,10 +172,25 @@ namespace DarlingServer {
+ 		mutable std::mutex _lock;
+ 		std::function<void()> _messageArrivalNotificationCallback = nullptr;
+ 
++		void _notifyMessageArrival();
++
+ 	public:
+ 		void setMessageArrivalNotificationCallback(std::function<void()> messageArrivalNotificationCallback);
+ 
+ 		void push(Message&& message);
++
++		/**
++		 * Pushes a message and immediately tries to send as much of the queue as
++		 * possible through the given socket from the calling thread.
++		 *
++		 * This avoids the event loop hop for messages that can be sent right away.
++		 * Sending always starts at the head of the queue, so a direct send can
++		 * never overtake messages queued by an earlier EAGAIN. When the socket
++		 * would block, the message-arrival notification callback fires (once) so
++		 * the receiving loop retries once the socket is writable again.
++		 */
++		void pushAndSend(Message&& message, int socket);
++
+ 		std::optional<Message> pop();
+ 
+ 		bool sendMany(int socket);
+diff --git a/internal-include/darlingserver/server.hpp b/internal-include/darlingserver/server.hpp
+index b960f17adf18e3bc939530be37ec8b916908adad..5f0e621e5e7a16259be939620a0cbbc2e8de9119 100644
+--- a/internal-include/darlingserver/server.hpp
++++ b/internal-include/darlingserver/server.hpp
+@@ -46,6 +46,9 @@ namespace DarlingServer {
+ 		WorkQueue<std::shared_ptr<Thread>> _workQueue;
+ 		bool _canRead = false;
+ 		bool _canWrite = true;
++		/* darling-lol: producers send their own replies (see sendMessage) unless
++		 * DSERVER_DIRECT_REPLY=0 restored the old outbox wakeup hand-off. */
++		bool _directReply = true;
+ 		int _wakeupFD;
+ 		int _timerFD;
+ 		uint64_t _currentTimerDeadline = 0;
+diff --git a/src/message.cpp b/src/message.cpp
+index 06b3f678ec8fccfe43fa689375832406d7ff469e..a7f5a9450eea3b7fe2478b6a728bfe3bd473805d 100644
+--- a/src/message.cpp
++++ b/src/message.cpp
+@@ -522,6 +522,11 @@ static void m58ak_log_message(const char* dir, int socket, const struct sockaddr
+ 	if (*(const int*) data != 33) {
+ 		return;
+ 	}
++	/* darling-lol: replies from workers and receives on the main loop can now
++	 * reach this logging helper concurrently; serialize the lazy open and the
++	 * shared counter. */
++	static std::mutex m58akLogLock;
++	std::scoped_lock m58akLock(m58akLogLock);
+ 	static FILE* f = nullptr;
+ 	static unsigned long n = 0;
+ 	if (!f) {
+@@ -585,7 +590,7 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
+ 				break;
+ 			} else if (errno == EINTR) {
+ 				ret = 0;
+-			} else if (errno == EPIPE || errno == ECONNREFUSED) {
++			} else if (errno == EPIPE || errno == ECONNREFUSED || errno == ENOENT) {
+ 				// this means that peer of the first message we tried to send has died.
+ 				// we'll just drop that message and try the others.
+ 				_messages.pop_front();
+@@ -678,3 +683,43 @@ bool DarlingServer::MessageQueue::empty() const {
+ 	std::unique_lock lock(_lock);
+ 	return _messages.empty();
+ };
++
++void DarlingServer::MessageQueue::_notifyMessageArrival() {
++	std::function<void()> callback;
++
++	{
++		std::scoped_lock lock(_lock);
++		if (_messages.empty()) {
++			return;
++		}
++		callback = _messageArrivalNotificationCallback;
++	}
++
++	if (callback) {
++		callback();
++	}
++};
++
++void DarlingServer::MessageQueue::pushAndSend(Message&& message, int socket) {
++	{
++		std::scoped_lock lock(_lock);
++		_messages.push_back(std::move(message));
++	}
++
++	bool canSendMore = true;
++
++	try {
++		// send from this thread, but only by draining the queue in order, so that
++		// a direct send can never overtake messages queued by an earlier EAGAIN
++		canSendMore = sendMany(socket);
++	} catch (...) {
++		// the messages remain queued; the receiving loop retries and reports the error
++		_notifyMessageArrival();
++		throw;
++	}
++
++	if (!canSendMore) {
++		// the socket is full; the receiving loop has to retry once it is writable
++		_notifyMessageArrival();
++	}
++};
+diff --git a/src/server.cpp b/src/server.cpp
+index e2255108efe530747c8b662c663c8fd2714063b5..8d1cf2bb604f67439514e36b381911e967c8cdc0 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -539,6 +539,13 @@ DarlingServer::Server::Server(std::string prefix):
+ {
+ 	sharedInstancePointer = this;
+ 
++	/* darling-lol: producers send their own replies by default; DSERVER_DIRECT_REPLY=0
++	 * restores the old path (every reply wakes the main loop out of epoll_wait). */
++	_directReply = []() {
++		const char* value = std::getenv("DSERVER_DIRECT_REPLY");
++		return !(value && value[0] == '0' && value[1] == '\0');
++	}();
++
+ 	// remove the old socket (if it exists)
+ 	unlink(_socketPath.c_str());
+ 
+@@ -644,13 +651,15 @@ void DarlingServer::Server::start() {
+ 		eventfd_t value;
+ 		eventfd_read(_wakeupFD, &value);
+ 
+-		if (_canWrite) {
++		if (_canWrite || !_outbox.empty()) {
+ 			_canWrite = _outbox.sendMany(_listenerSocket);
+ 		}
+ 
+ 		struct epoll_event settings;
+ 		settings.data.ptr = &_wakeupFD;
+-		settings.events = (_canWrite) ? (EPOLLIN | EPOLLONESHOT) : 0;
++		// keep the wakeup armed while replies may still be waiting for the socket
++		// to become writable again, so a producer's failed direct send is retried
++		settings.events = (_canWrite || !_outbox.empty()) ? (EPOLLIN | EPOLLONESHOT) : 0;
+ 
+ 		if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _wakeupFD, &settings) < 0) {
+ 			throw std::system_error(errno, std::generic_category(), "Failed to modify eventfd in epoll context");
+@@ -930,5 +939,20 @@ std::shared_ptr<DarlingServer::FD> DarlingServer::Monitor::fd() const {
+ };
+ 
+ void DarlingServer::Server::sendMessage(Message&& message) {
+-	_outbox.push(std::move(message));
++	if (!_directReply) {
++		_outbox.push(std::move(message));
++		return;
++	}
++
++	/* darling-lol: the thread that produced the message usually sends it itself,
++	 * instead of waking the main loop for a second pass through its event loop.
++	 * pushAndSend only ever sends from the head of the outbox, so ordering is the
++	 * same as the main loop's, and it wakes the main loop when the socket is full. */
++	try {
++		_outbox.pushAndSend(std::move(message), _listenerSocket);
++	} catch (const std::system_error&) {
++		/* pushAndSend has already left the message queued and woken the main loop,
++		 * where unexpected send errors have always been reported; a worker
++		 * microthread must not throw. */
++	}
+ };

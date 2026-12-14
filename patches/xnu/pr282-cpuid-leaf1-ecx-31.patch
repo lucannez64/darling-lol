@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 18:59:07 +0100
+Subject: fix(compat): cpuid leaf 1 and machdep.cpu.features report the
+ i7-9750H's full feature set
+
+Origin: other, darling-lol pull request #282 (merged as d28b0da76be5)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/include/common/cpu_identity.h b/darling/src/libsystem_kernel/emulation/include/common/cpu_identity.h
+index 94ccc4e7ec2719787b7d47196204db7b5b72d152..70ded6dca195b4286dbb6145f619eb89decaf2e3 100644
+--- a/darling/src/libsystem_kernel/emulation/include/common/cpu_identity.h
++++ b/darling/src/libsystem_kernel/emulation/include/common/cpu_identity.h
+@@ -21,6 +21,12 @@ struct darling_cpu_identity
+ 	uint32_t brand_len;
+ 	uint32_t signature;   // leaf 1 EAX: family/model/stepping
+ 	uint32_t leaf1_edx;   // leaf 1 EDX: feature flags
++	uint32_t leaf1_ecx;   // leaf 1 ECX: the identity part's feature flags
++	// The leaf 1 ECX bits that only describe ring-0 facilities (VMX, EST, PCID,
++	// x2APIC, ...): no user-mode instruction depends on them, so they are
++	// reported even when the host lacks them. Every other ECX bit is an
++	// instruction set and is reported only when the host has it too.
++	uint32_t leaf1_ecx_system;
+ 	uint32_t cores;       // physical cores (leaf 0x80000008 EBX low byte + 1)
+ 	uint32_t threads;     // logical processors (leaf 1 EBX bits 16..23 + 1)
+ 	uint32_t max_basic;   // leaf 0 EAX
+diff --git a/darling/src/libsystem_kernel/emulation/src/common/cpu_identity.c b/darling/src/libsystem_kernel/emulation/src/common/cpu_identity.c
+index be2c03ebd6522e0f6ea1e0c15558a2aaf64b3a6b..7bd67dd270560c9d2af5f495e551af092b59cc93 100644
+--- a/darling/src/libsystem_kernel/emulation/src/common/cpu_identity.c
++++ b/darling/src/libsystem_kernel/emulation/src/common/cpu_identity.c
+@@ -16,6 +16,12 @@ static const struct darling_cpu_identity g_compat_identity =
+ 	.brand_len = sizeof(DARLING_COMPAT_BRAND) - 1,
+ 	.signature = 0x000906eau,
+ 	.leaf1_edx = 0xbfebfbffu,
++	// SSE3 PCLMULQDQ DTES64 MON DSCPL VMX EST TM2 SSSE3 SEGLIM64 FMA CX16 TPR
++	// PDCM PCID SSE4.1 SSE4.2 x2APIC MOVBE POPCNT TSCTMR AES XSAVE OSXSAVE
++	// AVX1.0 F16C RDRAND, as a real i7-9750H reports it.
++	.leaf1_ecx = 0x7ffafbbfu,
++	// DTES64 DSCPL VMX EST TM2 SEGLIM64 TPR PDCM PCID x2APIC TSCTMR.
++	.leaf1_ecx_system = 0x0122c9b4u,
+ 	.cores = 6,
+ 	.threads = 12,
+ 	.max_basic = 0x16u,
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c
+index 21906b7df9a22fab4d1df68a77e3e530a8842046..1b8d54e33ebf527ae8a6563bd39645f324635048 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/cpuid_trace.c
+@@ -408,6 +408,14 @@ void rclol_cpuid_trace_spoof(uint32_t leaf, uint32_t subleaf,
+ 		 * host really has is lost. machdep.cpu.features reports the same
+ 		 * word, so the sysctl and the game cannot disagree. */
+ 		*edx = id->leaf1_edx;
++		/* The identity part's ECX, keeping each instruction-set bit only when
++		 * the host has it (an old host must never be offered FMA or MOVBE it
++		 * cannot run) and adding the ring-0-only bits every Coffee Lake has
++		 * (VMX, EST, PCID, x2APIC...). A Zen host's word alone lacks those, an
++		 * AMD feature set behind an Intel signature. Bits a 9750H never sets
++		 * (SMX, DCA, the hypervisor bit) are dropped. machdep.cpu.features
++		 * reports the same word. */
++		*ecx = (*ecx & id->leaf1_ecx) | (id->leaf1_ecx & id->leaf1_ecx_system);
+ 		break;
+ 	case 0x00000002u:
+ 		/* Coffee Lake TLB/prefetch descriptors; 0xff sends cache queries to leaf 4. */
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
+index da10132bd6445579340a0c21ba9543ef44475c21..65b2e584e6394ad2e844b0cc64877dd5b9a64995 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
+@@ -299,26 +299,47 @@ sysctl_handler(handle_brand_string)
+ 
+ sysctl_handler(handle_features)
+ {
+-	// The flags are leaf 1 EDX. The old code read leaf 0, whose EDX is the
+-	// "ineI" half of the vendor string, so the list was vendor ASCII decoded
+-	// as feature bits (no SSE/SSE2, a spurious IA64).
+-	static const char features[][7] = {"FPU","VME", "DE", "PSE", "TSC", "MSR", "PAE", "MCE", "CX8", "APIC", "","SEP","MTRR","PGE",
+-						"MCA", "CMOV", "PAT", "PSE-36", "PSN", "CLFSH", "", "DS", "ACPI", "MMX", "FXSR", "SSE", "SSE2", "SS",
+-						"HTT", "TM","IA64","PBE"};
++	// Leaf 1 EDX then ECX, named and ordered like xnu's cpuid feature_map
++	// (osfmk/i386/cpuid.c): a real i7-9750H prints "FPU VME ... PBE SSE3
++	// PCLMULQDQ ... AVX1.0 RDRAND F16C". The old code read leaf 0, whose EDX is
++	// the "ineI" half of the vendor string, and never listed the ECX features.
++	// Bits 0..31 are EDX, 32..63 ECX.
++	static const struct { unsigned char bit; char name[10]; } features[] = {
++		{0, "FPU"}, {1, "VME"}, {2, "DE"}, {3, "PSE"}, {4, "TSC"}, {5, "MSR"},
++		{6, "PAE"}, {7, "MCE"}, {8, "CX8"}, {9, "APIC"}, {11, "SEP"}, {12, "MTRR"},
++		{13, "PGE"}, {14, "MCA"}, {15, "CMOV"}, {16, "PAT"}, {17, "PSE36"},
++		{18, "PSN"}, {19, "CLFSH"}, {21, "DS"}, {22, "ACPI"}, {23, "MMX"},
++		{24, "FXSR"}, {25, "SSE"}, {26, "SSE2"}, {27, "SS"}, {28, "HTT"},
++		{29, "TM"}, {31, "PBE"},
++		{32 + 0, "SSE3"}, {32 + 1, "PCLMULQDQ"}, {32 + 2, "DTES64"}, {32 + 3, "MON"},
++		{32 + 4, "DSCPL"}, {32 + 5, "VMX"}, {32 + 6, "SMX"}, {32 + 7, "EST"},
++		{32 + 8, "TM2"}, {32 + 9, "SSSE3"}, {32 + 10, "CID"}, {32 + 12, "FMA"},
++		{32 + 13, "CX16"}, {32 + 14, "TPR"}, {32 + 15, "PDCM"}, {32 + 19, "SSE4.1"},
++		{32 + 20, "SSE4.2"}, {32 + 21, "x2APIC"}, {32 + 22, "MOVBE"},
++		{32 + 23, "POPCNT"}, {32 + 25, "AES"}, {32 + 17, "PCID"}, {32 + 18, "DCA"},
++		{32 + 26, "XSAVE"}, {32 + 27, "OSXSAVE"}, {32 + 11, "SEGLIM64"},
++		{32 + 24, "TSCTMR"}, {32 + 28, "AVX1.0"}, {32 + 30, "RDRAND"},
++		{32 + 29, "F16C"}, {32 + 31, "VMM"},
++	};
+ 	unsigned int eax, ebx, ecx, edx;
+-	char buffer[256];
++	char buffer[512];
+ 	int length = 0;
+ 
++	cpuid_leaf(1, &eax, &ebx, &ecx, &edx);
+ 	if (darling_compat_profile_enabled())
+-		edx = darling_compat_cpu_identity()->leaf1_edx;
+-	else
+-		cpuid_leaf(1, &eax, &ebx, &ecx, &edx);
++	{
++		// The same words the game's cpuid sees (cpuid_trace.c leaf 1).
++		const struct darling_cpu_identity* id = darling_compat_cpu_identity();
++		edx = id->leaf1_edx;
++		ecx = (ecx & id->leaf1_ecx) | (id->leaf1_ecx & id->leaf1_ecx_system);
++	}
+ 
+-	for (int i = 0; i < 32; i++)
++	for (size_t i = 0; i < sizeof(features) / sizeof(features[0]); i++)
+ 	{
+-		const char* name = features[i];
++		unsigned int word = features[i].bit < 32 ? edx : ecx;
++		const char* name = features[i].name;
+ 
+-		if (i == 10 || i == 20 || !(edx & (1u << i)))
++		if (!(word & (1u << (features[i].bit & 31))))
+ 			continue;
+ 
+ 		if (length != 0 && length < (int) sizeof(buffer) - 1)

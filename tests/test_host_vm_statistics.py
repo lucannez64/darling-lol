@@ -4,6 +4,10 @@ import shutil
 import unittest
 
 import test_runtime_compatibility as sources
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -39,7 +43,7 @@ typedef struct vm_statistics64 vm_statistics64_data_t;
 
 
 def added_lines(patch_name, path):
-    patch = (ROOT / 'patches' / patch_name).read_text()
+    patch = patch_file(patch_name).read_text()
     section = patch.split(f'diff --git a/{path} ', 1)[1].split('\ndiff --git ', 1)[0]
     return '\n'.join(line[1:] for line in section.splitlines()
                      if line.startswith('+') and not line.startswith('+++'))
@@ -186,7 +190,7 @@ int main(void) {
 ''')
 
     def test_hw_memsize_and_the_wrapper_share_one_source(self):
-        xnu = (ROOT / 'patches/xnu.patch').read_text()
+        xnu = patch_file('xnu').read_text()
         self.assertIn('_kernelrpc_host_statistics64(', added_lines('xnu.patch', 'osfmk/mach/mach_host.defs'))
         self.assertIn('host_real_mem = hinfo.max_mem;', xnu)
         self.assertIn('*reported = gethostinfo()->max_mem;', xnu)

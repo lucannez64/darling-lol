@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 16:19:56 +0100
+Subject: iokitd: fix IOEthernetInterface patch hunk line counts
+
+Origin: other, darling-lol pull request #311 (merged as e195b610c622)
+Forwarded: no
+
+diff --git a/src/IOEthernetInterface.h b/src/IOEthernetInterface.h
+index b3bcc2d7575f1b9b453149d611c82c697dc06095..cfa3e03c42f47ab5725da67410e5b9ac57b6091e 100644
+--- a/src/IOEthernetInterface.h
++++ b/src/IOEthernetInterface.h
+@@ -43,3 +43,6 @@ public:
+ 	NSDictionary* getProperties() override;
+ 
+ 	static void registerSelf(ServiceRegistry* targetServiceRegistry);
++};
++
++#endif
+diff --git a/src/IOEthernetInterface.mm b/src/IOEthernetInterface.mm
+index 7c0741399d1cdab7b12ba01304c861bd68587133..06c3331024f8006cc2e2a245dbab333b06ffc380 100644
+--- a/src/IOEthernetInterface.mm
++++ b/src/IOEthernetInterface.mm
+@@ -113,3 +113,16 @@ NSDictionary* IOEthernetInterface::getProperties()
+ 
+ void IOEthernetInterface::registerSelf(ServiceRegistry* targetServiceRegistry)
+ {
++	IORegistryEntry* parent = IORegistryEntry::fromPath("IOService:/Platform");
++	if (!parent)
++		parent = IORegistryEntry::root();
++
++	static IOEthernetController* controller = new IOEthernetController;
++	static IOEthernetInterface* iface = new IOEthernetInterface;
++
++	targetServiceRegistry->registerService(controller);
++	controller->registerInPlane(kIOServicePlane, "IOEthernetController", parent);
++
++	targetServiceRegistry->registerService(iface);
++	iface->registerInPlane(kIOServicePlane, "en0", controller);
++}

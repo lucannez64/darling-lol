@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:23:55 +0100
+Subject: perf(clients): pace the Riot and League clients without capping the
+ game
+
+Origin: other, darling-lol pull request #401 (merged as d237342570ca)
+Forwarded: no
+
+diff --git a/src/frameworks/CoreVideo/src/CVDisplayLink.mm b/src/frameworks/CoreVideo/src/CVDisplayLink.mm
+index a50629bad54c4a1bbf400125bce3011b2124c2b2..5b2065bb38ff3b6b8ff4f78381b0075a17e3b24c 100644
+--- a/src/frameworks/CoreVideo/src/CVDisplayLink.mm
++++ b/src/frameworks/CoreVideo/src/CVDisplayLink.mm
+@@ -860,6 +860,50 @@ static void dispatchTimerFire(void *) {
+     }
+ }
+ 
++/* darling-lol: tells the League game process from the clients, for
++ * RCLOL_CLIENT_REFRESH_HZ below. The clients' UI compositing and video decode
++ * are display-link driven, so pacing them lower saves CPU (76% measured on the
++ * Riot Client at 30 Hz); the game keeps the session's display rate. This
++ * mirrors the kernel shim's __darling_is_league_game() (libsystem_kernel,
++ * hidden visibility, not linkable from a framework): argv[0] only, read once
++ * per process. */
++static int rclolIsLeagueGame(void)
++{
++    static volatile int cached; /* 0 unknown, 1 yes, -1 no */
++    int value = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
++    if (value == 0) {
++        char buf[512];
++        static const char mark[] = "/Game/LeagueOfLegends.app/Contents/MacOS/";
++        long n = 0;
++        long fd = __lolsys_syscall((long)"/proc/self/cmdline",0,0,0,0,0,2);
++        if (fd >= 0) {
++            n = __lolsys_syscall(fd,(long)buf,sizeof(buf)-1,0,0,0,0);
++            __lolsys_syscall(fd,0,0,0,0,0,3);
++            if (n < 0) n = 0;
++        }
++        buf[n >= (long)sizeof(buf)-1 ? (long)sizeof(buf)-1 : n] = 0;
++        /* buf's first string is argv[0]; strstr stops at its NUL. */
++        value = (n > 0 && strstr(buf, mark)) ? 1 : -1;
++        __atomic_store_n(&cached, value, __ATOMIC_RELEASE);
++    }
++    return value == 1;
++}
++
++/* darling-lol: the refresh override for this process, 0 when there is none. The launcher
++ * sets RCLOL_REFRESH_HZ to the display rate for the whole session, game included.
++ * RCLOL_CLIENT_REFRESH_HZ replaces it in every other process, so the clients can be
++ * paced lower without capping the game. Valid rates are 1-1000 Hz. */
++static long rclolRefreshOverrideHz(void)
++{
++    const char *names[2] = { rclolIsLeagueGame() ? NULL : "RCLOL_CLIENT_REFRESH_HZ", "RCLOL_REFRESH_HZ" };
++    for (int i = 0; i < 2; i++) {
++        const char *hz = names[i] ? getenv(names[i]) : NULL;
++        long rate = hz ? strtol(hz, NULL, 10) : 0;
++        if (rate > 0 && rate <= 1000) return rate;
++    }
++    return 0;
++}
++
+ /* Keep callbacks off Darling's dispatch trampoline: Chromium can leave its
+  * emulated workqueue with less than a page of usable stack. */
+ static void *displayClockThread(void *) {
+@@ -867,9 +911,8 @@ static void *displayClockThread(void *) {
+     if (__lolsys_syscall(1,(long)&deadline,0,0,0,0,228)<0) return NULL;
+     static uint64_t cvIntervalNS = 0;
+     if (!cvIntervalNS) {
+-        const char *hz = getenv("RCLOL_REFRESH_HZ");
+-        int rate = hz ? atoi(hz) : 0;
+-        cvIntervalNS = (rate > 0 && rate <= 1000) ? 1000000000ull / (uint64_t)rate : (1000000000ull / 60ull);
++        long rate = rclolRefreshOverrideHz();
++        cvIntervalNS = rate ? 1000000000ull / (uint64_t)rate : (1000000000ull / 60ull);
+     }
+     for (;;) {
+         deadline.nsec += cvIntervalNS;
+diff --git a/src/frameworks/OpenGL/CGLAsyncPresent.inc b/src/frameworks/OpenGL/CGLAsyncPresent.inc
+index 353cdad3584c29c3b6dae489d51b53b0d6912e95..06b1c42097822e452271ae1330b9121ce2dbb17a 100644
+--- a/src/frameworks/OpenGL/CGLAsyncPresent.inc
++++ b/src/frameworks/OpenGL/CGLAsyncPresent.inc
+@@ -2,14 +2,54 @@
+  * Three textures cover the currently displayed, pending, and writing frames.
+  * GPU fences order both the completed producer copy and subsequent reuse. */
+ 
+-/* darling-lol: software refresh period for the paced paths, from RCLOL_REFRESH_HZ
+- * (1-1000 Hz). Unset or out of range keeps the previous 60 Hz period. */
++#include <string.h>
++
++/* darling-lol: tells the League game process from the clients, for
++ * RCLOL_CLIENT_REFRESH_HZ below. Mirrors the kernel shim's
++ * __darling_is_league_game() (hidden visibility, not linkable from a
++ * framework): argv[0] only, read once per process. */
++static int rclolIsLeagueGame(void){
++    static volatile int cached; /* 0 unknown, 1 yes, -1 no */
++    int value=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
++    if(value==0){
++        char buf[512];
++        static const char mark[]="/Game/LeagueOfLegends.app/Contents/MacOS/";
++        long n=0;
++        long fd=__lolsys_syscall((long)"/proc/self/cmdline",0,0,0,0,0,2);
++        if(fd>=0){
++            n=__lolsys_syscall(fd,(long)buf,sizeof(buf)-1,0,0,0,0);
++            __lolsys_syscall(fd,0,0,0,0,0,3);
++            if(n<0)n=0;
++        }
++        buf[n>=(long)sizeof(buf)-1?(long)sizeof(buf)-1:n]=0;
++        /* buf's first string is argv[0]; strstr stops at its NUL. */
++        value=(n>0&&strstr(buf,mark))?1:-1;
++        __atomic_store_n(&cached,value,__ATOMIC_RELEASE);
++    }
++    return value==1;
++}
++
++/* darling-lol: the refresh override for this process, 0 when there is none. The launcher
++ * sets RCLOL_REFRESH_HZ to the display rate for the whole session, game included.
++ * RCLOL_CLIENT_REFRESH_HZ replaces it in every other process, so the clients can be
++ * paced lower without capping the game. Valid rates are 1-1000 Hz. */
++static long rclolRefreshOverrideHz(void){
++    const char *names[2]={rclolIsLeagueGame()?NULL:"RCLOL_CLIENT_REFRESH_HZ","RCLOL_REFRESH_HZ"};
++    for(int i=0;i<2;i++){
++        const char *hz=names[i]?getenv(names[i]):NULL;
++        long rate=hz?strtol(hz,NULL,10):0;
++        if(rate>0&&rate<=1000)return rate;
++    }
++    return 0;
++}
++
++/* darling-lol: software refresh period for the paced paths, from the override above.
++ * No valid override keeps the previous 60 Hz period. */
+ static uint64_t nativeRefreshIntervalNS(void){
+     static uint64_t interval;
+     if(!interval){
+-        const char *hz=getenv("RCLOL_REFRESH_HZ");
+-        long rate=hz?strtol(hz,NULL,10):0;
+-        interval=(rate>0&&rate<=1000)?1000000000ull/(uint64_t)rate:16666667ull;
++        long rate=rclolRefreshOverrideHz();
++        interval=rate?1000000000ull/(uint64_t)rate:16666667ull;
+     }
+     return interval;
+ }
+diff --git a/src/frameworks/OpenGL/OpenGL.c b/src/frameworks/OpenGL/OpenGL.c
+index 86c48e56883448f837bfe85e3e8eed08336e4b36..53091ad8f26431154bed84aa15852bbed7dd78a0 100644
+--- a/src/frameworks/OpenGL/OpenGL.c
++++ b/src/frameworks/OpenGL/OpenGL.c
+@@ -1048,7 +1048,18 @@ CGL_EXPORT int CGLPresentIOSurface(IOSurfaceRef surface) {
+     pthread_mutex_unlock(&ioSurfaceBindingMutex);
+     if(!binding.context)return 0;
+     CGLContextObj ctx=binding.context;
+-    if(CGLGetCurrentContext()!=ctx){CGLReleaseContext(ctx);return 0;}
++    /* darling-lol: the CALayer commit that publishes this surface runs on whatever
++     * thread Chromium commits from, which is not necessarily the thread ANGLE
++     * rendered with. The direct present needs our context current for the fence and
++     * GL calls below, exactly as CGLReadbackIOSurface does when it serves this same
++     * surface on a foreign thread: make it current temporarily and restore it at
++     * every exit. A failure below still returns 0 and the caller keeps its readback
++     * path, so this only widens when the direct present engages. */
++    CGLContextObj rclolPreviousContext = CGLGetCurrentContext();
++    if (rclolPreviousContext != ctx && CGLSetCurrentContext(ctx) != kCGLNoError) {
++        CGLReleaseContext(ctx);
++        return 0;
++    }
+     if(!ctx->native_present_target){
+         char path[128];snprintf(path,sizeof(path),"/dev/shm/darling-ca-gpu-target-%u-%zu-%zu",getuid(),width,height);
+         int fd=(int)__lolsys_syscall((long)path,2,0,0,0,0,2);if(getenv("RCLOL_GPU_DIRECT_TRACE"))fprintf(stderr,"GPU_DIRECT target_open=%d uid=%u size=%zux%zu\n",fd,getuid(),width,height);if(fd>=0){
+@@ -1069,17 +1080,20 @@ CGL_EXPORT int CGLPresentIOSurface(IOSurfaceRef surface) {
+      * use readback without stopping the active window's async presenter. */
+     if(target && targetMagic==DARLING_NATIVE_PRESENT_MAGIC &&
+        targetWindow && (targetWidth!=width || targetHeight!=height)) {
++        if (rclolPreviousContext != ctx) CGLSetCurrentContext(rclolPreviousContext);
+         CGLReleaseContext(ctx);return 0;
+     }
+     if(!target || targetMagic!=DARLING_NATIVE_PRESENT_MAGIC ||
+        !targetWindow){
+         stopAsyncPresent(ctx);
+         if(target){__lolsys_syscall((long)target,sizeof(DarlingNativePresentTarget),0,0,0,0,11);ctx->native_present_target=NULL;ctx->native_present_window=0;ctx->native_present_failed_window=0;ctx->native_present_retry_ns=0;}
++        if (rclolPreviousContext != ctx) CGLSetCurrentContext(rclolPreviousContext);
+         CGLReleaseContext(ctx);return 0;
+     }
+     if(ctx->native_present_window!=targetWindow){
+         uint64_t nowNS=nativeMonotonicNS();
+         if(ctx->native_present_failed_window==targetWindow && nowNS && nowNS<ctx->native_present_retry_ns){
++            if (rclolPreviousContext != ctx) CGLSetCurrentContext(rclolPreviousContext);
+             CGLReleaseContext(ctx);return 0;
+         }
+         stopAsyncPresent(ctx);
+@@ -1123,11 +1137,15 @@ CGL_EXPORT int CGLPresentIOSurface(IOSurfaceRef surface) {
+         }
+         if(getenv("RCLOL_GPU_DIRECT_TRACE"))fprintf(stderr,"GPU_DIRECT surface_created=%d shared_context=%d visual=%u target=%u\n",ctx->native_present_surface!=EGL_NO_SURFACE,ctx->native_present_context!=EGL_NO_CONTEXT,targetVisual,targetWindow);
+     }
+-    if(ctx->native_present_surface==EGL_NO_SURFACE || ctx->native_present_context==EGL_NO_CONTEXT){CGLReleaseContext(ctx);return 0;}
++    if(ctx->native_present_surface==EGL_NO_SURFACE || ctx->native_present_context==EGL_NO_CONTEXT){
++        if (rclolPreviousContext != ctx) CGLSetCurrentContext(rclolPreviousContext);
++        CGLReleaseContext(ctx);return 0;}
+     uint32_t ready=__atomic_load_n(&target->ready,__ATOMIC_ACQUIRE);
+     if(!ready){__atomic_store_n(&target->ready,1,__ATOMIC_RELEASE);
+         for(unsigned n=0;n<40 && __atomic_load_n(&target->ready,__ATOMIC_ACQUIRE)==1;++n)usleep(500);
+-        if(__atomic_load_n(&target->ready,__ATOMIC_ACQUIRE)!=2){__atomic_store_n(&target->ready,0,__ATOMIC_RELEASE);CGLReleaseContext(ctx);return 0;}
++        if(__atomic_load_n(&target->ready,__ATOMIC_ACQUIRE)!=2){__atomic_store_n(&target->ready,0,__ATOMIC_RELEASE);
++            if (rclolPreviousContext != ctx) CGLSetCurrentContext(rclolPreviousContext);
++            CGLReleaseContext(ctx);return 0;}
+     }
+     /* Bound the producer independently of async display cadence when testing
+      * unthrottled begin frames. Keep waits on the owning GPU thread and use
+@@ -1146,9 +1164,12 @@ CGL_EXPORT int CGLPresentIOSurface(IOSurfaceRef surface) {
+             ctx->native_next_present_ns=deadline+paceNS;
+         }
+     }
+-    if(getenv("RCLOL_GPU_DIRECT_ASYNC")){int queued=enqueueAsyncPresent(ctx,binding.texture,binding.target,width,height);if(!queued){stopAsyncPresent(ctx);__atomic_store_n(&target->ready,0,__ATOMIC_RELEASE);}CGLReleaseContext(ctx);return queued;}
++    if(getenv("RCLOL_GPU_DIRECT_ASYNC")){int queued=enqueueAsyncPresent(ctx,binding.texture,binding.target,width,height);if(!queued){stopAsyncPresent(ctx);__atomic_store_n(&target->ready,0,__ATOMIC_RELEASE);}
++        if (rclolPreviousContext != ctx) CGLSetCurrentContext(rclolPreviousContext);
++        CGLReleaseContext(ctx);return queued;}
+     GLsync completion=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);glFlush();
+     int ok=0;GLsync presented=NULL;
++    int rclolRebound=1; /* 0 when EGL could not rebind ctx after the native present */
+     if(completion && p_eglMakeCurrent(ctx->egl_display,ctx->native_present_surface,ctx->native_present_surface,ctx->native_present_context)){
+         glWaitSync(completion,0,GL_TIMEOUT_IGNORED);glDeleteSync(completion);completion=NULL;
+         p_eglSwapInterval(ctx->egl_display,0);
+@@ -1176,13 +1197,22 @@ CGL_EXPORT int CGLPresentIOSurface(IOSurfaceRef surface) {
+                 fprintf(stderr,"DIRECT_SHARED_FRONT rgba=%u,%u,%u,%u error=%u\n",rgba[0],rgba[1],rgba[2],rgba[3],glGetError());}
+         }
+         glBindFramebuffer(GL_READ_FRAMEBUFFER,0);glDeleteFramebuffers(1,&fbo);
+-        if(!p_eglMakeCurrent(ctx->egl_display,ctx->egl_surface,ctx->egl_surface,ctx->egl_context))ok=0;
+-        else if(presented){glWaitSync(presented,0,GL_TIMEOUT_IGNORED);glDeleteSync(presented);presented=NULL;}
++        if(!p_eglMakeCurrent(ctx->egl_display,ctx->egl_surface,ctx->egl_surface,ctx->egl_context)){ok=0;rclolRebound=0;}
++        if(presented){glWaitSync(presented,0,GL_TIMEOUT_IGNORED);glDeleteSync(presented);presented=NULL;}
+         if(presented)glDeleteSync(presented);
+     }
+     if(completion)glDeleteSync(completion);
+     __atomic_store_n(&target->ready,ok?3:0,__ATOMIC_RELEASE);
+     if(ok){__atomic_add_fetch(&target->sequence,1,__ATOMIC_RELEASE);target->presenter=(uint32_t)getpid();}
++    if (!rclolRebound) {
++        /* EGL holds the present context or nothing while CGL still names ctx. Drop the
++         * CGL state too, then bind the caller's context for real: if that fails, CGL
++         * reports no context and the readback fallback binds its own instead of
++         * running on the wrong one. */
++        if (CGLSetCurrentContext(NULL) != kCGLNoError)
++            pthread_setspecific(get_current_context_key(), NULL);
++        CGLSetCurrentContext(rclolPreviousContext);
++    } else if (rclolPreviousContext != ctx) CGLSetCurrentContext(rclolPreviousContext);
+     CGLReleaseContext(ctx);return ok;
+ }
+ 

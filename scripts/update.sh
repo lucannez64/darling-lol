@@ -75,6 +75,10 @@ case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
 	;;
 esac
 
+# Supported FFmpeg releases as 'release:avcodec/avformat/avutil/swresample' ABI
+# majors, kept in sync with FFMPEG_ABI_SETS in scripts/install-native.sh.
+FFMPEG_ABI_SETS='7:61/61/59/5 8:62/62/60/6 9:63/63/61/7'
+
 info() {
 	printf '%s%s%s %s\n' "$CYAN" "$ICON_INFO" "$RESET" "$*"
 }
@@ -113,7 +117,46 @@ spin_line() {
 	8) char=$SPIN8 ;;
 	9) char=$SPIN9 ;;
 	esac
-	printf '\r%s%s%s %s' "$CYAN" "$char" "$RESET" "$2"
+	printf '\r%s%s%s %s\033[K' "$CYAN" "$char" "$RESET" "$2"
+}
+
+# Width of the terminal the spinner draws on; the spinner line must fit one row,
+# because \r cannot return past a wrapped line.
+terminal_columns() {
+	columns=$(tput cols 2>/dev/null) || columns=''
+	case "$columns" in
+	'' | 0 | *[!0-9]*) columns=${COLUMNS:-80} ;;
+	esac
+	case "$columns" in
+	'' | 0 | *[!0-9]*) columns=80 ;;
+	esac
+	printf '%s' "$columns"
+}
+
+# Spinner text: the step, its elapsed time and the last line it logged. The GPU
+# overlay builders compile for minutes when the overlay stamp is missing and log
+# little, and a spinner that only named the step looked hung (issue #417).
+# $1 description, $2 start (seconds), $3 log offset of the step, $4 columns.
+step_status() {
+	elapsed=$(($(now_seconds) - $2))
+	[ "$elapsed" -ge 0 ] || elapsed=0
+	text=$(printf '%s (%dm%02ds)' "$1" "$((elapsed / 60))" "$((elapsed % 60))")
+	last=''
+	if [ -n "$LOG" ]; then
+		size=$(wc -c <"$LOG" 2>/dev/null || echo 0)
+		size=$((size + 0))
+		if [ "$size" -gt "$3" ]; then
+			bytes=$((size - $3))
+			[ "$bytes" -le 4096 ] || bytes=4096
+			# Only printable ASCII survives, so cutting at a byte count cannot split a character.
+			last=$(tail -c "$bytes" "$LOG" 2>/dev/null | tr '\r' '\n' | LC_ALL=C tr -cd ' -~\n' |
+				sed -e 's/^[[:space:]]*//' -e '/^$/d' | tail -n 1)
+		fi
+	fi
+	[ -z "$last" ] || text="$text: $last"
+	budget=$(($4 - 3))
+	[ "$budget" -gt 0 ] || return 0
+	LC_ALL=C printf "%.${budget}s" "$text"
 }
 
 # The running step's process-group ID, but only when it leads its own group, so
@@ -184,17 +227,31 @@ install_system_components() {
 }
 
 # Run one update step. Privileged steps and steps without a log keep the terminal.
+# The first error lines a failed step wrote to the update log after byte offset $1.
+# The build runs make in parallel, so the compiler error that stopped it usually sits
+# far above the last lines, behind targets that kept building after it. Only
+# diagnostics count ("file:1:2: error: ..."): a Foundation warning that names a
+# selector such as range:error: is not an error.
+step_errors() {
+	[ -f "$LOG" ] || return 0
+	tail -c +"$(($1 + 1))" "$LOG" 2>/dev/null \
+		| grep -E -m 12 '(^|: )(fatal )?[Ee]rror: |^ERROR: |CMake Error|\*\*\* \[' || true
+}
+
 run() {
 	description=$1
 	shift
 	rc=0
 	spin=0
 	start=$(now_seconds)
+	log_offset=0
 
 	if [ -n "$LOG" ]; then
 		printf '\n=== %s | %s ===\n' "$(date -Is 2>/dev/null || printf 'unknown time')" "$description" \
 			2>/dev/null >>"$LOG" || LOG=''
 	fi
+	# Only what this step writes counts as its errors.
+	if [ -n "$LOG" ]; then log_offset=$(wc -c <"$LOG"); fi
 	if [ "$VERBOSE" = 0 ] && [ "$1" = sudo ] && [ -n "$LOG" ]; then
 		# Ask for the password on the terminal first, then log the quiet step.
 		# The step must not use setsid: sudo's cached credentials are per tty.
@@ -226,8 +283,14 @@ run() {
 		if [ "$spin" = 1 ]; then
 			printf '\033[?25l'
 			frame=0
+			spin_text=$description
 			while kill -0 "$BG_PID" 2>/dev/null; do
-				spin_line "$frame" "$description"
+				# About once a second: the status costs a few short-lived processes.
+				if [ $((frame % 8)) -eq 0 ]; then
+					columns=$(terminal_columns)
+					spin_text=$(step_status "$description" "$start" "$log_offset" "$columns")
+				fi
+				spin_line "$frame" "$spin_text"
 				frame=$((frame + 1))
 				sleep 0.12
 			done
@@ -244,6 +307,10 @@ run() {
 	if [ "$rc" -ne 0 ]; then
 		printf '%s%s%s %s\n' "$RED" "$ICON_ERR" "$RESET" "$description" >&2
 		if [ -n "$LOG" ] && { [ "$1" != sudo ] || [ "$nosetsid" = 1 ]; }; then
+			step_error_lines=$(step_errors "$log_offset")
+			if [ -n "$step_error_lines" ]; then
+				printf '\n%sFirst errors:%s\n%s\n' "$BOLD" "$RESET" "$step_error_lines" >&2
+			fi
 			printf '\n%sLast log lines:%s\n' "$BOLD" "$RESET" >&2
 			tail -n 25 "$LOG" >&2 || true
 			printf '\nFull log: %s\n' "$LOG" >&2
@@ -261,6 +328,40 @@ run() {
 	printf '%s%s%s %s %s(%dm%02ds)%s\n' \
 		"$GREEN" "$ICON_OK" "$RESET" "$description" "$DIM" \
 		"$((elapsed / 60))" "$((elapsed % 60))" "$RESET"
+}
+
+# The Darling AV wrappers bake the DT_SONAME of the FFmpeg libraries the build
+# finds, so an FFmpeg major upgrade on the host leaves the installed wrappers
+# pointing at libraries that are gone ('Cannot load libavformat.so.61 (ELF)')
+# until an update regenerates them. Report which SONAMEs this rebuild binds,
+# and warn before the long build when the installed libraries are not one
+# supported release, because those wrappers cannot load either. The rootless
+# Nix path builds against the FFmpeg the flake pins, so it does not check.
+check_ffmpeg() {
+	command -v pkg-config >/dev/null 2>&1 || return 0
+	ffmpeg_abi=''
+	for ffmpeg_lib in libavcodec libavformat libavutil libswresample; do
+		ffmpeg_version=$(pkg-config --modversion "$ffmpeg_lib" 2>/dev/null || true)
+		ffmpeg_major=${ffmpeg_version%%.*}
+		case "$ffmpeg_major" in
+		'' | *[!0-9]*)
+			warning "Could not read the ABI major version of $ffmpeg_lib; skipping the FFmpeg check."
+			return 0
+			;;
+		esac
+		ffmpeg_abi="${ffmpeg_abi:+$ffmpeg_abi/}$ffmpeg_major"
+	done
+	for ffmpeg_set in $FFMPEG_ABI_SETS; do
+		if [ "${ffmpeg_set#*:}" = "$ffmpeg_abi" ]; then
+			info "FFmpeg ${ffmpeg_set%%:*} detected: this update rebuilds the Darling AV wrappers against libav*.so.${ffmpeg_abi%%/*} and friends."
+			return 0
+		fi
+	done
+	ffmpeg_expected=''
+	for ffmpeg_set in $FFMPEG_ABI_SETS; do
+		ffmpeg_expected="${ffmpeg_expected:+$ffmpeg_expected, }FFmpeg ${ffmpeg_set%%:*} (${ffmpeg_set#*:})"
+	done
+	warning "The installed FFmpeg ABI majors ($ffmpeg_abi) are not one supported release ($ffmpeg_expected), so the rebuilt AV wrappers may not load. Align your FFmpeg development packages, then run this update again."
 }
 
 prepare_output() {
@@ -847,6 +948,7 @@ prepare_output
 init_digest_cache
 printf '\n%s%sUpdating Darling-LoL%s\n' "$BOLD" "$CYAN" "$RESET"
 
+check_ffmpeg
 run 'Building Darling-LoL' ./scripts/build.sh
 run 'Stopping the running runtime' python3 build/runtime/tools/stop-darling-runtime.py
 install_system_components sudo cmake --install build/darling-src/build

@@ -13,7 +13,7 @@ parallel like the other builders.
 """
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import shlex,shutil,subprocess,sys
+import os,shlex,shutil,subprocess,sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import riot_build_cache,riot_build_gate
 # build/runtime/build is a symlink to this checkout's build/; resolve it so
@@ -73,7 +73,17 @@ def compile_one(job):
  c_flags=[f for f in flags['C_FLAGS'] if f not in ('-g','-O0','-O1','-O2')]
  subprocess.run(['clang',*flags['C_DEFINES'],*flags['C_INCLUDES'],*c_flags,'-O3','-march=native','-mtune=generic','-fno-builtin','-fno-strict-aliasing','-MD','-MF',str(obj)+'.d','-c',str(source_root/relative),'-o',str(obj)],check=True)
 
-with ThreadPoolExecutor(max_workers=6) as pool:
+def _worker_count():
+ for name in ('RCLOL_PARALLEL_JOBS','JOBS'):
+  raw=os.environ.get(name,'')
+  if raw:
+   try:
+    value=int(raw)
+    if value>0:return value
+   except ValueError:pass
+ return max(1,os.cpu_count() or 6)
+
+with ThreadPoolExecutor(max_workers=_worker_count()) as pool:
  list(pool.map(compile_one,jobs))
 for relative,obj in jobs:
  link[link.index('CMakeFiles/platform_obj.dir/'+relative+'.o')]=str(obj)

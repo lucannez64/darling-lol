@@ -1,0 +1,469 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 18:44:43 +0200
+Subject: Fix League client resizing and runtime compatibility
+
+Origin: other, darling-lol commit e94c3ce40f85
+Forwarded: no
+
+diff --git a/AppKit/NSGeometryTrace.h b/AppKit/NSGeometryTrace.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a51a9241b32b0abc1495fa569adb471fda56c70c
+--- /dev/null
++++ b/AppKit/NSGeometryTrace.h
+@@ -0,0 +1,25 @@
++/* Opt-in runtime geometry diagnostics; never log view text or client data. */
++#ifndef DARLING_NS_GEOMETRY_TRACE_H
++#define DARLING_NS_GEOMETRY_TRACE_H
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++static inline void DarlingGeometryTrace(const char *format, ...) {
++    if (!getenv("DARLING_UI_GEOMETRY_TRACE"))
++        return;
++    va_list args, copy;
++    va_start(args, format);
++    va_copy(copy, args);
++    vfprintf(stderr, format, args);
++    va_end(args);
++    /* Clients may redirect stderr to a non-log descriptor. Keep a copy in
++     * the guest's temporary directory so their resize events remain visible. */
++    FILE *file = fopen("/tmp/darling-ui-geometry.log", "a");
++    if (file) {
++        vfprintf(file, format, copy);
++        fclose(file);
++    }
++    va_end(copy);
++}
++#endif
+diff --git a/AppKit/NSThemeFrame.m b/AppKit/NSThemeFrame.m
+index 6f780225158e82800bf43a709e63cd0679c4a820..a24cd9f503e323bef14231dac641a027ede1d8d9 100644
+--- a/AppKit/NSThemeFrame.m
++++ b/AppKit/NSThemeFrame.m
+@@ -85,7 +85,14 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ - (void) resizeSubviewsWithOldSize: (NSSize) oldSize {
+     NSView *menuView = nil;
+     NSToolbarView *toolbarView = nil;
+-    NSView *contentView = nil;
++    /* Browser windows can add overlay/titlebar siblings after their content.
++     * Identify the window's actual content owner rather than choosing the
++     * last ordinary subview. Full-size content wrappers can own it indirectly. */
++    NSView *contentView = [[self window] contentView];
++    while (contentView && [contentView superview] && [contentView superview] != self)
++        contentView = [contentView superview];
++    if ([contentView superview] != self)
++        contentView = nil;
+ 
+     // tile the subviews, when/if we add titlebars and such do it here
+     for (NSView *view in _subviews) {
+@@ -93,10 +100,13 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+             menuView = view;
+         else if ([view isKindOfClass: [NSToolbarView class]])
+             toolbarView = (NSToolbarView *) view;
+-        else
+-            contentView = view;
+     }
+ 
++    // Other decorations still follow their autoresizing masks.
++    for (NSView *view in [[_subviews copy] autorelease])
++        if (view != contentView && view != menuView && view != toolbarView)
++            [view resizeWithOldSuperviewSize: oldSize];
++
+     // subtracts menu height but not toolbar height
+     NSRect contentFrame = [[[self window] class]
+             contentRectForFrameRect: [self bounds]
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index 7486ebf5d88184e0c1a1440b0ea94c2cf6d0d864..08197fbc08aba390e14c56bf58fb6266989f3de5 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -48,6 +48,10 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSLayoutConstraint.h>
+ #import <AppKit/NSTextInput.h>
+ #import <objc/runtime.h>
++#include "NSGeometryTrace.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
+ 
+ @class IBMetricsTable;
+ 
+@@ -68,6 +72,7 @@ const NSViewFullScreenModeOptionKey NSFullScreenModeApplicationPresentationOptio
+ - (CGAffineTransform) transformToWindow;
+ - (CGAffineTransform) transformToLayer;
+ - (void) _trackingAreasChanged;
++- (void) _darlingSetFrame: (NSRect) frame;
+ @end
+ 
+ @implementation NSView
+@@ -1079,6 +1084,16 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ }
+ 
+ - (void) setFrame: (NSRect) frame {
++    /* AppKit dispatches through the component setters. Subclasses use
++     * setFrameSize: to notify their renderer even when callers set a full
++     * frame (including autoresizing through resizeWithOldSuperviewSize:). */
++    if (!NSEqualPoints(_frame.origin, frame.origin))
++        [self setFrameOrigin: frame.origin];
++    if (!NSEqualSizes(_frame.size, frame.size))
++        [self setFrameSize: frame.size];
++}
++
++- (void) _darlingSetFrame: (NSRect) frame {
+     // Cocoa does not post the notification if the frames are equal
+     // Possible that resizeSubviewsWithOldSize is not called if the sizes are
+     // equal
+@@ -1102,6 +1117,12 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+     }
+     _frame = frame;
+ 
++    /* Resize callbacks can convert child frames to window coordinates. They
++     * must see the new parent transform, and compositor submissions must see
++     * the new layer bounds even before the next coordinate conversion. */
++    invalidateTransform(self);
++    configureLayerGeometry(self);
++
+     [_window invalidateCursorRectsForView: self]; // this also invalidates
+                                                   // tracking areas
+ 
+@@ -1118,6 +1139,14 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ 
+     invalidateTransform(self);
+ 
++    if (getenv("DARLING_UI_GEOMETRY_TRACE") &&
++        (_frame.size.width >= 256 || _frame.size.height >= 256))
++        DarlingGeometryTrace("UI_GEOMETRY view pid=%d class=%s parent=%s frame=%.0fx%.0f bounds=%.0fx%.0f mask=%lu autoresizes=%d\n",
++            getpid(), class_getName([self class]),
++            _superview ? class_getName([_superview class]) : "none",
++            _frame.size.width, _frame.size.height, _bounds.size.width, _bounds.size.height,
++            (unsigned long)_autoresizingMask, _autoresizesSubviews);
++
+     if (_postsNotificationOnFrameChange)
+         [[NSNotificationCenter defaultCenter]
+                 postNotificationName: NSViewFrameDidChangeNotification
+@@ -1128,14 +1157,14 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+     NSRect frame = _frame;
+ 
+     frame.size = size;
+-    [self setFrame: frame];
++    [self _darlingSetFrame: frame];
+ }
+ 
+ - (void) setFrameOrigin: (NSPoint) origin {
+     NSRect frame = [self frame];
+ 
+     frame.origin = origin;
+-    [self setFrame: frame];
++    [self _darlingSetFrame: frame];
+ }
+ 
+ - (void) setFrameRotation: (CGFloat) angle {
+@@ -1150,6 +1179,7 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+     if (!NSEqualRects(bounds, _bounds)) {
+         _bounds = bounds;
+         invalidateTransform(self);
++        configureLayerGeometry(self);
+ 
+         [_window invalidateCursorRectsForView: self]; // this also invalidates
+                                                       // tracking areas
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 1fcf52571034da59e3b2144f9fb9a8ddc3b73cf9..b2845478deb4406c242fab1267ddd373a6ad8112 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -46,6 +46,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <ApplicationServices/ApplicationServices.h>
+ #import <CoreGraphics/CGWindow.h>
+ #import <objc/runtime.h>
++#include "NSGeometryTrace.h"
+ #include <unistd.h>
+ #include <string.h>
+ 
+@@ -971,6 +972,22 @@ static BOOL _allowsAutomaticWindowTabbing;
+     return _animationContext;
+ }
+ 
++/* Dump geometry only, including children which did not receive a resize.
++ * The node/depth bounds keep malformed or unexpectedly large trees bounded. */
++static void traceGeometryTree(NSView *view, unsigned depth, unsigned *remaining) {
++    if (!view || depth > 12 || !*remaining)
++        return;
++    --*remaining;
++    NSRect frame = [view frame], bounds = [view bounds];
++    DarlingGeometryTrace("UI_GEOMETRY tree pid=%d depth=%u view=%p class=%s parent=%p frame=%.0f,%.0f,%.0fx%.0f bounds=%.0f,%.0f,%.0fx%.0f mask=%lu autoresizes=%d layer=%d\n",
++        getpid(), depth, view, class_getName([view class]), [view superview],
++        frame.origin.x, frame.origin.y, frame.size.width, frame.size.height,
++        bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height,
++        (unsigned long)[view autoresizingMask], [view autoresizesSubviews], [view wantsLayer]);
++    for (NSView *child in [view subviews])
++        traceGeometryTree(child, depth + 1, remaining);
++}
++
+ - (void) setFrame: (NSRect) newFrame
+           display: (BOOL) display
+           animate: (BOOL) animate
+@@ -981,8 +998,19 @@ static BOOL _allowsAutomaticWindowTabbing;
+     _frame = newFrame;
+     _makeSureIsOnAScreen = YES;
+ 
+-    [_backgroundView setFrameSize: _frame.size];
++    /* Native child windows convert their Y origin using the platform
++     * window's height. Update it before laying out/resizing those children. */
+     [_platformWindow setFrame: _frame];
++    [_backgroundView setFrameSize: _frame.size];
++
++    if (didSize && getenv("DARLING_UI_GEOMETRY_TRACE")) {
++        NSSize contentSize = [_contentView frame].size;
++        DarlingGeometryTrace("UI_GEOMETRY window pid=%d class=%s frame=%.0fx%.0f content=%.0fx%.0f style=%lu window=%p contentView=%p\n",
++            getpid(), class_getName([self class]), _frame.size.width, _frame.size.height,
++            contentSize.width, contentSize.height, (unsigned long)_styleMask, self, [self contentView]);
++        unsigned remaining = 128;
++        traceGeometryTree(_backgroundView, 0, &remaining);
++    }
+ 
+     if (didSize) {
+         [self resetCursorRects];
+@@ -3318,6 +3346,13 @@ static BOOL _allowsAutomaticWindowTabbing;
+     if (didSize) {
+         // Don't redraw everything unless we really have to.
+         [_backgroundView setFrameSize: _frame.size];
++        if (getenv("DARLING_UI_GEOMETRY_TRACE")) {
++            DarlingGeometryTrace("UI_GEOMETRY native_window pid=%d window=%p contentView=%p frame=%.0fx%.0f\n",
++                                 getpid(), self, [self contentView],
++                                 _frame.size.width, _frame.size.height);
++            unsigned remaining = 128;
++            traceGeometryTree(_backgroundView, 0, &remaining);
++        }
+         [_backgroundView setNeedsDisplay: YES];
+         [self resetCursorRects];
+         [self saveFrameUsingName: _autosaveFrameName];
+diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
+index 8553a8b4fdfea586724aaf9060f0acf8c031ae61..67b084a06a04fa72a3391455ed5eca325dab8330 100644
+--- a/AppKit/X11.backend/X11Window.m
++++ b/AppKit/X11.backend/X11Window.m
+@@ -661,9 +661,18 @@ static NSData *makeWindowIcon() {
+         closedir(dir);
+     }
+ 
+-    /* Keep the software compositor owner across its other window updates.
+-     * Otherwise a temporary size mismatch selects stale browser readback. */
+-    if (_remoteFrameSoftwarePublisher && _remoteFrameMapping && !bestSoftware) {
++    /* Keep a software owner across popup updates while the presented size
++     * still belongs to this window. After a real resize, retaining that owner
++     * can strand us on its popup slot even though a matching readback frame
++     * is ready from another publisher. Let normal candidate selection make
++     * that handoff when the old presentation no longer matches a target. */
++    BOOL presentationMatchesTarget = NO;
++    for (unsigned i = 0; i < frameTargetCount; ++i)
++        if (_remoteFrameWidth == (unsigned)frameTargets[i].width &&
++            _remoteFrameHeight == (unsigned)frameTargets[i].height)
++            presentationMatchesTarget = YES;
++    if (_remoteFrameSoftwarePublisher && _remoteFrameMapping && !bestSoftware &&
++        presentationMatchesTarget) {
+         const char *pidText = strrchr(_remoteFrameMappingPath, '-');
+         int publisher = pidText ? atoi(pidText + 1) : 0;
+         if (publisher > 0 && (kill(publisher, 0) == 0 || errno != ESRCH)) {
+diff --git a/CoreText/CMakeLists.txt b/CoreText/CMakeLists.txt
+index 08a238ca172d0f62716dd48f768bc233beb549e5..af21f5b3d3f99551656f374b66e431300628371e 100644
+--- a/CoreText/CMakeLists.txt
++++ b/CoreText/CMakeLists.txt
+@@ -57,4 +57,5 @@ add_framework(CoreText
+ 		Onyx2D
+ 		# native
+ 		FreeType
++		fontconfig
+ )
+diff --git a/CoreText/CTFontDescriptor.m b/CoreText/CTFontDescriptor.m
+index eb8a101cac4fa6bac2e47394964a96f1dff3f9c9..62dcf2268ce9b0ae1e7085869f6097991e6455ff 100644
+--- a/CoreText/CTFontDescriptor.m
++++ b/CoreText/CTFontDescriptor.m
+@@ -1,6 +1,7 @@
+ #import <CoreText/CTFontDescriptor.h>
+ 
+-#include <stdio.h>
++#import <Foundation/Foundation.h>
++#import <Onyx2D/O2Font_freetype.h>
+ 
+ const CFStringRef kCTFontURLAttribute = CFSTR("NSCTFontFileURLAttribute");
+ const CFStringRef kCTFontNameAttribute = CFSTR("NSFontNameAttribute");
+@@ -44,3 +45,83 @@ CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef descriptor, CFString
+         CFRetain(value);
+     return value;
+ }
++
++/* Enumerate actual installed faces, rather than returning the query itself.
++ * FcFontList does not substitute an unrelated font for a missing family. */
++CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(CTFontDescriptorRef descriptor,
++                                                        CFSetRef mandatoryAttributes)
++{
++    if (!descriptor)
++        return NULL;
++    NSDictionary *query = (NSDictionary *)descriptor;
++    FcPattern *pattern = FcPatternCreate();
++    const CFStringRef keys[] = { kCTFontFamilyNameAttribute, kCTFontNameAttribute,
++                                kCTFontStyleNameAttribute, kCTFontDisplayNameAttribute };
++    const char *properties[] = { FC_FAMILY, FC_POSTSCRIPT_NAME, FC_STYLE, FC_FULLNAME };
++    for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
++        id value = [query objectForKey:(id)keys[i]];
++        if ([value isKindOfClass:[NSString class]])
++            FcPatternAddString(pattern, properties[i], (const FcChar8 *)[value UTF8String]);
++    }
++    FcObjectSet *objects = FcObjectSetBuild(FC_FAMILY, FC_POSTSCRIPT_NAME,
++                                           FC_STYLE, FC_FULLNAME, FC_FILE, NULL);
++    FcFontSet *fonts = FcFontList(O2FontSharedFontConfig(), pattern, objects);
++    CFMutableArrayRef matchesArray = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
++    for (int i = 0; fonts && i < fonts->nfont; ++i) {
++        NSMutableDictionary *attributes = [NSMutableDictionary dictionary];
++        for (unsigned j = 0; j < sizeof(keys) / sizeof(keys[0]); ++j) {
++            FcChar8 *text;
++            if (FcPatternGetString(fonts->fonts[i], properties[j], 0, &text) == FcResultMatch) {
++                NSString *value = [NSString stringWithUTF8String:(const char *)text];
++                if (value) [attributes setObject:value forKey:(id)keys[j]];
++            }
++        }
++        FcChar8 *file;
++        if (FcPatternGetString(fonts->fonts[i], FC_FILE, 0, &file) == FcResultMatch) {
++            NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:(const char *)file]];
++            if (url) [attributes setObject:url forKey:(id)kCTFontURLAttribute];
++        }
++        /* Point size is a request, not an installed-face property. */
++        id size = [query objectForKey:(id)kCTFontSizeAttribute];
++        if (size) [attributes setObject:size forKey:(id)kCTFontSizeAttribute];
++        BOOL matches = YES;
++        for (id key in (NSSet *)mandatoryAttributes) {
++            id expected = [query objectForKey:key];
++            if (!expected || ![expected isEqual:[attributes objectForKey:key]]) {
++                matches = NO;
++                break;
++            }
++        }
++        if (matches) {
++            CTFontDescriptorRef match = CTFontDescriptorCreateWithAttributes((CFDictionaryRef)attributes);
++            CFArrayAppendValue(matchesArray, match);
++            CFRelease(match);
++        }
++    }
++    if (fonts) FcFontSetDestroy(fonts);
++    FcObjectSetDestroy(objects);
++    FcPatternDestroy(pattern);
++    return matchesArray;
++}
++
++CTFontDescriptorRef CTFontDescriptorCreateMatchingFontDescriptor(CTFontDescriptorRef descriptor,
++                                                                CFSetRef mandatoryAttributes)
++{
++    CFArrayRef matches = CTFontDescriptorCreateMatchingFontDescriptors(descriptor, mandatoryAttributes);
++    CTFontDescriptorRef result = NULL;
++    if (matches) {
++        if (CFArrayGetCount(matches))
++            result = (CTFontDescriptorRef)CFRetain(CFArrayGetValueAtIndex(matches, 0));
++        CFRelease(matches);
++    }
++    return result;
++}
++
++CFTypeRef CTFontDescriptorCopyLocalizedAttribute(CTFontDescriptorRef descriptor,
++                                                CFStringRef attribute, CFStringRef *language)
++{
++    /* Fall back to the canonical name when localized font metadata is absent.
++     * A NULL language output is valid (Chromium uses it for family names). */
++    if (language) *language = NULL;
++    return CTFontDescriptorCopyAttribute(descriptor, attribute);
++}
+diff --git a/CoreText/CTFontManager.m b/CoreText/CTFontManager.m
+index 5c295cbf3daa58efbc0829475bd2ccf15f2d1eac..049665fb746609b653f76650321c840210fbb72b 100644
+--- a/CoreText/CTFontManager.m
++++ b/CoreText/CTFontManager.m
+@@ -3,6 +3,8 @@
+ #import <Foundation/NSString.h>
+ #import <Foundation/NSDictionary.h>
+ #import <Foundation/NSData.h>
++#import <Foundation/NSSet.h>
++#import <Foundation/NSArray.h>
+ 
+ const CFStringRef kCTFontManagerRegisteredFontsChangedNotification = CFSTR("CTFontManagerFontChangedNotification");
+ 
+@@ -23,8 +25,19 @@ bool CTFontManagerUnregisterGraphicsFont(CGFontRef font, CFErrorRef *error)
+ 
+ CFArrayRef CTFontManagerCopyAvailableFontFamilyNames(void)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+-    return nil;
++    CFDictionaryRef empty = CFDictionaryCreate(NULL, NULL, NULL, 0,
++        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    CTFontDescriptorRef query = CTFontDescriptorCreateWithAttributes(empty);
++    CFArrayRef descriptors = CTFontDescriptorCreateMatchingFontDescriptors(query, NULL);
++    NSMutableSet *families = [NSMutableSet set];
++    for (NSDictionary *descriptor in (NSArray *)descriptors) {
++        id family = [descriptor objectForKey:(id)kCTFontFamilyNameAttribute];
++        if (family) [families addObject:family];
++    }
++    CFRelease(query);
++    CFRelease(empty);
++    if (descriptors) CFRelease(descriptors);
++    return (CFArrayRef)[[[families allObjects] sortedArrayUsingSelector:@selector(compare:)] copy];
+ }
+ 
+ bool CTFontManagerRegisterFontsForURL(CFURLRef fontURL, CTFontManagerScope scope, CFErrorRef * error)
+diff --git a/CoreText/include/CoreText/CTFontDescriptor.h b/CoreText/include/CoreText/CTFontDescriptor.h
+index 61dfef1a3ef4bb0c545a91443e0d71b630692a88..fee68509a6f563d09bfac81fcd820c6a20cf744c 100644
+--- a/CoreText/include/CoreText/CTFontDescriptor.h
++++ b/CoreText/include/CoreText/CTFontDescriptor.h
+@@ -1,4 +1,4 @@
+-#import <CoreFoundation/CFString.h>
++#import <CoreFoundation/CoreFoundation.h>
+ #import <CoreText/CoreTextExport.h>
+ #import <CoreText/CTFontTraits.h>
+ 
+@@ -54,4 +54,8 @@ typedef enum CTFontOrientation : uint32_t {
+ CORETEXT_EXPORT CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef descriptor, CFStringRef attribute);
+ CORETEXT_EXPORT CTFontDescriptorRef CTFontDescriptorCreateWithAttributes(CFDictionaryRef attributes);
+ 
++CORETEXT_EXPORT CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(CTFontDescriptorRef descriptor, CFSetRef mandatoryAttributes);
++CORETEXT_EXPORT CTFontDescriptorRef CTFontDescriptorCreateMatchingFontDescriptor(CTFontDescriptorRef descriptor, CFSetRef mandatoryAttributes);
++CORETEXT_EXPORT CFTypeRef CTFontDescriptorCopyLocalizedAttribute(CTFontDescriptorRef descriptor, CFStringRef attribute, CFStringRef *language);
++
+ CF_IMPLICIT_BRIDGING_DISABLED
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+index 7cc63b0bf5810a67077aed64f87311ed2360649c..5de4f03f1e24e11663b79ffc25c5278da579df85 100644
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -69,6 +69,15 @@ static void publishRemoteIOSurfaceImpl(IOSurfaceRef surface, BOOL readback) {
+     }
+     size_t width = IOSurfaceGetWidth(surface);
+     size_t height = IOSurfaceGetHeight(surface);
++    if (getenv("DARLING_UI_GEOMETRY_TRACE")) {
++        static __thread size_t previousWidth, previousHeight;
++        if (width != previousWidth || height != previousHeight) {
++            fprintf(stderr, "UI_GEOMETRY surface pid=%d pixels=%zux%zu route=%s\n",
++                getpid(), width, height, readback ? "gpu-readback" : "software");
++            previousWidth = width;
++            previousHeight = height;
++        }
++    }
+     size_t rowBytes = IOSurfaceGetBytesPerRow(surface);
+     size_t dataSize = rowBytes * height;
+     void *base = IOSurfaceGetBaseAddress(surface);
+@@ -352,6 +361,11 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+             [self addAnimation: action forKey: @"bounds"];
+     }
+ 
++    if (!CGRectEqualToRect(_bounds, value) && getenv("DARLING_UI_GEOMETRY_TRACE") &&
++        (value.size.width >= 256 || value.size.height >= 256))
++        fprintf(stderr, "UI_GEOMETRY layer pid=%d class=%s bounds=%.0fx%.0f transform=%.3fx%.3f\n",
++            getpid(), class_getName([self class]), value.size.width, value.size.height,
++            _transform.m11, _transform.m22);
+     _bounds = value;
+ }
+ 
+@@ -480,6 +494,11 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+ }
+ 
+ - (void) setTransform: (CATransform3D) value {
++    if (getenv("DARLING_UI_GEOMETRY_TRACE") &&
++        (_bounds.size.width >= 256 || _bounds.size.height >= 256))
++        fprintf(stderr, "UI_GEOMETRY transform pid=%d class=%s bounds=%.0fx%.0f scale=%.3fx%.3f\n",
++            getpid(), class_getName([self class]), _bounds.size.width, _bounds.size.height,
++            value.m11, value.m22);
+     _transform = value;
+ }
+ 

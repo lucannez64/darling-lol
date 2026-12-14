@@ -96,6 +96,9 @@ overlay_rebuilt=
 signing_ok=0
 if [ "${RCLOL_FORCE_OVERLAY_REBUILD:-0}" = 1 ] ||
   ! python3 build/runtime/tools/runtime-overlay-stamp.py --root "$repo" check --state "$overlay_state"; then
+  # Drop any earlier stamp before rebuilding so an interrupted or failed update
+  # cannot leave a stale stamp hiding the warning in doctor.py (issue #417).
+  rm -f -- "$overlay_state"
   install_overlay_batch
   overlay_rebuilt=1
 else

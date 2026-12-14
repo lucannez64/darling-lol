@@ -5,9 +5,13 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / 'patches/metal--deps--indium.patch'
+PATCH = patch_file('metal--deps--indium')
 
 
 def section(name):
@@ -49,6 +53,11 @@ class TranslationCacheChecks(unittest.TestCase):
 
 
 class TranslatorIdentityChecks(unittest.TestCase):
+    def test_concurrent_writers_never_share_a_temporary_file(self):
+        cache = translation_cache()
+        self.assertIn('mkstemp(', cache)
+        self.assertNotIn('getpid()', cache)
+
     def test_the_identity_names_the_sources_and_the_loaded_llvm(self):
         added = ''.join(postimages('src/iridium/iridium.cpp'))
         self.assertIn('#error "IRIDIUM_SOURCE_HASH is not defined', added)

@@ -1,0 +1,1231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 00:29:19 +0200
+Subject: Make the Indium hand-off changes opt-in and record the Hyprland
+ findings
+
+Origin: other, darling-lol commit 4027cb9aa75d
+Forwarded: no
+
+diff --git a/include/indium/render-command-encoder.hpp b/include/indium/render-command-encoder.hpp
+index c0b163ba03fd7aaf3a475bd1eb66c0e0727f77b7..045826597a292f425bb04f0fb1179edbef5a7b0b 100644
+--- a/include/indium/render-command-encoder.hpp
++++ b/include/indium/render-command-encoder.hpp
+@@ -19,7 +19,16 @@ namespace Indium {
+ 	public:
+ 		virtual ~RenderCommandEncoder() = 0;
+ 
+-		virtual void setRenderPipelineState(std::shared_ptr<RenderPipelineState> renderPipelineState) = 0;
++		// (darling-lol:) The resource parameters are passed by const reference rather than by
++		// value: a by-value std::shared_ptr parameter makes the *caller* copy the pointer (an
++		// atomic increment plus the temporary's increment/decrement pair) and hands the callee a
++		// private address to copy out of. Every implementation here copies the pointer once into
++		// the table or op record that has to keep the resource alive anyway, so the reference
++		// removes one atomic round trip and one store-to-load chain per forwarded bind. These
++		// signatures are part of the Metal<->Indium pair (both are built together and installed
++		// together, see patches/metal.patch and patches/metal--deps--indium.patch), and no other
++		// runtime module calls a render encoder.
++		virtual void setRenderPipelineState(const std::shared_ptr<RenderPipelineState>& renderPipelineState) = 0;
+ 		virtual void setFrontFacingWinding(Winding frontFaceWinding) = 0;
+ 		virtual void setCullMode(CullMode cullMode) = 0;
+ 		virtual void setDepthBias(float depthBias, float slopeScale, float clamp) = 0;
+@@ -31,7 +40,7 @@ namespace Indium {
+ 		virtual void setScissorRects(const ScissorRect* scissorRects, size_t count) = 0;
+ 		virtual void setScissorRects(const std::vector<ScissorRect>& scissorRects) = 0;
+ 		virtual void setBlendColor(float red, float green, float blue, float alpha) = 0;
+-		virtual void setDepthStencilState(std::shared_ptr<DepthStencilState> state) = 0;
++		virtual void setDepthStencilState(const std::shared_ptr<DepthStencilState>& state) = 0;
+ 		virtual void setTriangleFillMode(TriangleFillMode triangleFillMode) = 0;
+ 		virtual void setStencilReferenceValue(uint32_t value) = 0;
+ 		virtual void setStencilReferenceValue(uint32_t front, uint32_t back) = 0;
+@@ -41,30 +50,30 @@ namespace Indium {
+ 		virtual void drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount) = 0;
+ 		virtual void drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount) = 0;
+ 
+-		virtual void drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, std::shared_ptr<Buffer> indexBuffer, size_t indexBufferOffset, size_t instanceCount, int64_t baseVertex, size_t baseInstance) = 0;
+-		virtual void drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, std::shared_ptr<Buffer> indexBuffer, size_t indexBufferOffset, size_t instanceCount) = 0;
+-		virtual void drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, std::shared_ptr<Buffer> indexBuffer, size_t indexBufferOffset) = 0;
++		virtual void drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset, size_t instanceCount, int64_t baseVertex, size_t baseInstance) = 0;
++		virtual void drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset, size_t instanceCount) = 0;
++		virtual void drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset) = 0;
+ 
+ 		virtual void setVertexBytes(const void* bytes, size_t length, size_t index) = 0;
+-		virtual void setVertexBuffer(std::shared_ptr<Buffer> buffer, size_t offset, size_t index) = 0;
++		virtual void setVertexBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) = 0;
+ 		virtual void setVertexBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) = 0;
+ 		virtual void setVertexBufferOffset(size_t offset, size_t index) = 0;
+-		virtual void setVertexSamplerState(std::shared_ptr<SamplerState> state, size_t index) = 0;
+-		virtual void setVertexSamplerState(std::shared_ptr<SamplerState> state, float lodMinClamp, float lodMaxClamp, size_t index) = 0;
++		virtual void setVertexSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) = 0;
++		virtual void setVertexSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) = 0;
+ 		virtual void setVertexSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) = 0;
+ 		virtual void setVertexSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) = 0;
+-		virtual void setVertexTexture(std::shared_ptr<Texture> texture, size_t index) = 0;
++		virtual void setVertexTexture(const std::shared_ptr<Texture>& texture, size_t index) = 0;
+ 		virtual void setVertexTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) = 0;
+ 
+ 		virtual void setFragmentBytes(const void* bytes, size_t length, size_t index) = 0;
+-		virtual void setFragmentBuffer(std::shared_ptr<Buffer> buffer, size_t offset, size_t index) = 0;
++		virtual void setFragmentBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) = 0;
+ 		virtual void setFragmentBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) = 0;
+ 		virtual void setFragmentBufferOffset(size_t offset, size_t index) = 0;
+-		virtual void setFragmentSamplerState(std::shared_ptr<SamplerState> state, size_t index) = 0;
+-		virtual void setFragmentSamplerState(std::shared_ptr<SamplerState> state, float lodMinClamp, float lodMaxClamp, size_t index) = 0;
++		virtual void setFragmentSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) = 0;
++		virtual void setFragmentSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) = 0;
+ 		virtual void setFragmentSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) = 0;
+ 		virtual void setFragmentSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) = 0;
+-		virtual void setFragmentTexture(std::shared_ptr<Texture> texture, size_t index) = 0;
++		virtual void setFragmentTexture(const std::shared_ptr<Texture>& texture, size_t index) = 0;
+ 		virtual void setFragmentTextures(std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) = 0;
+ 
+ 		virtual void useResource(std::shared_ptr<Resource> resource, ResourceUsage usage, RenderStages stages) = 0;
+diff --git a/private-include/indium/command-buffer.private.hpp b/private-include/indium/command-buffer.private.hpp
+index 464537786daf7a573d9176d9ce0dbc1d8abf085e..5b1e84c9de58904c9ef1d948d1d40e1dcc5ec984 100644
+--- a/private-include/indium/command-buffer.private.hpp
++++ b/private-include/indium/command-buffer.private.hpp
+@@ -2,17 +2,22 @@
+ 
+ #include <vulkan/vulkan.h>
+ 
++#include <indium/blit-command-encoder.hpp>
+ #include <indium/command-buffer.hpp>
+ #include <indium/command-encoder.hpp>
++#include <indium/compute-command-encoder.hpp>
+ 
+ #include <vector>
+ #include <mutex>
+ #include <condition_variable>
++#include <atomic>
+ 
+ namespace Indium {
+ 	class PrivateCommandQueue;
+ 	class PrivateDevice;
+ 	class PrivateRenderCommandEncoder;
++	class PrivateBlitCommandEncoder;
++	class PrivateComputeCommandEncoder;
+ 
+ 	class PrivateCommandBuffer: public CommandBuffer, public std::enable_shared_from_this<PrivateCommandBuffer> {
+ 	private:
+@@ -48,10 +53,22 @@ namespace Indium {
+ 
+ 		// creates the real render encoder immediately (what renderCommandEncoder() did before deferred encoding existed)
+ 		std::shared_ptr<PrivateRenderCommandEncoder> renderCommandEncoderNow(const RenderPassDescriptor& descriptor);
++		// same for blit/compute: the real encoder is created on the worker that replays the deferred op list
++		std::shared_ptr<PrivateBlitCommandEncoder> blitCommandEncoderNow();
++		std::shared_ptr<PrivateBlitCommandEncoder> blitCommandEncoderNow(const BlitPassDescriptor& descriptor);
++		std::shared_ptr<PrivateComputeCommandEncoder> computeCommandEncoderNow(const ComputePassDescriptor& descriptor);
++		// leases the Vulkan command buffer (pool, allocation, begin) on the calling thread if that has not happened yet;
++		// only used with /tmp/metal-worker-lease (by default the constructor leases it, as in round 3)
++		void ensureRecordingStarted();
++		void leaseRecording();
+ 		void deferredBegin();
+ 		void deferredEnd();
+ 		// blocks until every deferred encoder of this command buffer has been replayed
+ 		void waitDeferred();
++		// false while the commit has not started. A deferred replay may only be posted while the Vulkan command buffer
++		// is still open; a facade dropped after the commit (a Metal contract violation) then logs instead of recording
++		// into a closed command buffer.
++		bool replayAllowed() const { return !_committedAtomic.load(std::memory_order_acquire); }
+ 
+ 		void addScheduledHandlerLocked(std::function<void(std::shared_ptr<CommandBuffer>)> handler);
+ 		void addCompletedHandlerLocked(std::function<void(std::shared_ptr<CommandBuffer>)> handler);
+@@ -68,5 +85,7 @@ namespace Indium {
+ 		unsigned _deferredPending = 0;
+ 		std::mutex _deferredMutex;
+ 		std::condition_variable _deferredCondvar;
++		// set at the start of the commit body (see replayAllowed()); appended last, like the members above
++		std::atomic<bool> _committedAtomic {false};
+ 	};
+ };
+diff --git a/private-include/indium/deferred-blit-encoder.private.hpp b/private-include/indium/deferred-blit-encoder.private.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a53b38b885e1a0190ca8b11ebd6d52961647861
+--- /dev/null
++++ b/private-include/indium/deferred-blit-encoder.private.hpp
+@@ -0,0 +1,239 @@
++#pragma once
++
++// Deferred blit-command encoding.
++//
++// A blit encoder used to record its vkCmd* calls (and their barriers) directly into the command buffer, on the game's
++// thread, after waiting for every pending render replay of that command buffer (PrivateCommandBuffer::waitDeferred()).
++// Both the wait and the driver calls are on the frame's critical path, and nothing about them has to happen there:
++// Metal only requires that the calls are applied in order before the command buffer is committed.
++//
++// This facade implements the same public BlitCommandEncoder interface by recording the calls into a compact op list
++// (holding a reference to every buffer and texture they mention) and, at endEncoding(), posting the list to the ordered
++// worker of submit-thread.private.hpp -- the same FIFO the deferred render chunks and the commit itself run on. The
++// real PrivateBlitCommandEncoder is created, fed and ended there, in command-buffer order, before the commit that
++// closes the Vulkan command buffer. The deferred count keeps waitDeferred() correct for anything that still records
++// directly (compute encoders, and every encoder while deferred render encoding is off).
++//
++// Only used while deferred render encoding is on: with it off, render encoders record into the Vulkan command buffer
++// on the calling thread, so a blit replay has to stay on that thread too (the direct path keeps its waitDeferred()).
++// OFF by default (round-3 behaviour: blit encoders record directly on the calling thread after waitDeferred()). Guest
++// flag file /tmp/metal-deferred-blit (checked once per process) turns the facade on. Round 4 had it on by default; that
++// round regressed in matches, so it is an opt-in experiment now.
++
++#include <indium/blit-command-encoder.private.hpp>
++#include <indium/buffer.hpp>
++#include <indium/command-buffer.private.hpp>
++#include <indium/submit-thread.private.hpp>
++#include <indium/texture.hpp>
++
++#include <atomic>
++#include <cstdio>
++#include <memory>
++#include <stdexcept>
++#include <unistd.h>
++#include <vector>
++
++namespace Indium {
++	namespace AsyncEncode {
++		inline bool deferBlitEnabled() {
++			static const bool value = access("/tmp/metal-deferred-blit", F_OK) == 0;
++			return value;
++		}
++
++		// Blits are short lists of large operations; one chunk per encoder (posted at endEncoding) is enough, and it
++		// keeps the whole pass on one worker task, i.e. in one command-buffer order.
++		enum class BlitKind: uint8_t {
++			BufferToBuffer, BufferToTexture, TextureToBuffer, TextureToTexture, TextureToTextureLevels, TextureToTextureRegion, Mipmaps, FillBuffer,
++		};
++
++		struct BlitOp {
++			BlitKind kind = BlitKind::BufferToBuffer;
++			uint8_t value = 0;
++			// per-kind arguments, in the order of the call (offsets, slices, levels, row/image strides)
++			size_t n[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++			Origin origin {};
++			Origin destinationOrigin {};
++			Size size {};
++			Range<size_t> range {0, 0};
++			std::shared_ptr<void> source;
++			std::shared_ptr<void> destination;
++		};
++
++		// One blit pass being recorded. `real` and `failed` are only touched by the worker.
++		struct BlitState {
++			std::shared_ptr<PrivateCommandBuffer> commandBuffer;
++			BlitPassDescriptor descriptor;
++			std::shared_ptr<PrivateBlitCommandEncoder> real;
++			bool failed = false;
++			BlitState(std::shared_ptr<PrivateCommandBuffer> cb, const BlitPassDescriptor& d): commandBuffer(std::move(cb)), descriptor(d) {}
++		};
++
++		inline void blitLog(const char* message) {
++			if (FILE* f = fopen("/tmp/metal-trace.log", "a")) {
++				fprintf(f, "async-blit: %s\n", message);
++				fclose(f);
++			}
++		}
++
++		// Apply the recorded calls and end the real encoder. Runs on the worker.
++		inline void replayBlit(BlitState& st, std::vector<BlitOp>& ops) {
++			PoolScope pool;
++			if (!st.real && !st.failed) {
++				try {
++					st.real = st.commandBuffer->blitCommandEncoderNow(st.descriptor);
++				} catch (const std::exception& e) {
++					st.failed = true;
++					if (FILE* f = fopen("/tmp/metal-trace.log", "a")) { fprintf(f, "async-blit: encoder creation failed: %s\n", e.what()); fclose(f); }
++				}
++			}
++			if (st.real) {
++				PrivateBlitCommandEncoder* real = st.real.get();
++				for (BlitOp& op: ops) {
++					try {
++						switch (op.kind) {
++							case BlitKind::BufferToBuffer:
++								real->copy(std::static_pointer_cast<Buffer>(op.source), op.n[0], std::static_pointer_cast<Buffer>(op.destination), op.n[1], op.n[2]);
++								break;
++							case BlitKind::BufferToTexture:
++								real->copy(std::static_pointer_cast<Buffer>(op.source), op.n[0], op.n[1], op.n[2], op.size,
++									std::static_pointer_cast<Texture>(op.destination), op.n[3], op.n[4], op.origin);
++								break;
++							case BlitKind::TextureToBuffer:
++								real->copy(std::static_pointer_cast<Texture>(op.source), op.n[0], op.n[1], op.origin, op.size,
++									std::static_pointer_cast<Buffer>(op.destination), op.n[2], op.n[3], op.n[4]);
++								break;
++							case BlitKind::TextureToTexture:
++								real->copy(std::static_pointer_cast<Texture>(op.source), std::static_pointer_cast<Texture>(op.destination));
++								break;
++							case BlitKind::TextureToTextureLevels:
++								real->copy(std::static_pointer_cast<Texture>(op.source), op.n[0], op.n[1],
++									std::static_pointer_cast<Texture>(op.destination), op.n[2], op.n[3], op.n[4], op.n[5]);
++								break;
++							case BlitKind::TextureToTextureRegion:
++								real->copy(std::static_pointer_cast<Texture>(op.source), op.n[0], op.n[1], op.origin, op.size,
++									std::static_pointer_cast<Texture>(op.destination), op.n[2], op.n[3], op.destinationOrigin);
++								break;
++							case BlitKind::Mipmaps:
++								real->generateMipmapsForTexture(std::static_pointer_cast<Texture>(op.source));
++								break;
++							case BlitKind::FillBuffer:
++								real->fillBuffer(std::static_pointer_cast<Buffer>(op.source), op.range, op.value);
++								break;
++						}
++					} catch (const std::exception& e) {
++						if (FILE* f = fopen("/tmp/metal-trace.log", "a")) { fprintf(f, "async-blit: op %d failed: %s\n", (int) op.kind, e.what()); fclose(f); }
++					}
++				}
++				try { real->endEncoding(); } catch (...) {}
++				st.real.reset();
++			}
++		}
++
++		class DeferredBlitCommandEncoder final: public BlitCommandEncoder {
++			std::shared_ptr<BlitState> _state;
++			std::vector<BlitOp> _ops;
++			bool _begun = false;
++			bool _ended = false;
++
++			// Hand everything recorded so far to the worker. The ops own the resources they reference, so the game may
++			// release them (and us) as soon as this returns.
++			void flush() {
++				auto st = _state;
++				auto cb = st->commandBuffer;
++				if (!_begun) { _begun = true; cb->deferredBegin(); }
++				auto ops = std::make_shared<std::vector<BlitOp>>(std::move(_ops));
++				_ops.clear();
++				if (!cb->replayAllowed()) {
++					// an encoder dropped after the commit: the Vulkan command buffer is closed, so balance the deferred
++					// count and drop the ops instead of recording into it
++					blitLog("encoder dropped after commit");
++					cb->deferredEnd();
++					return;
++				}
++				SubmitThread::post([st, cb, ops]() mutable {
++					replayBlit(*st, *ops);
++					st.reset();
++					cb->deferredEnd();
++				});
++			}
++
++			BlitOp& add(BlitKind kind) {
++				_ops.emplace_back();
++				BlitOp& op = _ops.back();
++				op.kind = kind;
++				return op;
++			}
++
++		public:
++			DeferredBlitCommandEncoder(std::shared_ptr<PrivateCommandBuffer> cb, const BlitPassDescriptor& d):
++				_state(std::make_shared<BlitState>(std::move(cb), d)) {}
++			explicit DeferredBlitCommandEncoder(std::shared_ptr<PrivateCommandBuffer> cb):
++				DeferredBlitCommandEncoder(std::move(cb), BlitPassDescriptor {}) {}
++
++			~DeferredBlitCommandEncoder() override { endEncoding(); }
++
++			void endEncoding() override {
++				if (_ended) return;
++				_ended = true;
++				flush();
++				_state.reset();
++			}
++
++			// The real encoder rejects blit options; doing it here keeps the exception on the calling thread.
++			static void rejectOptions(BlitOption options) {
++				if (options != BlitOption::None) throw std::runtime_error("TODO: support blit options");
++			}
++
++			void copy(const std::shared_ptr<Buffer>& source, size_t sourceOffset, const std::shared_ptr<Buffer>& destination, size_t destinationOffset, size_t size) override {
++				BlitOp& op = add(BlitKind::BufferToBuffer);
++				op.source = source; op.destination = destination;
++				op.n[0] = sourceOffset; op.n[1] = destinationOffset; op.n[2] = size;
++			}
++			void copy(const std::shared_ptr<Buffer>& source, size_t sourceOffset, size_t sourceBytesPerRow, size_t sourceBytesPerImage, Size sourceSize, const std::shared_ptr<Texture>& destination, size_t destinationSlice, size_t destinationLevel, Origin destinationOrigin, BlitOption options = BlitOption::None) override {
++				rejectOptions(options);
++				BlitOp& op = add(BlitKind::BufferToTexture);
++				op.source = source; op.destination = destination;
++				op.n[0] = sourceOffset; op.n[1] = sourceBytesPerRow; op.n[2] = sourceBytesPerImage;
++				op.n[3] = destinationSlice; op.n[4] = destinationLevel;
++				op.origin = destinationOrigin; op.size = sourceSize;
++			}
++			void copy(const std::shared_ptr<Texture>& source, size_t sourceSlice, size_t sourceLevel, Origin sourceOrigin, Size sourceSize, const std::shared_ptr<Buffer>& destination, size_t destinationOffset, size_t destinationBytesPerRow, size_t destinationBytesPerImage, BlitOption options = BlitOption::None) override {
++				rejectOptions(options);
++				BlitOp& op = add(BlitKind::TextureToBuffer);
++				op.source = source; op.destination = destination;
++				op.n[0] = sourceSlice; op.n[1] = sourceLevel;
++				op.n[2] = destinationOffset; op.n[3] = destinationBytesPerRow; op.n[4] = destinationBytesPerImage;
++				op.origin = sourceOrigin; op.size = sourceSize;
++			}
++			void copy(const std::shared_ptr<Texture>& source, const std::shared_ptr<Texture>& destination) override {
++				BlitOp& op = add(BlitKind::TextureToTexture);
++				op.source = source; op.destination = destination;
++			}
++			void copy(const std::shared_ptr<Texture>& source, size_t sourceSlice, size_t sourceLevel, const std::shared_ptr<Texture>& destination, size_t destinationSlice, size_t destinationLevel, size_t sliceCount, size_t levelCount) override {
++				BlitOp& op = add(BlitKind::TextureToTextureLevels);
++				op.source = source; op.destination = destination;
++				op.n[0] = sourceSlice; op.n[1] = sourceLevel; op.n[2] = destinationSlice; op.n[3] = destinationLevel;
++				op.n[4] = sliceCount; op.n[5] = levelCount;
++			}
++			void copy(const std::shared_ptr<Texture>& source, size_t sourceSlice, size_t sourceLevel, Origin sourceOrigin, Size sourceSize, const std::shared_ptr<Texture>& destination, size_t destinationSlice, size_t destinationLevel, Origin destinationOrigin) override {
++				BlitOp& op = add(BlitKind::TextureToTextureRegion);
++				op.source = source; op.destination = destination;
++				op.n[0] = sourceSlice; op.n[1] = sourceLevel; op.n[2] = destinationSlice; op.n[3] = destinationLevel;
++				op.origin = sourceOrigin; op.destinationOrigin = destinationOrigin; op.size = sourceSize;
++			}
++			void fillBuffer(const std::shared_ptr<Buffer>& buffer, Range<size_t> range, uint8_t value) override {
++				// the real encoder rejects misaligned ranges; keep the exception on the calling thread
++				if ((range.start & 3) != 0) throw std::runtime_error("Misaligned fillBuffer offset");
++				if ((range.length & 3) != 0) throw std::runtime_error("Misaligned fillBuffer length");
++				BlitOp& op = add(BlitKind::FillBuffer);
++				op.source = buffer;
++				op.range = range;
++				op.value = value;
++			}
++			void generateMipmapsForTexture(const std::shared_ptr<Texture>& texture) override {
++				BlitOp& op = add(BlitKind::Mipmaps);
++				op.source = texture;
++			}
++		};
++	}
++}
+diff --git a/private-include/indium/deferred-render-encoder.private.hpp b/private-include/indium/deferred-render-encoder.private.hpp
+index 34664ba8e8ba0b965ecf321bfc3d0ab8fd5db63c..696b8008f4b640e4af4ec43c05e9b74a373f6398 100644
+--- a/private-include/indium/deferred-render-encoder.private.hpp
++++ b/private-include/indium/deferred-render-encoder.private.hpp
+@@ -207,6 +207,18 @@ namespace Indium {
+ 				auto cb = st->commandBuffer;
+ 				if (!_begun) { _begun = true; cb->deferredBegin(); }
+ 				Buffers* chunk = _rec.release();
++				if (!cb->replayAllowed()) {
++					// an encoder dropped after the commit (a Metal contract violation): the Vulkan command buffer is
++					// closed, so drop the chunk instead of recording into it, and balance the deferred count
++					releaseBuffers(std::unique_ptr<Buffers>(chunk));
++					if (last) {
++						cb->deferredEnd();
++						st.reset();
++					}
++					if (!last) { _rec = acquireBuffers(); _r = _rec.get(); }
++					else _r = nullptr;
++					return;
++				}
+ 				SubmitThread::post([st, cb, chunk, last]() mutable {
+ 					std::unique_ptr<Buffers> owned(chunk);
+ 					replay(*st, *owned, last);
+@@ -226,7 +238,12 @@ namespace Indium {
+ 				_r->ops.emplace_back(k);
+ 				return _r->ops.back();
+ 			}
+-			void addRef(Kind k, std::shared_ptr<void> ref, size_t a, size_t b) { Op& o = add(k); o.p = std::move(ref); o.n[0] = a; o.n[1] = b; }
++			// The op keeps the resource alive until the worker replays it; taking the reference
++			// straight from the caller's shared_ptr (the setters now take it by const reference)
++			// costs exactly one increment and no temporary, where the by-value form left an
++			// increment/decrement pair plus a store-to-load chain per forwarded bind.
++			template<class T>
++			void addRef(Kind k, const std::shared_ptr<T>& ref, size_t a, size_t b) { Op& o = add(k); o.p = ref; o.n[0] = a; o.n[1] = b; }
+ 
+ 		public:
+ 			DeferredRenderCommandEncoder(std::shared_ptr<PrivateCommandBuffer> cb, const RenderPassDescriptor& d):
+@@ -241,7 +258,7 @@ namespace Indium {
+ 				_state.reset();
+ 			}
+ 
+-			void setRenderPipelineState(std::shared_ptr<RenderPipelineState> s) override { addRef(Kind::SetPipeline, std::move(s), 0, 0); }
++			void setRenderPipelineState(const std::shared_ptr<RenderPipelineState>& s) override { addRef(Kind::SetPipeline, s, 0, 0); }
+ 			void setFrontFacingWinding(Winding w) override { add(Kind::FrontFacing).e1 = static_cast<uint32_t>(w); }
+ 			void setCullMode(CullMode m) override { add(Kind::CullMode).e1 = static_cast<uint32_t>(m); }
+ 			void setDepthBias(float bias, float slope, float clamp) override { Op& o = add(Kind::DepthBias); o.f[0] = bias; o.f[1] = slope; o.f[2] = clamp; }
+@@ -259,7 +276,7 @@ namespace Indium {
+ 			}
+ 			void setScissorRects(const std::vector<ScissorRect>& s) override { setScissorRects(s.data(), s.size()); }
+ 			void setBlendColor(float r, float g, float b, float a) override { Op& o = add(Kind::BlendColor); o.f[0] = r; o.f[1] = g; o.f[2] = b; o.f[3] = a; }
+-			void setDepthStencilState(std::shared_ptr<DepthStencilState> s) override { addRef(Kind::DepthStencil, std::move(s), 0, 0); }
++			void setDepthStencilState(const std::shared_ptr<DepthStencilState>& s) override { addRef(Kind::DepthStencil, s, 0, 0); }
+ 			void setTriangleFillMode(TriangleFillMode m) override { add(Kind::FillMode).e1 = static_cast<uint32_t>(m); }
+ 			void setStencilReferenceValue(uint32_t v) override { add(Kind::StencilRef).e1 = v; }
+ 			void setStencilReferenceValue(uint32_t front, uint32_t back) override { Op& o = add(Kind::StencilRefFB); o.e1 = front; o.e2 = back; }
+@@ -271,17 +288,17 @@ namespace Indium {
+ 			void drawPrimitives(PrimitiveType t, size_t start, size_t count, size_t instances) override { drawPrimitives(t, start, count, instances, 0); }
+ 			void drawPrimitives(PrimitiveType t, size_t start, size_t count) override { drawPrimitives(t, start, count, 1, 0); }
+ 
+-			void drawIndexedPrimitives(PrimitiveType t, size_t indexCount, IndexType it, std::shared_ptr<Buffer> indexBuffer, size_t indexBufferOffset,
++			void drawIndexedPrimitives(PrimitiveType t, size_t indexCount, IndexType it, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset,
+ 					size_t instanceCount, int64_t baseVertex, size_t baseInstance) override {
+ 				Op& o = add(Kind::DrawIdx);
+-				o.e1 = static_cast<uint32_t>(t); o.e2 = static_cast<uint32_t>(it); o.p = std::move(indexBuffer);
++				o.e1 = static_cast<uint32_t>(t); o.e2 = static_cast<uint32_t>(it); o.p = indexBuffer;
+ 				o.n[0] = indexCount; o.n[1] = indexBufferOffset; o.n[2] = instanceCount; o.n[3] = static_cast<size_t>(baseVertex); o.n[4] = baseInstance;
+ 			}
+-			void drawIndexedPrimitives(PrimitiveType t, size_t indexCount, IndexType it, std::shared_ptr<Buffer> b, size_t off, size_t instances) override {
+-				drawIndexedPrimitives(t, indexCount, it, std::move(b), off, instances, 0, 0);
++			void drawIndexedPrimitives(PrimitiveType t, size_t indexCount, IndexType it, const std::shared_ptr<Buffer>& b, size_t off, size_t instances) override {
++				drawIndexedPrimitives(t, indexCount, it, b, off, instances, 0, 0);
+ 			}
+-			void drawIndexedPrimitives(PrimitiveType t, size_t indexCount, IndexType it, std::shared_ptr<Buffer> b, size_t off) override {
+-				drawIndexedPrimitives(t, indexCount, it, std::move(b), off, 1, 0, 0);
++			void drawIndexedPrimitives(PrimitiveType t, size_t indexCount, IndexType it, const std::shared_ptr<Buffer>& b, size_t off) override {
++				drawIndexedPrimitives(t, indexCount, it, b, off, 1, 0, 0);
+ 			}
+ 
+ 			void setVertexBytes(const void* bytes, size_t length, size_t index) override {
+@@ -289,14 +306,14 @@ namespace Indium {
+ 				const auto* p = static_cast<const uint8_t*>(bytes);
+ 				_r->bytes.insert(_r->bytes.end(), p, p + length);
+ 			}
+-			void setVertexBuffer(std::shared_ptr<Buffer> b, size_t offset, size_t index) override { addRef(Kind::VBuffer, std::move(b), offset, index); }
++			void setVertexBuffer(const std::shared_ptr<Buffer>& b, size_t offset, size_t index) override { addRef(Kind::VBuffer, b, offset, index); }
+ 			void setVertexBuffers(const std::vector<std::shared_ptr<Buffer>>& b, const std::vector<size_t>& o, Range<size_t> r) override {
+ 				for (size_t i = 0; i < r.length; ++i) addRef(Kind::VBuffer, b[i], o[i], r.start + i);
+ 			}
+ 			void setVertexBufferOffset(size_t offset, size_t index) override { Op& o = add(Kind::VBufferOffset); o.n[0] = offset; o.n[1] = index; }
+-			void setVertexSamplerState(std::shared_ptr<SamplerState> s, size_t index) override { addRef(Kind::VSampler, std::move(s), index, 0); }
+-			void setVertexSamplerState(std::shared_ptr<SamplerState> s, float lo, float hi, size_t index) override {
+-				Op& o = add(Kind::VSamplerClamp); o.p = std::move(s); o.f[0] = lo; o.f[1] = hi; o.n[0] = index;
++			void setVertexSamplerState(const std::shared_ptr<SamplerState>& s, size_t index) override { addRef(Kind::VSampler, s, index, 0); }
++			void setVertexSamplerState(const std::shared_ptr<SamplerState>& s, float lo, float hi, size_t index) override {
++				Op& o = add(Kind::VSamplerClamp); o.p = s; o.f[0] = lo; o.f[1] = hi; o.n[0] = index;
+ 			}
+ 			void setVertexSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& s, Range<size_t> r) override {
+ 				for (size_t i = 0; i < r.length; ++i) setVertexSamplerState(s[i], r.start + i);
+@@ -304,7 +321,7 @@ namespace Indium {
+ 			void setVertexSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& s, const std::vector<float>& lo, const std::vector<float>& hi, Range<size_t> r) override {
+ 				for (size_t i = 0; i < r.length; ++i) setVertexSamplerState(s[i], lo[i], hi[i], r.start + i);
+ 			}
+-			void setVertexTexture(std::shared_ptr<Texture> t, size_t index) override { addRef(Kind::VTexture, std::move(t), index, 0); }
++			void setVertexTexture(const std::shared_ptr<Texture>& t, size_t index) override { addRef(Kind::VTexture, t, index, 0); }
+ 			void setVertexTextures(const std::vector<std::shared_ptr<Texture>>& t, Range<size_t> r) override {
+ 				for (size_t i = 0; i < r.length; ++i) addRef(Kind::VTexture, t[i], r.start + i, 0);
+ 			}
+@@ -314,14 +331,14 @@ namespace Indium {
+ 				const auto* p = static_cast<const uint8_t*>(bytes);
+ 				_r->bytes.insert(_r->bytes.end(), p, p + length);
+ 			}
+-			void setFragmentBuffer(std::shared_ptr<Buffer> b, size_t offset, size_t index) override { addRef(Kind::FBuffer, std::move(b), offset, index); }
++			void setFragmentBuffer(const std::shared_ptr<Buffer>& b, size_t offset, size_t index) override { addRef(Kind::FBuffer, b, offset, index); }
+ 			void setFragmentBuffers(const std::vector<std::shared_ptr<Buffer>>& b, const std::vector<size_t>& o, Range<size_t> r) override {
+ 				for (size_t i = 0; i < r.length; ++i) addRef(Kind::FBuffer, b[i], o[i], r.start + i);
+ 			}
+ 			void setFragmentBufferOffset(size_t offset, size_t index) override { Op& o = add(Kind::FBufferOffset); o.n[0] = offset; o.n[1] = index; }
+-			void setFragmentSamplerState(std::shared_ptr<SamplerState> s, size_t index) override { addRef(Kind::FSampler, std::move(s), index, 0); }
+-			void setFragmentSamplerState(std::shared_ptr<SamplerState> s, float lo, float hi, size_t index) override {
+-				Op& o = add(Kind::FSamplerClamp); o.p = std::move(s); o.f[0] = lo; o.f[1] = hi; o.n[0] = index;
++			void setFragmentSamplerState(const std::shared_ptr<SamplerState>& s, size_t index) override { addRef(Kind::FSampler, s, index, 0); }
++			void setFragmentSamplerState(const std::shared_ptr<SamplerState>& s, float lo, float hi, size_t index) override {
++				Op& o = add(Kind::FSamplerClamp); o.p = s; o.f[0] = lo; o.f[1] = hi; o.n[0] = index;
+ 			}
+ 			void setFragmentSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& s, Range<size_t> r) override {
+ 				for (size_t i = 0; i < r.length; ++i) setFragmentSamplerState(s[i], r.start + i);
+@@ -329,7 +346,7 @@ namespace Indium {
+ 			void setFragmentSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& s, const std::vector<float>& lo, const std::vector<float>& hi, Range<size_t> r) override {
+ 				for (size_t i = 0; i < r.length; ++i) setFragmentSamplerState(s[i], lo[i], hi[i], r.start + i);
+ 			}
+-			void setFragmentTexture(std::shared_ptr<Texture> t, size_t index) override { addRef(Kind::FTexture, std::move(t), index, 0); }
++			void setFragmentTexture(const std::shared_ptr<Texture>& t, size_t index) override { addRef(Kind::FTexture, t, index, 0); }
+ 			void setFragmentTextures(std::vector<std::shared_ptr<Texture>>& t, Range<size_t> r) override {
+ 				for (size_t i = 0; i < r.length; ++i) addRef(Kind::FTexture, t[i], r.start + i, 0);
+ 			}
+diff --git a/private-include/indium/render-command-encoder.private.hpp b/private-include/indium/render-command-encoder.private.hpp
+index 6cbea433906f466b91114cfea11ed1ac88a70e8f..2f670e9602920839c72f20d30a185b2da6a90085 100644
+--- a/private-include/indium/render-command-encoder.private.hpp
++++ b/private-include/indium/render-command-encoder.private.hpp
+@@ -66,7 +66,7 @@ namespace Indium {
+         }
+ 
+ 		virtual void memoryBarrier(size_t scope, RenderStages after, RenderStages before) override;
+-		virtual void setRenderPipelineState(std::shared_ptr<RenderPipelineState> renderPipelineState) override;
++		virtual void setRenderPipelineState(const std::shared_ptr<RenderPipelineState>& renderPipelineState) override;
+ 		virtual void setFrontFacingWinding(Winding frontFaceWinding) override;
+ 		virtual void setCullMode(CullMode cullMode) override;
+ 		virtual void setDepthBias(float depthBias, float slopeScale, float clamp) override;
+@@ -78,7 +78,7 @@ namespace Indium {
+ 		virtual void setScissorRects(const ScissorRect* scissorRects, size_t count) override;
+ 		virtual void setScissorRects(const std::vector<ScissorRect>& scissorRects) override;
+ 		virtual void setBlendColor(float red, float green, float blue, float alpha) override;
+-		virtual void setDepthStencilState(std::shared_ptr<DepthStencilState> state) override;
++		virtual void setDepthStencilState(const std::shared_ptr<DepthStencilState>& state) override;
+ 		virtual void setTriangleFillMode(TriangleFillMode triangleFillMode) override;
+ 		virtual void setStencilReferenceValue(uint32_t value) override;
+ 		virtual void setStencilReferenceValue(uint32_t front, uint32_t back) override;
+@@ -88,30 +88,30 @@ namespace Indium {
+ 		virtual void drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount) override;
+ 		virtual void drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount) override;
+ 
+-		virtual void drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, std::shared_ptr<Buffer> indexBuffer, size_t indexBufferOffset, size_t instanceCount, int64_t baseVertex, size_t baseInstance) override;
+-		virtual void drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, std::shared_ptr<Buffer> indexBuffer, size_t indexBufferOffset, size_t instanceCount) override;
+-		virtual void drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, std::shared_ptr<Buffer> indexBuffer, size_t indexBufferOffset) override;
++		virtual void drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset, size_t instanceCount, int64_t baseVertex, size_t baseInstance) override;
++		virtual void drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset, size_t instanceCount) override;
++		virtual void drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset) override;
+ 
+ 		virtual void setVertexBytes(const void* bytes, size_t length, size_t index) override;
+-		virtual void setVertexBuffer(std::shared_ptr<Buffer> buffer, size_t offset, size_t index) override;
++		virtual void setVertexBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) override;
+ 		virtual void setVertexBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) override;
+ 		virtual void setVertexBufferOffset(size_t offset, size_t index) override;
+-		virtual void setVertexSamplerState(std::shared_ptr<SamplerState> state, size_t index) override;
+-		virtual void setVertexSamplerState(std::shared_ptr<SamplerState> state, float lodMinClamp, float lodMaxClamp, size_t index) override;
++		virtual void setVertexSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) override;
++		virtual void setVertexSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) override;
+ 		virtual void setVertexSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) override;
+ 		virtual void setVertexSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) override;
+-		virtual void setVertexTexture(std::shared_ptr<Texture> texture, size_t index) override;
++		virtual void setVertexTexture(const std::shared_ptr<Texture>& texture, size_t index) override;
+ 		virtual void setVertexTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) override;
+ 
+ 		virtual void setFragmentBytes(const void* bytes, size_t length, size_t index) override;
+-		virtual void setFragmentBuffer(std::shared_ptr<Buffer> buffer, size_t offset, size_t index) override;
++		virtual void setFragmentBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) override;
+ 		virtual void setFragmentBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) override;
+ 		virtual void setFragmentBufferOffset(size_t offset, size_t index) override;
+-		virtual void setFragmentSamplerState(std::shared_ptr<SamplerState> state, size_t index) override;
+-		virtual void setFragmentSamplerState(std::shared_ptr<SamplerState> state, float lodMinClamp, float lodMaxClamp, size_t index) override;
++		virtual void setFragmentSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) override;
++		virtual void setFragmentSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) override;
+ 		virtual void setFragmentSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) override;
+ 		virtual void setFragmentSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) override;
+-		virtual void setFragmentTexture(std::shared_ptr<Texture> texture, size_t index) override;
++		virtual void setFragmentTexture(const std::shared_ptr<Texture>& texture, size_t index) override;
+ 		virtual void setFragmentTextures(std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) override;
+ 
+ 		virtual void useResource(std::shared_ptr<Resource> resource, ResourceUsage usage, RenderStages stages) override;
+diff --git a/private-include/indium/submit-thread.private.hpp b/private-include/indium/submit-thread.private.hpp
+index 28f8713f8867caeb14fec02a84707a1c5410935f..57b6ffa1cbba63422b65d8bcd499c7fbc61c79ab 100644
+--- a/private-include/indium/submit-thread.private.hpp
++++ b/private-include/indium/submit-thread.private.hpp
+@@ -10,6 +10,8 @@
+ // pending commit. Opt-in: guest flag file /tmp/metal-submit-thread (checked once) enables it; the A/B showed no gain, so submission stays synchronous.
+ // Header-only with function-local statics: no class gains a member.
+ 
++#include <indium/waits.private.hpp>
++
+ #include <condition_variable>
+ #include <deque>
+ #include <functional>
+@@ -29,6 +31,27 @@ namespace Indium {
+ 			const bool enabled = access("/tmp/metal-submit-thread", F_OK) == 0;
+ 		};
+ 
++		// One-shot completion token for a queued task: the worker signals it at the end of the task, so a caller that
++		// only has to wait for *its own* commit (the present dispatch it just queued) does not wait for the tasks that
++		// were queued after it. The token must outlive the task, which the waiting caller guarantees.
++		struct Token {
++			std::mutex mutex;
++			std::condition_variable condvar;
++			bool done = false;
++			void signal() {
++				{
++					std::lock_guard<std::mutex> lock(mutex);
++					done = true;
++				}
++				condvar.notify_all();
++			}
++			// blocks until the task carrying this token has finished (counting the block under `site`)
++			void wait(const char* site) {
++				std::unique_lock<std::mutex> lock(mutex);
++				Waits::blockOn(site, condvar, lock, [this] { return done; });
++			}
++		};
++
+ 		inline State& state() {
+ 			static State* instance = new State;
+ 			return *instance;
+@@ -126,11 +149,11 @@ namespace Indium {
+ 		}
+ 
+ 		// block until every task queued so far has finished (no-op on the worker itself)
+-		inline void drain() {
++		inline void drain(const char* site = "drain") {
+ 			auto& s = state();
+ 			if (onWorker()) return;
+ 			std::unique_lock<std::mutex> lock(s.mutex);
+-			s.idle.wait(lock, [&] { return s.queue.empty() && s.active == 0; });
++			Waits::blockOn(site, s.idle, lock, [&] { return s.queue.empty() && s.active == 0; });
+ 		}
+ 	}
+ }
+diff --git a/private-include/indium/waits.private.hpp b/private-include/indium/waits.private.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e27d4ce79cbe1184e661ece58140393b6e0c44e
+--- /dev/null
++++ b/private-include/indium/waits.private.hpp
+@@ -0,0 +1,145 @@
++#pragma once
++
++// Wait-site counters.
++//
++// The main thread's frame budget is spent partly on blocking in our own hand-offs (the submit worker's drain, the
++// deferred-encoder sync, texture uploads) and in the compositor's drawable hand-out. A sample profile cannot attribute
++// that time (the blocked PC is inside a futex helper), so every wait site counts how often the calling thread *actually
++// blocked* and how long, and appends a summary to the guest's /tmp/metal-trace.log every 5 s.
++//
++// Everything here is always compiled in; the counters are only active when /tmp/metal-debug-waits exists when the
++// process starts (checked once). Disabled, each site costs one predictable branch: a call site must establish that it
++// is about to block (a false predicate under the lock, a free-drawable check) before it constructs a Block, and that
++// check is the only work done when the flag is absent.
++//
++// Header-only: the counter state is per dylib (each library writes its own summary), so no class gains a member. The
++// functions are declared hidden: an inline function's static locals are otherwise exported as weak definitions (even
++// under -fvisibility-inlines-hidden), and dyld coalesces those across images, so libindium and QuartzCore would share
++// one copy -- harmless only while both images were built from the same version of this header. Hidden keeps the state
++// in each image, as documented.
++//
++// Flag file pitfall (why a match can show no waits lines although the file "exists"): the guest /tmp is
++// ~/.darling/private/tmp *inside Darling's overlay mount*, i.e. the host path is the overlay's upper directory. A file
++// created there from the host while the Darling namespace is running is not guaranteed to be visible to guest
++// processes: once a guest process has looked the name up and got ENOENT, the overlay caches the negative entry and
++// keeps answering ENOENT. Create flag files from inside the guest (`darling shell touch /tmp/metal-debug-waits`) or
++// while Darling is shut down. When the counters are on, the first check writes a "waits enabled" line, so its absence
++// from /tmp/metal-trace.log means the flag was not seen.
++
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <map>
++#include <mutex>
++#include <string>
++#include <dlfcn.h>
++#include <time.h>
++#include <unistd.h>
++
++#define INDIUM_WAITS_LOCAL __attribute__((visibility("hidden")))
++
++namespace Indium {
++	namespace Waits {
++		// The summaries append to the guest's /tmp/metal-trace.log like the other diagnostics; DARLING_WAITS_LOG
++		// overrides the path so the host-side test does not append to the runtime's log. Only read when the counters
++		// are on (i.e. from the dump path).
++		INDIUM_WAITS_LOCAL inline const char* logPath() {
++			static const char* path = []() -> const char* {
++				const char* override = getenv("DARLING_WAITS_LOG");
++				return override && *override ? override : "/tmp/metal-trace.log";
++			}();
++			return path;
++		}
++
++		// Guest flag file, read once per process (per image) at the first wait site that is reached. When it is on, that
++		// first check appends one "waits enabled" line naming the image, so a match log proves the path is live even if
++		// no site ever blocks.
++		INDIUM_WAITS_LOCAL inline bool readEnabled() {
++			if (access("/tmp/metal-debug-waits", F_OK) != 0) return false;
++			Dl_info info {};
++			const char* image = dladdr(reinterpret_cast<void*>(&readEnabled), &info) && info.dli_fname ? info.dli_fname : "?";
++			if (FILE* log = fopen(logPath(), "a")) {
++				fprintf(log, "waits enabled@%ld: pid=%d image=%s\n", (long) time(nullptr), (int) getpid(), image);
++				fclose(log);
++			}
++			return true;
++		}
++
++		INDIUM_WAITS_LOCAL inline bool enabled() {
++			static const bool value = readEnabled();
++			return value;
++		}
++
++		// Monotonic nanoseconds. steady_clock is what the rest of Indium uses (libc++ maps it to CLOCK_UPTIME_RAW, i.e.
++		// mach_absolute_time, on Darwin); clock_gettime(CLOCK_MONOTONIC) is wall-clock-derived in Darwin's libc
++		// (gettimeofday minus the boot time, with a kern.boottime sysctl fallback), so it is neither monotonic nor cheap
++		// under Darling.
++		INDIUM_WAITS_LOCAL inline uint64_t now() {
++			return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++				std::chrono::steady_clock::now().time_since_epoch()).count());
++		}
++
++		INDIUM_WAITS_LOCAL inline void record(const char* site, uint64_t nanoseconds) {
++			struct Stat { uint64_t blocks = 0, sum = 0, max = 0; };
++			static std::mutex lock;
++			static std::map<std::string, Stat> stats;
++			static time_t last = 0;
++			std::lock_guard<std::mutex> guard(lock);
++			Stat& stat = stats[site];
++			++stat.blocks;
++			stat.sum += nanoseconds;
++			if (nanoseconds > stat.max) stat.max = nanoseconds;
++			time_t now = time(nullptr);
++			if (now - last >= 5) {
++				last = now;
++				if (FILE* log = fopen(logPath(), "a")) {
++					fprintf(log, "waits@%ld:", (long) now);
++					for (auto& entry: stats) {
++						fprintf(log, " %s[n=%llu sum=%.1fus max=%.1fus]", entry.first.c_str(),
++							(unsigned long long) entry.second.blocks, entry.second.sum / 1000.0, entry.second.max / 1000.0);
++					}
++					fprintf(log, "\n");
++					fclose(log);
++				}
++				stats.clear();
++			}
++		}
++
++		// One blocking episode of `site`. The constructor checks the flag and the destructor records (a no-op when the
++		// counter is off). Use it around a wait that is known to block; blockOn()/blockOnLock() do that check for the
++		// sites where the caller cannot know in advance.
++		struct INDIUM_WAITS_LOCAL Block {
++			const char* site;
++			uint64_t start = 0;
++			explicit Block(const char* site_): site(site_) { if (enabled()) start = now(); }
++			~Block() { if (start != 0) record(site, now() - start); }
++		};
++
++		// Wait for `predicate` on `condvar`, counting the block only when the predicate is already false at the call
++		// (i.e. the wait really has to sleep). The predicate is re-checked by the wait itself, so both paths are safe.
++		template<class Predicate>
++		INDIUM_WAITS_LOCAL inline void blockOn(const char* site, std::condition_variable& condvar, std::unique_lock<std::mutex>& lock, Predicate predicate) {
++			if (!enabled() || predicate()) {
++				condvar.wait(lock, predicate);
++				return;
++			}
++			Block block(site);
++			condvar.wait(lock, predicate);
++		}
++
++		// Lock `mutex`, counting the block only when it is contended at the time of the call. try_lock only runs when
++		// the flag is on, so the disabled cost is the same single branch.
++		INDIUM_WAITS_LOCAL inline void blockOnLock(const char* site, std::mutex& mutex) {
++			if (!enabled()) {
++				mutex.lock();
++				return;
++			}
++			if (mutex.try_lock()) return;
++			Block block(site);
++			mutex.lock();
++		}
++	}
++}
+diff --git a/src/indium/command-buffer.cpp b/src/indium/command-buffer.cpp
+index 02833160f900b84dc62e50c08811344ab7a1acd1..46a4f724cf224f3054f141d10223f08139db9aa0 100644
+--- a/src/indium/command-buffer.cpp
++++ b/src/indium/command-buffer.cpp
+@@ -2,6 +2,7 @@
+ #include <indium/gpu-timing.private.hpp>
+ #include <indium/submit-batch.private.hpp>
+ #include <indium/deferred-render-encoder.private.hpp>
++#include <indium/deferred-blit-encoder.private.hpp>
+ #include <indium/command-buffer.private.hpp>
+ #include <indium/command-queue.private.hpp>
+ #include <indium/device.private.hpp>
+@@ -132,10 +133,36 @@ std::shared_ptr<Indium::Device> Indium::PrivateCommandBuffer::device() {
+ 	return _privateDevice;
+ };
+ 
++namespace {
++// OFF by default (round-3 behaviour: the creating thread leases the Vulkan command buffer in the constructor). Guest
++// flag file /tmp/metal-worker-lease (checked once per process, so the constructor and every later recorder agree)
++// makes the lease lazy: the thread that first records leases it, which with deferred encoding is the submit worker.
++// Round 4 had this on unconditionally; that round regressed in matches, so it is an opt-in experiment now.
++bool workerLeaseEnabled() {
++	static const bool value = access("/tmp/metal-worker-lease", F_OK) == 0;
++	return value;
++}
++}
++
+ Indium::PrivateCommandBuffer::PrivateCommandBuffer(std::shared_ptr<PrivateCommandQueue> commandQueue):
+ 	_privateCommandQueue(commandQueue)
+ {
+ 	_privateDevice = _privateCommandQueue->privateDevice();
++	// Default: lease now, on the creating thread. With /tmp/metal-worker-lease the Vulkan command buffer (pool reset,
++	// allocation, begin) is leased lazily by the thread that first records into it (see ensureRecordingStarted()).
++	if (!workerLeaseEnabled()) leaseRecording();
++};
++
++// Only called with /tmp/metal-worker-lease (callers test workerLeaseEnabled() first; without the flag the
++// constructor has already leased).
++void Indium::PrivateCommandBuffer::ensureRecordingStarted() {
++	std::scoped_lock lock(_mutex);
++	if (_commandBuffer) return;
++	leaseRecording();
++};
++
++// The lease itself; runs in the constructor or under _mutex in ensureRecordingStarted().
++void Indium::PrivateCommandBuffer::leaseRecording() {
+ 	// A pool is exclusively leased through recording and GPU completion.
+ 	// Freeing another buffer from the same pool can otherwise race recording.
+ 	_recordingPool = _privateCommandQueue->acquireCommandPool(_commandBuffer);
+@@ -168,7 +195,8 @@ struct EncoderRetirement {
+     VkCommandBuffer buffer;
+     void operator()() {
+         encoders.clear();
+-        queue->releaseCommandPool(pool, buffer);
++        // a command buffer that never recorded (created and dropped without an encoder) leased no pool
++        if (pool) queue->releaseCommandPool(pool, buffer);
+         queue.reset();
+     }
+ };
+@@ -180,12 +208,28 @@ static Indium::RetirementQueue<EncoderRetirement>& encoderRetirementQueue() {
+ namespace Indium {
+ void finishCommandRetirement() { encoderRetirementQueue().shutdown(); }
+ }
++namespace {
++// Live experiment (guest flag, re-read every 256 command buffers like the async-encode flag):
++// /tmp/metal-retire-tiny makes the tiny buffers take the worker path too, i.e. the encoder
++// destructors and the command-pool release run on the retirement thread instead of the glyph
++// thread that released the MTLCommandBuffer. Only the *cost* is in question here - the handoff is
++// the same one heavy buffers already use, the queue's contract is completed GPU work (and an
++// unsubmitted buffer holds no GPU work), and a full queue still falls back to the inline release -
++// so the flag is the measurement, and the default stays the measured-cheaper inline release.
++bool retireTinyBuffers() {
++    static std::atomic<unsigned> calls { 0 };
++    static std::atomic<bool> value { false };
++    if ((calls.fetch_add(1, std::memory_order_relaxed) & 255) == 0)
++        value.store(access("/tmp/metal-retire-tiny", F_OK) == 0, std::memory_order_relaxed);
++    return value.load(std::memory_order_relaxed);
++}
++}
+ Indium::PrivateCommandBuffer::~PrivateCommandBuffer() {
+     // Submitted buffers are held by the completion callback until GPU work and
+     // user completion handlers finish. Unsubmitted buffers have no GPU users.
+     // Tiny buffers cost less to release directly than to signal a Darwin
+     // condition variable and wake another worker through Darling's server.
+-    bool heavy = _commandEncoders.size() >= 4;
++    bool heavy = _commandEncoders.size() >= 4 || retireTinyBuffers();
+     if (!heavy) {
+         for (const auto& encoder : _commandEncoders) {
+             auto* render = dynamic_cast<PrivateRenderCommandEncoder*>(encoder.get());
+@@ -197,6 +241,7 @@ Indium::PrivateCommandBuffer::~PrivateCommandBuffer() {
+ };
+ 
+ std::shared_ptr<Indium::PrivateRenderCommandEncoder> Indium::PrivateCommandBuffer::renderCommandEncoderNow(const RenderPassDescriptor& descriptor) {
++	if (workerLeaseEnabled()) ensureRecordingStarted();
+ 	auto encoder = std::make_shared<Indium::PrivateRenderCommandEncoder>(shared_from_this(), descriptor);
+ 	{
+ 		std::scoped_lock lock(_mutex);
+@@ -205,6 +250,31 @@ std::shared_ptr<Indium::PrivateRenderCommandEncoder> Indium::PrivateCommandBuffe
+ 	return encoder;
+ };
+ 
++std::shared_ptr<Indium::PrivateBlitCommandEncoder> Indium::PrivateCommandBuffer::blitCommandEncoderNow() {
++	return blitCommandEncoderNow(BlitPassDescriptor {});
++};
++
++// Creates the real blit encoder on whichever thread replays the deferred op list (see deferred-blit-encoder.private.hpp).
++std::shared_ptr<Indium::PrivateBlitCommandEncoder> Indium::PrivateCommandBuffer::blitCommandEncoderNow(const BlitPassDescriptor& descriptor) {
++	if (workerLeaseEnabled()) ensureRecordingStarted();
++	auto encoder = std::make_shared<Indium::PrivateBlitCommandEncoder>(shared_from_this(), descriptor);
++	{
++		std::scoped_lock lock(_mutex);
++		_commandEncoders.push_back(encoder);
++	}
++	return encoder;
++};
++
++std::shared_ptr<Indium::PrivateComputeCommandEncoder> Indium::PrivateCommandBuffer::computeCommandEncoderNow(const ComputePassDescriptor& descriptor) {
++	if (workerLeaseEnabled()) ensureRecordingStarted();
++	auto encoder = std::make_shared<Indium::PrivateComputeCommandEncoder>(shared_from_this(), descriptor);
++	{
++		std::scoped_lock lock(_mutex);
++		_commandEncoders.push_back(encoder);
++	}
++	return encoder;
++};
++
+ void Indium::PrivateCommandBuffer::deferredBegin() {
+ 	std::lock_guard<std::mutex> lock(_deferredMutex);
+ 	++_deferredPending;
+@@ -220,7 +290,7 @@ void Indium::PrivateCommandBuffer::deferredEnd() {
+ 
+ void Indium::PrivateCommandBuffer::waitDeferred() {
+ 	std::unique_lock<std::mutex> lock(_deferredMutex);
+-	_deferredCondvar.wait(lock, [this] { return _deferredPending == 0; });
++	Waits::blockOn("waitDeferred", _deferredCondvar, lock, [this] { return _deferredPending == 0; });
+ }
+ 
+ std::shared_ptr<Indium::RenderCommandEncoder> Indium::PrivateCommandBuffer::renderCommandEncoder(const RenderPassDescriptor& descriptor) {
+@@ -235,6 +305,9 @@ std::shared_ptr<Indium::RenderCommandEncoder> Indium::PrivateCommandBuffer::rend
+ };
+ 
+ std::shared_ptr<Indium::BlitCommandEncoder> Indium::PrivateCommandBuffer::blitCommandEncoder() {
++	// the opt-in flag is tested first: AsyncEncode::enabled() bumps a shared call counter (and re-reads its flag files
++	// every 256 calls), which the default path must not pay or perturb
++	if (AsyncEncode::deferBlitEnabled() && AsyncEncode::enabled()) return blitCommandEncoder(BlitPassDescriptor {});
+ 	waitDeferred(); // never record into the Vulkan command buffer while deferred render encoders are being replayed
+ 	auto encoder = std::make_shared<Indium::PrivateBlitCommandEncoder>(shared_from_this());
+ 	{
+@@ -245,6 +318,15 @@ std::shared_ptr<Indium::BlitCommandEncoder> Indium::PrivateCommandBuffer::blitCo
+ };
+ 
+ std::shared_ptr<Indium::BlitCommandEncoder> Indium::PrivateCommandBuffer::blitCommandEncoder(const BlitPassDescriptor& descriptor) {
++	if (AsyncEncode::deferBlitEnabled() && AsyncEncode::enabled()) {
++		// records on the caller, replays on the ordered worker: no wait, no vkCmd* on the game's thread
++		auto encoder = std::make_shared<AsyncEncode::DeferredBlitCommandEncoder>(shared_from_this(), descriptor);
++		{
++			std::scoped_lock lock(_mutex);
++			_commandEncoders.push_back(encoder);
++		}
++		return encoder;
++	}
+ 	waitDeferred(); // never record into the Vulkan command buffer while deferred render encoders are being replayed
+ 	auto encoder = std::make_shared<Indium::PrivateBlitCommandEncoder>(shared_from_this(), descriptor);
+ 	{
+@@ -425,6 +507,13 @@ void Indium::flushPendingSubmits() {
+ 	auto& state = submitBatchState();
+ 	std::shared_ptr<Indium::PrivateDevice> device = state.device;   // set under the queue mutex by the first batched commit
+ 	if (!device) return;
++	// runs on the game thread (waitUntilCompleted) and on the upload worker; the counter attributes blocks to their caller.
++	if (Waits::enabled() && !SubmitThread::onWorker()) {
++		Waits::blockOnLock("queueMutex", device->graphicsQueueMutex());
++		std::unique_lock<std::mutex> queueLock(device->graphicsQueueMutex(), std::adopt_lock);
++		flushSubmitBatchLocked();
++		return;
++	}
+ 	std::unique_lock<std::mutex> queueLock(device->graphicsQueueMutex());
+ 	flushSubmitBatchLocked();
+ }
+@@ -438,6 +527,14 @@ void refreshBindingReuse() {
+     if ((calls.fetch_add(1,std::memory_order_relaxed) & 63)==0)
+         bindingReuse.store(access("/tmp/metal-no-binding-reuse",F_OK)!=0,std::memory_order_relaxed);
+ }
++// OFF by default (round-3 behaviour: a presenting commit waits for the whole worker queue with drain()). Guest flag file
++// /tmp/metal-present-dispatch-wait (checked once per process) makes the frame-end sync narrower: the caller waits only
++// until this commit's own task has run (its present dispatch, and by FIFO order every replay queued before it), not for
++// tasks queued after it. Round 4 had this on by default; that round regressed in matches, so it is opt-in now.
++bool presentDispatchWaitEnabled() {
++	static const bool value = access("/tmp/metal-present-dispatch-wait", F_OK) == 0;
++	return value;
++}
+ }
+ bool Indium::bindingReuseEnabled() {return bindingReuse.load(std::memory_order_relaxed);}
+ 
+@@ -450,23 +547,44 @@ void Indium::PrivateCommandBuffer::commit() {
+ 		auto self = shared_from_this();
+ 		// read on the calling thread: the worker's commit consumes the list
+ 		const bool presents = !_drawablesToPresent.empty();
+-		SubmitThread::post([self]() {
+-			AsyncEncode::PoolScope pool;
+-			self->commit();
+-		});
+ 		// Frame-end sync: the present is queued to the main queue by the worker's commit. The game pumps its run loop
+ 		// right after this call, so let the worker catch up first (it ran in parallel during the frame, the wait is its
+ 		// remaining lag); otherwise the present misses this pump and is shown one frame late, sometimes two per pump.
+ 		// Guest flag file /tmp/metal-async-no-frame-sync disables it for A/B runs.
++		if (presents && presentDispatchWaitEnabled() && access("/tmp/metal-async-no-frame-sync", F_OK) != 0) {
++			// Opt-in narrow wait (/tmp/metal-present-dispatch-wait): this commit's task signals the token when it is
++			// done, i.e. when the present dispatch (and, because the worker is FIFO, every replay queued before it) has
++			// happened. Waiting for the token instead of the queue's idle state does not block on later tasks.
++			SubmitThread::Token token;
++			SubmitThread::post([self, &token]() {
++				struct Signal {
++					SubmitThread::Token* token;
++					~Signal() { token->signal(); }
++				} signal { &token };
++				AsyncEncode::PoolScope pool;
++				self->commit();
++			});
++			token.wait("presentDispatchWait");
++			return;
++		}
++		// Default (round 3): post first, then check the flag file and wait for the whole worker queue.
++		SubmitThread::post([self]() {
++			AsyncEncode::PoolScope pool;
++			self->commit();
++		});
+ 		if (presents && access("/tmp/metal-async-no-frame-sync", F_OK) != 0) {
+-			SubmitThread::drain();
++			SubmitThread::drain("drain@commit");
+ 		}
+ 		return;
+ 	}
+ 	auto* frameSample = beginFrameIntervalSample(!_drawablesToPresent.empty());
++	// with /tmp/metal-worker-lease the commit is the last recorder of this command buffer, so it leases it when nothing
++	// did before (empty buffer); by default the constructor has leased it
++	if (workerLeaseEnabled()) ensureRecordingStarted();
+ 	std::unique_lock lock(_mutex);
+ 
+ 	_committed = true;
++	_committedAtomic.store(true, std::memory_order_release);
+ 
+ 	for (const auto& encoder: _commandEncoders) {
+ 		if (auto renderEncoder = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(encoder)) {
+@@ -793,14 +911,12 @@ void Indium::PrivateCommandBuffer::addCompletedHandler(std::function<void(std::s
+ };
+ 
+ void Indium::PrivateCommandBuffer::waitUntilCompleted() {
+-	SubmitThread::drain(); // a commit posted to the worker has not necessarily been submitted yet
++	SubmitThread::drain("drain@waitUntilCompleted"); // a commit posted to the worker has not necessarily been submitted yet
+ 	Indium::flushPendingSubmits();
+ 	// diagnostic counter (guest /tmp/metal-debug-timing flag): the calling thread blocks until the GPU has finished this buffer
+ 	const auto waitStart = std::chrono::steady_clock::now();
+ 	std::unique_lock lock(_mutex);
+ 
+-	while (!_completed) {
+-		_completedCondvar.wait(lock);
+-	}
++	Waits::blockOn("waitUntilCompleted", _completedCondvar, lock, [this] { return _completed; });
+ 	Indium::count("waitUntilCompletedMicroseconds", std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - waitStart).count());
+ };
+diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+index 5bc9aade058932922496073ce8c9b8283b123d04..70c4a1583672d20a34679f9be6661d6b98ced69e 100644
+--- a/src/indium/device.cpp
++++ b/src/indium/device.cpp
+@@ -14,10 +14,12 @@
+ 
+ #include <iridium/iridium.hpp>
+ 
++#include <algorithm>
+ #include <set>
+ #include <stdexcept>
+ #include <thread>
+ #include <unordered_set>
++#include <utility>
+ 
+ #include <cstring>
+ #include <vector>
+@@ -41,6 +43,15 @@ void Indium::initGlobalDeviceList() {
+ 		return;
+ 	}
+ 
++	// A VkDevice is created (and its driver initialized) for every supported physical device below, and
++	// createSystemDefaultDevice() takes the first entry. Software devices (lavapipe) can be skipped -- a VkDevice on
++	// one of them starts its rasterizer pool (nproc llvmpipe threads, idle for a whole match) and the loader may order
++	// it first. Only skip them while some other supported device exists. OFF by default (round-3 behaviour: a device is
++	// created for every supported device, in the loader's order); guest flag file /tmp/metal-skip-cpu-devices turns the
++	// skip on. It is read here, at load time, because this list is built once.
++	const bool skipCPUDevices = access("/tmp/metal-skip-cpu-devices", F_OK) == 0;
++	std::vector<std::pair<VkPhysicalDevice, VkPhysicalDeviceType>> candidates;
++
+ 	for (auto&& device: physicalDevices) {
+ 		VkPhysicalDeviceProperties props;
+ 		DynamicVK::vkGetPhysicalDeviceProperties(device, &props);
+@@ -73,7 +84,18 @@ void Indium::initGlobalDeviceList() {
+ 			continue;
+ 		}
+ 
+-		globalDeviceList.push_back(std::make_shared<PrivateDevice>(std::move(device)));
++		candidates.emplace_back(device, props.deviceType);
++	}
++
++	const bool haveHardwareDevice = skipCPUDevices && std::any_of(candidates.begin(), candidates.end(), [](const auto& candidate) {
++		return candidate.second != VK_PHYSICAL_DEVICE_TYPE_CPU;
++	});
++
++	for (auto&& candidate: candidates) {
++		if (haveHardwareDevice && candidate.second == VK_PHYSICAL_DEVICE_TYPE_CPU) {
++			continue;
++		}
++		globalDeviceList.push_back(std::make_shared<PrivateDevice>(std::move(candidate.first)));
+ 	}
+ };
+ 
+diff --git a/src/indium/render-command-encoder.cpp b/src/indium/render-command-encoder.cpp
+index 105dbc8cafc7aaeb19d9ff13327448a9e7a0d598..dd7434d814745a4cc8347b071879028115e706a5 100644
+--- a/src/indium/render-command-encoder.cpp
++++ b/src/indium/render-command-encoder.cpp
+@@ -356,7 +356,7 @@ Indium::PrivateRenderCommandEncoder::~PrivateRenderCommandEncoder() {
+     for (auto pool : _retiredPools) _privateDevice->releaseDescriptorPool(pool);
+ };
+ 
+-void Indium::PrivateRenderCommandEncoder::setRenderPipelineState(std::shared_ptr<RenderPipelineState> renderPipelineState) {
++void Indium::PrivateRenderCommandEncoder::setRenderPipelineState(const std::shared_ptr<RenderPipelineState>& renderPipelineState) {
+     if (_privatePSO == renderPipelineState) return;
+     // Keep each pipeline once, including all layouts and immutable samplers
+     // referenced by earlier draws, until this encoder retires.
+@@ -742,7 +742,7 @@ void Indium::PrivateRenderCommandEncoder::endEncoding() {
+ 	if (reuses) Indium::count("descriptorStageReuse", reuses);
+ };
+ 
+-void Indium::PrivateRenderCommandEncoder::setVertexBuffer(std::shared_ptr<Buffer> buffer, size_t offset, size_t index) {
++void Indium::PrivateRenderCommandEncoder::setVertexBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) {
+ 	_functionResources[0].setBuffer(buffer, offset, index);
+     resolveBuffer(0, index);
+ };
+@@ -758,12 +758,12 @@ void Indium::PrivateRenderCommandEncoder::setVertexBufferOffset(size_t offset, s
+ 	_functionResources[0].setBufferOffset(offset, index);
+ };
+ 
+-void Indium::PrivateRenderCommandEncoder::setVertexSamplerState(std::shared_ptr<SamplerState> state, size_t index) {
++void Indium::PrivateRenderCommandEncoder::setVertexSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) {
+ 	_functionResources[0].setSamplerState(state, std::nullopt, index);
+     resolveSampler(0, index);
+ };
+ 
+-void Indium::PrivateRenderCommandEncoder::setVertexSamplerState(std::shared_ptr<SamplerState> state, float lodMinClamp, float lodMaxClamp, size_t index) {
++void Indium::PrivateRenderCommandEncoder::setVertexSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) {
+ 	_functionResources[0].setSamplerState(state, std::make_pair(lodMinClamp, lodMaxClamp), index);
+     resolveSampler(0, index);
+ };
+@@ -780,7 +780,7 @@ void Indium::PrivateRenderCommandEncoder::setVertexSamplerStates(const std::vect
+ 	}
+ };
+ 
+-void Indium::PrivateRenderCommandEncoder::setVertexTexture(std::shared_ptr<Texture> texture, size_t index) {
++void Indium::PrivateRenderCommandEncoder::setVertexTexture(const std::shared_ptr<Texture>& texture, size_t index) {
+ 	_functionResources[0].setTexture(texture, index);
+     resolveTexture(0, index);
+ };
+@@ -799,7 +799,7 @@ void Indium::PrivateRenderCommandEncoder::setFragmentBytes(const void* bytes, si
+     resolveBuffer(1, index);
+ };
+ 
+-void Indium::PrivateRenderCommandEncoder::setFragmentBuffer(std::shared_ptr<Buffer> buffer, size_t offset, size_t index) {
++void Indium::PrivateRenderCommandEncoder::setFragmentBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) {
+ 	_functionResources[1].setBuffer(buffer, offset, index);
+     resolveBuffer(1, index);
+ };
+@@ -815,12 +815,12 @@ void Indium::PrivateRenderCommandEncoder::setFragmentBufferOffset(size_t offset,
+ 	_functionResources[1].setBufferOffset(offset, index);
+ };
+ 
+-void Indium::PrivateRenderCommandEncoder::setFragmentSamplerState(std::shared_ptr<SamplerState> state, size_t index) {
++void Indium::PrivateRenderCommandEncoder::setFragmentSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) {
+ 	_functionResources[1].setSamplerState(state, std::nullopt, index);
+     resolveSampler(1, index);
+ };
+ 
+-void Indium::PrivateRenderCommandEncoder::setFragmentSamplerState(std::shared_ptr<SamplerState> state, float lodMinClamp, float lodMaxClamp, size_t index) {
++void Indium::PrivateRenderCommandEncoder::setFragmentSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) {
+ 	_functionResources[1].setSamplerState(state, std::make_pair(lodMinClamp, lodMaxClamp), index);
+     resolveSampler(1, index);
+ };
+@@ -837,7 +837,7 @@ void Indium::PrivateRenderCommandEncoder::setFragmentSamplerStates(const std::ve
+ 	}
+ };
+ 
+-void Indium::PrivateRenderCommandEncoder::setFragmentTexture(std::shared_ptr<Texture> texture, size_t index) {
++void Indium::PrivateRenderCommandEncoder::setFragmentTexture(const std::shared_ptr<Texture>& texture, size_t index) {
+ 	_functionResources[1].setTexture(texture, index);
+     resolveTexture(1, index);
+ };
+@@ -849,7 +849,7 @@ void Indium::PrivateRenderCommandEncoder::setFragmentTextures(std::vector<std::s
+ 	}
+ };
+ 
+-void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, std::shared_ptr<Buffer> indexBuffer, size_t indexBufferOffset, size_t instanceCount, int64_t baseVertex, size_t baseInstance) {
++void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset, size_t instanceCount, int64_t baseVertex, size_t baseInstance) {
+ 	if (drawSkip.encoder == this && drawSkip.skip) return;
+ 	beginPassIfNeeded();
+ 	GpuTiming::countDraw();
+@@ -907,15 +907,15 @@ void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType pr
+ 	// see drawPrimitives() to know why we do this
+ };
+ 
+-void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, std::shared_ptr<Buffer> indexBuffer, size_t indexBufferOffset, size_t instanceCount) {
++void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset, size_t instanceCount) {
+ 	drawIndexedPrimitives(primitiveType, indexCount, indexType, indexBuffer, indexBufferOffset, instanceCount, 0, 0);
+ };
+ 
+-void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, std::shared_ptr<Buffer> indexBuffer, size_t indexBufferOffset) {
++void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset) {
+ 	drawIndexedPrimitives(primitiveType, indexCount, indexType, indexBuffer, indexBufferOffset, 1);
+ };
+ 
+-void Indium::PrivateRenderCommandEncoder::setDepthStencilState(std::shared_ptr<DepthStencilState> state) {
++void Indium::PrivateRenderCommandEncoder::setDepthStencilState(const std::shared_ptr<DepthStencilState>& state) {
+ 	auto buf = _privateCommandBuffer.lock();
+ 	auto privateState = std::dynamic_pointer_cast<PrivateDepthStencilState>(state);
+ 	if (!privateState) {
+diff --git a/src/indium/texture.cpp b/src/indium/texture.cpp
+index 0870d9261b2cb8203df4466e02b088e1407be6e9..4db87d418027eb0fa2528122d64feec7e4632508 100644
+--- a/src/indium/texture.cpp
++++ b/src/indium/texture.cpp
+@@ -61,6 +61,7 @@ namespace {
+ 		while (!list.empty()) {
+ 			auto& front = list.front();
+ 			if (mustWait > 0) {
++				Indium::Waits::Block block("oneshotFence");
+ 				if (Indium::DynamicVK::vkWaitForFences(device->device(), 1, &front.fence, VK_TRUE, 1ull * 1000 * 1000 * 1000) != VK_SUCCESS) abort();
+ 				--mustWait;
+ 			} else if (Indium::DynamicVK::vkWaitForFences(device->device(), 1, &front.fence, VK_TRUE, 0) != VK_SUCCESS) { // zero timeout: a status poll
+@@ -75,6 +76,8 @@ namespace {
+ 	void finishOneshot(const std::shared_ptr<Indium::PrivateDevice>& device, VkFence fence, VkCommandBuffer commandBuffer, VkImage image, std::shared_ptr<void> keepAlive) {
+ 		PendingOneshot entry {fence, commandBuffer, image, std::move(keepAlive)};
+ 		if (syncUploads()) {
++			// this is a GPU wait on the uploading thread; counted under /tmp/metal-debug-waits like the hand-off waits
++			Indium::Waits::Block block("oneshotFence");
+ 			if (Indium::DynamicVK::vkWaitForFences(device->device(), 1, &fence, VK_TRUE, 1ull * 1000 * 1000 * 1000) != VK_SUCCESS) abort();
+ 			releaseOneshot(device, entry);
+ 			return;

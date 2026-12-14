@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:39:26 +0100
+Subject: fix(cocotron): fixed-size windows resize under Mutter; keypad zoom
+ works
+
+Origin: other, darling-lol pull request #411 (merged as a195799b2439)
+Forwarded: no
+
+diff --git a/AppKit/X11.backend/X11Display.m b/AppKit/X11.backend/X11Display.m
+index a0d4c1279779aa8806f89177e829ac485b21fcf0..07aef0691436e84e92dc61fc1f17db3dc803a7de 100644
+--- a/AppKit/X11.backend/X11Display.m
++++ b/AppKit/X11.backend/X11Display.m
+@@ -2442,6 +2442,12 @@ static long rclolStackIndex(const unsigned long *stack, unsigned long count, Win
+     char buf[20] = {0};
+     strncpy(buf, utf8 ? utf8 : "", sizeof(buf) - 1);
+ 
++    /* macOS flags keypad keys; Chromium reports them as keypad events
++     * only with this flag, and the client's Ctrl+KP_Add/Subtract zoom
++     * shortcuts require it. */
++    if (keySym >= XK_KP_Space && keySym <= XK_KP_Equal)
++        modifierFlags |= NSNumericPadKeyMask;
++
+     /* Host clipboard shortcuts use Control; the guest app expects Command.
+      * Preserve other Control bindings, AltGr and explicit Super shortcuts. */
+     if ((modifierFlags & NSControlKeyMask) &&
+diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
+index f2969ff9f83203633e6e16f70e247e6f57f4e16d..8f2edaaa954bdf020ff7d6e79650913e4e66bfed 100644
+--- a/AppKit/X11.backend/X11Window.m
++++ b/AppKit/X11.backend/X11Window.m
+@@ -1075,12 +1075,9 @@ static BOOL X11ShouldRequestFullscreen(BOOL game, BOOL explicitFullscreen,
+     frame = [(X11Display *) [NSDisplay currentDisplay] rootRectForFrame: frame];
+     BOOL fullscreen = [self wantsFullscreenWithStyleMask:_styleMask rootFrame:frame];
+     if (!fullscreen) [self requestFullscreen:NO force:NO];
+-    XMoveResizeWindow(_display, _window, frame.origin.x, frame.origin.y,
+-                      frame.size.width, frame.size.height);
+-    [self invalidateContextWithNewSize: frame.size];
+-    _frame = frame;
+     // Nonresizable windows can be created at 1x1 and enlarged before display.
+-    // Refresh the constraints so a managing compositor sees the current size.
++    // Mutter checks XMoveResizeWindow against the current WM_NORMAL_HINTS, so
++    // fixed min/max hints must carry the new size before the request is sent.
+     if (!(_styleMask & NSWindowStyleMaskResizable)) {
+         if (!X11IsLeagueGameWindow(_display, _window, _delegate)) {
+             XSizeHints hints = {0};
+@@ -1090,6 +1087,10 @@ static BOOL X11ShouldRequestFullscreen(BOOL game, BOOL explicitFullscreen,
+             XSetWMSizeHints(_display, _window, &hints, XA_WM_NORMAL_HINTS);
+         }
+     }
++    XMoveResizeWindow(_display, _window, frame.origin.x, frame.origin.y,
++                      frame.size.width, frame.size.height);
++    [self invalidateContextWithNewSize: frame.size];
++    _frame = frame;
+     if (fullscreen) [self requestFullscreen:YES force:NO];
+     [(X11Display *)[NSDisplay currentDisplay] updateMouseConfinementForWindow:self];
+ }

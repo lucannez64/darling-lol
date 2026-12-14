@@ -1,0 +1,550 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 14 Oct 2026 16:48:34 +0200
+Subject: Cut Darling overhead in League fights and add passive match capture
+
+Origin: other, darling-lol commit 4370f375cdd5
+Forwarded: no
+
+diff --git a/src/Metal/MTLBlitCommandEncoder.mm b/src/Metal/MTLBlitCommandEncoder.mm
+index 33841d351edea2a698f1fc49d11791147d19d6e5..dc23ae611ae9644ff98c4e6b3f73f6876d48acc3 100644
+--- a/src/Metal/MTLBlitCommandEncoder.mm
++++ b/src/Metal/MTLBlitCommandEncoder.mm
+@@ -56,43 +56,43 @@ static void MTLDebugUpload(id<MTLBuffer> source, NSUInteger offset, id<MTLTextur
+ - (void)endEncoding { _encoder->endEncoding(); }
+ - (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)sourceOffset toBuffer:(id<MTLBuffer>)destination destinationOffset:(NSUInteger)destinationOffset size:(NSUInteger)size {
+ 	MTLTraceCount("blitBufferToBuffer");
+-    _encoder->copy(((MTLBufferInternal*)source).buffer, sourceOffset, ((MTLBufferInternal*)destination).buffer, destinationOffset, size);
++    _encoder->copy(MTLBufferGetIndium(source), sourceOffset, MTLBufferGetIndium(destination), destinationOffset, size);
+ }
+ - (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destination destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin {
+ 	MTLTraceCount("blitBufferToTexture");
+ 	MTLDebugUpload(source, sourceOffset, destination, destinationLevel, sourceSize);
+-    _encoder->copy(((MTLBufferInternal*)source).buffer, sourceOffset, sourceBytesPerRow, sourceBytesPerImage, MTLSizeToIndium(sourceSize), ((MTLTextureInternal*)destination).texture, destinationSlice, destinationLevel, (Indium::Origin {destinationOrigin.x, destinationOrigin.y, destinationOrigin.z}));
++    _encoder->copy(MTLBufferGetIndium(source), sourceOffset, sourceBytesPerRow, sourceBytesPerImage, MTLSizeToIndium(sourceSize), MTLTextureGetIndium(destination), destinationSlice, destinationLevel, (Indium::Origin {destinationOrigin.x, destinationOrigin.y, destinationOrigin.z}));
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id<MTLBuffer>)destination destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ 	MTLTraceCount("blitTextureToBuffer");
+-    _encoder->copy(((MTLTextureInternal*)source).texture, sourceSlice, sourceLevel, (Indium::Origin {sourceOrigin.x, sourceOrigin.y, sourceOrigin.z}), MTLSizeToIndium(sourceSize), ((MTLBufferInternal*)destination).buffer, destinationOffset, destinationBytesPerRow, destinationBytesPerImage);
++    _encoder->copy(MTLTextureGetIndium(source), sourceSlice, sourceLevel, (Indium::Origin {sourceOrigin.x, sourceOrigin.y, sourceOrigin.z}), MTLSizeToIndium(sourceSize), MTLBufferGetIndium(destination), destinationOffset, destinationBytesPerRow, destinationBytesPerImage);
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)source toTexture:(id<MTLTexture>)destination {
+ 	MTLTraceCount("blitTextureToTexture");
+-    _encoder->copy(((MTLTextureInternal*)source).texture, ((MTLTextureInternal*)destination).texture);
++    _encoder->copy(MTLTextureGetIndium(source), MTLTextureGetIndium(destination));
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel toTexture:(id<MTLTexture>)destination destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount {
+ 	MTLTraceCount("blitTextureToTexture");
+-    _encoder->copy(((MTLTextureInternal*)source).texture, sourceSlice, sourceLevel, ((MTLTextureInternal*)destination).texture, destinationSlice, destinationLevel, sliceCount, levelCount);
++    _encoder->copy(MTLTextureGetIndium(source), sourceSlice, sourceLevel, MTLTextureGetIndium(destination), destinationSlice, destinationLevel, sliceCount, levelCount);
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destination destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin {
+ 	MTLTraceCount("blitTextureToTexture");
+-    _encoder->copy(((MTLTextureInternal*)source).texture, sourceSlice, sourceLevel, (Indium::Origin {sourceOrigin.x, sourceOrigin.y, sourceOrigin.z}), MTLSizeToIndium(sourceSize), ((MTLTextureInternal*)destination).texture, destinationSlice, destinationLevel, (Indium::Origin {destinationOrigin.x, destinationOrigin.y, destinationOrigin.z}));
++    _encoder->copy(MTLTextureGetIndium(source), sourceSlice, sourceLevel, (Indium::Origin {sourceOrigin.x, sourceOrigin.y, sourceOrigin.z}), MTLSizeToIndium(sourceSize), MTLTextureGetIndium(destination), destinationSlice, destinationLevel, (Indium::Origin {destinationOrigin.x, destinationOrigin.y, destinationOrigin.z}));
+ }
+ - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
+-    _encoder->fillBuffer(((MTLBufferInternal*)buffer).buffer, NSRangeToIndium(range), value);
++    _encoder->fillBuffer(MTLBufferGetIndium(buffer), NSRangeToIndium(range), value);
+ }
+ - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+ 	MTLTraceCount("generateMipmaps");
+-    _encoder->generateMipmapsForTexture(((MTLTextureInternal*)texture).texture);
++    _encoder->generateMipmapsForTexture(MTLTextureGetIndium(texture));
+ }
+ - (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destination destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options {
+ 	MTLTraceCount("blitBufferToTexture");
+-    _encoder->copy(((MTLBufferInternal*)source).buffer, sourceOffset, sourceBytesPerRow, sourceBytesPerImage, MTLSizeToIndium(sourceSize), ((MTLTextureInternal*)destination).texture, destinationSlice, destinationLevel, (Indium::Origin {destinationOrigin.x, destinationOrigin.y, destinationOrigin.z}), static_cast<Indium::BlitOption>(options));
++    _encoder->copy(MTLBufferGetIndium(source), sourceOffset, sourceBytesPerRow, sourceBytesPerImage, MTLSizeToIndium(sourceSize), MTLTextureGetIndium(destination), destinationSlice, destinationLevel, (Indium::Origin {destinationOrigin.x, destinationOrigin.y, destinationOrigin.z}), static_cast<Indium::BlitOption>(options));
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id<MTLBuffer>)destination destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow destinationBytesPerImage:(NSUInteger)destinationBytesPerImage options:(MTLBlitOption)options {
+ 	MTLTraceCount("blitTextureToBuffer");
+-    _encoder->copy(((MTLTextureInternal*)source).texture, sourceSlice, sourceLevel, (Indium::Origin {sourceOrigin.x, sourceOrigin.y, sourceOrigin.z}), MTLSizeToIndium(sourceSize), ((MTLBufferInternal*)destination).buffer, destinationOffset, destinationBytesPerRow, destinationBytesPerImage, static_cast<Indium::BlitOption>(options));
++    _encoder->copy(MTLTextureGetIndium(source), sourceSlice, sourceLevel, (Indium::Origin {sourceOrigin.x, sourceOrigin.y, sourceOrigin.z}), MTLSizeToIndium(sourceSize), MTLBufferGetIndium(destination), destinationOffset, destinationBytesPerRow, destinationBytesPerImage, static_cast<Indium::BlitOption>(options));
+ }
+ #else
+ @dynamic device, label;
+diff --git a/src/Metal/MTLRenderCommandEncoder.mm b/src/Metal/MTLRenderCommandEncoder.mm
+index e13dc0edaa7e1c1839af3abce7d880a0cb266172..b2fe0a5b872690cb4a15927704057b3d8bbc8811 100644
+--- a/src/Metal/MTLRenderCommandEncoder.mm
++++ b/src/Metal/MTLRenderCommandEncoder.mm
+@@ -257,6 +257,146 @@ static bool MTLDrawLimited(unsigned long count)
+ }
+ #endif
+ 
++#if DARLING_METAL_ENABLED
++// Metal's render encoders start with every slot unbound, and a bind only replaces the value its slot
++// holds, so re-binding the identical value at the same slot cannot change what later draws see: the
++// call can be dropped before any of its work (the resource's shared_ptr copy and its atomic refcount,
++// the Indium op, and the first touch of both objects). These records are what the setters compare
++// against.
++//
++// A record holds the *Indium* object's address (`shared_ptr::get()`, see MTLBindKey), never the
++// Objective-C wrapper's address. The wrapper is not a stable identity: the game may release it while
++// the Indium encoder still keeps the resource it wrapped alive, the allocator can then hand the same
++// address to a wrapper around a different resource (transient per-draw buffers do exactly that), and a
++// comparison on the wrapper's address would drop that new resource's bind -- every later draw would
++// keep using the old one (the ABA problem). The Indium encoder holds each resource it was given until
++// the encoder ends -- `FunctionResources::textures/buffers/samplers` store the shared_ptr the setter
++// received (command-encoder.private.hpp), and the pipeline is held by `_privatePSO`/`_pipelineOwners`
++// (render-command-encoder.cpp), on both the deferred and the direct encoder path -- so an Indium
++// address cannot be reused while it is recorded. The depth-stencil state is the one kind Indium does
++// not keep (its setter reads the descriptor and issues the Vulkan commands), so its record retains
++// one itself (`_depthStencilOwner`).
++//
++// `valid` marks the slots a value was recorded for: a slot that was never bound is always forwarded,
++// and setVertexBytes/setFragmentBytes (inline data in the same slot) just clears the mark.
++struct MTLBindObjectSlots {
++	const void* keys[31] = {};
++	uint32_t valid = 0;
++};
++
++struct MTLBindBufferSlots {
++	const void* keys[31] = {};
++	NSUInteger offsets[31] = {};
++	uint32_t valid = 0;
++};
++
++// The key a bind is recorded and compared under: the Indium object's address. Reading it out of the
++// accessor's const shared_ptr reference is one load of the wrapper's payload -- no copy, no atomic.
++template<class T>
++static inline const void* MTLBindKey(const std::shared_ptr<T>& object)
++{
++	return object.get();
++}
++
++// true: the slot already holds this value, so the caller can drop the call; false: forward it, and the
++// value is recorded so the next identical call can be dropped.
++static bool MTLBindObjectSlot(MTLBindObjectSlots& slots, NSUInteger index, const void* key)
++{
++	if (index >= 31) {
++		return false;
++	}
++	const uint32_t bit = 1u << index;
++	if ((slots.valid & bit) && slots.keys[index] == key) {
++		return true;
++	}
++	slots.keys[index] = key;
++	slots.valid |= bit;
++	return false;
++}
++
++static bool MTLBindBufferSlot(MTLBindBufferSlots& slots, NSUInteger index, const void* key, NSUInteger offset)
++{
++	if (index >= 31) {
++		return false;
++	}
++	const uint32_t bit = 1u << index;
++	if ((slots.valid & bit) && slots.keys[index] == key && slots.offsets[index] == offset) {
++		return true;
++	}
++	slots.keys[index] = key;
++	slots.offsets[index] = offset;
++	slots.valid |= bit;
++	return false;
++}
++
++// The offset belongs to the buffer's slot state, so an unchanged one is dropped the same way.
++static bool MTLBindBufferOffset(MTLBindBufferSlots& slots, NSUInteger index, NSUInteger offset)
++{
++	if (index >= 31 || !(slots.valid & (1u << index))) {
++		return false;
++	}
++	if (slots.offsets[index] == offset) {
++		return true;
++	}
++	slots.offsets[index] = offset;
++	return false;
++}
++
++static void MTLBindForgetBufferSlot(MTLBindBufferSlots& slots, NSUInteger index)
++{
++	if (index < 31) {
++		slots.valid &= ~(1u << index);
++	}
++}
++
++// endEncoding: nothing may be bound after it, and the Indium encoder releases the resources it held,
++// so no record -- and no address a record kept meaningful -- survives the pass.
++static void MTLBindForgetAll(MTLBindObjectSlots& slots)
++{
++	slots = MTLBindObjectSlots {};
++}
++
++static void MTLBindForgetAll(MTLBindBufferSlots& slots)
++{
++	slots = MTLBindBufferSlots {};
++}
++
++// Diagnostic (guest flag /tmp/metal-debug-binds, or the full trace flag): count the dropped re-binds.
++// The setters test MTLBindSkipsEnabled() inline first, so a dropped call pays one load and a branch
++// rather than the counter's call frame; MTLBindSkipCount then appends the totals to the trace log on
++// the same 3 s interval as the other counters.
++static bool MTLBindSkipsEnabled()
++{
++	static const bool enabled = MTLDebugEnabled() || access("/tmp/metal-debug-binds", F_OK) == 0;
++	return enabled;
++}
++
++static void MTLBindSkipCount(const char* what)
++{
++	static const bool enabled = MTLDebugEnabled() || access("/tmp/metal-debug-binds", F_OK) == 0;
++	if (!enabled) {
++		return;
++	}
++	static std::mutex lock;
++	static std::map<std::string, unsigned long> counts;
++	static time_t last = 0;
++	std::lock_guard<std::mutex> guard(lock);
++	++counts[what];
++	time_t now = time(nullptr);
++	if (now - last >= 3) {
++		last = now;
++		if (FILE* log = fopen("/tmp/metal-trace.log", "a")) {
++			fprintf(log, "bind-skips@%ld:", (long) now);
++			for (auto& count: counts) {
++				fprintf(log, " %s=%lu", count.first.c_str(), count.second);
++			}
++			fprintf(log, "\n");
++			fclose(log);
++		}
++	}
++}
++#endif
++
+ #if DARLING_METAL_ENABLED
+ // Live experiments (guest flag files, re-read every few hundred state changes): /tmp/metal-flag-nocull, -flipwind, -nodepth
+ static bool MTLLiveFlag(int which)
+@@ -801,6 +941,22 @@ MTL_UNSUPPORTED_CLASS
+ 
+ #if DARLING_METAL_ENABLED
+ 
++{
++	// The bindings this encoder has been given, so an identical re-bind can be dropped (see the
++	// tracking helpers above). Every encoder object is new and starts with every slot unbound, and
++	// nothing outside this class changes an encoder's bindings, so the records are per-encoder state.
++	// `_depthStencilOwner` is the strong reference the depth-stencil record needs (see the helpers).
++	MTLBindObjectSlots _vertexTextures;
++	MTLBindObjectSlots _fragmentTextures;
++	MTLBindObjectSlots _vertexSamplers;
++	MTLBindObjectSlots _fragmentSamplers;
++	MTLBindObjectSlots _pipelineState;
++	MTLBindObjectSlots _depthStencilState;
++	MTLBindBufferSlots _vertexBuffers;
++	MTLBindBufferSlots _fragmentBuffers;
++	std::shared_ptr<Indium::DepthStencilState> _depthStencilOwner;
++}
++
+ @synthesize device = _device;
+ @synthesize encoder = _encoder;
+ @synthesize label = _label;
+@@ -829,25 +985,38 @@ MTL_UNSUPPORTED_CLASS
+ //
+ 
+ - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+-    _encoder->setVertexTexture(MTLTextureGetIndium(texture), index);
++    const std::shared_ptr<Indium::Texture>& indiumTexture = MTLTextureGetIndium(texture);
++    if (MTLBindObjectSlot(_vertexTextures, index, MTLBindKey(indiumTexture))) { if (MTLBindSkipsEnabled()) { MTLBindSkipCount("bindSkipVertexTexture"); } return; }
++    _encoder->setVertexTexture(indiumTexture, index);
+ }
+ - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
++    const std::shared_ptr<Indium::Texture>& indiumTexture = MTLTextureGetIndium(texture);
++    if (MTLBindObjectSlot(_fragmentTextures, index, MTLBindKey(indiumTexture))) { if (MTLBindSkipsEnabled()) { MTLBindSkipCount("bindSkipFragmentTexture"); } return; }
+     if (MTLDrawTracking() && index < 31) debugDrawState.fragmentTextures[index] = texture;
+-    _encoder->setFragmentTexture(MTLTextureGetIndium(texture), index);
++    _encoder->setFragmentTexture(indiumTexture, index);
+ }
+ - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+-    _encoder->setVertexSamplerState(MTLSamplerGetIndium(sampler), index);
++    const std::shared_ptr<Indium::SamplerState>& indiumSampler = MTLSamplerGetIndium(sampler);
++    if (MTLBindObjectSlot(_vertexSamplers, index, MTLBindKey(indiumSampler))) { if (MTLBindSkipsEnabled()) { MTLBindSkipCount("bindSkipVertexSamplerState"); } return; }
++    _encoder->setVertexSamplerState(indiumSampler, index);
+ }
+ - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+-    _encoder->setFragmentSamplerState(MTLSamplerGetIndium(sampler), index);
++    const std::shared_ptr<Indium::SamplerState>& indiumSampler = MTLSamplerGetIndium(sampler);
++    if (MTLBindObjectSlot(_fragmentSamplers, index, MTLBindKey(indiumSampler))) { if (MTLBindSkipsEnabled()) { MTLBindSkipCount("bindSkipFragmentSamplerState"); } return; }
++    _encoder->setFragmentSamplerState(indiumSampler, index);
+ }
+ - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
+     _encoder->setDepthBias(depthBias, slopeScale, clamp);
+ }
+ - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
++	const std::shared_ptr<Indium::DepthStencilState>& indiumState = MTLDepthStencilGetIndium(state);
++	// Indium's setter does not keep the state (it reads the descriptor and issues the Vulkan commands),
++	// so this record holds the reference that keeps the recorded address from being reused instead.
++	if (MTLBindObjectSlot(_depthStencilState, 0, MTLBindKey(indiumState))) { if (MTLBindSkipsEnabled()) { MTLBindSkipCount("bindSkipDepthStencilState"); } return; }
++	_depthStencilOwner = indiumState;
+ 	if (MTLDrawTracking()) debugDrawState.depthStencil = state;
+     if (MTLLiveFlag(2)) return;
+-    _encoder->setDepthStencilState(MTLDepthStencilGetIndium(state));
++    _encoder->setDepthStencilState(indiumState);
+ }
+ - (void)setStencilReferenceValue:(uint32_t)value {
+     _encoder->setStencilReferenceValue(value);
+@@ -858,6 +1027,17 @@ MTL_UNSUPPORTED_CLASS
+ 
+ - (void)endEncoding
+ {
++	// Nothing may be bound after this, and the Indium encoder releases the resources it held, so the
++	// records must not survive the pass (a later bind must never be compared against them again).
++	MTLBindForgetAll(_vertexTextures);
++	MTLBindForgetAll(_fragmentTextures);
++	MTLBindForgetAll(_vertexSamplers);
++	MTLBindForgetAll(_fragmentSamplers);
++	MTLBindForgetAll(_pipelineState);
++	MTLBindForgetAll(_depthStencilState);
++	MTLBindForgetAll(_vertexBuffers);
++	MTLBindForgetAll(_fragmentBuffers);
++	_depthStencilOwner.reset();
+ 	_encoder->endEncoding();
+ }
+ 
+@@ -867,9 +1047,12 @@ MTL_UNSUPPORTED_CLASS
+ 
+ - (void)setRenderPipelineState: (id<MTLRenderPipelineState>)pipelineState
+ {
++	const std::shared_ptr<Indium::RenderPipelineState>& indiumPipelineState = MTLRenderPipelineGetIndium(pipelineState);
++	// dropped re-binds are not counted as "setPipeline" in the diagnostics, they are not calls
++	if (MTLBindObjectSlot(_pipelineState, 0, MTLBindKey(indiumPipelineState))) { if (MTLBindSkipsEnabled()) { MTLBindSkipCount("bindSkipPipelineState"); } return; }
+ 	if (MTLDrawTracking()) debugDrawState.pipeline = pipelineState;
+ 	MTLTraceCount(pipelineState ? "setPipeline" : "setPipelineNil");
+-	_encoder->setRenderPipelineState(MTLRenderPipelineGetIndium(pipelineState));
++	_encoder->setRenderPipelineState(indiumPipelineState);
+ }
+ 
+ - (void)setTriangleFillMode: (MTLTriangleFillMode)fillMode
+@@ -929,6 +1112,8 @@ MTL_UNSUPPORTED_CLASS
+                  offset: (NSUInteger)offset
+                 atIndex: (NSUInteger)index
+ {
++	const std::shared_ptr<Indium::Buffer>& indiumBuffer = MTLBufferGetIndium(buffer);
++	if (MTLBindBufferSlot(_vertexBuffers, index, MTLBindKey(indiumBuffer), offset)) { if (MTLBindSkipsEnabled()) { MTLBindSkipCount("bindSkipVertexBuffer"); } return; }
+ 	if (MTLDebugEnabled()) {
+ 		static unsigned long calls = 0;
+ 		static unsigned long unusual = 0;
+@@ -947,7 +1132,7 @@ MTL_UNSUPPORTED_CLASS
+ 		}
+ 	}
+ 	if (MTLDrawTracking() && index < 31) { debugDrawState.vertexBuffers[index] = buffer; debugDrawState.vertexOffsets[index] = offset; debugDrawState.vertexBytesLength[index] = 0; }
+-	_encoder->setVertexBuffer(MTLBufferGetIndium(buffer), offset, index);
++	_encoder->setVertexBuffer(indiumBuffer, offset, index);
+ }
+ 
+ - (void)setVertexBuffers: (const id<MTLBuffer>*)buffers
+@@ -966,12 +1151,16 @@ MTL_UNSUPPORTED_CLASS
+ 			debugDrawState.vertexBytesLength[range.location + i] = 0;
+ 		}
+ 	}
++	for (NSUInteger i = 0; i < range.length; ++i) {
++		MTLBindBufferSlot(_vertexBuffers, range.location + i, MTLBindKey(tmp[i]), offsets[i]);
++	}
+ 	_encoder->setVertexBuffers(tmp, tmp2, NSRangeToIndium(range));
+ }
+ 
+ - (void)setVertexBufferOffset: (NSUInteger)offset
+                       atIndex: (NSUInteger)index
+ {
++	if (MTLBindBufferOffset(_vertexBuffers, index, offset)) { if (MTLBindSkipsEnabled()) { MTLBindSkipCount("bindSkipVertexBufferOffset"); } return; }
+ 	if (MTLDebugEnabled()) {
+ 		static unsigned long calls = 0;
+ 		if (++calls <= 120) {
+@@ -989,6 +1178,7 @@ MTL_UNSUPPORTED_CLASS
+                 length: (NSUInteger)length
+                atIndex: (NSUInteger)index
+ {
++	MTLBindForgetBufferSlot(_vertexBuffers, index);
+ 	if (MTLDrawTracking() && index < 31) { debugDrawState.vertexBuffers[index] = nil; debugDrawState.vertexBytesLength[index] = length; memcpy(debugDrawState.vertexBytes[index], bytes, std::min<NSUInteger>(64, length)); }
+ 	_encoder->setVertexBytes(bytes, length, index);
+ }
+@@ -997,8 +1187,10 @@ MTL_UNSUPPORTED_CLASS
+                    offset: (NSUInteger)offset
+                   atIndex: (NSUInteger)index
+ {
++	const std::shared_ptr<Indium::Buffer>& indiumBuffer = MTLBufferGetIndium(buffer);
++	if (MTLBindBufferSlot(_fragmentBuffers, index, MTLBindKey(indiumBuffer), offset)) { if (MTLBindSkipsEnabled()) { MTLBindSkipCount("bindSkipFragmentBuffer"); } return; }
+ 	if (MTLDrawTracking() && index < 31) { debugDrawState.fragmentBuffers[index] = buffer; debugDrawState.fragmentOffsets[index] = offset; debugDrawState.fragmentBytesLength[index] = 0; }
+-	_encoder->setFragmentBuffer(MTLBufferGetIndium(buffer), offset, index);
++	_encoder->setFragmentBuffer(indiumBuffer, offset, index);
+ }
+ 
+ - (void)setFragmentBuffers: (const id<MTLBuffer>*)buffers
+@@ -1017,12 +1209,16 @@ MTL_UNSUPPORTED_CLASS
+ 			debugDrawState.fragmentBytesLength[range.location + i] = 0;
+ 		}
+ 	}
++	for (NSUInteger i = 0; i < range.length; ++i) {
++		MTLBindBufferSlot(_fragmentBuffers, range.location + i, MTLBindKey(tmp[i]), offsets[i]);
++	}
+ 	_encoder->setFragmentBuffers(tmp, tmp2, NSRangeToIndium(range));
+ }
+ 
+ - (void)setFragmentBufferOffset: (NSUInteger)offset
+                         atIndex: (NSUInteger)index
+ {
++	if (MTLBindBufferOffset(_fragmentBuffers, index, offset)) { if (MTLBindSkipsEnabled()) { MTLBindSkipCount("bindSkipFragmentBufferOffset"); } return; }
+ 	if (MTLDrawTracking() && index < 31) debugDrawState.fragmentOffsets[index] = offset;
+ 	_encoder->setFragmentBufferOffset(offset, index);
+ }
+@@ -1031,6 +1227,7 @@ MTL_UNSUPPORTED_CLASS
+                   length: (NSUInteger)length
+                  atIndex: (NSUInteger)index
+ {
++	MTLBindForgetBufferSlot(_fragmentBuffers, index);
+ 	if (MTLDrawTracking() && index < 31) { debugDrawState.fragmentBuffers[index] = nil; debugDrawState.fragmentBytesLength[index] = length; memcpy(debugDrawState.fragmentBytes[index], bytes, std::min<NSUInteger>(64, length)); }
+ 	_encoder->setFragmentBytes(bytes, length, index);
+ }
+diff --git a/src/Metal/MTLVertexDescriptor.mm b/src/Metal/MTLVertexDescriptor.mm
+index fc7d99d3a8a818ee336b2f323182ab6565cf55c2..a3819d067b606ff515f0f0c90a06c7ed3f5996d9 100644
+--- a/src/Metal/MTLVertexDescriptor.mm
++++ b/src/Metal/MTLVertexDescriptor.mm
+@@ -27,21 +27,73 @@
+ - (instancetype)init { self = [super init]; if (self) { _stepFunction = MTLVertexStepFunctionPerVertex; _stepRate = 1; } return self; }
+ - (id)copyWithZone:(NSZone*)zone { MTLVertexBufferLayoutDescriptor* copy = [[[self class] allocWithZone:zone] init]; copy.stride = _stride; copy.stepFunction = _stepFunction; copy.stepRate = _stepRate; return copy; }
+ @end
+-@interface MTLVertexBufferLayoutDescriptorArray (Existing)
++// The array storage is visible within this file (same pattern as the item classes above) so that -[MTLVertexDescriptor reset]
++// can run the in-place reset without a message send per array: the game resets a vertex descriptor for every draw. Both arrays
++// are only ever created by -init/-reset/-copyWithZone: below, and the two properties are readonly, so the storage a descriptor
++// holds is always the concrete class declared here.
++@interface MTLVertexBufferLayoutDescriptorArray () {
++@public
++    MTLVertexBufferLayoutDescriptor* _items[31];
++    uint32_t _present;   // bit i: _items[i] exists
++    uint32_t _concrete;  // bit i: _items[i] is exactly MTLVertexBufferLayoutDescriptor (ivars can be written directly)
++}
+ - (MTLVertexBufferLayoutDescriptor*)existingObjectAtIndex:(NSUInteger)index;
+ - (void)resetAll;
+ @end
+-@interface MTLVertexAttributeDescriptorArray (Existing)
++@interface MTLVertexAttributeDescriptorArray () {
++@public
++    MTLVertexAttributeDescriptor* _items[31];
++    uint32_t _present;   // bit i: _items[i] exists
++    uint32_t _concrete;  // bit i: _items[i] is exactly MTLVertexAttributeDescriptor (ivars can be written directly)
++}
+ - (MTLVertexAttributeDescriptor*)existingObjectAtIndex:(NSUInteger)index;
+ - (void)resetAll;
+ @end
++// A present-but-non-concrete entry is a caller-installed subclass instance (see
++// -setObject:atIndexedSubscript:): it keeps its own property setters. Kept out of
++// line so the common all-concrete loop does not carry the selector references and
++// the message-send stub in its preheader.
++__attribute__((noinline)) static void MTLVertexBufferLayoutSetDefaults(MTLVertexBufferLayoutDescriptor* item)
++{
++    item.stride = 0; item.stepFunction = MTLVertexStepFunctionPerVertex; item.stepRate = 1;
++}
++__attribute__((noinline)) static void MTLVertexAttributeSetDefaults(MTLVertexAttributeDescriptor* item)
++{
++    item.format = MTLVertexFormatInvalid; item.offset = 0; item.bufferIndex = 0;
++}
++// Reset every entry the array has handed out, in place: an object a caller still
++// holds must read back the defaults. Exact-class entries are written through
++// their ivars; the present-but-non-concrete mask is taken once so the loop does
++// not reload it per entry.
++static void MTLVertexBufferLayoutArrayResetItems(MTLVertexBufferLayoutDescriptorArray* array)
++{
++    const uint32_t exotic = array->_present & ~array->_concrete;
++    for (uint32_t bits = array->_present; bits; bits &= bits - 1) {
++        const int i = __builtin_ctz(bits);
++        MTLVertexBufferLayoutDescriptor* item = array->_items[i];
++        if (exotic & (1u << i)) {
++            MTLVertexBufferLayoutSetDefaults(item);
++        } else {
++            item->_stride = 0; item->_stepFunction = MTLVertexStepFunctionPerVertex; item->_stepRate = 1;
++        }
++    }
++}
++static void MTLVertexAttributeArrayResetItems(MTLVertexAttributeDescriptorArray* array)
++{
++    const uint32_t exotic = array->_present & ~array->_concrete;
++    for (uint32_t bits = array->_present; bits; bits &= bits - 1) {
++        const int i = __builtin_ctz(bits);
++        MTLVertexAttributeDescriptor* item = array->_items[i];
++        if (exotic & (1u << i)) {
++            MTLVertexAttributeSetDefaults(item);
++        } else {
++            item->_format = MTLVertexFormatInvalid; item->_offset = 0; item->_bufferIndex = 0;
++        }
++    }
++}
+ // The arrays used to be NSMutableDictionaries keyed by boxed NSNumbers, and converting a descriptor created all 31 entries;
+ // under a game that builds vertex descriptors constantly that was ~30% of the render thread. Fixed storage, entries created lazily.
+-@implementation MTLVertexBufferLayoutDescriptorArray {
+-    MTLVertexBufferLayoutDescriptor* _items[31];
+-    uint32_t _present;   // bit i: _items[i] exists
+-    uint32_t _concrete;  // bit i: _items[i] is exactly MTLVertexBufferLayoutDescriptor (ivars can be written directly)
+-}
++@implementation MTLVertexBufferLayoutDescriptorArray
+ - (void)dealloc { for (int i = 0; i < 31; ++i) [_items[i] release]; [super dealloc]; }
+ - (MTLVertexBufferLayoutDescriptor*)objectAtIndexedSubscript:(NSUInteger)index {
+     if (index >= 31) [NSException raise:NSRangeException format:@"Vertex descriptor index %lu exceeds 30", (unsigned long)index];
+@@ -50,17 +102,7 @@
+ }
+ - (MTLVertexBufferLayoutDescriptor*)existingObjectAtIndex:(NSUInteger)index { return index < 31 ? _items[index] : nil; }
+ // reset in place: the game calls -[MTLVertexDescriptor reset] for every draw and then refills it, so keep the objects
+-- (void)resetAll {
+-    for (uint32_t bits = _present; bits; bits &= bits - 1) {
+-        const int i = __builtin_ctz(bits);
+-        MTLVertexBufferLayoutDescriptor* item = _items[i];
+-        if (_concrete & (1u << i)) {
+-            item->_stride = 0; item->_stepFunction = MTLVertexStepFunctionPerVertex; item->_stepRate = 1;
+-        } else {
+-            item.stride = 0; item.stepFunction = MTLVertexStepFunctionPerVertex; item.stepRate = 1;
+-        }
+-    }
+-}
++- (void)resetAll { MTLVertexBufferLayoutArrayResetItems(self); }
+ - (void)setObject:(MTLVertexBufferLayoutDescriptor*)descriptor atIndexedSubscript:(NSUInteger)index {
+     if (index >= 31) [NSException raise:NSRangeException format:@"Vertex descriptor index %lu exceeds 30", (unsigned long)index];
+     id old = _items[index];
+@@ -84,11 +126,7 @@
+ @synthesize bufferIndex = _bufferIndex;
+ - (id)copyWithZone:(NSZone*)zone { MTLVertexAttributeDescriptor* copy = [[[self class] allocWithZone:zone] init]; copy.format = _format; copy.offset = _offset; copy.bufferIndex = _bufferIndex; return copy; }
+ @end
+-@implementation MTLVertexAttributeDescriptorArray {
+-    MTLVertexAttributeDescriptor* _items[31];
+-    uint32_t _present;   // bit i: _items[i] exists
+-    uint32_t _concrete;  // bit i: _items[i] is exactly MTLVertexAttributeDescriptor (ivars can be written directly)
+-}
++@implementation MTLVertexAttributeDescriptorArray
+ - (void)dealloc { for (int i = 0; i < 31; ++i) [_items[i] release]; [super dealloc]; }
+ - (MTLVertexAttributeDescriptor*)objectAtIndexedSubscript:(NSUInteger)index {
+     if (index >= 31) [NSException raise:NSRangeException format:@"Vertex descriptor index %lu exceeds 30", (unsigned long)index];
+@@ -96,17 +134,7 @@
+     return _items[index];
+ }
+ - (MTLVertexAttributeDescriptor*)existingObjectAtIndex:(NSUInteger)index { return index < 31 ? _items[index] : nil; }
+-- (void)resetAll {
+-    for (uint32_t bits = _present; bits; bits &= bits - 1) {
+-        const int i = __builtin_ctz(bits);
+-        MTLVertexAttributeDescriptor* item = _items[i];
+-        if (_concrete & (1u << i)) {
+-            item->_format = MTLVertexFormatInvalid; item->_offset = 0; item->_bufferIndex = 0;
+-        } else {
+-            item.format = MTLVertexFormatInvalid; item.offset = 0; item.bufferIndex = 0;
+-        }
+-    }
+-}
++- (void)resetAll { MTLVertexAttributeArrayResetItems(self); }
+ - (void)setObject:(MTLVertexAttributeDescriptor*)descriptor atIndexedSubscript:(NSUInteger)index {
+     if (index >= 31) [NSException raise:NSRangeException format:@"Vertex descriptor index %lu exceeds 30", (unsigned long)index];
+     id old = _items[index];
+@@ -131,7 +159,16 @@
+ - (instancetype)init { self = [super init]; if (self) [self reset]; return self; }
+ - (void)dealloc { [_layouts release]; [_attributes release]; [super dealloc]; }
+ - (void)reset {
+-    if (_layouts && _attributes) { [_layouts resetAll]; [_attributes resetAll]; return; }
++    if (_layouts && _attributes) {
++        // Direct call instead of [_layouts resetAll]/[_attributes resetAll]: the game
++        // resets a vertex descriptor for every draw. Both arrays are only ever created
++        // by -init/-reset/-copyWithZone: in this file and the two properties are
++        // readonly, so their storage is the concrete class. The per-entry subclass
++        // case below keeps using the property setters through their own message sends.
++        MTLVertexBufferLayoutArrayResetItems(_layouts);
++        MTLVertexAttributeArrayResetItems(_attributes);
++        return;
++    }
+     [_layouts release]; [_attributes release];
+     _layouts = [MTLVertexBufferLayoutDescriptorArray new];
+     _attributes = [MTLVertexAttributeDescriptorArray new];

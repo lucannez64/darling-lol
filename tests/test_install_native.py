@@ -3,8 +3,10 @@ import json
 import os
 import pty
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -21,6 +23,8 @@ def installer_env(**extra):
     env.pop('DARLING_LOL_DESKTOP_ENTRY', None)
     # Window entries stay off unless a test asks for them, even if exported.
     env.pop('DARLING_LOL_WINDOW_ENTRIES', None)
+    # The session decides the window entries, so never inherit the real one.
+    env.pop('XDG_CURRENT_DESKTOP', None)
     # Keep default-release cases hermetic unless a test overrides it.
     env.pop('DARLING_LOL_TOOLBOX_RELEASE', None)
     # Keep locale detection deterministic unless a test overrides it.
@@ -112,6 +116,66 @@ class CliSmokeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class FailedStepOutputTests(unittest.TestCase):
+    """A failed step shows the error that stopped it, not only the log tail (issue #404)."""
+
+    def run_step(self, body, previous_log=''):
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        log = Path(cache.name) / 'darling-lol-install.log'
+        log.write_text(previous_log)
+        step = Path(cache.name) / 'step.sh'
+        step.write_text(body)
+        return run_sourced(f'source "$INSTALLER"\nrun "Building Darling-LoL" bash {step}',
+                           XDG_CACHE_HOME=cache.name)
+
+    def test_the_first_error_is_shown_above_the_parallel_build_tail(self):
+        result = self.run_step(
+            'echo "src/vim/os_mac_conv.c:2:10: fatal error: \'SoftLinking/WeakLinking.h\' file not found"\n'
+            'for i in $(seq 40); do echo "[100%] Built target other$i"; done\n'
+            'echo "make: *** [Makefile:136: all] Error 2"\n'
+            'exit 2\n',
+            previous_log='old.c:1:1: error: from an earlier run\n')
+        self.assertNotEqual(result.returncode, 0)
+        first, _, tail = result.stderr.partition('Last log lines:')
+        self.assertIn('First errors:', first)
+        self.assertIn("fatal error: 'SoftLinking/WeakLinking.h' file not found", first)
+        self.assertIn('make: *** [Makefile:136: all] Error 2', first)
+        # an error a previous run left in the log is not this step's
+        self.assertNotIn('from an earlier run', first)
+        # the compiler error scrolled out of the 25-line tail; only the summary shows it
+        self.assertNotIn('WeakLinking.h', tail)
+        self.assertIn('Full log:', tail)
+
+    def test_only_diagnostics_count_as_errors(self):
+        # issue #404: a grep for "error:" only found Foundation warnings naming selectors like range:error:
+        result = self.run_step(
+            "echo \"src/foundation/src/NSDateFormatter.m:18:17: warning: method definition for "
+            "'getObjectValue:forString:range:error:' not found [-Wincomplete-implementation]\"\n"
+            "echo \"   31 | - (BOOL)getObjectValue:(out id *)obj forString:(NSString *)string "
+            "range:(inout NSRange *)rangep error:(out NSError **)error;\"\n"
+            'echo "ld: error: undefined symbol: _missing"\n'
+            'echo "CMake Error at src/CMakeLists.txt:3 (add_library):"\n'
+            'exit 1\n')
+        first, _, _ = result.stderr.partition('Last log lines:')
+        self.assertIn('ld: error: undefined symbol: _missing', first)
+        self.assertIn('CMake Error at src/CMakeLists.txt:3', first)
+        self.assertNotIn('getObjectValue', first)
+        self.assertNotIn('NSError', first)
+
+    def test_a_failure_without_error_lines_prints_no_error_heading(self):
+        result = self.run_step('echo "Killed"\nexit 137\n')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('First errors:', result.stderr)
+        self.assertIn('Killed', result.stderr)
+
+    def test_a_successful_step_prints_no_log(self):
+        result = self.run_step('echo "foo.c:1:1: error: not fatal here"\nexit 0\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('First errors:', result.stderr)
+        self.assertNotIn('Last log lines:', result.stderr)
+
+
 class RegionAndArgumentTests(unittest.TestCase):
     def test_every_documented_region_is_valid(self):
         snippet = '\n'.join([
@@ -143,6 +207,45 @@ class RegionAndArgumentTests(unittest.TestCase):
         self.assertEqual(env.stdout.strip(), '1')
         default = run_sourced('source "$INSTALLER"\nparse_args --yes\necho "$WINDOW_ENTRIES"')
         self.assertEqual(default.stdout.strip(), '0')
+
+    def resolve_window_entries(self, *args, **env):
+        """parse_args, printing the window entry choice."""
+        flags = ' '.join(args)
+        return run_sourced(
+            f'source "$INSTALLER"\nparse_args {flags}\n'
+            'echo "$WINDOW_ENTRIES"',
+            **env)
+
+    def test_a_gnome_session_keeps_the_window_entries_opt_in(self):
+        # They carry third-party product names, so even GNOME only gets them on request.
+        for desktop in ('GNOME', 'ubuntu:GNOME', 'GNOME-Classic:GNOME', 'pop:GNOME'):
+            with self.subTest(desktop=desktop):
+                result = self.resolve_window_entries(XDG_CURRENT_DESKTOP=desktop)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), '0')
+
+    def test_other_sessions_keep_the_window_entries_off(self):
+        for desktop in ('KDE', 'XFCE', 'Hyprland', ''):
+            with self.subTest(desktop=desktop):
+                result = self.resolve_window_entries(XDG_CURRENT_DESKTOP=desktop)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), '0')
+
+    def test_an_explicit_choice_decides(self):
+        off = self.resolve_window_entries('--no-window-entries', XDG_CURRENT_DESKTOP='GNOME')
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertEqual(off.stdout.strip(), '0')
+
+        off_env = self.resolve_window_entries(XDG_CURRENT_DESKTOP='GNOME',
+                                              DARLING_LOL_WINDOW_ENTRIES='0')
+        self.assertEqual(off_env.stdout.strip(), '0')
+
+        on = self.resolve_window_entries('--window-entries', XDG_CURRENT_DESKTOP='KDE')
+        self.assertEqual(on.stdout.strip(), '1')
+
+        on_env = self.resolve_window_entries(XDG_CURRENT_DESKTOP='KDE',
+                                             DARLING_LOL_WINDOW_ENTRIES='1')
+        self.assertEqual(on_env.stdout.strip(), '1')
 
     def test_parse_args_rejects_an_unknown_region(self):
         result = run_sourced('source "$INSTALLER"\nparse_args --region XX')
@@ -500,6 +603,11 @@ class DetectDistributionTests(unittest.TestCase):
     FEDORA_47 = 'ID=fedora\nID_LIKE="rhel fedora"\nVERSION_ID="47"\n'
     UBUNTU_2404 = 'ID=ubuntu\nID_LIKE=debian\nVERSION_ID="24.04"\n'
     ZORIN_17 = 'ID=zorin\nID_LIKE="ubuntu debian"\nVERSION_ID="17"\n'
+    DEBIAN_12 = 'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n'
+    DEBIAN_13 = 'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n'
+    # Testing and unstable carry no VERSION_ID, only a codename.
+    DEBIAN_12_CODENAME = 'ID=debian\nVERSION_CODENAME=bookworm\n'
+    DEBIAN_13_CODENAME = 'ID=debian\nVERSION_CODENAME=trixie\n'
     OPENSUSE_LEAP = 'ID=opensuse-leap\nID_LIKE="suse opensuse"\nVERSION_ID="16.0"\n'
 
     def detect(self, os_release, *, container=0, release=''):
@@ -566,6 +674,20 @@ class DetectDistributionTests(unittest.TestCase):
         result = self.detect(self.OPENSUSE_LEAP)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Supported distributions', result.stderr)
+
+    def test_debian_13_trixie_is_supported_natively(self):
+        for release in (self.DEBIAN_13, self.DEBIAN_13_CODENAME):
+            with self.subTest(release=release.splitlines()[-1]):
+                result = self.detect(release)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('FAMILY=debian', result.stdout)
+
+    def test_debian_12_bookworm_is_still_rejected(self):
+        for release in (self.DEBIAN_12, self.DEBIAN_12_CODENAME):
+            with self.subTest(release=release.splitlines()[-1]):
+                result = self.detect(release)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Debian 13 (trixie)', result.stderr)
 
     def test_a_derivative_keeps_its_debian_family(self):
         result = self.detect(self.ZORIN_17, container=1)
@@ -753,6 +875,8 @@ sudo() {{ {sudo_body} }}
 fail() {{ printf 'fail:%s\\n' "$1"; exit 1; }}
 keep_sudo_alive
 printf 'pid:%s\\n' "${{SUDO_PID:-none}}"
+[ -n "$SUDO_PID" ] && kill "$SUDO_PID" 2>/dev/null
+exit 0
 '''
         return run_sourced(snippet)
 
@@ -762,8 +886,16 @@ printf 'pid:%s\\n' "${{SUDO_PID:-none}}"
         result = self.run_keep_alive(
             'if [ "$1" = -v ]; then echo "sudo: A terminal is required" >&2; return 1; fi; return 0;')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('pid:none', result.stdout)
         self.assertNotIn('fail:', result.stdout)
+
+    def test_cached_credential_still_starts_refresh_loop(self):
+        # A ticket cached before the script started passes `sudo -n true`
+        # but expires during a long build (#446); keep refreshing it.
+        result = self.run_keep_alive(
+            'if [ "$1" = -v ]; then echo "unexpected -v" >&2; return 1; fi; return 0;')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r'pid:\d+')
+        self.assertNotIn('unexpected -v', result.stderr)
 
     def test_password_sudo_still_validates(self):
         result = self.run_keep_alive(
@@ -777,7 +909,7 @@ class DiskSpaceTests(unittest.TestCase):
 
     GIB_KIB = 1024 * 1024
 
-    def run_preflight(self, *, free_kib, prefix_kib=0, other_device=False):
+    def run_preflight(self, *, free_kib, prefix_kib=0, other_device=False, **extra_env):
         with tempfile.TemporaryDirectory(prefix='install-native-disk ') as folder:
             home = Path(folder, 'home')
             (home / '.darling').mkdir(parents=True)
@@ -808,7 +940,7 @@ class DiskSpaceTests(unittest.TestCase):
                 f'DU_KIB={prefix_kib}',
                 'preflight',
             ])
-            return run_sourced(snippet)
+            return run_sourced(snippet, **extra_env)
 
     def test_existing_darling_data_covers_the_shortfall(self):
         # 30 GiB free is not enough alone, but the 25 GiB guest prefix already
@@ -834,6 +966,20 @@ class DiskSpaceTests(unittest.TestCase):
     def test_the_shortfall_is_reported_when_existing_data_is_too_small(self):
         result = self.run_preflight(free_kib=30 * self.GIB_KIB,
                                     prefix_kib=1 * self.GIB_KIB)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('30.0 GiB free', result.stderr)
+        self.assertIn('1.0 GiB already used by Darling-LoL', result.stderr)
+
+    def test_sizes_keep_a_decimal_point_under_a_comma_locale(self):
+        # es_ES and de_DE print 30,0 through awk's printf; the message is English.
+        comma = next((name for name in subprocess.run(
+            ['locale', '-a'], capture_output=True, text=True, check=False).stdout.split()
+            if name.lower().replace('-', '') in ('es_es.utf8', 'de_de.utf8')), None)
+        if comma is None:
+            self.skipTest('no es_ES or de_DE locale installed')
+        result = self.run_preflight(free_kib=30 * self.GIB_KIB,
+                                    prefix_kib=1 * self.GIB_KIB,
+                                    LC_ALL=comma, LANG=comma)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('30.0 GiB free', result.stderr)
         self.assertIn('1.0 GiB already used by Darling-LoL', result.stderr)
@@ -1072,6 +1218,57 @@ class OmarchyTests(unittest.TestCase):
         calls = self.install(omarchy_command=False)
         self.assertIn('sudo pacman -S --needed --noconfirm -- cmake clang', calls)
         self.assertNotIn('-Syu', calls)
+
+
+class FedoraFfmpegPackageTests(unittest.TestCase):
+    """Issue #399: RPM Fusion's ffmpeg-libs conflicts with the *-free-devel packages."""
+    FREE_DEVEL = ('libavcodec-free-devel', 'libavformat-free-devel',
+                  'libavutil-free-devel', 'libswresample-free-devel')
+
+    def run_with_rpm(self, snippet, *, rpmfusion):
+        with tempfile.TemporaryDirectory(prefix='install-native-ffmpeg ') as folder:
+            bin_dir = Path(folder) / 'stubs'
+            bin_dir.mkdir()
+            calls = Path(folder) / 'calls'
+            stubs = {
+                'sudo': f'printf "sudo %s\\n" "$*" >>"{calls}"',
+                'git': ':',
+                # rpm -q ffmpeg-libs succeeds only with RPM Fusion's FFmpeg.
+                'rpm': f'printf "rpm %s\\n" "$*" >>"{calls}"\n'
+                       f'[ "$*" = "-q ffmpeg-libs" ] && exit {0 if rpmfusion else 1}\n'
+                       'printf "9.0.2"',
+                'dnf': f'printf "dnf %s\\n" "$*" >>"{calls}"\nprintf "9.0.2\\n"',
+            }
+            for name, body in stubs.items():
+                stub = bin_dir / name
+                stub.write_text(f'#!/bin/sh\n{body}\n')
+                stub.chmod(0o755)
+            base_path = bin_sandbox(folder, 'bash', 'dirname', 'basename', 'head')
+            result = run_sourced('source "$INSTALLER"\nFAMILY=fedora\n' + snippet,
+                                 PATH=f'{bin_dir}:{base_path}')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return calls.read_text() if calls.exists() else ''
+
+    def install(self, *, rpmfusion):
+        calls = self.run_with_rpm(
+            f'PACKAGES=(cmake {" ".join(self.FREE_DEVEL)} git-lfs)\ninstall_packages\n',
+            rpmfusion=rpmfusion)
+        return next(line for line in calls.splitlines() if line.startswith('sudo dnf install'))
+
+    def test_rpmfusion_ffmpeg_installs_ffmpeg_devel_instead_of_free_devel(self):
+        line = self.install(rpmfusion=True)
+        self.assertEqual(line, 'sudo dnf install -y cmake git-lfs ffmpeg-devel')
+
+    def test_stock_fedora_keeps_the_free_devel_packages(self):
+        line = self.install(rpmfusion=False)
+        self.assertEqual(line, f'sudo dnf install -y cmake {" ".join(self.FREE_DEVEL)} git-lfs')
+
+    def test_repo_check_queries_the_package_that_will_be_installed(self):
+        calls = self.run_with_rpm('check_repo_ffmpeg\n', rpmfusion=True)
+        self.assertIn('ffmpeg-devel', calls)
+        self.assertNotIn('libavcodec-free-devel', calls)
+        calls = self.run_with_rpm('check_repo_ffmpeg\n', rpmfusion=False)
+        self.assertIn('libavcodec-free-devel', calls)
 
 
 class DesktopEntryTests(unittest.TestCase):
@@ -1954,6 +2151,471 @@ FAKE_FAIL=1 sign_sdk_runtime
                 self.assertIn('Base Darling SDK signing failed', result.stderr)
             finally:
                 sdk.chmod(0o755)
+
+
+class FirstInstallSpeedupTests(unittest.TestCase):
+    def test_compile_project_skips_redundant_preflight_and_configure(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-compile ') as folder:
+            root = Path(folder)
+            (root / 'scripts').mkdir()
+            env_log = root / 'build-env.log'
+            (root / 'scripts/build.sh').write_text(
+                f'printf "%s|%s\\n" "${{RCLOL_SKIP_PREFLIGHT:-}}" "${{RCLOL_SKIP_CONFIGURE:-}}" > "{env_log}"\n'
+            )
+            result = run_sourced(
+                f'source "$INSTALLER"\nTARGET_DIR="{root}"\ncompile_project\n'
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(env_log.read_text().strip(), '1|1')
+
+    def test_install_user_runtime_skips_redundant_subtargets_and_dserver_install(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-runtime ') as folder:
+            root = Path(folder)
+            (root / 'scripts').mkdir()
+            env_log = root / 'runtime-env.log'
+            (root / 'scripts/install-runtime.sh').write_text(
+                f'printf "%s|%s|%s|%s|%s\\n" '
+                f'"${{RCLOL_SKIP_PREFLIGHT:-}}" "${{RCLOL_SKIP_CONFIGURE:-}}" '
+                f'"${{RCLOL_SKIP_CMAKE_SUBTARGETS:-}}" '
+                f'"${{RCLOL_SKIP_DARLINGSERVER_INSTALL:-}}" '
+                f'"${{RCLOL_RUNTIME_STOPPED:-}}" > "{env_log}"\n'
+            )
+            result = run_sourced(
+                f'source "$INSTALLER"\nTARGET_DIR="{root}"\ninstall_user_runtime\n',
+                RCLOL_RUNTIME_STOPPED='',
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(env_log.read_text().strip(), '1|1|1|1|')
+
+    def test_install_system_components_records_stamp_and_warns_on_stamp_failure(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-sys ') as folder:
+            root = Path(folder)
+            (root / 'build/runtime/tools').mkdir(parents=True)
+            stamp_log = root / 'stamp.log'
+            (root / 'build/runtime/tools/darling-install-stamp.py').write_text(
+                'import sys\n'
+                f'with open({str(stamp_log)!r}, "a") as h: h.write(" ".join(sys.argv[1:]) + "\\n")\n'
+                'raise SystemExit(int(__import__("os").environ.get("STAMP_FAIL", "0")))\n'
+            )
+            snippet = f'''
+source "$INSTALLER"
+TARGET_DIR="{root}"
+sudo() {{ return "${{INSTALL_FAIL:-0}}"; }}
+install_system_components
+STAMP_FAIL=1 install_system_components
+INSTALL_FAIL=1 install_system_components
+'''
+            result = run_sourced(snippet)
+            # First two succeed (second warns on stamp failure), third returns INSTALL_FAIL=1.
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(stamp_log.read_text().splitlines(), [
+                f'--root {root} record',
+                f'--root {root} record',
+            ])
+            self.assertIn('Install stamp not recorded', result.stderr)
+
+    # sign_sdk_runtime returns early when the SDK is writable, and root can write to 0555.
+    @unittest.skipIf(os.geteuid() == 0, 'root can write to a read-only directory')
+    def test_sign_sdk_runtime_records_sdk_stamp_and_warns_on_stamp_failure(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-sdk-stamp ') as folder:
+            root = Path(folder)
+            sdk = root / 'sdk'
+            sdk.mkdir()
+            sdk.chmod(0o555)
+            try:
+                (root / 'tools/dc-codesign').mkdir(parents=True)
+                (root / 'build/runtime/tools').mkdir(parents=True)
+                for rel in ('tools/dc-codesign/dc-codesign', 'tools/sign-darling-runtime.sh'):
+                    p = root / rel
+                    p.write_text('#!/bin/sh\nexit 0\n')
+                    p.chmod(0o755)
+                stamp_log = root / 'sdk-stamp.log'
+                (root / 'build/runtime/tools/sdk-sign-stamp.py').write_text(
+                    'import sys\n'
+                    f'with open({str(stamp_log)!r}, "a") as h: h.write(" ".join(sys.argv[1:]) + "\\n")\n'
+                    'raise SystemExit(int(__import__("os").environ.get("STAMP_FAIL", "0")))\n'
+                )
+                rcodesign = root / 'home/.local/bin/rcodesign'
+                rcodesign.parent.mkdir(parents=True)
+                rcodesign.write_text('#!/bin/sh\nexit 0\n')
+                rcodesign.chmod(0o755)
+                snippet = f'''
+source "$INSTALLER"
+TARGET_DIR="{root}"
+HOME="{root / 'home'}"
+DARLING_SDK_DIR="{sdk}"
+sudo() {{ return 0; }}
+sign_sdk_runtime
+STAMP_FAIL=1 sign_sdk_runtime
+'''
+                result = run_sourced(snippet)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(stamp_log.read_text().splitlines(), [
+                    f'--root {root} --sdk {sdk} record',
+                    f'--root {root} --sdk {sdk} record',
+                ])
+                self.assertIn('Signing stamp not recorded', result.stderr)
+            finally:
+                sdk.chmod(0o755)
+
+    def test_init_digest_cache_sets_env_and_cleanup_removes_file(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-cache ') as folder:
+            snippet = f'''
+source "$INSTALLER"
+TMPDIR="{folder}"
+init_digest_cache
+printf "ENV=%s\\n" "${{RCLOL_CHECKOUT_DIGEST_CACHE:-}}"
+: > "$RCLOL_CHECKOUT_DIGEST_CACHE"
+cleanup
+printf "EXISTS=%s\\n" "$([[ -e $RCLOL_CHECKOUT_DIGEST_CACHE ]] && echo 1 || echo 0)"
+'''
+            result = run_sourced(snippet)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = dict(line.split('=', 1) for line in result.stdout.strip().splitlines())
+            self.assertTrue(lines['ENV'].startswith(folder))
+            self.assertEqual(lines['EXISTS'], '0')
+
+    def test_prepare_host_tools_runs_python_and_signing_prep_and_propagates_python_rc(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-host-tools ') as folder:
+            root = Path(folder)
+            log = root / 'calls.log'
+            snippet = f'''
+source "$INSTALLER"
+TARGET_DIR="{root}"
+prepare_python_env() {{ echo "py" >> "{log}"; return "${{PY_FAIL:-0}}"; }}
+prepare_signing_tools() {{ echo "sign" >> "{log}"; return 1; }}
+prepare_host_tools
+echo "OK=$? LEFT=${{#WORKER_PIDS[@]}}"
+PY_FAIL=2 prepare_host_tools || echo "FAIL=$? LEFT=${{#WORKER_PIDS[@]}}"
+'''
+            result = run_sourced(snippet)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('OK=0 LEFT=0', result.stdout)
+            self.assertIn('FAIL=2 LEFT=0', result.stdout)
+            self.assertEqual(sorted(log.read_text().splitlines()), ['py', 'py', 'sign', 'sign'])
+
+    def test_prepare_host_tools_cleans_up_both_workers_on_term(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-term ') as folder:
+            root = Path(folder)
+            py_pid_file = root / 'py.pid'
+            sign_pid_file = root / 'sign.pid'
+            snippet = f'''
+source "$INSTALLER"
+trap cleanup EXIT
+trap 'exit 143' TERM
+VERBOSE=1
+prepare_python_env() {{ sleep 30 & echo $! > "{py_pid_file}"; wait; }}
+prepare_signing_tools() {{ sleep 30 & echo $! > "{sign_pid_file}"; wait; }}
+run 'Preparing Python and signing tools' prepare_host_tools
+'''
+            proc = subprocess.Popen(
+                ['bash', '-c', snippet],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, env=installer_env(),
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if (py_pid_file.is_file() and py_pid_file.read_text().strip()
+                            and sign_pid_file.is_file() and sign_pid_file.read_text().strip()):
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail('workers did not start in time')
+                # Allow parent shell to finish registering sign_pid before TERM arrives.
+                time.sleep(0.05)
+                child_pids = [int(py_pid_file.read_text().strip()),
+                              int(sign_pid_file.read_text().strip())]
+                proc.send_signal(signal.SIGTERM)
+                rc = proc.wait(timeout=5)
+                self.assertEqual(rc, 143)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    alive = []
+                    for pid in child_pids:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            continue
+                        status_path = Path(f'/proc/{pid}/status')
+                        if status_path.is_file() and '\nState:\tZ' in status_path.read_text():
+                            continue
+                        alive.append(pid)
+                    if not alive:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(alive, [], f'surviving worker children: {alive}')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    def test_prepare_signing_tools_warns_and_succeeds_when_helpers_fail(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-sign-prep ') as folder:
+            root = Path(folder)
+            (root / 'tools/dc-codesign').mkdir(parents=True)
+            (root / 'tools/dc-codesign/Makefile').write_text('dc-codesign:\n\texit 1\n')
+            (root / 'tools/install-rcodesign.sh').write_text('#!/bin/sh\nexit 1\n')
+            result = run_sourced(
+                f'source "$INSTALLER"\nTARGET_DIR="{root}"\nprepare_signing_tools\n'
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('dc-codesign did not build', result.stderr)
+            self.assertIn('rcodesign could not be prepared ahead of time', result.stderr)
+
+    def test_dnf_repoquery_uses_sudo_and_toolbox_omits_weak_deps_and_no_ninja(self):
+        with tempfile.TemporaryDirectory(prefix='install-native-dnf ') as folder:
+            log = Path(folder) / 'sudo.log'
+            snippet = f'''
+source "$INSTALLER"
+FAMILY=fedora
+INSIDE_TOOLBOX=1
+PACKAGES=(pkgA pkgB)
+sudo() {{ printf "%s\\n" "$*" >> "{log}"; }}
+git() {{ :; }}
+# Stock Fedora: no RPM Fusion ffmpeg-libs, whatever the host has installed.
+rpm() {{ return 1; }}
+check_repo_ffmpeg
+install_packages
+INSIDE_TOOLBOX=0
+install_packages
+'''
+            result = run_sourced(snippet)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = log.read_text().splitlines()
+            self.assertTrue(lines[0].startswith('dnf repoquery '), lines)
+            self.assertEqual(lines[1], 'dnf install -y --setopt=install_weak_deps=False pkgA pkgB')
+            self.assertEqual(lines[2], 'dnf install -y pkgA pkgB')
+
+            for family, content in (
+                ('fedora', 'ID=fedora\nVERSION_ID=44\n'),
+                ('debian', 'ID=debian\nVERSION_ID=14\n'),
+            ):
+                os_release = Path(folder) / f'os-release-{family}'
+                os_release.write_text(content)
+                pkg_result = run_sourced(
+                    f'source "$INSTALLER"\nCONTAINER_INSTALL=0\n'
+                    f'DARLING_OS_RELEASE="{os_release}" detect_distribution\n'
+                    f'printf "%s\\n" "${{PACKAGES[@]}}"\n'
+                )
+                self.assertEqual(pkg_result.returncode, 0, pkg_result.stderr)
+                packages = pkg_result.stdout.splitlines()
+                self.assertTrue(packages, family)
+                self.assertNotIn('ninja-build', packages, family)
+
+    def test_build_sh_skips_configure_only_when_requested_and_rendered(self):
+        with tempfile.TemporaryDirectory(prefix='build-skip-cfg ') as folder:
+            root = Path(folder)
+            (root / 'scripts').mkdir()
+            (root / 'build/runtime/tools').mkdir(parents=True)
+            shutil.copy2(ROOT / 'scripts/build.sh', root / 'scripts/build.sh')
+            cfg_log = root / 'cfg.log'
+            (root / 'scripts/configure.py').write_text(
+                f'with open({str(cfg_log)!r}, "a") as h: h.write("configured\\n")\n'
+            )
+            (root / 'scripts/prepare.py').write_text('raise SystemExit(99)\n')
+            # Without runtime-paths.sh, configure.py still runs even with RCLOL_SKIP_CONFIGURE=1.
+            r1 = subprocess.run(
+                ['sh', str(root / 'scripts/build.sh')],
+                capture_output=True, text=True, check=False,
+                env=dict(os.environ, RCLOL_SKIP_PREFLIGHT='1', RCLOL_SKIP_CONFIGURE='1'),
+            )
+            self.assertEqual(r1.returncode, 99)
+            self.assertEqual(cfg_log.read_text().splitlines(), ['configured'])
+            # Once runtime-paths.sh exists, RCLOL_SKIP_CONFIGURE=1 skips configure.py.
+            (root / 'build/runtime/tools/runtime-paths.sh').write_text('# rendered\n')
+            r2 = subprocess.run(
+                ['sh', str(root / 'scripts/build.sh')],
+                capture_output=True, text=True, check=False,
+                env=dict(os.environ, RCLOL_SKIP_PREFLIGHT='1', RCLOL_SKIP_CONFIGURE='1'),
+            )
+            self.assertEqual(r2.returncode, 99)
+            self.assertEqual(cfg_log.read_text().splitlines(), ['configured'])
+
+
+
+class FFmpegAbiSetTests(unittest.TestCase):
+    """Debian 13 (trixie) ships FFmpeg 7; the installer accepts 7, 8 and 9."""
+
+    SETS = {
+        '7': ('61.19.100', '61.7.100', '59.39.100', '5.3.100'),
+        '8': ('62.11.100', '62.3.100', '60.8.100', '6.1.100'),
+        '9': ('63.24.100', '63.16.100', '61.19.100', '7.6.100'),
+    }
+    LIBS = ('libavcodec', 'libavformat', 'libavutil', 'libswresample')
+
+    def verify(self, versions, *, family='debian'):
+        """Run verify_ffmpeg against a stubbed pkg-config reporting these versions."""
+        table = ' '.join(f'{name}={value}' for name, value in zip(self.LIBS, versions))
+        snippet = (
+            'source "$INSTALLER"\n'
+            f'FAMILY={family}\n'
+            f'VERSIONS="{table}"\n'
+            'pkg-config() {\n'
+            '  local pair\n'
+            '  case "$1" in\n'
+            '    --exists)\n'
+            '      for pair in $VERSIONS; do\n'
+            '        [ "${pair%%=*}" = "$2" ] && return 0\n'
+            '      done\n'
+            '      return 1 ;;\n'
+            '    --modversion)\n'
+            '      for pair in $VERSIONS; do\n'
+            '        [ "${pair%%=*}" = "$2" ] && printf "%s\\n" "${pair#*=}"\n'
+            '      done ;;\n'
+            '  esac\n'
+            '}\n'
+            'verify_ffmpeg && printf "ACCEPTED\\n"\n'
+        )
+        return run_sourced(snippet)
+
+    def test_every_supported_release_is_accepted(self):
+        for release, versions in self.SETS.items():
+            with self.subTest(ffmpeg=release):
+                result = self.verify(versions)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('ACCEPTED', result.stdout)
+
+    def test_ffmpeg_6_is_still_rejected(self):
+        result = self.verify(('60.31.102', '60.16.100', '58.29.100', '4.12.100'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('FFmpeg 7 (61/61/59/5)', result.stderr)
+        self.assertIn('FFmpeg 9 (63/63/61/7)', result.stderr)
+
+    def test_a_mixed_installation_is_rejected(self):
+        # libavutil from FFmpeg 8 next to an FFmpeg 7 libavcodec: a partial
+        # upgrade, which the wrappers cannot bind consistently.
+        result = self.verify(('61.19.100', '61.7.100', '60.8.100', '5.3.100'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Incompatible or mismatched FFmpeg libraries', result.stderr)
+
+    def test_repository_check_accepts_a_trixie_candidate(self):
+        snippet = (
+            'source "$INSTALLER"\n'
+            'FAMILY=debian\n'
+            'apt-cache() { printf "  Candidate: 7:7.1.4-0+deb13u1\\n"; }\n'
+            'check_repo_ffmpeg && printf "ACCEPTED\\n"\n'
+        )
+        result = run_sourced(snippet)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('ACCEPTED', result.stdout)
+
+    def test_repository_check_rejects_bookworm_ffmpeg_by_name(self):
+        snippet = (
+            'source "$INSTALLER"\n'
+            'FAMILY=debian\n'
+            'apt-cache() { printf "  Candidate: 7:5.1.6-0+deb12u1\\n"; }\n'
+            'check_repo_ffmpeg\n'
+        )
+        result = run_sourced(snippet)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('FFmpeg 7 (ABI 61), FFmpeg 8 (ABI 62) or FFmpeg 9 (ABI 63)', result.stderr)
+
+    def test_an_older_supported_ffmpeg_reports_the_soname_pin(self):
+        def report(version):
+            snippet = (
+                'source "$INSTALLER"\n'
+                f'pkg-config() {{ printf "{version}\\n"; }}\n'
+                'report_ffmpeg_soname_pin\n'
+            )
+            return run_sourced(snippet)
+
+        pinned = report('61.19.100')
+        self.assertEqual(pinned.returncode, 0, pinned.stderr)
+        self.assertIn('FFmpeg 7 detected', pinned.stdout + pinned.stderr)
+        self.assertIn('scripts/update.sh', pinned.stdout + pinned.stderr)
+
+        # The newest supported major needs no upgrade warning.
+        newest = report('63.24.100')
+        self.assertEqual(newest.returncode, 0, newest.stderr)
+        self.assertNotIn('detected', newest.stdout + newest.stderr)
+
+
+class DebianPackageAlternativeTests(unittest.TestCase):
+    """The Debian list carries 'preferred|fallback' names for renamed packages."""
+
+    def resolve(self, packages, available):
+        known = ' '.join(available)
+        snippet = (
+            'source "$INSTALLER"\n'
+            f'AVAILABLE="{known}"\n'
+            'apt-cache() {\n'
+            '  local name=$3 known\n'
+            '  for known in $AVAILABLE; do\n'
+            '    [ "$known" = "$name" ] && { printf "  Candidate: 1.0-1\\n"; return 0; }\n'
+            '  done\n'
+            '  printf "  Candidate: (none)\\n"\n'
+            '}\n'
+            f'PACKAGES=({" ".join(repr(name) for name in packages)})\n'
+            'resolve_debian_alternatives\n'
+            'printf "%s\\n" "${PACKAGES[@]}"\n'
+        )
+        result = run_sourced(snippet)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.split()
+
+    def test_the_preferred_name_wins_when_apt_knows_it(self):
+        self.assertEqual(
+            self.resolve(['cmake', 'libfreetype-dev|libfreetype6-dev'],
+                         ['cmake', 'libfreetype-dev', 'libfreetype6-dev']),
+            ['cmake', 'libfreetype-dev'])
+
+    def test_the_fallback_is_used_when_the_preferred_name_is_gone(self):
+        self.assertEqual(
+            self.resolve(['libgl1-mesa-dev|libgl-dev'], ['libgl-dev']),
+            ['libgl-dev'])
+
+    def test_an_unknown_alternative_keeps_the_first_name_for_apts_own_error(self):
+        self.assertEqual(
+            self.resolve(['libegl1-mesa-dev|libegl-dev'], []),
+            ['libegl1-mesa-dev'])
+
+    def test_the_shipped_debian_list_resolves_on_trixie(self):
+        # Every alternative in the real list must resolve to the trixie name
+        # when apt only knows the names trixie actually carries.
+        trixie = ['libglu1-mesa-dev', 'libgl1-mesa-dev', 'libfreetype-dev',
+                  'libegl1-mesa-dev']
+        with tempfile.TemporaryDirectory(prefix='install-native-trixie ') as folder:
+            release_file = Path(folder) / 'os-release'
+            release_file.write_text('ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n')
+            snippet = (
+                'source "$INSTALLER"\n'
+                f'AVAILABLE="{" ".join(trixie)}"\n'
+                'apt-cache() {\n'
+                '  local name=$3 known\n'
+                '  for known in $AVAILABLE; do\n'
+                '    [ "$known" = "$name" ] && { printf "  Candidate: 1.0-1\\n"; return 0; }\n'
+                '  done\n'
+                '  printf "  Candidate: (none)\\n"\n'
+                '}\n'
+                'CONTAINER_INSTALL=0\n'
+                'detect_distribution\n'
+                'resolve_debian_alternatives\n'
+                'printf "%s\\n" "${PACKAGES[@]}"\n'
+            )
+            result = run_sourced(snippet, DARLING_OS_RELEASE=str(release_file))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        packages = result.stdout.split()
+        for name in trixie:
+            self.assertIn(name, packages)
+        self.assertFalse([name for name in packages if '|' in name], packages)
+
+    def test_a_localized_apt_still_finds_the_fallback(self):
+        # APT translates 'Candidate:'; the installer must parse the C locale output.
+        snippet = (
+            'source "$INSTALLER"\n'
+            'apt-cache() {\n'
+            '  if [ "${LC_ALL:-}" != C ]; then printf "  \\345\\200\\231\\351\\200\\211\\357\\274\\232 1.0-1\\n"; return 0; fi\n'
+            '  [ "$3" = libgl-dev ] && { printf "  Candidate: 1.0-1\\n"; return 0; }\n'
+            '  printf "  Candidate: (none)\\n"\n'
+            '}\n'
+            "PACKAGES=('libgl1-mesa-dev|libgl-dev')\n"
+            'resolve_debian_alternatives\n'
+            'printf "%s\\n" "${PACKAGES[@]}"\n'
+        )
+        result = run_sourced(snippet, LANG='zh_CN.UTF-8', LC_ALL='zh_CN.UTF-8')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), ['libgl-dev'])
 
 
 if __name__ == '__main__':

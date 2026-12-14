@@ -1,0 +1,327 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 15:50:51 +0100
+Subject: perf(metal,client): cut presentation overhead and fix post-game
+ client reload
+
+Origin: other, darling-lol pull request #284 (merged as cc83e42f9794)
+Forwarded: no
+
+diff --git a/AppKit/NSRunningApplication.m b/AppKit/NSRunningApplication.m
+index de49da90ecc8094d6290f45e8d6d2eb0e72ecf9f..b42c213779680b5246bcbf7ff9a7c79b648ec54f 100644
+--- a/AppKit/NSRunningApplication.m
++++ b/AppKit/NSRunningApplication.m
+@@ -61,6 +61,16 @@
+     }
+ }
+ 
++- (BOOL) terminate {
++    if (_processIdentifier <= 0) return NO;
++    return kill(_processIdentifier, SIGTERM) == 0;
++}
++
++- (BOOL) forceTerminate {
++    if (_processIdentifier <= 0) return NO;
++    return kill(_processIdentifier, SIGKILL) == 0;
++}
++
+ + (NSArray<NSRunningApplication *> *) runningApplicationsWithBundleIdentifier: (NSString *) bundleIdentifier {
+     printf("STUB %s\n", __PRETTY_FUNCTION__);
+     return [NSArray array];
+diff --git a/AppKit/include/AppKit/NSRunningApplication.h b/AppKit/include/AppKit/NSRunningApplication.h
+index 9a1586ee368c9ffbef63fff870a9154bb36ca190..ff91f0f070db3aa42b19208c825050c2bbdfc1f5 100644
+--- a/AppKit/include/AppKit/NSRunningApplication.h
++++ b/AppKit/include/AppKit/NSRunningApplication.h
+@@ -37,5 +37,7 @@ typedef enum {
+ - (pid_t) processIdentifier;
+ - (BOOL) isTerminated;
+ - (BOOL) activateWithOptions: (NSUInteger) options;
++- (BOOL) terminate;
++- (BOOL) forceTerminate;
+ 
+ @end
+diff --git a/QuartzCore/CAMetalDrawable.mm b/QuartzCore/CAMetalDrawable.mm
+index 88ee7bb30ca22d2c3db8c18342afdd486be7dd44..bfed671045456944005943f78602005ace392778 100644
+--- a/QuartzCore/CAMetalDrawable.mm
++++ b/QuartzCore/CAMetalDrawable.mm
+@@ -647,10 +647,57 @@ CAMetalDrawableTexture::CAMetalDrawableTexture(CGSize size, Indium::PixelFormat
+ 	}
+ 
+ 	glBindTexture(GL_TEXTURE_2D, prevTex);
++
++	// Create one persistent exportable semaphore for the lifetime of this drawable texture so
++	// steady-state frames avoid per-frame vkCreateSemaphore / vkGetSemaphoreFdKHR / glImportSemaphoreFdEXT.
++	if (!!(_device->features() & Indium::PrivateDevice::Feature::ExternalSemaphoreFD)) {
++		_persistentPresentationSemaphore = _device->getWrappedBinarySemaphore(true);
++		int semFd = -1;
++		VkSemaphoreGetFdInfoKHR semFdInfo {};
++		semFdInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
++		semFdInfo.semaphore = _persistentPresentationSemaphore->semaphore;
++		semFdInfo.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
++		if (DynamicVK::vkGetSemaphoreFdKHR(_device->device(), &semFdInfo, &semFd) == VK_SUCCESS && semFd >= 0) {
++			drainGLErrors();
++			glGenSemaphoresEXT(1, &_persistentGlSemaphore);
++			if (_persistentGlSemaphore != 0) {
++				glImportSemaphoreFdEXT(_persistentGlSemaphore, GL_HANDLE_TYPE_OPAQUE_FD_EXT, semFd);
++				const GLenum semImportErr = glGetError();
++				if (semImportErr != GL_NO_ERROR) {
++					// A failed import leaves the FD owned by us.
++					close(semFd);
++					glDeleteSemaphoresEXT(1, &_persistentGlSemaphore);
++					_persistentGlSemaphore = 0;
++					_persistentPresentationSemaphore.reset();
++					static std::atomic<unsigned> persistFailures {0};
++					if (persistFailures.fetch_add(1, std::memory_order_relaxed) < 5) {
++						char line[160];
++						snprintf(line, sizeof(line), "drawable GL persistent semaphore import failed gl_error=0x%x (falling back to per-frame)", semImportErr);
++						appendDeviceLog(line);
++					}
++				} else {
++					static std::atomic<bool> loggedPersist {false};
++					if (!loggedPersist.exchange(true, std::memory_order_relaxed)) {
++						appendDeviceLog("drawable GL persistent semaphore import ok");
++					}
++				}
++			} else {
++				close(semFd);
++				_persistentPresentationSemaphore.reset();
++			}
++		} else {
++			_persistentPresentationSemaphore.reset();
++		}
++	}
+ };
+ 
+ CAMetalDrawableTexture::~CAMetalDrawableTexture() {
+ 	reportGLErrors();
++	if (_persistentGlSemaphore != 0) {
++		glDeleteSemaphoresEXT(1, &_persistentGlSemaphore);
++		_persistentGlSemaphore = 0;
++	}
++	_persistentPresentationSemaphore.reset();
+ 	glDeleteTextures(1, &_textureID);
+ 	reportGLErrors();
+ 	glDeleteMemoryObjectsEXT(1, &_memoryObject);
+@@ -667,6 +714,18 @@ GLuint CAMetalDrawableTexture::glTexture() const {
+ 	return _textureID;
+ };
+ 
++GLuint CAMetalDrawableTexture::persistentGlSemaphore() const {
++	return _persistentGlSemaphore;
++};
++
++const std::shared_ptr<Indium::BinarySemaphore>& CAMetalDrawableTexture::persistentPresentationSemaphore() const {
++	return _persistentPresentationSemaphore;
++};
++
++void CAMetalDrawableTexture::releasePersistentPresentationSemaphore() {
++	_persistentSemaphoreInFlight.store(false, std::memory_order_release);
++};
++
+ VkImageView CAMetalDrawableTexture::imageView() {
+ 	return _imageView;
+ };
+@@ -798,6 +857,14 @@ bool CAMetalDrawableTexture::needsExportablePresentationSemaphore() const {
+ 	return true;
+ };
+ 
++std::shared_ptr<Indium::BinarySemaphore> CAMetalDrawableTexture::acquirePresentationSemaphore() {
++	if (_persistentPresentationSemaphore && _persistentGlSemaphore != 0 &&
++	    !_persistentSemaphoreInFlight.exchange(true, std::memory_order_acq_rel)) {
++		return _persistentPresentationSemaphore;
++	}
++	return Indium::PrivateTexture::acquirePresentationSemaphore();
++};
++
+ //
+ // drawable
+ //
+@@ -883,6 +950,10 @@ void CAMetalDrawableActual::disown() {
+ };
+ 
+ void CAMetalDrawableActual::didPresent() {
++	if (_waitedPersistentSemaphore) {
++		_waitedPersistentSemaphore = false;
++		_texture->releasePersistentPresentationSemaphore();
++	}
+ 	_presentedTime = CACurrentMediaTime();
+ 
+ 	if (_didPresentCallback) {
+@@ -892,6 +963,10 @@ void CAMetalDrawableActual::didPresent() {
+ };
+ 
+ void CAMetalDrawableActual::didDrop() {
++	if (_waitedPersistentSemaphore) {
++		_waitedPersistentSemaphore = false;
++		_texture->releasePersistentPresentationSemaphore();
++	}
+ 	_presentedTime = 0;
+ 
+ 	if (_didPresentCallback) {
+@@ -915,6 +990,7 @@ void CAMetalDrawableActual::reset() {
+ 		reportGLErrors();
+ 	}
+ 
++	_waitedPersistentSemaphore = false;
+ 	_semaphore = nullptr;
+ 	_wantsToPresentCallback = nullptr;
+ 	_didPresentCallback = nullptr;
+@@ -924,6 +1000,15 @@ void CAMetalDrawableActual::reset() {
+ 
+ void CAMetalDrawableActual::synchronizeRender() {
+     if (!_semaphore) return;
++    if (_texture->persistentPresentationSemaphore() &&
++        _semaphore == _texture->persistentPresentationSemaphore() &&
++        _texture->persistentGlSemaphore() != 0) {
++        GLuint tex = _texture->glTexture();
++        GLenum layout = GL_LAYOUT_GENERAL_EXT;
++        glWaitSemaphoreEXT(_texture->persistentGlSemaphore(), 0, NULL, 1, &tex, &layout);
++        _waitedPersistentSemaphore = true;
++        return;
++    }
+     // GL errors of the import and wait are checked for the first imports of the
+     // process only: glGetError can stall a threaded GL driver, and this runs every frame.
+     static std::atomic<unsigned> checkedImports {0};
+diff --git a/QuartzCore/CAMetalDrawableInternal.h b/QuartzCore/CAMetalDrawableInternal.h
+index 757dd8c91328dc4b8b35a75757a0cb936ff27984..ad98c3dc69cbc37db7f98ba94534569b1b109c25 100644
+--- a/QuartzCore/CAMetalDrawableInternal.h
++++ b/QuartzCore/CAMetalDrawableInternal.h
+@@ -27,6 +27,8 @@
+ 
+ #include <indium/indium.private.hpp>
+ 
++#include <atomic>
++
+ @class CAMetalLayerInternal;
+ 
+ class CAMetalDrawableTexture: public Indium::PrivateTexture {
+@@ -36,6 +38,9 @@ class CAMetalDrawableTexture: public Indium::PrivateTexture {
+ 	VkImageView _imageView = VK_NULL_HANDLE;
+ 	GLuint _textureID = 0;
+ 	GLuint _memoryObject = 0;
++	std::shared_ptr<Indium::BinarySemaphore> _persistentPresentationSemaphore;
++	GLuint _persistentGlSemaphore = 0;
++	std::atomic<bool> _persistentSemaphoreInFlight {false};
+ 	Indium::PixelFormat _pixelFormat;
+ 	VkImage _internalImage = VK_NULL_HANDLE;
+ 	VkDeviceMemory _internalMemory = VK_NULL_HANDLE;
+@@ -46,6 +51,9 @@ public:
+ 	virtual ~CAMetalDrawableTexture();
+ 
+ 	GLuint glTexture() const;
++	GLuint persistentGlSemaphore() const;
++	const std::shared_ptr<Indium::BinarySemaphore>& persistentPresentationSemaphore() const;
++	void releasePersistentPresentationSemaphore();
+ 
+ 	virtual VkImageView imageView() override;
+ 	virtual VkImage image() override;
+@@ -67,6 +75,7 @@ public:
+ 
+ 	virtual void precommit(std::shared_ptr<Indium::PrivateCommandBuffer> cmdbuf) override;
+ 	virtual bool needsExportablePresentationSemaphore() const override;
++	virtual std::shared_ptr<Indium::BinarySemaphore> acquirePresentationSemaphore() override;
+ };
+ 
+ class CAMetalDrawableActual: public Indium::Drawable {
+@@ -80,6 +89,7 @@ private:
+ 	NSUInteger _drawableID = NSUIntegerMax;
+ 	CFTimeInterval _presentedTime = 0;
+ 	bool _queued = false;
++	bool _waitedPersistentSemaphore = false;
+ 	CGLContextObj _glContext = nullptr;
+ 
+ public:
+diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
+index 8d7ca1401c3c6f20c831be45368a1e571a4314a5..3bf4cfd9f208664aff33a395763a9b69ab1f917f 100644
+--- a/QuartzCore/CAMetalLayer.mm
++++ b/QuartzCore/CAMetalLayer.mm
+@@ -656,6 +656,18 @@ static std::atomic<void*> mainThreadDrawableWaiter{nullptr};
+ 	if (!_device || !_context || !_context.glContext || _drawableSize.width == 0 || _drawableSize.height == 0) {
+ 		// can't create new drawables
+ 		[_drawableCondition unlock];
++		CGLContextObj prev = _context && _context.glContext ? CGLGetCurrentContext() : NULL;
++		if (_context && _context.glContext && prev != _context.glContext)
++			CGLSetCurrentContext(_context.glContext);
++		@synchronized(self) {
++			if (_lastPresentedDrawable) {
++				_lastPresentedDrawable->disown();
++				_lastPresentedDrawable->didDrop();
++				_lastPresentedDrawable = nullptr;
++			}
++		}
++		if (_context && _context.glContext && prev != _context.glContext)
++			CGLSetCurrentContext(prev);
+ 		return;
+ 	}
+ 
+@@ -691,6 +703,11 @@ static std::atomic<void*> mainThreadDrawableWaiter{nullptr};
+ 	[_drawableCondition unlock];
+ 
+ 	@synchronized(self) {
++		if (_lastPresentedDrawable) {
++			_lastPresentedDrawable->disown();
++			_lastPresentedDrawable->didDrop();
++			_lastPresentedDrawable = nullptr;
++		}
+ 		// resize the render texture
+ 		if (_tex != 0) {
+ 			reportGLErrors();
+@@ -755,10 +772,6 @@ static std::atomic<void*> mainThreadDrawableWaiter{nullptr};
+ 				darlingMetalTrace("source-stats", (long) lit, (long) (total / (width * height)));
+ 			}
+ 		}
+-		reportGLErrors();
+-		glCopyImageSubData(drawable->texture()->glTexture(), GL_TEXTURE_2D, 0, 0, 0, 0, _tex, GL_TEXTURE_2D, 0, 0, 0, 0, _drawableSize.width, _drawableSize.height, 1);
+-		reportGLErrors();
+-
+ 		// Diagnostic: every 150th presented frame, log pixel statistics of what is about to be shown
+ 		// and save a few of them as /tmp/metal-frame-<n>.ppm.
+ 		static unsigned long frameCounter = 0;
+@@ -766,7 +779,7 @@ static std::atomic<void*> mainThreadDrawableWaiter{nullptr};
+ 		if (darlingMetalDebug() && access("/tmp/metal-debug-frames", F_OK) == 0 && (frameCounter <= 30 || frameCounter % 150 == 0) && frameCounter <= 1800) {
+ 			size_t width = _drawableSize.width, height = _drawableSize.height;
+ 			std::vector<uint8_t> pixels(width * height * 4);
+-			glGetTextureImage(_tex, 0, GL_RGBA, GL_UNSIGNED_BYTE, (GLsizei) pixels.size(), pixels.data());
++			glGetTextureImage(drawable->texture()->glTexture(), 0, GL_RGBA, GL_UNSIGNED_BYTE, (GLsizei) pixels.size(), pixels.data());
+ 			unsigned long nonBlack = 0, sum = 0;
+ 			for (size_t i = 0; i < pixels.size(); i += 4) {
+ 				unsigned v = pixels[i] + pixels[i + 1] + pixels[i + 2];
+@@ -790,22 +803,29 @@ static std::atomic<void*> mainThreadDrawableWaiter{nullptr};
+ 				}
+ 			}
+ 		}
+-	}
+ 
+-	@synchronized(self) {
+-		// FIXME: this is wrong, but there's no good way to tell when the texture is actually fully rendered/presented.
+-		//        this is at least close enough. it should balance out in the long run since we're supposed to be invoked on vsync
+-		//        or at least a fixed interval.
+-		if (_lastPresentedDrawable) {
+-			_lastPresentedDrawable->didPresent();
++		// CARenderer samples drawable->texture()->glTexture() directly once rotated below.
++		@synchronized(self) {
++			if (_lastPresentedDrawable) {
++				_lastPresentedDrawable->didPresent();
++			}
++			_lastPresentedDrawable = drawable;
+ 		}
+-		_lastPresentedDrawable = drawable;
+ 	}
+ }
+ 
+ - (NSNumber*)_textureId
+ {
+-	return [NSNumber numberWithUnsignedInt: _tex];
++	GLuint tex = _tex;
++	@synchronized(self) {
++		if (_lastPresentedDrawable) {
++			GLuint drawableTex = _lastPresentedDrawable->texture()->glTexture();
++			if (drawableTex != 0) {
++				tex = drawableTex;
++			}
++		}
++	}
++	return [NSNumber numberWithUnsignedInt: tex];
+ }
+ 
+ //

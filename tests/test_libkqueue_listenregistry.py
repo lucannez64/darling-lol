@@ -11,6 +11,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 PATCH = ROOT / 'patches/libkqueue.patch'
@@ -46,7 +50,7 @@ class LibkqueueListenRegistryTests(unittest.TestCase):
         self.assertIn('void __darling_kqueue_listen_atfork(void);', added_lines('src/darling/listenregistry.h'))
 
     def test_posix_spawn_resets_libsystem_kernel_kqueue_copy(self):
-        xnu_patch = (ROOT / 'patches/xnu.patch').read_text()
+        xnu_patch = patch_file('xnu').read_text()
         marker = 'diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c '
         self.assertIn(marker, xnu_patch)
         sec = xnu_patch.split(marker, 1)[1].split('\ndiff --git ', 1)[0]

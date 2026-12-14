@@ -49,6 +49,7 @@ PREFIX_ROOTS = (
     'Users/*/RuntimeFrameworks',
     'usr/lib',
     'System/Library/Frameworks',
+    'System/Library/Components',
     'Users/*/Library/Audio/Plug-Ins/Components',
     'Users/*/libDarlingXShm.dylib',
     'Users/*/libDarlingWayland.dylib',

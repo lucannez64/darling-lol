@@ -2,6 +2,10 @@
 import unittest
 from pathlib import Path
 import test_runtime_compatibility as sources
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -14,7 +18,7 @@ class ActivationTimeChecks(unittest.TestCase):
     patched = sources.CompatibilityChecks.patched
 
     def test_patch_carries_user_time_handling(self):
-        patch = (ROOT / 'patches/cocotron.patch').read_text()
+        patch = patch_file('cocotron').read_text()
         self.assertIn('diff --git a/AppKit/X11.backend/X11Display.m b/AppKit/X11.backend/X11Display.m', patch)
         for needle in ('"_NET_WM_USER_TIME"', 'XChangeProperty(display, window, rclolUserTimeAtom, XA_CARDINAL, 32',
                        'rclolRateLimited(&stamp, 250000000ULL)', 'Time X11ActivationTime(Display *display) {',

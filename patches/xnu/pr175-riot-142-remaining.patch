@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 19:38:05 +0100
+Subject: fix(compat): Riot Client 142 stops crashing on click, paste and GPU
+ startup (rest of #157)
+
+Origin: other, darling-lol pull request #175 (merged as 19a4fc17c802)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/CMakeLists.txt b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+index 6650f5435f2754029ca8403253cc7e68c1d06580..e86a749e2e9c848242e9bd825866189f2d229caa 100644
+--- a/darling/src/libsystem_kernel/emulation/CMakeLists.txt
++++ b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+@@ -166,6 +166,7 @@ set(xnu_syscall_bsd_sources
+ 	src/xnu_syscall/bsd/impl/misc/syscall.c
+ 	src/xnu_syscall/bsd/impl/misc/sysctl.c
+ 	src/xnu_syscall/bsd/impl/misc/thread_selfid.c
++	src/xnu_syscall/bsd/impl/misc/thread_selfusage.c
+ 	src/xnu_syscall/bsd/impl/mman/madvise.c
+ 	src/xnu_syscall/bsd/impl/mman/mman.c
+ 	src/xnu_syscall/bsd/impl/mman/msync.c
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/thread_selfusage.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/thread_selfusage.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca3afa3301b6c20b0e50d92ea7bc4eac1b111db5
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/thread_selfusage.h
+@@ -0,0 +1,6 @@
++#ifndef LINUX_THREAD_SELFUSAGE_H
++#define LINUX_THREAD_SELFUSAGE_H
++
++long sys_thread_selfusage(void);
++
++#endif // LINUX_THREAD_SELFUSAGE_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+index 46debb8cc8c412387679b453c0023c21dccb0760..c8672bbb7874f5ddeb6ab53981a4843ad60bcfcc 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+@@ -55,6 +55,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/syscall.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/sysctl.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/thread_selfid.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/thread_selfusage.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/mman/madvise.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/mman/msync.h>
+@@ -483,6 +484,7 @@ void* __bsd_syscall_table[600] = {
+ 	[475] = sys_mkdirat,
+ 	[476] = sys_getattrlistat,
+ 	[478] = sys_bsdthread_ctl,
++	[482] = sys_thread_selfusage,
+ 	[483] = sys_csrctl,
+ 	[500] = sys_getentropy,
+ 	[515] = sys_ulock_wait,
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+index 83ad15cff8ba4a806d2e8b5ac68854568a18be84..61fe05606323bcda9dec6aa34e2a1f713ed9fd26 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+@@ -23,6 +23,7 @@
+ enum {
+ 	_KERN_MSGBUF = 1000,
+ 	_KERN_OSPRODUCTVERSION,
++	_KERN_HV_VMM_PRESENT,
+ 
+ 	_KERN_SEMMNS = 1000,
+ };
+@@ -46,6 +47,7 @@ static sysctl_handler(handle_usrstack64);
+ static sysctl_handler(handle_sysv_semmns);
+ static sysctl_handler(handle_osproductversion);
+ static sysctl_handler(handle_osrevision);
++static sysctl_handler(handle_hv_vmm_present);
+ 
+ extern int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* buflen);
+ extern int _sysctl_procargs(int pid, char* buf, unsigned long* buflen);
+@@ -76,6 +78,7 @@ const struct known_sysctl sysctls_kern[] = {
+ 	{ .oid = KERN_USRSTACK64, .type = CTLTYPE_QUAD, .exttype = "Q", .name = "usrstack64", .handler = handle_usrstack64 },
+ 	{ .oid = _KERN_OSPRODUCTVERSION, .type = CTLTYPE_STRING, .exttype = "S", .name = "osproductversion", .handler = handle_osproductversion },
+ 	{ .oid = KERN_OSREV, .type = CTLTYPE_INT, .exttype = "I", .name = "osrevision", .handler = handle_osrevision },
++	{ .oid = _KERN_HV_VMM_PRESENT, .type = CTLTYPE_INT, .exttype = "I", .name = "hv_vmm_present", .handler = handle_hv_vmm_present },
+ 	{ .oid = KERN_SYSV, .type = CTLTYPE_NODE, .exttype = "", .name = "sysv", .subctls = sysctls_kern_sysv },
+ 	{ .oid = -1 }
+ };
+@@ -347,3 +350,19 @@ static sysctl_handler(handle_osrevision) {
+ 	*oldlen = sizeof(*ovalue);
+ 	return 0;
+ }
++
++// Whether the host runs under a hypervisor, from the CPUID hypervisor bit
++// (leaf 1, ECX bit 31), as XNU reports it. Chromium's renderer CHECKs that this
++// sysctl exists.
++static sysctl_handler(handle_hv_vmm_present) {
++	int value = 0;
++
++	sysctl_handle_size(sizeof(int));
++#if defined(__i386__) || defined(__x86_64__)
++	unsigned int eax = 1, ebx, ecx = 0, edx;
++	__asm__ ("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
++	value = (ecx >> 31) & 1;
++#endif
++	*((int*) old) = value;
++	return 0;
++}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..85e06632a4ce291a6107210d71084c41d43cd34c
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c
+@@ -0,0 +1,22 @@
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/thread_selfusage.h>
++
++#include <darling/emulation/common/base.h>
++#include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++
++#define LINUX_CLOCK_THREAD_CPUTIME_ID 3
++
++// The calling thread's CPU time in mach absolute time units, which are
++// nanoseconds here (mach_timebase_info reports 1/1).
++VISIBLE // made visible for xtrace
++long sys_thread_selfusage(void)
++{
++	struct { long tv_sec; long tv_nsec; } ts;
++	int ret;
++
++	ret = LINUX_SYSCALL(__NR_clock_gettime, LINUX_CLOCK_THREAD_CPUTIME_ID, &ts);
++	if (ret < 0)
++		return 0;
++
++	return ts.tv_sec * 1000000000L + ts.tv_nsec;
++}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/madvise.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/madvise.c
+index adb7e24e7466dde8f34b2530119e3977aca96f49..2a8f36e6164e16f241bcc4d6d63db8867bc45adb 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/madvise.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/madvise.c
+@@ -3,6 +3,7 @@
+ #include <sys/errno.h>
+ 
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/conversion/duct_errno.h>
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+@@ -59,6 +60,7 @@ static int host_thp_mode(void)
+ 	return mode;
+ }
+ 
++
+ long sys_madvise(void* addr, unsigned long len, int advice)
+ {
+ 	int ret;
+@@ -90,6 +92,8 @@ long sys_madvise(void* addr, unsigned long len, int advice)
+ 		// range is no longer lazily reclaimable when REUSE returns, and a
+ 		// caller may reuse a page range that an earlier free hint marked.
+ 		// Only a write-prefault of that particular page cancels its laziness.
++		if (((unsigned long) addr & 4095) != 0)
++			return -EINVAL;
+ 		advice = LINUX_MADV_POPULATE_WRITE;
+ 	} else if (advice >= 5) {
+ 		// Other OS X/BSD-specific hints do not share Linux's numeric values.
+@@ -98,6 +102,10 @@ long sys_madvise(void* addr, unsigned long len, int advice)
+ 
+ 	ret = LINUX_SYSCALL(__NR_madvise, addr, len, advice);
+ 
++	// A failed write-prefault may leave pages lazily reclaimable, even
++	// after mprotect removes write access. Preserve that failure: success
++	// would incorrectly promise that REUSE cancelled lazy reclaim.
++
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 

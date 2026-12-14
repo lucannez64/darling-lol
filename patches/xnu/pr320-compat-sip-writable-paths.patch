@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 15:28:46 +0100
+Subject: xnu: allow /private/etc and /private/var/db under SIP and re-enable
+ default
+
+Origin: other, darling-lol pull request #320 (merged as d74065b6c723)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sip.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sip.c
+index 983fb6c241f01e3de9281cdd9d48c2c4f71acbe3..2526bbfeddad7e21c78cb3983c229cef928bbce2 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sip.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sip.c
+@@ -194,8 +194,6 @@ int dc_sip_check_guest_write(const char* guest_path) {
+ 		return -EPERM;
+ 	if (path_is(guest_path, "/System") || path_is(guest_path, "/bin") ||
+ 	    path_is(guest_path, "/sbin") || path_is(guest_path, "/usr") ||
+-	    path_is(guest_path, "/private/etc") ||
+-	    path_is(guest_path, "/private/var/db") ||
+ 	    path_is(guest_path, "/Library/Apple"))
+ 		return -EPERM;
+ 	return 0;
+@@ -266,8 +264,6 @@ int dc_sip_check_write(const char* host_path) {
+ 			return -EPERM;
+ 		if (path_is(path, "/System") || path_is(path, "/bin") ||
+ 		    path_is(path, "/sbin") || path_is(path, "/usr") ||
+-		    path_is(path, "/private/etc") ||
+-		    path_is(path, "/private/var/db") ||
+ 		    path_is(path, "/Library/Apple")) {
+ 			sip_remember_path(host_stat_path);
+ 			return -EPERM;
+@@ -280,8 +276,6 @@ int dc_sip_check_write(const char* host_path) {
+ 		return -EPERM;
+ 	if (has_path(path, "/System") || has_path(path, "/bin") ||
+ 	    has_path(path, "/sbin") || has_path(path, "/usr") ||
+-	    has_path(path, "/private/etc") ||
+-	    has_path(path, "/private/var/db") ||
+ 	    has_path(path, "/Library/Apple")) {
+ 		if (has_path(path, "/usr/local"))
+ 			return 0;
+@@ -294,8 +288,7 @@ int dc_sip_check_write(const char* host_path) {
+ /* Renaming an ancestor would move protected paths outside their policy roots. */
+ int dc_sip_check_tree_move(const char* host_path) {
+     static const char* const roots[] = {
+-        "/System", "/bin", "/sbin", "/usr", "/private/etc",
+-        "/private/var/db", "/Library/Apple", NULL
++        "/System", "/bin", "/sbin", "/usr", "/Library/Apple", NULL
+     };
+     char normalized[4096];
+     struct vchroot_unexpand_args u;

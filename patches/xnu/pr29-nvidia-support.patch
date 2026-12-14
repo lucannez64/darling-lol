@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 13:59:49 +0200
+Subject: fix(nvidia): CPU readback, native resize signals and bounded
+ completion polling
+
+Origin: other, darling-lol pull request #29 (merged as 2e2a741911ca)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index 0646cb7d0df14a074f58ed36e089fb70859d0d1a..1a763fe7f26b18f236dfb46a7f010ce7a365f38f 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -346,9 +346,24 @@ static void _lol_log_fault(int linux_signum, struct linux_siginfo* info, struct
+ 
+ #endif
+ 
++/* Native driver threads have no Darling RPC connection. Forward resize
++ * notifications to the guest main thread without allocating or using RPC.
++ * Other signals, including synchronous faults and queued payloads, retain
++ * their existing handling. Never swallow a failed forward. */
++static int forward_native_resize_signal(int linux_signum, int status) {
++    if (status != -32 /* -LINUX_EPIPE */ || linux_signum != LINUX_SIGWINCH)
++        return 0;
++    long pid = LINUX_SYSCALL(__NR_getpid);
++    if (LINUX_SYSCALL(__NR_gettid) == pid)
++        return 0;
++    return LINUX_SYSCALL(__NR_tgkill, pid, pid, linux_signum) == 0;
++}
++
+ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+ {
+ 	int status = dserver_rpc_interrupt_enter();
++	if (forward_native_resize_signal(linux_signum, status))
++		return;
+ 	int relaxed = 0;
+ 
+ #ifdef __x86_64__

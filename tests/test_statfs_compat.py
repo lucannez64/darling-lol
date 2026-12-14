@@ -10,6 +10,10 @@ import shutil
 import unittest
 
 import test_runtime_compatibility as sources
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 STAT = 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat'
@@ -19,7 +23,7 @@ GETFSSTAT = f'{STAT}/getfsstat.c'
 
 
 def section(target):
-    patch = (ROOT / 'patches/xnu.patch').read_text()
+    patch = patch_file('xnu').read_text()
     marker = f'diff --git a/{target} b/{target}\n'
     return patch.split(marker, 1)[1].split('\ndiff --git ', 1)[0]
 

@@ -1,0 +1,480 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 17:17:28 +0100
+Subject: darlingserver: implement mach_vm_page_info and fix
+ mach_vm_region_recurse
+
+Origin: other, darling-lol pull request #337 (merged as b381dc1760e9)
+Forwarded: no
+
+diff --git a/duct-tape/include/darlingserver/duct-tape/hooks.h b/duct-tape/include/darlingserver/duct-tape/hooks.h
+index c88845f6daef24a1f0a98a858f761b9f08a0a0a5..b761e496c4a70decff60e69b1d84162c224888fe 100644
+--- a/duct-tape/include/darlingserver/duct-tape/hooks.h
++++ b/duct-tape/include/darlingserver/duct-tape/hooks.h
+@@ -58,6 +58,7 @@ typedef bool (*dtape_hook_task_allows_debug_f)(void* caller_context, void* targe
+ typedef dtape_task_t* (*dtape_hook_task_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
+ typedef void (*dtape_hook_task_get_memory_info_f)(void* task_context, dtape_memory_info_t* memory_info);
+ typedef bool (*dtape_hook_task_get_memory_region_info_f)(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info);
++typedef bool (*dtape_hook_task_get_page_info_f)(void* task_context, uintptr_t page_address, dtape_page_info_t* page_info);
+ typedef uintptr_t (*dtape_hook_task_allocate_pages_f)(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags);
+ typedef int (*dtape_hook_task_free_pages_f)(void* task_context, uintptr_t address, size_t page_count);
+ typedef uintptr_t (*dtape_hook_task_map_file_f)(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags);
+@@ -110,6 +111,7 @@ typedef struct dtape_hooks {
+ 	dtape_hook_task_lookup_eternal_f task_lookup_eternal;
+ 	dtape_hook_task_get_memory_info_f task_get_memory_info;
+ 	dtape_hook_task_get_memory_region_info_f task_get_memory_region_info;
++	dtape_hook_task_get_page_info_f task_get_page_info;
+ 	dtape_hook_task_allocate_pages_f task_allocate_pages;
+ 	dtape_hook_task_free_pages_f task_free_pages;
+ 	dtape_hook_task_map_file_f task_map_file;
+diff --git a/duct-tape/include/darlingserver/duct-tape/types.h b/duct-tape/include/darlingserver/duct-tape/types.h
+index b53134d5c2c265c2b7615c940f3ee894c68f4e34..d1aad40ddd40d3afec49f22e6b109abe8396d15d 100644
+--- a/duct-tape/include/darlingserver/duct-tape/types.h
++++ b/duct-tape/include/darlingserver/duct-tape/types.h
+@@ -51,6 +51,12 @@ typedef struct dtape_memory_region_info {
+ 	bool shared;
+ } dtape_memory_region_info_t;
+ 
++typedef struct dtape_page_info {
++	uint64_t pagemap_entry;
++	bool pagemap_valid;
++	bool cs_valid;
++} dtape_page_info_t;
++
+ typedef enum dtape_memory_flags {
+ 	dtape_memory_flag_none = 0,
+ 	dtape_memory_flag_fixed = 1ULL << 0,
+diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
+index 20cd16238355d3a4c50d3f05f96c71f682349a24..132ff616fb9d1f44f55f26fe3d05ee98e601f602 100644
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -959,23 +959,193 @@ kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size
+ 	return KERN_SUCCESS;
+ };
+ 
++static vm_prot_t dtape_prot_from_region(dtape_memory_protection_t region_prot) {
++	vm_prot_t prot = VM_PROT_NONE;
++	if (region_prot & dtape_memory_protection_read) {
++		prot |= VM_PROT_READ;
++	}
++	if (region_prot & dtape_memory_protection_write) {
++		prot |= VM_PROT_WRITE;
++	}
++	if (region_prot & dtape_memory_protection_execute) {
++		prot |= VM_PROT_EXECUTE;
++	}
++	return prot;
++}
++
++static vm_prot_t dtape_max_prot_from_prot(vm_prot_t prot) {
++	if ((prot & VM_PROT_EXECUTE) && !(prot & VM_PROT_WRITE)) {
++		return VM_PROT_READ | VM_PROT_EXECUTE;
++	}
++	if (prot & VM_PROT_EXECUTE) {
++		return VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
++	}
++	if (prot == VM_PROT_NONE) {
++		return VM_PROT_NONE;
++	}
++	return VM_PROT_READ | VM_PROT_WRITE;
++}
++
++static kern_return_t dtape_query_page_basic(
++	vm_map_t map,
++	mach_vm_address_t address,
++	int* disposition_out,
++	int* ref_count_out,
++	vm_object_id_t* object_id_out,
++	memory_object_offset_t* offset_out)
++{
++	int disposition = 0;
++	int ref_count = 0;
++	vm_object_id_t object_id = 0;
++	memory_object_offset_t offset = 0;
++
++	if (map != VM_MAP_NULL && map->dtape_task != NULL) {
++		uint64_t page_size = (uint64_t)sysconf(_SC_PAGESIZE);
++		if (page_size == 0) {
++			page_size = 4096;
++		}
++		uintptr_t page_addr = (uintptr_t)(address & ~(page_size - 1));
++		dtape_memory_region_info_t region_info;
++		if (dtape_hooks->task_get_memory_region_info(map->dtape_task->context, page_addr, &region_info)) {
++			dtape_page_info_t pinfo;
++			pinfo.pagemap_entry = 0;
++			pinfo.pagemap_valid = false;
++			pinfo.cs_valid = false;
++			if (dtape_hooks->task_get_page_info != NULL) {
++				(void)dtape_hooks->task_get_page_info(map->dtape_task->context, page_addr, &pinfo);
++			}
++
++			if (pinfo.pagemap_valid) {
++				uint64_t entry = pinfo.pagemap_entry;
++				bool present = (entry & (1ULL << 63)) != 0;
++				bool swapped = (entry & (1ULL << 62)) != 0;
++				bool file_page = (entry & (1ULL << 61)) != 0;
++				bool soft_dirty = (entry & (1ULL << 55)) != 0;
++
++				if (present) {
++					disposition |= VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_REF;
++				}
++				if (swapped) {
++					disposition |= VM_PAGE_QUERY_PAGE_PAGED_OUT;
++				}
++				if (file_page) {
++					disposition |= VM_PAGE_QUERY_PAGE_EXTERNAL;
++				}
++				if (present && (soft_dirty || (!file_page && (region_info.protection & dtape_memory_protection_write)))) {
++					disposition |= VM_PAGE_QUERY_PAGE_DIRTY;
++				}
++			} else {
++				/* Fallback when /proc/<pid>/pagemap is unreadable: mapped pages report present. */
++				disposition |= VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_REF;
++				if ((region_info.protection & dtape_memory_protection_write) && !region_info.shared) {
++					disposition |= VM_PAGE_QUERY_PAGE_DIRTY;
++				}
++			}
++
++			if ((disposition & VM_PAGE_QUERY_PAGE_PRESENT) &&
++			    (region_info.protection & dtape_memory_protection_execute) &&
++			    !(region_info.protection & dtape_memory_protection_write) &&
++			    pinfo.cs_valid) {
++				disposition |= VM_PAGE_QUERY_PAGE_CS_VALIDATED;
++			}
++
++			if (disposition & (VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_PAGED_OUT)) {
++				ref_count = 1;
++			}
++			object_id = (vm_object_id_t)(region_info.start_address >> 12);
++			offset = region_info.map_offset + (memory_object_offset_t)(page_addr - region_info.start_address);
++		}
++	}
++
++	if (disposition_out) *disposition_out = disposition;
++	if (ref_count_out) *ref_count_out = ref_count;
++	if (object_id_out) *object_id_out = object_id;
++	if (offset_out) *offset_out = offset;
++	return KERN_SUCCESS;
++}
++
+ kern_return_t mach_vm_page_info(vm_map_t map, mach_vm_address_t address, vm_page_info_flavor_t flavor, vm_page_info_t info, mach_msg_type_number_t* count) {
+-	// Page accounting is not implemented; let the caller handle unsupported queries.
+-	if (count) *count = 0;
+-	return KERN_NOT_SUPPORTED;
++	if (!count) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (map == VM_MAP_NULL || !info || flavor != VM_PAGE_INFO_BASIC ||
++	    (*count != VM_PAGE_INFO_BASIC_COUNT && *count != VM_PAGE_INFO_BASIC_COUNT - 1)) {
++		*count = 0;
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	vm_page_info_basic_data_t basic;
++	memset(&basic, 0, sizeof(basic));
++	dtape_query_page_basic(map, address, &basic.disposition, &basic.ref_count, &basic.object_id, &basic.offset);
++	basic.depth = 0;
++	memcpy(info, &basic, (*count) * sizeof(int));
++	return KERN_SUCCESS;
+ };
+ 
+ kern_return_t mach_vm_page_query(vm_map_t map, mach_vm_offset_t offset, int* disposition, int* ref_count) {
+-	// Page accounting is not implemented; let the caller handle unsupported queries.
+ 	if (disposition) *disposition = 0;
+ 	if (ref_count) *ref_count = 0;
+-	return KERN_NOT_SUPPORTED;
++	if (map == VM_MAP_NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	return dtape_query_page_basic(map, offset, disposition, ref_count, NULL, NULL);
+ };
+ 
+ kern_return_t mach_vm_page_range_query(vm_map_t map, mach_vm_offset_t address, mach_vm_size_t size, mach_vm_address_t dispositions_addr, mach_vm_size_t* dispositions_count) {
+-	// Page accounting is not implemented; let the caller handle unsupported queries.
+-	if (dispositions_count) *dispositions_count = 0;
+-	return KERN_NOT_SUPPORTED;
++	if (!dispositions_count) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (map == VM_MAP_NULL) {
++		*dispositions_count = 0;
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (size == 0 || *dispositions_count == 0) {
++		*dispositions_count = 0;
++		return KERN_SUCCESS;
++	}
++	if (address > UINT64_MAX - size) {
++		*dispositions_count = 0;
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	uint64_t page_size = (uint64_t)sysconf(_SC_PAGESIZE);
++	if (page_size == 0) {
++		page_size = 4096;
++	}
++	uint64_t page_mask = page_size - 1;
++	uint64_t start = address & ~page_mask;
++	uint64_t end = (address + size + page_mask) & ~page_mask;
++	if (end < start) {
++		*dispositions_count = 0;
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	uint64_t total_pages = (end - start) / page_size;
++	if (total_pages > *dispositions_count) {
++		total_pages = *dispositions_count;
++	}
++
++	int chunk[256];
++	uint64_t written = 0;
++	while (written < total_pages) {
++		uint64_t n = total_pages - written;
++		if (n > 256) {
++			n = 256;
++		}
++		for (uint64_t i = 0; i < n; i++) {
++			int disp = 0;
++			dtape_query_page_basic(map, start + (written + i) * page_size, &disp, NULL, NULL, NULL);
++			chunk[i] = disp;
++		}
++		if (copyoutmap(map, chunk, dispositions_addr + written * sizeof(int), (vm_size_t)(n * sizeof(int)))) {
++			*dispositions_count = written;
++			return KERN_INVALID_ADDRESS;
++		}
++		written += n;
++	}
++
++	*dispositions_count = written;
++	return KERN_SUCCESS;
+ };
+ 
+ kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection) {
+@@ -1112,6 +1282,19 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
+ 	kern_return_t kr = KERN_FAILURE;
+ 	dtape_memory_region_info_t region_info;
+ 
++	if (map == VM_MAP_NULL || !address || !size || !info || !infoCnt) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	mach_msg_type_number_t requested_cnt = *infoCnt;
++	if (requested_cnt != VM_REGION_SUBMAP_SHORT_INFO_COUNT_64 &&
++	    requested_cnt != VM_REGION_SUBMAP_INFO_V0_COUNT_64 &&
++	    requested_cnt != VM_REGION_SUBMAP_INFO_V1_COUNT_64 &&
++	    requested_cnt != VM_REGION_SUBMAP_INFO_V2_COUNT_64) {
++		dtape_stub_safe("unsupported structure size");
++		return KERN_INVALID_ARGUMENT;
++	}
++
+ 	if (depth != NULL) {
+ 		*depth = 0;
+ 	}
+@@ -1121,7 +1304,7 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
+ 	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, addr_to_check, &region_info)) {
+ 		addr_to_check = dtape_hooks->task_get_next_region(map->dtape_task->context, addr_to_check);
+ 		if (addr_to_check == 0) {
+-			kr = KERN_NO_SPACE;
++			kr = KERN_INVALID_ADDRESS;
+ 			goto out;
+ 		}
+ 		if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, addr_to_check, &region_info)) {
+@@ -1133,29 +1316,49 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
+ 	*address = region_info.start_address;
+ 	*size = region_info.page_count * sysconf(_SC_PAGESIZE);
+ 
+-	if (*infoCnt == VM_REGION_SUBMAP_SHORT_INFO_COUNT_64) {
+-		vm_region_submap_info_64_t out = (vm_region_submap_info_64_t)info;
+-
+-		memset(out, 0, sizeof(*out));
+-
+-		if (region_info.protection & dtape_memory_protection_read) {
+-			out->protection |= VM_PROT_READ;
+-		}
+-		if (region_info.protection & dtape_memory_protection_write) {
+-			out->protection |= VM_PROT_WRITE;
+-		}
+-		if (region_info.protection & dtape_memory_protection_execute) {
+-			out->protection |= VM_PROT_EXECUTE;
+-		}
+-
+-		out->offset = region_info.map_offset;
+-		out->share_mode = region_info.shared ? SM_SHARED : SM_PRIVATE;
+-		out->max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
++	vm_prot_t prot = dtape_prot_from_region(region_info.protection);
++	vm_prot_t max_prot = dtape_max_prot_from_prot(prot);
++	vm_inherit_t inherit = region_info.shared ? VM_INHERIT_SHARE : VM_INHERIT_COPY;
++	unsigned char share_mode = region_info.shared ? SM_SHARED : SM_PRIVATE;
++	vm_object_id_t obj_id = (vm_object_id_t)(region_info.start_address >> 12);
++
++	if (requested_cnt == VM_REGION_SUBMAP_SHORT_INFO_COUNT_64) {
++		vm_region_submap_short_info_data_64_t out;
++		memset(&out, 0, sizeof(out));
++		out.protection = prot;
++		out.max_protection = max_prot;
++		out.inheritance = inherit;
++		out.offset = region_info.map_offset;
++		out.ref_count = 1;
++		out.share_mode = share_mode;
++		out.is_submap = FALSE;
++		out.behavior = VM_BEHAVIOR_DEFAULT;
++		out.object_id = (vm32_object_id_t)obj_id;
++		memcpy(info, &out, sizeof(out));
++		*infoCnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+ 	} else {
+-		// in the LKM, only VM_REGION_SUBMAP_SHORT_INFO_COUNT_64 was implemented and everything was fine,
+-		// so it's fine to return KERN_INVALID_ARGUMENT here; log a message just in case, though.
+-		dtape_stub_safe("unsupported structure size");
+-		kr = KERN_INVALID_ARGUMENT;
++		vm_region_submap_info_data_64_t out;
++		memset(&out, 0, sizeof(out));
++		out.protection = prot;
++		out.max_protection = max_prot;
++		out.inheritance = inherit;
++		out.offset = region_info.map_offset;
++		out.pages_resident = (unsigned int)region_info.page_count;
++		out.ref_count = 1;
++		out.share_mode = share_mode;
++		out.is_submap = FALSE;
++		out.behavior = VM_BEHAVIOR_DEFAULT;
++		out.object_id = (vm32_object_id_t)obj_id;
++		out.object_id_full = obj_id;
++
++		size_t copy_bytes = VM_REGION_SUBMAP_INFO_V2_SIZE;
++		if (requested_cnt == VM_REGION_SUBMAP_INFO_V0_COUNT_64) {
++			copy_bytes = VM_REGION_SUBMAP_INFO_V0_SIZE;
++		} else if (requested_cnt == VM_REGION_SUBMAP_INFO_V1_COUNT_64) {
++			copy_bytes = VM_REGION_SUBMAP_INFO_V1_SIZE;
++		}
++		memcpy(info, &out, copy_bytes);
++		*infoCnt = requested_cnt;
+ 	}
+ 
+ 	kr = KERN_SUCCESS;
+diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
+index 19b1f62719ab7f765c08dd13fc67d98c16582d35..9b659deab223eee42379b3618026317cb0cdcfd9 100644
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -104,6 +104,7 @@ namespace DarlingServer {
+ 		// reused descriptor number would hit an unrelated file.
+ 		mutable std::mutex _mapsMutex;
+ 		mutable int _mapsFd = -1;
++		mutable int _pagemapFd = -1;
+ 		int _procmapQuery(uint64_t address, uint64_t flags, void* query) const;
+ 		bool _startSuspended = false;
+ 		bool _pendingReplacement = false;
+@@ -214,6 +215,7 @@ namespace DarlingServer {
+ 
+ 		MemoryInfo memoryInfo() const;
+ 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
++		bool queryPageInfo(uintptr_t pageAddress, uint64_t& pagemapEntry, bool& pagemapValid, bool& csValid) const;
+ 
+ 		std::shared_ptr<Process> tracerProcess() const;
+ 		bool setTracerProcess(std::shared_ptr<Process> tracerProcess);
+diff --git a/src/process.cpp b/src/process.cpp
+index f6b87cf5971bab639361293b3760195a57bcbd24..925b0f169e612d2daa501c828c4819c464cfdab5 100644
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -150,6 +150,10 @@ DarlingServer::Process::~Process() {
+ 		close(_mapsFd);
+ 		_mapsFd = -1;
+ 	}
++	if (_pagemapFd >= 0) {
++		close(_pagemapFd);
++		_pagemapFd = -1;
++	}
+ };
+ 
+ DarlingServer::Process::ID DarlingServer::Process::id() const {
+@@ -762,6 +766,56 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
+ 	throw std::system_error(EFAULT, std::generic_category());
+ };
+ 
++bool DarlingServer::Process::queryPageInfo(uintptr_t pageAddress, uint64_t& pagemapEntry, bool& pagemapValid, bool& csValid) const {
++	pagemapEntry = 0;
++	pagemapValid = false;
++	csValid = false;
++
++	if (isDead()) {
++		return false;
++	}
++
++	{
++		std::shared_lock lock(_csMutex);
++		csValid = (_csState.flags & DC_CS_VALID) != 0;
++	}
++
++	long pageSize = sysconf(_SC_PAGESIZE);
++	if (pageSize <= 0) {
++		pageSize = 4096;
++	}
++	uint64_t vpn = static_cast<uint64_t>(pageAddress) / static_cast<uint64_t>(pageSize);
++	if (vpn > static_cast<uint64_t>(INT64_MAX) / sizeof(uint64_t)) {
++		return true;
++	}
++	off_t offset = static_cast<off_t>(vpn * sizeof(uint64_t));
++
++	std::lock_guard<std::mutex> lock(_mapsMutex);
++	for (int attempt = 0; attempt < 2; ++attempt) {
++		bool fresh = false;
++		if (_pagemapFd < 0) {
++			_pagemapFd = open(("/proc/" + std::to_string(_pid) + "/pagemap").c_str(), O_RDONLY | O_CLOEXEC);
++			if (_pagemapFd < 0) {
++				return true;
++			}
++			fresh = true;
++		}
++		uint64_t entry = 0;
++		ssize_t n = pread(_pagemapFd, &entry, sizeof(entry), offset);
++		if (n == static_cast<ssize_t>(sizeof(entry))) {
++			pagemapEntry = entry;
++			pagemapValid = true;
++			return true;
++		}
++		close(_pagemapFd);
++		_pagemapFd = -1;
++		if (fresh) {
++			return true;
++		}
++	}
++	return true;
++};
++
+ #if DSERVER_EXTENDED_DEBUG
+ 
+ void DarlingServer::Process::_registerName(uint32_t name, uintptr_t pointer) {
+diff --git a/src/server.cpp b/src/server.cpp
+index 68368e13f02812c3ccecf707285f12163914b431..8cc3b399c64fc7d679663422efd84eea63da45ad 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -408,6 +408,22 @@ struct DTapeHooks {
+ 		return true;
+ 	};
+ 
++	static bool dtape_hook_task_get_page_info(void* task_context, uintptr_t page_address, dtape_page_info_t* page_info) {
++		if (!task_context || !page_info) {
++			return false;
++		}
++		uint64_t entry = 0;
++		bool pagemap_valid = false;
++		bool cs_valid = false;
++		if (!static_cast<DarlingServer::Process*>(task_context)->queryPageInfo(page_address, entry, pagemap_valid, cs_valid)) {
++			return false;
++		}
++		page_info->pagemap_entry = entry;
++		page_info->pagemap_valid = pagemap_valid;
++		page_info->cs_valid = cs_valid;
++		return true;
++	};
++
+ 	static uintptr_t dtape_hook_task_allocate_pages(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags) {
+ 		try {
+ 			return static_cast<DarlingServer::Process*>(task_context)->allocatePages(page_count, protection, address_hint, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
+@@ -524,6 +540,7 @@ struct DTapeHooks {
+ 		.task_lookup_eternal = dtape_hook_task_lookup_eternal,
+ 		.task_get_memory_info = dtape_hook_task_get_memory_info,
+ 		.task_get_memory_region_info = dtape_hook_task_get_memory_region_info,
++		.task_get_page_info = dtape_hook_task_get_page_info,
+ 		.task_allocate_pages = dtape_hook_task_allocate_pages,
+ 		.task_free_pages = dtape_hook_task_free_pages,
+ 		.task_map_file = dtape_hook_task_map_file,

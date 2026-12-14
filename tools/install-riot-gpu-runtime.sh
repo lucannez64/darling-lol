@@ -18,7 +18,8 @@ for compiler in clang clang++; do
 done
 RCLOL_CLANG_CACHE_SHIMS=$clang_cache_bin
 PATH="$clang_cache_bin:$PATH"
-export RCLOL_CLANG_CACHE_SHIMS PATH
+RCLOL_SKIP_PROBES=${RCLOL_SKIP_PROBES:-1}
+export RCLOL_CLANG_CACHE_SHIMS PATH RCLOL_SKIP_PROBES
 gpu_cmake_artifacts_ready() {
   for artifact in \
     build/darling-src/build/src/native/libGL.dylib \
@@ -78,7 +79,7 @@ if [ "${RCLOL_SKIP_DARLINGSERVER_INSTALL:-0}" != 1 ]; then
   fi
 fi
 # Electron's window-visibility correction lives in the AppKit overlay
-# (NSWindow -occlusionState, cocotron.patch); no Riot binary is modified here.
+# (NSWindow -occlusionState, patches/cocotron/); no Riot binary is modified here.
 for name in IOSurface OpenGL QuartzCore CoreVideo CoreAudio AudioToolbox CoreGraphics CoreText CoreFoundation Metal; do
  framework="$guest_home/RuntimeFrameworks/$name.framework"
  if [ ! -d "$framework" ]; then cp -a "@DARLING_SDK@/System/Library/Frameworks/$name.framework" "$framework"; fi
@@ -144,25 +145,24 @@ fi
 install -m755 build/darling-src/build/src/frameworks/Accelerate/vecLib/vDSP/libvDSP.dylib "$vdsp_prefix.next"
 mv -f "$vdsp_prefix.next" "$vdsp_prefix"
 
-component="$guest_home/Library/Audio/Plug-Ins/Components/DarlingRiotAudio.component"
+component="$prefix_dir/System/Library/Components/CoreAudio.component"
 if [ ! -d "$component" ]; then
  mkdir -p "$(dirname "$component")"
  cp -a "@DARLING_SDK@"/System/Library/Components/CoreAudio.component "$component"
 fi
 component_binary="$component/Contents/MacOS/CoreAudio"
-if [ ! -f "$component_binary.before-gpu-direct" ]; then cp -p "$component_binary" "$component_binary.before-gpu-direct"; fi
+if [ ! -f "$component_binary.before-gpu-direct" ]; then
+ if [ -f "$component_binary" ]; then cp -p "$component_binary" "$component_binary.before-gpu-direct"
+ else cp -p "@DARLING_SDK@"/System/Library/Components/CoreAudio.component/Contents/MacOS/CoreAudio "$component_binary.before-gpu-direct"; fi
+fi
 install -m755 build/riot-CoreAudioComponent "$component_binary.next"
 mv -f "$component_binary.next" "$component_binary"
-python3 - "$component/Contents/Info.plist" <<'PY'
-from pathlib import Path
-import plistlib
-import sys
-p=Path(sys.argv[1])
-info=plistlib.loads(Path('build/darling-src/src/CoreAudio/CoreAudioComponent/Info.plist').read_bytes())
-for component in info['AudioComponents']:
-    component['version']=3
-p.write_bytes(plistlib.dumps(info))
-PY
+install -m644 build/darling-src/src/CoreAudio/CoreAudioComponent/Info.plist "$component/Contents/Info.plist.next"
+mv -f "$component/Contents/Info.plist.next" "$component/Contents/Info.plist"
+legacy_component="$guest_home/Library/Audio/Plug-Ins/Components/DarlingRiotAudio.component"
+if [ -e "$legacy_component" ] || [ -L "$legacy_component" ]; then
+ rm -rf "$legacy_component"
+fi
 x11="$guest_home/RuntimeFrameworks/AppKit.framework/Versions/C/Resources/Backends/X11.backend/Contents/MacOS/X11"
 appkit="$guest_home/RuntimeFrameworks/AppKit.framework/Versions/C/AppKit"
 if [ ! -f "$appkit.before-gpu-direct" ]; then cp -p "$appkit" "$appkit.before-gpu-direct"; fi

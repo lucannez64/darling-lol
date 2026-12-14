@@ -2,6 +2,7 @@
 """Build the CoreFoundation runtime with optimization, retaining local fixes."""
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import os
 import shlex
 import subprocess
 root = Path(__file__).resolve().parent.parent
@@ -38,7 +39,20 @@ def compile_object(item):
     subprocess.run(['clang', *flags[kind+'_DEFINES'], *flags[kind+'_INCLUDES'],
                     *flags[kind+'_FLAGS'], '-O2', *custom.get(name, []), '-c',
                     str(source/name), '-o', str(obj)], check=True)
-with ThreadPoolExecutor(max_workers=6) as pool:
+def _worker_count():
+    for name in ('RCLOL_PARALLEL_JOBS', 'JOBS'):
+        raw = os.environ.get(name, '')
+        if raw:
+            try:
+                value = int(raw)
+                if value > 0:
+                    return value
+            except ValueError:
+                pass
+    return max(1, os.cpu_count() or 6)
+
+
+with ThreadPoolExecutor(max_workers=_worker_count()) as pool:
     list(pool.map(compile_object, objects))
 link[link.index('-o')+1] = str(root / 'build/riot-CoreFoundation')
 subprocess.run(link, cwd=folder, check=True)

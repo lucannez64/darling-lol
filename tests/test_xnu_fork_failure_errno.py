@@ -9,9 +9,13 @@ darling-xnu c4d6e1f.
 """
 from pathlib import Path
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / 'patches/xnu.patch'
+PATCH = patch_file('xnu')
 
 
 def new_side(path):

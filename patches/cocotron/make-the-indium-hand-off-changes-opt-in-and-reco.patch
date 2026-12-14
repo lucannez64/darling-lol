@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 15 Oct 2026 00:29:19 +0200
+Subject: Make the Indium hand-off changes opt-in and record the Hyprland
+ findings
+
+Origin: other, darling-lol commit 4027cb9aa75d
+Forwarded: no
+
+diff --git a/QuartzCore/CAMetalLayer.mm b/QuartzCore/CAMetalLayer.mm
+index 7b9891fb50a0495ee4b632f9dff1483658d788df..63533444f861cf8256ec1ee57809335624ff4f69 100644
+--- a/QuartzCore/CAMetalLayer.mm
++++ b/QuartzCore/CAMetalLayer.mm
+@@ -25,6 +25,10 @@
+ #import <QuartzCore/CALayerContext.h>
+ #import <Metal/stubs.h>
+ 
++// Wait-site counters (flag file /tmp/metal-debug-waits, checked once at process start): the same summary the Indium
++// hand-off waits write, so the drawable hand-out and the command-buffer hand-offs appear in one histogram.
++#include <indium/waits.private.hpp>
++
+ #include <algorithm>
+ #include <cstdio>
+ #include <unistd.h>
+@@ -497,6 +501,8 @@ static PresentIntervalSample* beginPresentIntervalSample() {
+ 	NSDate* endTime = [NSDate dateWithTimeIntervalSinceNow: 1];
+ 
+ 	while (_usableDrawablesBitmap == 0) {
++		// No drawable is free: this thread really blocks here (the wait is what the pool starvation costs the game).
++		Indium::Waits::Block block("nextDrawable");
+ 		if (_allowsNextDrawableTimeout) {
+ 			if (![_drawableCondition waitUntilDate: endTime]) {
+ 				break;

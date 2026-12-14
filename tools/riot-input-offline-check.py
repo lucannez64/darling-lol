@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -13,7 +14,9 @@ parser.add_argument('--xvfb', help='also exercise Xorg protocol on this private 
 args = parser.parse_args()
 root = Path(__file__).resolve().parent.parent
 name = 'AppKit/X11.backend/X11RelativeMouse.h'
-patch = (root / 'patches/cocotron.patch').read_text()
+sys.path.insert(0, str(root / 'scripts'))
+from patchseries import patch_text  # noqa: E402  (cocotron is a patch series, see docs/PATCH_QUEUE.md)
+patch = patch_text('cocotron', root)
 section = patch.split(f'diff --git a/{name} b/{name}\n', 1)[1].split('\ndiff --git ', 1)[0]
 # This header is a new file: all of its source lines are additions after the first hunk header.
 body = section.split('@@\n', 1)[1]

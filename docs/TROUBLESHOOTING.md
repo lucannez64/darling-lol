@@ -86,6 +86,7 @@ Use the [setup instructions](SETUP.md) from the repository root as your ordinary
 - **kernel** 5.14 or newer for `MADV_POPULATE_WRITE`.
 - **llvm** 16 or newer; 22 or 23 is what the patches are tested with. Iridium calls `LLVMGetVersion`, which LLVM 15 does not export, so an LLVM 15 runtime aborts as soon as Riot creates a Metal device ([#139](https://github.com/lucannez64/darling-lol/issues/139)). LLVM 16-21 builds with a warning.
 - **llvm-tools**: `llvm-objdump` and `llvm-nm`. They are now resolved as an unversioned name, as `llvm-<tool>-<N>`, or from `llvm-config --bindir`, so Ubuntu's `llvm-15-dev` no longer needs symlinks in `/usr/local/bin`.
+- **clang**: the C and C++ compilers must be clang 11 or newer, as Darling's `clang_version_check` requires. `CC`/`CXX` win when set; otherwise `clang`/`clang++` are resolved like the LLVM tools (including `clang-<N>`). `scripts/build.sh` passes the result to CMake as `CMAKE_C_COMPILER`/`CMAKE_CXX_COMPILER`, and drops a `CMakeCache.txt` configured with another compiler, so a host whose `cc` is GCC (Debian, Ubuntu) no longer fails with `Not running on a clang compiler!` ([#409](https://github.com/lucannez64/darling-lol/issues/409)).
 - **vulkan** API 1.3 and timeline semaphores. Indium rejects older devices, so this stops the setup unless one device reports both the version and the semaphores, as `vulkaninfo` shows per GPU. An installed `vulkaninfo` that fails or times out is also required to be fixed, because the loader or the ICD files are then broken; without `vulkaninfo` at all it only warns, because the tool may be missing even when the driver is fine.
 - **x11** only warns: `DISPLAY` is probed with `xdpyinfo`, and the GL/EGL vendor is reported when a probe is installed. An inaccessible display is what made `iokitd` restart in a loop before [#140](https://github.com/lucannez64/darling-lol/issues/140); export `XAUTHORITY` from servers and SSH sessions. A build without a display is still valid.
 
@@ -97,6 +98,83 @@ python3 scripts/preflight.py --json
 ```
 
 If a required check is stricter than your setup, `RCLOL_SKIP_PREFLIGHT=1 ./scripts/build.sh` (and the same for `scripts/install-runtime.sh`) skips the gate for that run. Include the preflight output when reporting a setup failure, and keep `--json` output when a tool needs to parse it.
+
+## Debian 13 (trixie) and the FFmpeg major
+
+A native install needs Debian 13 (trixie) or newer; Debian 12 (bookworm) ships
+FFmpeg 5, which the AudioToolbox audio converter cannot build against, and the
+installer stops with `Debian 13 (trixie) or newer is required (FFmpeg 7, 8 or
+9)`. Use `bash scripts/install-native.sh --toolbox` on an older release.
+
+Three FFmpeg majors are accepted, each as a consistent ABI set:
+
+| FFmpeg | `libavcodec`/`libavformat`/`libavutil`/`libswresample` | Ships on |
+|---|---|---|
+| 7 | 61/61/59/5 | Debian 13 (trixie) |
+| 8 | 62/62/60/6 | Fedora 44, Debian 14 (forky), Ubuntu 26.04 |
+| 9 | 63/63/61/7 | Arch Linux, Fedora 45+ |
+
+A mixed set (for example an FFmpeg 7 `libavcodec` next to an FFmpeg 8
+`libavutil`, from an interrupted partial upgrade) is refused with
+`Incompatible or mismatched FFmpeg libraries detected`. Align the four
+development packages instead of downgrading unrelated system packages.
+
+Darling generates its `/usr/lib/native/libav*.dylib` wrappers from the
+`DT_SONAME` of the libraries present at build time, so a build on FFmpeg 7 binds
+`libavcodec.so.61` and friends. After a host FFmpeg major upgrade — a Debian
+trixie to forky upgrade, for example — the client aborts with
+`Cannot load libavformat.so.61 (ELF)`. Rebuild the wrappers against the new
+libraries:
+
+```sh
+git pull
+bash scripts/update.sh
+```
+
+Never create fake ABI symlinks such as `libavformat.so.61 -> libavformat.so.62`:
+the two ABIs differ and the guest crashes later instead of sooner. On a native
+install, `scripts/install-native.sh` prints the pinned major once when it is not
+the newest supported one, and `scripts/update.sh` names the SONAMEs each rebuild
+binds (`FFmpeg 7 detected: this update rebuilds the Darling AV wrappers against
+libav*.so.61 and friends`). The update warns and continues when the installed
+majors are not one supported set, so a partial upgrade is visible before the
+build rather than after it. The rootless Nix path builds against the FFmpeg the
+flake pins and is unaffected.
+
+Debian's own package names changed across releases (the Mesa stubs became
+`libgl-dev`, `libegl-dev` and `libglu-dev`; `libfreetype6-dev` became
+`libfreetype-dev`), so the installer carries both names per entry and keeps the
+one `apt-cache policy` can install. A release that renames another package fails
+in `apt-get install` with that package named; add its new name next to the old
+one in `scripts/install-native.sh`.
+
+## GNOME sessions
+
+- **The session line.** Every launch prints one `session: <desktop> (<type>)`
+  line on stderr, for example `session: ubuntu:GNOME (wayland)`. Include it when
+  reporting a window, focus or input problem.
+- **Named client windows.** The hidden window entries are opt-in
+  (`--window-entries`) and only help GNOME, because only `gnome-shell` matches a
+  window to a desktop entry by `StartupWMClass`. See
+  [setup](SETUP.md#named-windows-in-the-gnome-overview-opt-in).
+  `darling-lol --doctor` reports them under *Desktop environment*, and warns
+  when entries are installed in a session that cannot use them; remove them with
+  `scripts/create-shortcuts.sh --no-window-entries`.
+- **Xwayland.** The clients and the game use X11 unless `RCLOL_WAYLAND=1` moves
+  the client windows to the compositor. GNOME starts Xwayland by default; in a
+  Wayland session without `DISPLAY` the launcher warns, because the clients
+  cannot appear. Reopen the client after creating window entries: the shell
+  matches a window to its entry when the window is created.
+- **Mutter limits with `RCLOL_WAYLAND=1`.** A client window cannot take focus
+  without recent user input, and GNOME implements no tearing control, so "VSync
+  off" does not reach native Wayland windows. The launcher prints both as one
+  `session:` note. `RCLOL_WAYLAND=game` keeps the clients on Xwayland and is the
+  recommended Wayland mode; see
+  [experimental native Wayland](#experimental-native-wayland-windows-rclol_wayland).
+
+## Build stops because clang itself crashed
+
+A compiler that dies with a signal while compiling one file is not a source failure. With clang 23.1 this happened once in the inliner (`cgscc(devirt<4>(inline,...))`) on `src/external/security/OSX/libsecurity_keychain/lib/Item.cpp` at `-O3 -march=native`; the same file compiled cleanly when retried, and the full `./scripts/build.sh` at `JOBS=10` then finished. Finished objects are kept, so running `./scripts/build.sh` again resumes where it stopped. If the same file crashes every time, retry with `JOBS=2`, then report the file and the compiler's stack trace.
 
 ## Toolbox install fails with an old Fedora container
 
@@ -389,6 +467,18 @@ launcher preserves a non-empty value, and a directory that cannot be created lea
 previous behaviour. Reusing the cache removes the repeated compilation; the startup-time
 gain has not been measured separately. Cache entries are keyed by driver and GPU, so a
 driver update recompiles once and caches again.
+
+The NVIDIA proprietary driver has the same problem, silently: its GL and Vulkan
+drivers keep their cache in `__GL_SHADER_DISK_CACHE_PATH`, else below `$XDG_CACHE_HOME`
+or `$HOME/.cache/nvidia`. With the guest `$HOME`, `strace` shows
+`mkdir("/Users/<user>/.cache/nvidia/")` failing with `ENOENT` and no cache file is
+written, so every start recompiled every shader and pipeline. The launcher now sets
+
+```sh
+__GL_SHADER_DISK_CACHE_PATH=${XDG_CACHE_HOME:-$HOME/.cache}/darling-lol/nvidia   # launcher default
+```
+
+and the driver creates `GLCache/` below it. A value you export yourself is kept.
 
 ## Installer exits, cannot write temporary files, or Install appears idle
 
@@ -896,6 +986,29 @@ On affected setups, including the reported NixOS installation, the client window
 
 The launcher defaults `MAC_CHROMIUM_TMPDIR` to `/private/tmp`, preserving a non-empty override. `scripts/install-runtime.sh` creates that guest directory with mode `1777`. Verify directory creation and temporary-file writes with a standalone guest probe, then launch the client normally and check whether its UI loads. Do not run diagnostic scripts through Riot's executable. This workaround addresses temporary-file failures; an actually missing or damaged archive needs separate investigation.
 
+## Riot Client window stays black (X11) or white (Wayland) from the first launch
+
+The client starts, takes focus and mouse input, and its log reaches `AppRouter: isAppReady -> true`, but the window never shows anything ([issue #404](https://github.com/lucannez64/darling-lol/issues/404)). Check `/usr/local/libexec/darling/dev` (in a Nix workspace, `usr-local/libexec/darling/dev`): Darling's install makes it a link to `/Volumes/SystemRoot/dev`, the host `/dev`. When it is a real directory instead, Darling has no `/dev/shm`, and the IOSurfaces that carry each frame from the client's GPU process to its window fall back to memory only one process can see; without `/dev/dri` Mesa cannot use the GPU either. The same directory explains an installer that fails with `random_device got EOF`. Reinstalling does not repair it, because the install's symlink step does not replace an existing directory.
+
+`darling-lol --doctor` reports it under "Darling /dev". The client log also shows `IOSurface: no shared memory under /dev/shm` once per process. With the clients closed:
+
+```sh
+sudo rm -rf /usr/local/libexec/darling/dev
+sudo ln -s /Volumes/SystemRoot/dev /usr/local/libexec/darling/dev
+```
+
+If the installer still stops with `random_device got EOF` after the relink ([issue #432](https://github.com/lucannez64/darling-lol/issues/432)), the prefix holds its own `dev` from the time the link was broken. Darling mounts the prefix over `libexec/darling`, so that directory still hides the link, and `/dev/urandom` reads as an empty file. Outside Darling, the active prefix (`~/.darling` by default, or the path configured with `--set-prefix`) shows only what the guest wrote; Darling never writes a `dev` there itself. The doctor reports the exact path under "Darling /dev". With the clients closed (replacing `~/.darling` with your active prefix if moved):
+
+```sh
+sudo rm -rf -- ~/.darling/dev
+```
+
+## Task bar shows a generic X11 icon for the Riot and League windows
+
+Each window publishes the icon of its own application bundle as `_NET_WM_ICON`, read from the bundle's `CFBundleIconFile` at run time, as macOS does; nothing is extracted or written to disk. Cocotron used to decode only the classic `.icns` bitmaps, while the Riot Client and League bundles carry modern entries: PNG (`RiotClientServices`) or JPEG 2000 (the `Riot Client` window, `LeagueClientUx` and the game). Those decoded to no image, so KDE, GNOME and other task bars fell back to a generic icon.
+
+PNG entries are decoded by Onyx2D itself. Only JPEG 2000 entries need the host's OpenJPEG (`libopenjp2.so.7`: `libopenjp2-7` on Debian/Ubuntu, `openjpeg2` on Fedora and Arch), loaded through Darling's ELF bridge the first time such an icon is read; FFmpeg already depends on it on these distributions. Without it, a bundle that also carries a PNG or classic bitmap entry still gets that icon, and one with only JPEG 2000 entries keeps the generic icon; nothing else changes. To check a window, run `xprop _NET_WM_ICON` and click it. `not found` only says that the window has no icon property: a missing OpenJPEG is one possible cause, others are a bundle without `CFBundleIconFile`/`CFBundleIconName` or an icon file in a format Onyx2D does not decode. The opt-in `--window-entries` desktop entries described in [SETUP](SETUP.md#named-windows-in-the-gnome-overview-opt-in) still take precedence where a shell matches windows by `StartupWMClass`.
+
 ## Language dropdown closes Riot, or client resize leaves a clipped UI
 
 The [report in issue #1](https://github.com/lucannez64/darling-lol/issues/1#issuecomment-6194498757) contains an Electron renderer abort with `Symbol not found: _CTFontDescriptorCreateMatchingFontDescriptors`. CoreText now exports font-descriptor matching and localized-attribute lookup, and enumerates installed font families through fontconfig instead of returning a null stub. Localized lookup currently falls back to canonical font names. The standalone font-list check exercises Chromium's sequence, including mandatory family matching and retained results.
@@ -1061,6 +1174,41 @@ in `/sys/devices/cpu_core/cpus` when the game starts; the clients keep every cor
 On a CPU without that file it logs that it has nothing to pin. Its FPS effect has
 not been measured over a whole match yet.
 
+## GameMode is used but changes nothing ("Not authorized")
+
+`scripts/run.sh` starts the launcher under `gamemoderun` whenever it is installed (`RCLOL_GAMEMODE=auto`). gamemoded then switches the CPU governor and disables the split-lock mitigation through `pkexec` helpers. GameMode's own polkit policy denies those helpers even to the active session (`allow_active` is `no`), and its `gamemode.rules` allows them only for a privileged group, `gamemode` by default (as packaged on Ubuntu 26.04). The doctor check looks for that rule in `/etc/polkit-1/rules.d` and `/usr/share/polkit-1/rules.d`. A user outside that group gets, in `journalctl --user -u gamemoded`:
+
+```
+Error executing command as another user: Not authorized
+ERROR: Failed to update cpu governor policy
+ERROR: Failed to update split_lock_mitigate
+```
+
+The game still runs under GameMode, but none of those changes happen. `darling-lol --doctor` (or `python3 tools/doctor.py`) reports it as the GameMode check. Fix it once:
+
+```sh
+sudo usermod -aG gamemode "$USER"   # then log out and back in
+```
+
+or set `RCLOL_GAMEMODE=0` to run without GameMode. The `LD_PRELOAD cannot be preloaded` line for `libgamemodeauto.so.0` in `build/desktop-launch.log` is unrelated: processes inside the Darling namespace cannot see the host library path, and GameMode registers the host launcher processes instead.
+
+## Clients use CPU the game needs
+
+The Riot Client and the League client keep compositing and decoding video while the
+game runs. On a CPU with few cores this competes with the game.
+
+| Variable | Effect |
+|---|---|
+| `RCLOL_CLIENT_REFRESH_HZ=<1-1000>` | display rate the clients pace their display link, GL presenter and Metal presents to. The game ignores it and keeps `RCLOL_REFRESH_HZ`, the display rate the launcher detects. `30` roughly halved the Riot Client's video decode load on a 4-core i5-3470. Unset: the clients use `RCLOL_REFRESH_HZ` too. |
+| `RCLOL_METAL_PRESENT_PACING=0` | turn off the Metal present admission in the clients. With it on (the default), a client that presents faster than the display rate is held to one present per display tick; the first present after an idle period is not delayed. The game is never paced by it. |
+
+With `RCLOL_GPU_DIRECT_VSYNC=1` the GL presenter follows the real display and does not
+apply `RCLOL_CLIENT_REFRESH_HZ`.
+
+Set either one in the environment of `scripts/run.sh`. If a client window animates
+unevenly or stops updating after this change, try `RCLOL_METAL_PRESENT_PACING=0`
+first and report which client it was.
+
 ## darlingserver message loop and idle-wait switches
 
 darlingserver runs its message loop on io_uring when the build target's kernel
@@ -1108,6 +1256,44 @@ AIR vertex-input names, indices and types, and Metal exposes them through
 the practice game renders after installing both changes. A separate warning
 about an unbound constant buffer at slot 29 remains and needs investigation;
 this successful observation does not establish that every scene works.
+
+### NVIDIA in Toolbox
+
+In a Toolbox container the NVIDIA userspace driver can exist only on the host
+side, under `/run/host/usr`. The privileged `darling` executable drops
+`LD_LIBRARY_PATH`, so EGL manifests that name the library without a path do
+not load there: OpenGL falls back to Mesa `llvmpipe` while Vulkan runs on the
+NVIDIA GPU, and League aborts on the loading screen when the drawable import
+fails (`0x505`, [issue #361](https://github.com/lucannez64/darling-lol/issues/361)).
+
+When `/run/.toolboxenv` exists, every DRM card is NVIDIA and the container has
+no NVIDIA EGL manifest and library of its own, the launcher writes manifests
+with absolute library paths to `$XDG_RUNTIME_DIR/darling-lol-nvidia-egl/` and
+exports `__EGL_VENDOR_LIBRARY_FILENAMES` (for `libEGL_nvidia.so.0`) and
+`__EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES` (for the `libnvidia-egl-wayland`,
+`-xcb` and `-xlib` platform libraries it finds). It looks in `usr/lib64`,
+`usr/lib/x86_64-linux-gnu` and `usr/lib` of the container first, then of
+`/run/host`. The platform list replaces the system one, so it is exported
+only when an xcb or xlib platform library was found. When the container has
+no NVIDIA Vulkan ICD, the host's 64-bit
+`/run/host/usr/share/vulkan/icd.d/nvidia_icd.x86_64.json` (or
+`nvidia_icd.json`) is pinned as well, so Vulkan and OpenGL stay on the same
+GPU; a 32-bit `nvidia_icd.i686.json` is never pinned.
+
+The manifests only fix where the first library is found. NVIDIA's own
+libraries (`libEGL_nvidia.so.0` and the Vulkan ICD's `libGLX_nvidia.so.0`)
+load their other NVIDIA libraries by bare name, and the darling executable
+drops `LD_LIBRARY_PATH`, so a driver that exists only under `/run/host` is
+not enough: install the NVIDIA userspace libraries of the host's exact driver
+version inside the container as well. Setting any of
+`__EGL_VENDOR_LIBRARY_FILENAMES`, `__EGL_VENDOR_LIBRARY_DIRS`,
+`__EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES` or
+`__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS` turns the EGL part off, and
+`VK_ICD_FILENAMES` or `VK_DRIVER_FILES` the Vulkan part. `darling-lol --doctor`
+reports, under "Toolbox NVIDIA EGL", whether the vendor library was found in
+the container (with or without its own manifest), only on the host side, or
+not at all. Check the result with the `presenting GL` line described in
+[Vulkan device or ICD selection](#vulkan-device-or-icd-selection).
 
 ## Vulkan device or ICD selection
 
@@ -1322,7 +1508,10 @@ become `AMD Radeon Pro 5500M` and Intel becomes `Intel UHD Graphics 630`, the
 MacBookPro16,1's two GPUs; set `compat.gpu.name=host` to keep the real card name
 with the rest of the compat profile. NVIDIA-specific runtime tuning keys on the
 real Vulkan vendor, not on the reported name.
-The working set is still the host's. `DARLING_METAL_MAC_GPU_NAME=0` and
+A device named as the 5500M reports `compat.gpu.vram` (4096 MB by default) as its
+working set, and one named as the UHD 630 reports 1536 MB, the shared memory that
+model lists for it; `compat.gpu.vram=host` keeps the host's working set for the
+5500M. `DARLING_METAL_MAC_GPU_NAME=0` and
 `DARLING_METAL_GPU_NAME` remain lower-level per-process overrides.
 
 `registryID` is a non-zero value derived from the card's PCI IDs; iokitd publishes
@@ -1425,10 +1614,16 @@ also moves the League client and Riot Client windows to native Wayland.
   `RCLOL_HIDE_LEAGUE_SPLASH`, and the X11 occlusion of client windows. Client
   frames also use CPU readback + `wl_shm` rather than `RCLOL_GPU_DIRECT_PRESENT`.
   The process-based `RCLOL_CLOSE_CLIENT_IN_GAME` helper still works.
-- The session supervisor finds client windows through X11 too, so the
-  client-window idle stop (`RCLOL_STOP_AFTER_CLIENT_SECONDS`) is off in this
-  scope, and the session can stay up after the client windows close. Ctrl+C in
-  the launcher terminal stops it.
+- The client-window idle stop (`RCLOL_STOP_AFTER_CLIENT_SECONDS`) still works
+  in this scope. X11 cannot list Wayland windows, so each client process holds
+  a shared lock on `$XDG_RUNTIME_DIR/darling-lol-wayland-windows-<pid>.lock`
+  while it has a window, and the supervisor reads it from `/proc/locks`. Before
+  this the idle stop was off, so a closed client kept the old session running
+  and the next launch reused it until `darling shutdown`
+  ([#436](https://github.com/lucannez64/darling-lol/issues/436)). Without
+  `XDG_RUNTIME_DIR` the launcher says so and the idle stop is off again; Ctrl+C
+  in the launcher terminal stops the session. A client window drawn with GL
+  stays on screen when hidden and keeps the session up.
 - GNOME still decides focus. A client cannot take focus by itself (for example
   when a match is found) without a recent user interaction. Expect a "ready"
   notification instead of the client coming to the front.
@@ -1648,7 +1843,7 @@ secondary syscall return register (`%rdx` on x86-64) after a successful
 `ERR_NETWORK_CHANGED`. XNU clears `%rdx` for every BSD syscall except
 `pipe()`. Darling's `__darling_bsd_syscall` left it holding the `size`
 argument, so every non-empty send looked bogus. The `%rdx` hunk in
-`patches/xnu.patch` clears it before the shared return and keeps it only for
+`patches/xnu/` clears it before the shared return and keeps it only for
 `SYS_pipe`.
 
 `tools/riot-sendto-rdx-check.c` reports the value and secondary return register
@@ -1805,3 +2000,34 @@ user-only event to find out, and warn when that fails while
 `perf_event_paranoid` allows it. Start the launcher outside that sandbox, or
 allow `perf_event_open` in its seccomp profile (Podman/Docker:
 `--security-opt seccomp=` with a profile that permits it).
+
+## Noise suppression does nothing on a non-Intel host
+
+The launcher asks dyld to refuse `libkrisp-audio-sdk` when the host CPU vendor is not
+`GenuineIntel`, because its bundled Intel MKL has no non-Intel fallback — macOS never
+shipped on AMD — so MKL rejects the CPU, the SDK stays uninitialised, and the caller
+corrupts memory (issue #443). This applies under either presentation profile, not only
+the compatibility identity. The toggle stays visible and enabled, but no noise filtering
+is applied and voice chat otherwise works normally.
+
+This is intentional and only applies where the SDK cannot work: on an Intel host the
+variable is never set, the SDK loads, and noise suppression behaves as usual. A crash
+here would mean the refusal stopped being applied, so `Intel MKL ERROR: CPU 0 is not
+supported` in the client's stderr is the signal to look for.
+
+## Voice effects are missing on a CPU without AVX2
+
+On a host CPU without AVX2 (Intel Sandy Bridge and Ivy Bridge, AMD FX and older) the
+launcher also asks dyld to refuse `libVoicemodUSDK`. That SDK, which the Riot Client
+loads when Play is clicked, runs AVX2 instructions without checking for them first,
+because every Mac that runs the presented macOS has AVX2. Darling reports the host's
+real AVX2 support everywhere, so nothing can make that code run: loading it killed
+`RiotClientServices` with `SIGILL` and the League client with it (issue #447). This is
+a hardware limit, so it applies under either presentation profile.
+
+With the refusal the client no longer loads the SDK, so voice-changer effects are
+unavailable; that the rest of the client, voice chat included, then works normally has
+not yet been confirmed on such a host. The launcher reads the `avx2` flag from
+`/proc/cpuinfo` and never sets the refusal on a CPU that lists it. A
+`LOLSIGFAIL ... sig=4` line naming `libVoicemodUSDK.dylib` would mean the refusal
+stopped being applied.

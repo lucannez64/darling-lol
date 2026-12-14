@@ -27,6 +27,12 @@ class InstallRuntimeFrameworkTests(unittest.TestCase):
         sign = (ROOT / 'tools/sign-darling-runtime.sh').read_text()
         self.assertIn('make -C $here/dc-codesign', sign)
 
+    def test_coreaudio_component_uses_canonical_system_overlay_and_cleans_legacy(self):
+        installer = (ROOT / 'tools/install-riot-gpu-runtime.sh').read_text()
+        self.assertIn('component="$prefix_dir/System/Library/Components/CoreAudio.component"', installer)
+        self.assertIn('legacy_component="$guest_home/Library/Audio/Plug-Ins/Components/DarlingRiotAudio.component"', installer)
+        self.assertIn('rm -rf "$legacy_component"', installer)
+
     def test_prefix_signing_includes_bootstrap_libsystem_kernel(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -37,7 +43,8 @@ class InstallRuntimeFrameworkTests(unittest.TestCase):
                 prefix / 'System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/LaunchServices',
                 prefix / 'System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/CarbonCore.framework/Versions/A/CarbonCore',
                 prefix / 'System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libvDSP.dylib',
-                prefix / 'Users/tester/Library/Audio/Plug-Ins/Components/DarlingRiotAudio.component/Contents/MacOS/CoreAudio',
+                prefix / 'System/Library/Components/CoreAudio.component/Contents/MacOS/CoreAudio',
+                prefix / 'Users/tester/Library/Audio/Plug-Ins/Components/Custom.component/Contents/MacOS/Custom',
                 prefix / 'Users/tester/libDarlingXShm.dylib',
                 prefix / 'Users/tester/libDarlingWayland.dylib',
             ]
@@ -88,8 +95,10 @@ class InstallRuntimeFrameworkTests(unittest.TestCase):
 
     def test_overlay_batch_runs_only_when_the_stamp_is_stale(self):
         check = self.script.index('runtime-overlay-stamp.py --root "$repo" check')
+        clear = self.script.index('rm -f -- "$overlay_state"')
         call = self.script.index('\n  install_overlay_batch\n')
-        self.assertLess(check, call)
+        self.assertLess(check, clear)
+        self.assertLess(clear, call)
         self.assertIn('RCLOL_FORCE_OVERLAY_REBUILD', self.script)
 
     def test_validation_mirror_and_signing_run_outside_overlay_batch(self):

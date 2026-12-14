@@ -52,7 +52,8 @@ def base_identity():
     return {'schema': 2, 'package': os.environ.get('DARLING_PACKAGE_ID', ''),
             'runtime_modes': runtime_modes,
             'runtime_tree': inventory(runtime_tree),
-            'sources': digest([* (ROOT / 'patches').glob('*.patch'),
+            'sources': digest([* (ROOT / 'patches').rglob('*.patch'),
+                               * (ROOT / 'patches').rglob('series'),
                                ROOT / 'upstream/manifest.json',
                                * (ROOT / 'scripts').glob('*.py'),
                                * (ROOT / 'scripts').glob('*.sh'),
@@ -89,10 +90,11 @@ def inventory(root):
     return result.hexdigest()
 
 
-def overlay_identity(home):
+def overlay_identity(prefix, home):
     result: dict[str, object] = {name: inventory(home / name) for name in
-              ('RuntimeLibraries', 'RuntimeFrameworks',
-               'Library/Audio/Plug-Ins/Components/DarlingRiotAudio.component')}
+              ('RuntimeLibraries', 'RuntimeFrameworks')}
+    result['System/Library/Components/CoreAudio.component'] = inventory(
+        prefix / 'System/Library/Components/CoreAudio.component')
     helper = home / 'libDarlingXShm.dylib'
     result['xshm'] = ([helper.stat().st_mode, helper.stat().st_size,
                        helper.stat().st_mtime_ns] if helper.is_file() else None)
@@ -102,7 +104,7 @@ def overlay_identity(home):
 def identity():
     prefix, home, guest = selected_paths()
     return dict(base_identity(), prefix=str(prefix), guest=guest, guest_home=str(home),
-                overlays=overlay_identity(home), uid=os.getuid(), gid=os.getgid())
+                overlays=overlay_identity(prefix, home), uid=os.getuid(), gid=os.getgid())
 
 
 def read(path):

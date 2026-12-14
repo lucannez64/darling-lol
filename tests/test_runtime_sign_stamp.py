@@ -40,6 +40,9 @@ def build_fixture(root):
     canonical = prefix / 'System/Library/Frameworks/Bar.framework/Versions/A'
     canonical.mkdir(parents=True)
     (canonical / 'Bar').write_bytes(b'signed canonical')
+    sys_component = prefix / 'System/Library/Components/CoreAudio.component/Contents/MacOS'
+    sys_component.mkdir(parents=True)
+    (sys_component / 'CoreAudio').write_bytes(b'signed system component')
     component = prefix / 'Users/alice/Library/Audio/Plug-Ins/Components/C.component/Contents/MacOS'
     component.mkdir(parents=True)
     (component / 'C').write_bytes(b'signed component')

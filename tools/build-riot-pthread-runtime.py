@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Build an isolated optimized pthread library using configured source aliases."""
 from pathlib import Path
+import os
 import shlex
 import shutil
 import subprocess
+import sys
 
 root = Path(__file__).resolve().parent.parent
 build = root / "build/darling-src/build"
@@ -34,6 +36,8 @@ subprocess.run(link, cwd=component, check=True)
 candidate = root / "build/riot-pthread-check-runtime"
 candidate.mkdir(exist_ok=True)
 shutil.copy2(root / "build/riot-libsystem_pthread.dylib", candidate / "libsystem_pthread.dylib")
+if os.environ.get("RCLOL_SKIP_PROBES") == "1":
+    sys.exit(0)
 
 probe_flags = {}
 for line in (build / "src/frameworks/CoreVideo/CMakeFiles/CoreVideo.dir/flags.make").read_text().splitlines():

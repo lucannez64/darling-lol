@@ -22,6 +22,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 EMULATION = 'darling/src/libsystem_kernel/emulation'
@@ -75,7 +79,7 @@ NODES = {
 
 
 def added_lines(path):
-    patch = (ROOT / 'patches/xnu.patch').read_text()
+    patch = patch_file('xnu').read_text()
     section = patch.split(f'diff --git a/{path} b/{path}\n', 1)[1].split('\ndiff --git ', 1)[0]
     return '\n'.join(line[1:] for line in section.splitlines()
                      if line.startswith('+') and not line.startswith('+++'))
@@ -83,7 +87,7 @@ def added_lines(path):
 
 def patched_lines(path):
     """Added and context lines, for code that keeps upstream braces."""
-    patch = (ROOT / 'patches/xnu.patch').read_text()
+    patch = patch_file('xnu').read_text()
     section = patch.split(f'diff --git a/{path} b/{path}\n', 1)[1].split('\ndiff --git ', 1)[0]
     return '\n'.join(line[1:] for line in section.splitlines()
                      if line.startswith(('+', ' ')) and not line.startswith('+++'))

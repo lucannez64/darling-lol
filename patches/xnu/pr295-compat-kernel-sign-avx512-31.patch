@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 17:55:05 +0100
+Subject: fix(compat): sign the prefix libsystem_kernel overlay and hide
+ AVX-512F under compat
+
+Origin: other, darling-lol pull request #295 (merged as ccecb04f95d6)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
+index 7ecb67562d7d86a059d2d5f87b742393ab12138f..b227359855b545f47aa6871e7928235177cf8c1b 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
+@@ -55,6 +55,19 @@ static sysctl_handler(handle_cpufrequency_compat);
+ static sysctl_handler(handle_cacheconfig);
+ static sysctl_handler(handle_cachesize);
+ 
++static int compat_optional_feature(unsigned int leaf, int reg, int bit, unsigned int host_word)
++{
++	const struct darling_cpu_identity* id = darling_compat_cpu_identity();
++
++	if (leaf == 1 && reg == 2)
++		return ((host_word & id->leaf1_ecx) >> bit) & 1;
++	if (leaf == 1 && reg == 3)
++		return ((host_word & id->leaf1_edx) >> bit) & 1;
++	if (leaf == 7 && reg == 1 && bit == 16)
++		return 0; /* i7-9750H (Coffee Lake) has no AVX-512F */
++	return (host_word >> bit) & 1;
++}
++
+ /* hw.optional: CPUID leaf, output register (0-3 = eax-edx) and bit */
+ static long optional_feature(void* old, unsigned long* oldlen, unsigned int leaf, int reg, int bit)
+ {
+@@ -64,7 +77,10 @@ static long optional_feature(void* old, unsigned long* oldlen, unsigned int leaf
+ #if defined(__i386__) || defined(__x86_64__)
+ 	unsigned int regs[4];
+ 	__asm__("cpuid" : "=a" (regs[0]), "=b" (regs[1]), "=c" (regs[2]), "=d" (regs[3]) : "0" (leaf), "2" (0));
+-	value = (regs[reg] >> bit) & 1;
++	if (darling_compat_profile_enabled())
++		value = compat_optional_feature(leaf, reg, bit, regs[reg]);
++	else
++		value = (regs[reg] >> bit) & 1;
+ #endif
+ 	*((int*) old) = value;
+ 	return 0;

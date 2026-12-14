@@ -2,6 +2,10 @@
 
 from pathlib import Path
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -9,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class IOPlatformCompatibleChecks(unittest.TestCase):
     def test_platform_expert_device_publishes_compatible(self):
-        patch = (ROOT / 'patches/iokitd.patch').read_text()
+        patch = patch_file('iokitd').read_text()
         _, _, device_section = patch.partition(
             'diff --git a/src/IOPlatformExpertDevice.mm b/src/IOPlatformExpertDevice.mm\n'
         )

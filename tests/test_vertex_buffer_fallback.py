@@ -4,6 +4,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 INDIUM = ROOT / 'build/darling-src/src/external/metal/deps/indium'
@@ -13,7 +17,7 @@ INDIUM = ROOT / 'build/darling-src/src/external/metal/deps/indium'
                      'C++ compiler and prepared Indium headers required')
 class VertexBufferFallbackTest(unittest.TestCase):
     def test_zero_stride_bounds_and_unsupported_fetches(self):
-        patch = (ROOT / 'patches/metal--deps--indium.patch').read_text()
+        patch = patch_file('metal--deps--indium').read_text()
         section = patch.split('diff --git a/src/indium/render-pipeline.cpp b/src/indium/render-pipeline.cpp', 1)[1]
         section = section.split('\ndiff --git ', 1)[0]
         source_lines = '\n'.join(line[1:] for line in section.splitlines()

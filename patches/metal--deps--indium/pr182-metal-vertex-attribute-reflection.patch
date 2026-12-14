@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 19:41:10 +0100
+Subject: fix(metal): expose vertex attributes and bound missing-buffer
+ fallback
+
+Origin: other, darling-lol pull request #182 (merged as 8f98ac1f738d)
+Forwarded: no
+
+diff --git a/private-include/indium/device.private.hpp b/private-include/indium/device.private.hpp
+index 75266fd94a11083d28a356cf2e1647a9df73f82d..167369b30b72acc658ada320282e2715b6588d3b 100644
+--- a/private-include/indium/device.private.hpp
++++ b/private-include/indium/device.private.hpp
+@@ -82,6 +82,7 @@ namespace Indium {
+ 
+ 		// device address of a zero-filled 64 KiB buffer; never 0
+ 		uint64_t fallbackBufferAddress();
++		const std::shared_ptr<Buffer>& fallbackBuffer();
+ 		std::shared_ptr<SamplerState> fallbackSampler();
+ 		// VK_EXT_robustness2 nullDescriptor was enabled: null image views / vertex buffers are legal
+ 		bool nullDescriptorEnabled() const { return _nullDescriptor; }
+diff --git a/private-include/indium/render-pipeline.private.hpp b/private-include/indium/render-pipeline.private.hpp
+index ae4fb75a2619cb2b75b64bc6d973863c0a85ff3d..5f68503d523694b02e00011308d33f168055bf0c 100644
+--- a/private-include/indium/render-pipeline.private.hpp
++++ b/private-include/indium/render-pipeline.private.hpp
+@@ -47,6 +47,9 @@ namespace Indium {
+ 
+ 			const FunctionInfo& vertexFunctionInfo();
+ 			const FunctionInfo& fragmentFunctionInfo();
++			// Reject unbound fetches that cannot fit in the finite zero buffer.
++			// Zero stride is independent of draw ranges, including indexed draws.
++			void validateVertexBufferFallback(size_t metalIndex, size_t length) const;
+ 
+ 			INDIUM_PROPERTY_READONLY_OBJECT(PrivateDevice, p, P,rivateDevice);
+ 
+diff --git a/src/indium/device.cpp b/src/indium/device.cpp
+index bd36f76ba63b024999fe94767aa9ffb3a91b128b..dce48c50514527e28dc58b29e1ff291546c8b02e 100644
+--- a/src/indium/device.cpp
++++ b/src/indium/device.cpp
+@@ -991,13 +991,17 @@ bool Indium::PrivateDevice::supportsDepth24Stencil8PixelFormat() {
+     return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+ }
+ 
+-uint64_t Indium::PrivateDevice::fallbackBufferAddress() {
++const std::shared_ptr<Indium::Buffer>& Indium::PrivateDevice::fallbackBuffer() {
+ 	std::scoped_lock lock(_fallbackMutex);
+ 	if (!_fallbackBuffer) {
+ 		std::vector<char> zeros(64 * 1024, 0);
+ 		_fallbackBuffer = newBuffer(zeros.data(), zeros.size(), ResourceOptions::StorageModeShared);
+ 	}
+-	return _fallbackBuffer->gpuAddress();
++	return _fallbackBuffer;
++};
++
++uint64_t Indium::PrivateDevice::fallbackBufferAddress() {
++	return fallbackBuffer()->gpuAddress();
+ };
+ 
+ std::shared_ptr<Indium::SamplerState> Indium::PrivateDevice::fallbackSampler() {
+diff --git a/src/indium/render-command-encoder.cpp b/src/indium/render-command-encoder.cpp
+index f886fcb30589c4e6b0a075241711b0d7ce18fabc..1be0e17f96dc47f4018a2d3280d4e64a8a9c550c 100644
+--- a/src/indium/render-command-encoder.cpp
++++ b/src/indium/render-command-encoder.cpp
+@@ -608,6 +608,24 @@ void Indium::PrivateRenderCommandEncoder::updateBindings(VkCommandBuffer command
+ 	const auto& vertexInputBindings = _privatePSO->vertexInputBindings();
+ 	if (!vertexInputBindings.empty() &&
+         (_lastVertexResourceRevision != _functionResources[0].revision || _lastVertexBindingPSO != _privatePSO.get())) {
++        const auto vertexBufferAt = [&](size_t metalIndex) -> PrivateBuffer* {
++            if (metalIndex >= _functionResources[0].buffers.size()) return nullptr;
++            return metalIndex < _resolvedResources[0].buffers.size() ?
++                _resolvedResources[0].buffers[metalIndex].value :
++                dynamic_cast<PrivateBuffer*>(_functionResources[0].buffers[metalIndex].first.get());
++        };
++        PrivateBuffer* fallback = nullptr;
++        if (!_privateDevice->nullDescriptorEnabled()) {
++            // Validate every missing slot before touching the binding cache.
++            // A rejected draw must not make a later draw skip a required bind.
++            for (const auto metalIndex : vertexInputBindings) {
++                if (vertexBufferAt(metalIndex)) continue;
++                if (!fallback)
++                    fallback = dynamic_cast<PrivateBuffer*>(_privateDevice->fallbackBuffer().get());
++                if (!fallback) throw std::runtime_error("Cannot create unbound vertex buffer fallback");
++                _privatePSO->validateVertexBufferFallback(metalIndex, fallback->length());
++            }
++        }
+         auto& buffers = _lastVertexBuffers;
+         auto& offsets = _lastVertexOffsets;
+         bool vertexBindingsChanged = buffers.size() < vertexInputBindings.size();
+@@ -617,19 +635,13 @@ void Indium::PrivateRenderCommandEncoder::updateBindings(VkCommandBuffer command
+ 		for (size_t vulkanIndex = 0; vulkanIndex < vertexInputBindings.size(); ++vulkanIndex) {
+ 			const auto& metalIndex = vertexInputBindings[vulkanIndex];
+ 
+-			PrivateBuffer* privateBuffer = nullptr;
+-			size_t offset = 0;
+-			if (metalIndex < _functionResources[0].buffers.size()) {
+-				const auto& [buffer, bufferOffset] = _functionResources[0].buffers[metalIndex];
+-				privateBuffer = metalIndex < _resolvedResources[0].buffers.size() ?
+-                    _resolvedResources[0].buffers[metalIndex].value : dynamic_cast<PrivateBuffer*>(buffer.get());
+-				offset = bufferOffset;
+-			}
++			auto* privateBuffer = vertexBufferAt(metalIndex);
++			const size_t offset = privateBuffer ? _functionResources[0].buffers[metalIndex].second : 0;
+             const auto previousBuffer = buffers[vulkanIndex];
+             const auto previousOffset = offsets[vulkanIndex];
+ 			if (!privateBuffer) {
+-				// the pipeline fetches vertices from a Metal buffer index the app never bound. Device creation enables
+-				// nullDescriptor so VK_NULL_HANDLE is legal here (reads return zero); before that this faulted the GPU at address 0.
++				// Null descriptors read zero at any fetch index. Otherwise only the
++				// zero-stride, in-bounds accesses checked above may use the zero buffer.
+ 				static unsigned unboundLogged = 0;
+ 				if (blackTraceEnabled() && unboundLogged < 20) {
+ 					++unboundLogged;
+@@ -638,7 +650,7 @@ void Indium::PrivateRenderCommandEncoder::updateBindings(VkCommandBuffer command
+ 						fclose(file);
+ 					}
+ 				}
+-				buffers[vulkanIndex] = VK_NULL_HANDLE;
++				buffers[vulkanIndex] = fallback ? fallback->buffer() : VK_NULL_HANDLE;
+ 				offsets[vulkanIndex] = 0;
+ 			} else {
+ 				buffers[vulkanIndex] = privateBuffer->buffer();
+diff --git a/src/indium/render-pipeline.cpp b/src/indium/render-pipeline.cpp
+index 915c330be4d81140f0802941892e23d898922baa..8af661fb4a454b3b84ceed9a85c5e1103090f8b8 100644
+--- a/src/indium/render-pipeline.cpp
++++ b/src/indium/render-pipeline.cpp
+@@ -82,6 +82,67 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
+ 	}
+ };
+ 
++void Indium::PrivateRenderPipelineState::validateVertexBufferFallback(size_t metalIndex, size_t length) const {
++	// A finite buffer cannot cover arbitrary vertex/instance indices. In
++	// particular, indexed draws can fetch beyond any CPU-known draw range.
++	const auto& descriptor = _vertexDescriptor.value();
++	const auto& layout = descriptor.layouts.at(metalIndex);
++	const bool constant = layout.stepFunction == VertexStepFunction::Constant;
++	if (!constant && layout.stride != 0) {
++		throw std::runtime_error("Unbound vertex buffer " + std::to_string(metalIndex) +
++			": nonzero stride requires nullDescriptor support");
++	}
++	const auto attributeSize = [](VertexFormat format) -> size_t {
++		switch (format) {
++			case VertexFormat::UChar: case VertexFormat::Char:
++			case VertexFormat::UCharNormalized: case VertexFormat::CharNormalized:
++				return 1;
++			case VertexFormat::UChar2: case VertexFormat::Char2:
++			case VertexFormat::UChar2Normalized: case VertexFormat::Char2Normalized:
++			case VertexFormat::UShort: case VertexFormat::Short:
++			case VertexFormat::UShortNormalized: case VertexFormat::ShortNormalized:
++			case VertexFormat::Half:
++				return 2;
++			case VertexFormat::UChar3: case VertexFormat::Char3:
++			case VertexFormat::UChar3Normalized: case VertexFormat::Char3Normalized:
++				return 3;
++			case VertexFormat::UChar4: case VertexFormat::Char4:
++			case VertexFormat::UChar4Normalized: case VertexFormat::Char4Normalized:
++			case VertexFormat::UShort2: case VertexFormat::Short2:
++			case VertexFormat::UShort2Normalized: case VertexFormat::Short2Normalized:
++			case VertexFormat::Half2: case VertexFormat::Float:
++			case VertexFormat::Int: case VertexFormat::UInt:
++			case VertexFormat::Int1010102Normalized: case VertexFormat::UInt1010102Normalized:
++			case VertexFormat::UChar4Normalized_BGRA:
++				return 4;
++			case VertexFormat::UShort3: case VertexFormat::Short3:
++			case VertexFormat::UShort3Normalized: case VertexFormat::Short3Normalized:
++			case VertexFormat::Half3:
++				return 6;
++			case VertexFormat::UShort4: case VertexFormat::Short4:
++			case VertexFormat::UShort4Normalized: case VertexFormat::Short4Normalized:
++			case VertexFormat::Half4: case VertexFormat::Float2:
++			case VertexFormat::Int2: case VertexFormat::UInt2:
++				return 8;
++			case VertexFormat::Float3: case VertexFormat::Int3: case VertexFormat::UInt3:
++				return 12;
++			case VertexFormat::Float4: case VertexFormat::Int4: case VertexFormat::UInt4:
++				return 16;
++			default:
++				throw std::runtime_error("Unsupported vertex format for unbound buffer fallback");
++		}
++	};
++	for (const auto& [index, attribute] : descriptor.attributes) {
++		if (attribute.bufferIndex != metalIndex) continue;
++		const auto size = attributeSize(attribute.format);
++		// Subtract only after checking the offset: offset + size may overflow.
++		if (attribute.offset > length || size > length - attribute.offset) {
++			throw std::runtime_error("Unbound vertex buffer " + std::to_string(metalIndex) +
++				": attribute " + std::to_string(index) + " exceeds zero-buffer fallback");
++		}
++	}
++};
++
+ Indium::PrivateRenderPipelineState::~PrivateRenderPipelineState() {
+ 	if (_pipelines[0]) {
+ 		for (auto& pipeline: _pipelines) {
+diff --git a/src/iridium/air.cpp b/src/iridium/air.cpp
+index 9f6663b5f3f0304c52254b83f94315d717644c04..3d3b3c0aceb49c4ccbff5ef093149f69874a33f6 100644
+--- a/src/iridium/air.cpp
++++ b/src/iridium/air.cpp
+@@ -1007,11 +1007,16 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+         if (kind == "air.buffer") arg.type = BindingType::Buffer;
+         else if (kind == "air.texture") arg.type = BindingType::Texture;
+         else if (kind == "air.sampler") arg.type = BindingType::Sampler;
++        else if (kind == "air.vertex_input") arg.type = BindingType::VertexInput;
+         else continue;
++        bool hasLocationIndex = false;
+         for (size_t i = 2; i + 1 < info.size(); ++i) {
+             if (!DynamicLLVM::LLVMIsAMDString(info[i])) continue;
+             auto key = llvmMDStringToStringView(info[i]);
+-            if (key == "air.location_index") arg.index = DynamicLLVM::LLVMConstIntGetZExtValue(info[i+1]);
++            if (key == "air.location_index") {
++                arg.index = DynamicLLVM::LLVMConstIntGetZExtValue(info[i+1]);
++                hasLocationIndex = true;
++            }
+             else if (key == "air.arg_name") arg.name = llvmMDStringToStringView(info[i+1]);
+             else if (key == "air.arg_type_name") arg.typeName = llvmMDStringToStringView(info[i+1]);
+             else if (key == "air.arg_type_size") arg.size = DynamicLLVM::LLVMConstIntGetZExtValue(info[i+1]);
+@@ -1034,7 +1039,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+                     j += 5;
+                 }
+             }
++            else continue;
++            ++i; // Recognized keys consume the following operand; standalone flags do not.
+         }
++        // Vertex attribute indices must come from AIR, not parameter order or a default.
++        if (arg.type == BindingType::VertexInput && !hasLocationIndex) continue;
+         funcInfo.arguments.push_back(std::move(arg));
+     }
+ 

@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 17:41:55 +0100
+Subject: fix(darlingserver): task_info(TASK_VM_INFO) reports a footprint
+
+Origin: other, darling-lol pull request #391 (merged as e8d8d7cd1592)
+Forwarded: no
+
+diff --git a/duct-tape/include/darlingserver/duct-tape/hooks.h b/duct-tape/include/darlingserver/duct-tape/hooks.h
+index b761e496c4a70decff60e69b1d84162c224888fe..a4d13cf14e3c830514e807bdbc70f3cbb7663e6f 100644
+--- a/duct-tape/include/darlingserver/duct-tape/hooks.h
++++ b/duct-tape/include/darlingserver/duct-tape/hooks.h
+@@ -57,6 +57,7 @@ typedef dtape_task_t* (*dtape_hook_task_lookup_f)(int id, bool id_is_nsid, bool
+ typedef bool (*dtape_hook_task_allows_debug_f)(void* caller_context, void* target_context, bool name_only);
+ typedef dtape_task_t* (*dtape_hook_task_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
+ typedef void (*dtape_hook_task_get_memory_info_f)(void* task_context, dtape_memory_info_t* memory_info);
++typedef void (*dtape_hook_task_get_memory_footprint_f)(void* task_context, dtape_memory_footprint_t* footprint);
+ typedef bool (*dtape_hook_task_get_memory_region_info_f)(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info);
+ typedef bool (*dtape_hook_task_get_page_info_f)(void* task_context, uintptr_t page_address, dtape_page_info_t* page_info);
+ typedef uintptr_t (*dtape_hook_task_allocate_pages_f)(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags);
+@@ -110,6 +111,7 @@ typedef struct dtape_hooks {
+ 	dtape_hook_task_allows_debug_f task_allows_debug;
+ 	dtape_hook_task_lookup_eternal_f task_lookup_eternal;
+ 	dtape_hook_task_get_memory_info_f task_get_memory_info;
++	dtape_hook_task_get_memory_footprint_f task_get_memory_footprint;
+ 	dtape_hook_task_get_memory_region_info_f task_get_memory_region_info;
+ 	dtape_hook_task_get_page_info_f task_get_page_info;
+ 	dtape_hook_task_allocate_pages_f task_allocate_pages;
+diff --git a/duct-tape/include/darlingserver/duct-tape/types.h b/duct-tape/include/darlingserver/duct-tape/types.h
+index d1aad40ddd40d3afec49f22e6b109abe8396d15d..0919e6b1fef33d673fe17a2d6b0aff1902fe2160 100644
+--- a/duct-tape/include/darlingserver/duct-tape/types.h
++++ b/duct-tape/include/darlingserver/duct-tape/types.h
+@@ -36,6 +36,13 @@ typedef struct dtape_memory_info {
+ 	uint64_t region_count;
+ } dtape_memory_info_t;
+ 
++// What task_info(TASK_VM_INFO) reports beyond dtape_memory_info_t; 0 when unknown.
++typedef struct dtape_memory_footprint {
++	uint64_t resident_peak;
++	uint64_t internal_size;
++	uint64_t swapped_size;
++} dtape_memory_footprint_t;
++
+ typedef enum dtape_memory_protection {
+ 	dtape_memory_protection_none = 0,
+ 	dtape_memory_protection_read = 1 << 0,
+diff --git a/duct-tape/src/task.c b/duct-tape/src/task.c
+index 2535fef8aaeea2214b77b758267196c82f1daecf..432b71d0d125de84a85305a9f5324fc9e1b1502a 100644
+--- a/duct-tape/src/task.c
++++ b/duct-tape/src/task.c
+@@ -473,12 +473,25 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
+ 			info->resident_size_peak = meminfo.resident_size;
+ 			info->virtual_size = meminfo.virtual_size;
+ 
++			// Linux's anonymous and shared memory stand in for macOS's internal (dirty
++			// anonymous) memory, and its swap for the compressor.
++			dtape_memory_footprint_t footprint;
++			dtape_hooks->task_get_memory_footprint(task->context, &footprint);
++			if (footprint.resident_peak > info->resident_size_peak) {
++				info->resident_size_peak = footprint.resident_peak;
++			}
++			info->internal = footprint.internal_size;
++			info->compressed = footprint.swapped_size;
++
+ 			// TODO: fill in other stuff
+ 
+ 			*task_info_count = TASK_VM_INFO_REV0_COUNT;
+ 
+ 			if (orig_info_count >= TASK_VM_INFO_REV1_COUNT) {
+ 
++				// macOS counts a task's footprint as its internal plus compressed memory.
++				info->phys_footprint = info->internal + info->compressed;
++
+ 				*task_info_count = TASK_VM_INFO_REV1_COUNT;
+ 
+ 				if (orig_info_count >= TASK_VM_INFO_REV2_COUNT) {
+diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
+index 9b659deab223eee42379b3618026317cb0cdcfd9..a67b751d79443ade1ca22c1a9dd9df5e367f3c4c 100644
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -78,6 +78,13 @@ namespace DarlingServer {
+ 			uint64_t regionCount;
+ 		};
+ 
++		// From /proc/<pid>/status, in bytes; 0 for a field the kernel does not report.
++		struct MemoryFootprint {
++			uint64_t residentPeak; // VmHWM
++			uint64_t internalSize; // RssAnon + RssShmem
++			uint64_t swappedSize; // VmSwap
++		};
++
+ 		struct MemoryRegionInfo {
+ 			uintptr_t startAddress;
+ 			uint64_t pageCount;
+@@ -214,6 +221,7 @@ namespace DarlingServer {
+ 		Architecture architecture() const;
+ 
+ 		MemoryInfo memoryInfo() const;
++		MemoryFootprint memoryFootprint() const;
+ 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
+ 		bool queryPageInfo(uintptr_t pageAddress, uint64_t& pagemapEntry, bool& pagemapValid, bool& csValid) const;
+ 
+diff --git a/src/process.cpp b/src/process.cpp
+index 546b68e45a1be0a07d5a7217a593d6c2736be826..fd6f9474952f05a2ac1a7333adbd290810432532 100644
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -593,6 +593,31 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
+ 	return info;
+ };
+ 
++DarlingServer::Process::MemoryFootprint DarlingServer::Process::memoryFootprint() const {
++	if (isDead()) {
++		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call memoryFootprint");
++	}
++
++	MemoryFootprint footprint {};
++	FILE* file = fopen(("/proc/" + std::to_string(_pid) + "/status").c_str(), "re");
++	if (!file) {
++		return footprint;
++	}
++	char line[256];
++	unsigned long long kib;
++	while (fgets(line, sizeof(line), file)) {
++		if (sscanf(line, "VmHWM: %llu kB", &kib) == 1) {
++			footprint.residentPeak = kib * 1024;
++		} else if (sscanf(line, "RssAnon: %llu kB", &kib) == 1 || sscanf(line, "RssShmem: %llu kB", &kib) == 1) {
++			footprint.internalSize += kib * 1024;
++		} else if (sscanf(line, "VmSwap: %llu kB", &kib) == 1) {
++			footprint.swappedSize = kib * 1024;
++		}
++	}
++	fclose(file);
++	return footprint;
++};
++
+ // parses "start-end perms offset ..." from a `/proc/<pid>/maps` line without std::regex (which is extremely slow here)
+ static bool parseMapsLine(const std::string& line, uintptr_t& start, uintptr_t& end, char perms[8], uintptr_t* offset) {
+ 	unsigned long long s = 0, e = 0, o = 0;
+diff --git a/src/server.cpp b/src/server.cpp
+index 8cc3b399c64fc7d679663422efd84eea63da45ad..c3951c8e85bbba0654da66c610ade0841bb41c9f 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -381,6 +381,20 @@ struct DTapeHooks {
+ 		}
+ 	};
+ 
++	static void dtape_hook_task_get_memory_footprint(void* task_context, dtape_memory_footprint_t* footprint) {
++		// Zeroes for a process that has exited, as in dtape_hook_task_get_memory_info.
++		try {
++			auto info = static_cast<DarlingServer::Process*>(task_context)->memoryFootprint();
++			footprint->resident_peak = info.residentPeak;
++			footprint->internal_size = info.internalSize;
++			footprint->swapped_size = info.swappedSize;
++		} catch (...) {
++			footprint->resident_peak = 0;
++			footprint->internal_size = 0;
++			footprint->swapped_size = 0;
++		}
++	};
++
+ 	static bool dtape_hook_task_get_memory_region_info(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info) {
+ 		int protection;
+ 		try {
+@@ -539,6 +553,7 @@ struct DTapeHooks {
+ 		.task_allows_debug = dtape_hook_task_allows_debug,
+ 		.task_lookup_eternal = dtape_hook_task_lookup_eternal,
+ 		.task_get_memory_info = dtape_hook_task_get_memory_info,
++		.task_get_memory_footprint = dtape_hook_task_get_memory_footprint,
+ 		.task_get_memory_region_info = dtape_hook_task_get_memory_region_info,
+ 		.task_get_page_info = dtape_hook_task_get_page_info,
+ 		.task_allocate_pages = dtape_hook_task_allocate_pages,

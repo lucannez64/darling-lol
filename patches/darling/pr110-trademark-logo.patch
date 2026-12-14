@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Tue, 20 Oct 2026 11:52:23 +0200
+Subject: Compliance and best-practice adjustments
+
+Origin: other, darling-lol pull request #110 (merged as 72c58ace46e9)
+Forwarded: no
+
+diff --git a/src/CoreAudio/CoreAudioComponent/DefaultOutputAU.cpp b/src/CoreAudio/CoreAudioComponent/DefaultOutputAU.cpp
+index 18a57e359659b6c775633501ee1bbc2aad9ac9e1..c9ad1bec8bfa6a7176d3ea9eae4dfd11c1e31637 100644
+--- a/src/CoreAudio/CoreAudioComponent/DefaultOutputAU.cpp
++++ b/src/CoreAudio/CoreAudioComponent/DefaultOutputAU.cpp
+@@ -38,8 +38,8 @@ DefaultOutputAU::DefaultOutputAU(AudioComponentInstance inInstance)
+  * (kAudioUnitErr_InvalidProperty) made it throw its audio graph away and build a new one in a loop, so it never played
+  * anything. Accepting it harmless: the unit plays on the default device anyway.
+  *
+- * Only the game process gets this. With the property accepted everywhere, the League client's Vanguard module went to its
+- * error state (MvgState 5, status -101) on every launch (2 of 2, 2026-10-11) and the client could not start a match;
++ * Only the game process gets this. With the property accepted everywhere, the League client's integrity module went to its
++ * error state (state 5, status -101) on every launch (2 of 2, 2026-10-11) and the client could not start a match;
+  * with the old behaviour it connected again (state 0). */
+ static bool callerIsLeagueGame()
+ {

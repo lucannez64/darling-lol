@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 19 Oct 2026 13:00:24 +0200
+Subject: Fix Metal VSync and VRR presentation together
+
+Origin: other, darling-lol pull request #88 (merged as ca821262e295)
+Forwarded: no
+
+diff --git a/src/frameworks/OpenGL/OpenGL.c b/src/frameworks/OpenGL/OpenGL.c
+index f25fd9aa5f2ea1ba8ccf33f2f639b57e377babeb..a40a634d307469a3f8cb065fb723b051684f79ac 100644
+--- a/src/frameworks/OpenGL/OpenGL.c
++++ b/src/frameworks/OpenGL/OpenGL.c
+@@ -130,6 +130,7 @@ struct _CGLContextObj {
+     // EGL has no function for getting the current swap interval,
+     // so we need to save the last set value. The default is 1.
+     int swap_interval;
++    int swap_interval_requested;
+     EGLSurface native_present_surface;
+     EGLContext native_present_context;
+     DarlingNativePresentTarget *native_present_target;
+@@ -565,6 +566,7 @@ static CGLError createContext(CGLPixelFormatObj pixelFormat, CGLContextObj share
+     context->egl_config = contextConfig;
+     context->egl_surface = NULL;
+     context->swap_interval = 1;
++    context->swap_interval_requested = 0;
+     context->native_present_surface=EGL_NO_SURFACE;
+     context->native_present_context=EGL_NO_CONTEXT;
+     context->native_present_target=NULL;
+@@ -660,19 +662,15 @@ CGLError CGLUnlockContext(CGLContextObj context) {
+     return kCGLNoError;
+ }
+ 
+-static int swapIntervalRequested;
+-
+ CGLError CGLFlushDrawable(CGLContextObj context) {
+     if (!context)
+         return kCGLBadContext;
+     /* darling-lol: EGL defaults to a swap interval of 1. When the window is covered or the compositor throttles it
+      * (Xwayland answers about once a second), every swap blocks that long and the game's frame rate collapses to ~1 fps.
+      * macOS apps get an unthrottled flush unless they ask for vsync through kCGLCPSwapInterval, which is handled in
+-     * CGLSetParameter; apply "no vsync" once per context here, while it is current. */
+-    static CGLContextObj swapIntervalContext;
+-    if (!swapIntervalRequested && context != swapIntervalContext && p_eglSwapInterval && CGLGetCurrentContext() == context) {
++     * CGLSetParameter; apply "no vsync" to unconfigured contexts while current. */
++    if (!context->swap_interval_requested && p_eglSwapInterval && CGLGetCurrentContext() == context) {
+         p_eglSwapInterval(context->egl_display, 0);
+-        swapIntervalContext = context;
+     }
+     return p_eglSwapBuffers(context->egl_display, context->egl_surface) ? kCGLNoError : kCGLBadState;
+ }
+@@ -992,11 +990,12 @@ CGLError CGLSetParameter(CGLContextObj context, CGLContextParameter parameter, c
+ 
+     if (parameter == kCGLCPSwapInterval)
+     {
+-        swapIntervalRequested = 1;
+         GLint v = *value;
+         EGLBoolean success = p_eglSwapInterval(display, v);
+-        if (success)
++        if (success) {
+             context->swap_interval = v;
++            context->swap_interval_requested = 1;
++        }
+         return success ? kCGLNoError : kCGLBadValue;
+     }
+     fprintf(stderr, "CGLSetParameter unimplemented for parameter %d\n", parameter);

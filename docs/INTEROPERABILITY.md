@@ -64,7 +64,7 @@ Darling has no macOS MAC, Seatbelt or AMFI framework. Chromium/CEF, which the
 Riot client embeds, probes `___mac_syscall`. An `ENOSYS` response is treated as
 fatal and prevents CEF helper processes from starting. The compatibility layer
 therefore reports the local probe as satisfied. The relevant code and comments
-are in `patches/xnu.patch` (`mac_syscall.c`).
+are in `patches/xnu/` (`mac_syscall.c`).
 
 This compatibility shim:
 

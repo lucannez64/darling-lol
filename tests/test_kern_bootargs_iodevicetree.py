@@ -7,6 +7,10 @@
 """
 from pathlib import Path
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import combined_path, patch_file  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 SYSCTL_KERN = 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c'
@@ -14,7 +18,7 @@ PLATFORM_DEVICE = 'src/IOPlatformExpertDevice.mm'
 
 
 def patch_section(patch_rel, target):
-    patch = (ROOT / patch_rel).read_text()
+    patch = patch_file(patch_rel).read_text()
     marker = f'diff --git a/{target} b/{target}\n'
     return patch.split(marker, 1)[1].split('\ndiff --git ', 1)[0]
 

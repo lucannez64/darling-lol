@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 18:44:23 +0100
+Subject: fix(compat): an APU next to a dGPU shows as the Mac's UHD 630, not a
+ second 5500M
+
+Origin: other, darling-lol pull request #281 (merged as 85ff474f7ba7)
+Forwarded: no
+
+diff --git a/private-include/Metal/MTLDeviceInfo.h b/private-include/Metal/MTLDeviceInfo.h
+index 683fff6fc47cc7961a5bd682ef4a93c3bf53a76c..cc3c993b7f839ce7b8479798345860b03a2e8245 100644
+--- a/private-include/Metal/MTLDeviceInfo.h
++++ b/private-include/Metal/MTLDeviceInfo.h
+@@ -8,9 +8,16 @@
+ // Plain C++ only (no Objective-C, Vulkan or Indium) so tools/test-metal-device-info.cpp
+ // can compile this header on the host.
+ 
++#include <algorithm>
++#include <cctype>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <dirent.h>
+ #include <string>
++#include <vector>
+ 
+ namespace MTLDeviceInfo {
+ 
+@@ -125,6 +132,113 @@ static inline const char* macGpuName(uint32_t vendorID) {
+ 	}
+ }
+ 
++// A host DRM card: its PCI IDs and amdgpu's mem_info_vram_total (0 when the driver does
++// not publish it, like NVIDIA's).
++struct HostCard {
++	uint32_t vendor;
++	uint32_t device;
++	uint64_t vramBytes;
++};
++
++// True when an AMD card sits beside the host's discrete GPU: an NVIDIA card, or an AMD
++// card with more VRAM (an APU's carve-out is far smaller than a dGPU's memory). The Mac
++// GPU name then presents it as the MacBookPro16,1's integrated UHD Graphics 630, like
++// iokitd (IOGraphicsAcceleratorIds::presentedAsIntegrated in patches/iokitd.patch) and
++// tools/darling-system_profiler.sh do; keep the copies identical.
++static inline bool presentedAsIntegrated(const HostCard& card, const std::vector<HostCard>& cards) {
++	if (card.vendor != 0x1002)
++		return false;
++	for (const HostCard& other : cards)
++	{
++		if (other.vendor == card.vendor && other.device == card.device)
++			continue;
++		if (other.vendor == 0x10de || (other.vendor == 0x1002 && other.vramBytes > card.vramBytes))
++			return true;
++	}
++	return false;
++}
++
++static inline bool readHex(const std::string& path, uint32_t* value) {
++	FILE* file = fopen(path.c_str(), "r");
++	if (!file) {
++		return false;
++	}
++	unsigned int parsed = 0;
++	bool ok = fscanf(file, "%x", &parsed) == 1;
++	fclose(file);
++	if (ok) {
++		*value = parsed;
++	}
++	return ok;
++}
++
++static inline uint64_t readVramBytes(const std::string& directory) {
++	FILE* file = fopen((directory + "/mem_info_vram_total").c_str(), "r");
++	if (!file) {
++		return 0;
++	}
++	unsigned long long parsed = 0;
++	bool ok = fscanf(file, "%llu", &parsed) == 1;
++	fclose(file);
++	return ok ? parsed : 0;
++}
++
++// The host's DRM cards, read like iokitd's IOGraphicsAcceleratorIds::hostCards: the
++// host root (RCLOL_SYSTEM_ROOT, else /Volumes/SystemRoot) first, then /sys.
++static inline std::vector<HostCard> hostCards() {
++	const char* rootEnv = getenv("RCLOL_SYSTEM_ROOT");
++	const std::string roots[] = {
++		std::string(rootEnv && *rootEnv ? rootEnv : "/Volumes/SystemRoot") + "/sys/class/drm",
++		"/sys/class/drm",
++	};
++	std::vector<HostCard> ids;
++	for (const std::string& root : roots) {
++		DIR* directory = opendir(root.c_str());
++		if (!directory) {
++			continue;
++		}
++		std::vector<int> numbers;
++		while (struct dirent* entry = readdir(directory)) {
++			const char* name = entry->d_name;
++			if (strncmp(name, "card", 4) != 0 || name[4] == '\0') {
++				continue;
++			}
++			bool digits = true;
++			for (const char* c = name + 4; *c; ++c) {
++				digits = digits && isdigit(static_cast<unsigned char>(*c));
++			}
++			if (digits) {
++				numbers.push_back(atoi(name + 4));
++			}
++		}
++		closedir(directory);
++		std::sort(numbers.begin(), numbers.end());
++		for (int number : numbers) {
++			std::string device = root + "/card" + std::to_string(number) + "/device";
++			uint32_t vendorID = 0, deviceID = 0;
++			if (readHex(device + "/vendor", &vendorID) && readHex(device + "/device", &deviceID)) {
++				ids.push_back({ vendorID, deviceID, readVramBytes(device) });
++			}
++		}
++		if (!ids.empty()) {
++			return ids;
++		}
++	}
++	return ids;
++}
++
++// The Mac GPU name of the host card with these Vulkan (PCI) IDs: an AMD card beside the
++// discrete GPU is the Mac's UHD Graphics 630, any other card goes by its vendor. Identical
++// cards share one iokitd entry, described by the first of them, so the first match decides.
++static inline const char* macGpuName(uint32_t vendorID, uint32_t deviceID, const std::vector<HostCard>& cards) {
++	for (const HostCard& card : cards) {
++		if (card.vendor == vendorID && card.device == deviceID) {
++			return presentedAsIntegrated(card, cards) ? "Intel UHD Graphics 630" : macGpuName(vendorID);
++		}
++	}
++	return macGpuName(vendorID);
++}
++
+ // DARLING_METAL_GPU_NAME wins, then the Mac GPU name (when enabled and known), then the
+ // cleaned Vulkan name.
+ static inline std::string resolveName(const char* overrideName, const char* vulkanName, const char* macName = nullptr) {
+diff --git a/src/Metal/MTLDevice.mm b/src/Metal/MTLDevice.mm
+index 1855e6dea7767ddee77263e41bda718cec7036c5..477759c42363d7fbc6e1cc6d4995732bdd5adcdd 100644
+--- a/src/Metal/MTLDevice.mm
++++ b/src/Metal/MTLDevice.mm
+@@ -189,7 +189,12 @@ std::string MTLDebugReflectionFor(void* pso)
+ 	} catch (...) {
+ 		vulkanName = "";
+ 	}
+-	const char* mac = macName && priv ? MTLDeviceInfo::macGpuName(priv->properties().vendorID) : nullptr;
++	const char* mac = nullptr;
++	if (macName && priv) {
++		// The host cards decide which card is presented as the integrated GPU.
++		static const std::vector<MTLDeviceInfo::HostCard> cards = MTLDeviceInfo::hostCards();
++		mac = MTLDeviceInfo::macGpuName(priv->properties().vendorID, priv->properties().deviceID, cards);
++	}
+ 	_name = [[NSString alloc] initWithUTF8String: MTLDeviceInfo::resolveName(nameOverride, vulkanName.c_str(), mac).c_str()];
+ 	if (_name == nil) {
+ 		_name = [[NSString alloc] initWithUTF8String: MTLDeviceInfo::kFallbackName];

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 14:34:21 +0100
+Subject: fix(compat): dispatch inline Darwin syscalls and fill
+ XNU/IOKit/AppKit parity gaps
+
+Origin: other, darling-lol pull request #382 (merged as 550a97169d58)
+Forwarded: no
+
+diff --git a/AppKit/NSEvent.subproj/NSEvent.m b/AppKit/NSEvent.subproj/NSEvent.m
+index e2f407332688f769d7935604b90dd4feaf88801a..9c307f0392ae4ae6161ba44f256ac5b47c141551 100644
+--- a/AppKit/NSEvent.subproj/NSEvent.m
++++ b/AppKit/NSEvent.subproj/NSEvent.m
+@@ -416,6 +416,18 @@ static NSTimer *_periodicTimer = nil;
+     }
+ }
+ 
+++ (NSEvent *) _delayedEventMatchingMask: (NSEventMask) mask pull: (BOOL) pull {
++    (void) mask;
++    (void) pull;
++    return nil;
++}
++
++- (instancetype) _initWithCGEvent: (void *) cgEvent eventRef: (void *) eventRef {
++    (void) cgEvent;
++    (void) eventRef;
++    return [super init];
++}
++
+ @end
+ 
+ NSEventMask NSEventMaskFromType(NSEventType type) {

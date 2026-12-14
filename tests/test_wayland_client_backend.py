@@ -5,6 +5,10 @@ neither GNU patch nor a Darling checkout."""
 import re
 import unittest
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = 'AppKit/X11.backend/'
@@ -13,7 +17,7 @@ BACKEND = 'AppKit/X11.backend/'
 def patch_sections():
     sections = {}
     current = None
-    for line in (ROOT / 'patches/cocotron.patch').read_text().splitlines():
+    for line in patch_file('cocotron').read_text().splitlines():
         match = re.match(r'diff --git a/(\S+) b/\S+', line)
         if match:
             current = match.group(1)

@@ -1,0 +1,1139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 14:34:21 +0100
+Subject: fix(compat): dispatch inline Darwin syscalls and fill
+ XNU/IOKit/AppKit parity gaps
+
+Origin: other, darling-lol pull request #382 (merged as 550a97169d58)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/CMakeLists.txt b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+index e86a749e2e9c848242e9bd825866189f2d229caa..6cdc741d9842d0f31cc8f1c26a5279622cb6b272 100644
+--- a/darling/src/libsystem_kernel/emulation/CMakeLists.txt
++++ b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+@@ -85,6 +85,7 @@ set(linux_premigration_sources
+ 	src/linux_premigration/signal/sig_restorer.S
+ 	src/linux_premigration/signal/sigexc.c
+ 	src/linux_premigration/signal/cpuid_trace.c
++	src/linux_premigration/signal/darwin_syscall_trap.c
+ 	src/linux_premigration/elfcalls_wrapper.c
+ 	src/linux_premigration/linux-syscall.S
+ 	src/linux_premigration/vchroot_userspace.c
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/darwin_syscall_trap.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/darwin_syscall_trap.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..97c63703aef84227ca46051d14357afbb7179a79
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/darwin_syscall_trap.h
+@@ -0,0 +1,64 @@
++#ifndef _RCLOL_DARWIN_SYSCALL_TRAP_H
++#define _RCLOL_DARWIN_SYSCALL_TRAP_H
++
++// darling-lol: seccomp(SECCOMP_RET_TRAP) dispatcher for raw inline x86-64
++// Darwin `syscall` (0f 05) instructions.
++//
++// Standard Darling binaries invoke BSD/Mach syscalls through libsystem_kernel
++// wrappers that jump into __darling_bsd_syscall / __darling_mach_syscall.
++// Some macOS binaries issue raw `syscall` instructions directly with Darwin
++// class-tagged numbers (0x01000000..0x04ffffff). Without interception those
++// hit the Linux kernel directly and fail with Linux -ENOSYS (-38).
++//
++// Because Linux x86-64 syscall numbers are < 0x10000 and Darwin syscall
++// numbers live in 0x01000000..0x04ffffff, a 7-instruction BPF seccomp filter
++// traps only Darwin-tagged raw syscalls into SIGSYS (zero overhead on Linux
++// syscalls) and dispatches them through Darling's existing syscall tables
++// with the exact XNU x86-64 register and Carry-Flag ABI.
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct linux_siginfo;
++struct linux_ucontext;
++
++#ifdef __x86_64__
++
++// Install the seccomp(SECCOMP_RET_TRAP) filter once per process hierarchy
++// (skipped if already inherited across execve). RCLOL_DARWIN_SYSCALL_TRAP=0
++// only stops a new install: an inherited filter is still detected and served,
++// so set it before the first Darling process starts. Call from sigexc_setup()
++// after SIGSYS is armed.
++void rclol_darwin_syscall_setup(void);
++
++// Returns non-zero while raw Darwin syscall trapping is active.
++int rclol_darwin_syscall_active(void);
++
++// SIGSYS fast path at the top of sigexc_handler(). Returns true when the
++// signal was a trapped Darwin syscall and the trapped context has been updated.
++bool rclol_darwin_syscall_handle(struct linux_siginfo* info, struct linux_ucontext* ctxt);
++
++#else
++
++static inline void rclol_darwin_syscall_setup(void) { }
++static inline int rclol_darwin_syscall_active(void) { return 0; }
++static inline bool rclol_darwin_syscall_handle(struct linux_siginfo* i, struct linux_ucontext* c)
++{
++	(void) i;
++	(void) c;
++	return false;
++}
++
++#endif
++
++// Keep Linux SIGSYS (31) deliverable whenever raw Darwin syscall trapping is
++// active; a synchronous SECCOMP_RET_TRAP delivered while SIGSYS is blocked
++// terminates the process.
++static inline unsigned long long rclol_darwin_syscall_mask(unsigned long long mask)
++{
++	if (rclol_darwin_syscall_active())
++		mask &= ~(1ull << (31 /* LINUX_SIGSYS */ - 1));
++	return mask;
++}
++
++#endif // _RCLOL_DARWIN_SYSCALL_TRAP_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..c512444abab799f4356063f84208b7e98b0243e5
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c
+@@ -0,0 +1,747 @@
++// darling-lol: seccomp(SECCOMP_RET_TRAP) dispatcher for raw inline x86-64
++// Darwin `syscall` (0f 05) instructions. See darwin_syscall_trap.h.
++
++#include <darling/emulation/linux_premigration/signal/darwin_syscall_trap.h>
++
++#ifdef __x86_64__
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <darling/emulation/common/base.h>
++#include <darling/emulation/common/simple.h>
++#include <darling/emulation/conversion/signal/duct_signals.h>
++#include <darling/emulation/conversion/signal/sigaction.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/linux_premigration/signal/cpuid_trace.h>
++#include <darling/emulation/xnu_syscall/bsd/bsd_syscall_table.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/pipe.h>
++#include <darling/emulation/xnu_syscall/mach/mach_syscall_table.h>
++#include <darling/emulation/xnu_syscall/machdep/machdep_syscall_table.h>
++
++// Minimal Linux seccomp / BPF ABI (guest headers do not provide <linux/seccomp.h>).
++#define RCLOL_PR_SET_NO_NEW_PRIVS     38
++#define RCLOL_SECCOMP_SET_MODE_FILTER 1
++#define RCLOL_SECCOMP_RET_TRAP        0x00030000U
++#define RCLOL_SECCOMP_RET_ALLOW       0x7fff0000U
++#define RCLOL_AUDIT_ARCH_X86_64       0xc000003eU
++#define RCLOL_SYS_SECCOMP             1
++
++#define RCLOL_BPF_LD   0x00
++#define RCLOL_BPF_JMP  0x05
++#define RCLOL_BPF_RET  0x06
++#define RCLOL_BPF_W    0x00
++#define RCLOL_BPF_ABS  0x20
++#define RCLOL_BPF_JEQ  0x10
++#define RCLOL_BPF_JGE  0x30
++#define RCLOL_BPF_K    0x00
++
++#define RCLOL_DARWIN_CLASS_MACH       1U
++#define RCLOL_DARWIN_CLASS_BSD        2U
++#define RCLOL_DARWIN_CLASS_MACHDEP    3U
++#define RCLOL_DARWIN_SYSCALL_MIN      0x01000000U
++#define RCLOL_DARWIN_SYSCALL_MAX      0x05000000U
++
++#define RCLOL_DARWIN_BSD_GETPID       0x02000014U
++#define RCLOL_DARWIN_BSD_PIPE_NR      42U
++#define RCLOL_DARWIN_BSD_FORK_NR      2U
++#define RCLOL_DARWIN_BSD_VFORK_NR     66U
++#define RCLOL_DARWIN_BSD_SIGPROCMASK_NR    48U
++#define RCLOL_DARWIN_BSD_PTHREAD_SIGMASK_NR 329U
++#define RCLOL_DARWIN_BSD_INDIRECT_NR       0U
++#define RCLOL_DARWIN_BSD_INVALID_NR        0x00ffffffU
++#define RCLOL_DARWIN_MACHDEP_SET_TSD_NR    3U
++#define RCLOL_BSD_EFAULT                   14L
++#define RCLOL_MACH_KERN_INVALID_ARGUMENT   4L
++#define RCLOL_LINUX_EFAULT                 14L
++#define RCLOL_LINUX_O_CLOEXEC              02000000
++#define RCLOL_DARWIN_SIG_BLOCK        1
++#define RCLOL_DARWIN_SIG_UNBLOCK      2
++#define RCLOL_DARWIN_SIG_SETMASK      3
++#define RCLOL_BSD_EINVAL              22L
++#define RCLOL_BSD_ENOSYS              78L
++#define RCLOL_MACH_KERN_FAILURE       5L
++
++#define RCLOL_LINUX_AT_FDCWD          (-100)
++#define RCLOL_LINUX_O_RDONLY          0
++#define RCLOL_LINUX_SIG_UNBLOCK       1
++#define RCLOL_LINUX_SIGSYS            31
++
++struct rclol_sock_filter {
++	uint16_t code;
++	uint8_t jt;
++	uint8_t jf;
++	uint32_t k;
++};
++
++struct rclol_sock_fprog {
++	uint16_t len;
++	struct rclol_sock_filter* filter;
++};
++
++// Darling's handlers take their real argument count. Calling one through an
++// 8-argument pointer is safe on x86-64 SysV: arguments 7 and 8 go on the stack
++// and a callee with fewer parameters never reads them.
++typedef long (*rclol_syscall8_fn)(long, long, long, long, long, long, long, long);
++
++// XNU passes arguments past the sixth on the user stack, above the return
++// address of the libsystem wrapper (rsp + 8, rsp + 16). Only these syscalls
++// take more than six (syscalls.master / osfmk syscall_sw.c).
++// Argument count of the BSD syscalls that take six or more (syscalls.master);
++// 0 means five or fewer. A direct call passes six arguments in registers, so
++// it spills arity - 6 words; an indirect call (slot 0) spends RDI on the
++// syscall number, so its target spills arity - 5 words.
++static int darwin_bsd_arity(uint32_t nr)
++{
++	switch (nr) {
++	case 222: // getdirentriesattr
++	case 304: // psynch_cvsignal
++	case 305: // psynch_cvwait
++	case 374: // kevent_qos
++	case 375: // kevent_id
++	case 447: // connectx
++	case 545: // proc_info_extended_id
++		return 8;
++	case 303: // psynch_cvbroad
++	case 312: // psynch_cvclrprepost
++	case 323: // process_policy
++	case 366: // bsdthread_register
++	case 369: // kevent64
++	case 484: // guarded_open_dprotected_np
++	case 520: // terminate_with_payload
++		return 7;
++	case 29:  // recvfrom
++	case 133: // sendto
++	case 197: // mmap
++	case 202: // sysctl
++	case 225: // searchfs
++	case 234: // getxattr
++	case 235: // fgetxattr
++	case 236: // setxattr
++	case 237: // fsetxattr
++	case 274: // sysctlbyname
++	case 277: // open_extended
++	case 334: // __semwait_signal
++	case 336: // proc_info
++	case 337: // sendfile
++	case 363: // kevent
++	case 394: // pselect
++	case 395: // pselect_nocancel
++	case 403: // recvfrom_nocancel
++	case 413: // sendto_nocancel
++	case 423: // __semwait_signal_nocancel
++	case 438: // shared_region_map_and_slide_np
++	case 444: // change_fdguard_np
++	case 451: // telemetry
++	case 476: // getattrlistat
++	case 494: // persona
++	case 498: // mach_eventlink_signal_wait_until
++	case 502: // necp_client_action
++	case 518: // fs_snapshot
++	case 521: // abort_with_payload
++	case 523: // necp_session_action
++	case 524: // setattrlistat
++	case 529: // os_fault_with_payload
++		return 6;
++	default:
++		return 0;
++	}
++}
++
++static int darwin_bsd_stack_args(uint32_t nr)
++{
++	int arity = darwin_bsd_arity(nr);
++	return arity > 6 ? arity - 6 : 0;
++}
++
++static int darwin_bsd_indirect_stack_args(uint32_t nr)
++{
++	int arity = darwin_bsd_arity(nr);
++	return arity > 5 ? arity - 5 : 0;
++}
++
++static int darwin_mach_stack_args(uint32_t nr)
++{
++	switch (nr) {
++	case 32:  // mach_msg_overwrite_trap
++	case 100: // iokit_user_client_trap
++		return 2;
++	case 31:  // mach_msg_trap
++	case 77:  // _kernelrpc_mach_port_request_notification_trap
++		return 1;
++	default:
++		return 0;
++	}
++}
++
++// Raw sigprocmask/__pthread_sigmask runs inside the SIGSYS handler, where the
++// live mask is the handler's mask and rt_sigreturn restores the saved one.
++// Apply the change to the saved mask instead so it survives the return, and
++// report the caller's mask (not the handler's) as the old set.
++
++struct rclol_iovec {
++	void* base;
++	size_t len;
++};
++
++static int hex_digit(char c)
++{
++	if (c >= '0' && c <= '9') return c - '0';
++	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++	return -1;
++}
++
++// Fallback for hosts that deny process_vm_readv/writev (e.g. a container
++// seccomp profile): decide from /proc/self/maps, without touching the
++// pointer, whether [addr, addr+len) is covered by mappings with read (and,
++// if need_write, write) permission. /proc/self/mem is not used because it
++// ignores page protection. Returns 1 if accessible, 0 otherwise.
++static int darwin_range_accessible(uintptr_t addr, size_t len, int need_write)
++{
++	if (len == 0)
++		return 1;
++	uintptr_t end = addr + len;
++	if (end < addr)
++		return 0;
++	int fd = (int) LINUX_SYSCALL(__NR_openat, RCLOL_LINUX_AT_FDCWD, "/proc/self/maps", RCLOL_LINUX_O_RDONLY, 0);
++	if (fd < 0)
++		return 0;
++
++	char buf[4096];
++	char line[256];
++	size_t llen = 0;
++	uintptr_t cursor = addr;
++	int done = 0;
++	for (;;) {
++		long got = LINUX_SYSCALL(__NR_read, fd, buf, sizeof(buf));
++		if (got <= 0)
++			break;
++		for (long i = 0; i < got && !done; i++) {
++			char c = buf[i];
++			if (c != '\n') {
++				if (llen < sizeof(line) - 1)
++					line[llen++] = c;
++				continue;
++			}
++			line[llen] = '\0';
++			// "start-end perms ..." with hex addresses
++			uintptr_t start = 0, stop = 0;
++			size_t p = 0;
++			int d;
++			while ((d = hex_digit(line[p])) >= 0) { start = (start << 4) | (uintptr_t) d; p++; }
++			if (line[p] == '-') {
++				p++;
++				while ((d = hex_digit(line[p])) >= 0) { stop = (stop << 4) | (uintptr_t) d; p++; }
++				if (line[p] == ' ' && p + 2 < llen) {
++					int readable = line[p + 1] == 'r';
++					int writable = line[p + 2] == 'w';
++					// maps is sorted; extend over adjacent regions that grant access
++					if (start <= cursor && cursor < stop) {
++						if (readable && (!need_write || writable))
++							cursor = stop;
++						else
++							done = 1;
++					} else if (start > cursor) {
++						done = 1; // a gap before the next region
++					}
++					if (cursor >= end)
++						done = 1;
++				}
++			}
++			llen = 0;
++		}
++		if (done)
++			break;
++	}
++	LINUX_SYSCALL(__NR_close, fd);
++	return cursor >= end;
++}
++
++// Copy len bytes from src to dst through a pipe. The kernel performs both
++// user accesses (write() reads src, read() fills dst), so a bad address on
++// either side returns EFAULT instead of raising SIGSEGV, and there is no
++// window between a check and the access. len is at most a few words, well
++// under PIPE_BUF, so the write is atomic and never blocks. Returns 0 on
++// success, -1 on a fault, -2 if no pipe could be created.
++static int darwin_copy_via_pipe(void* dst, const void* src, size_t len)
++{
++	int fds[2];
++	if (LINUX_SYSCALL(__NR_pipe2, fds, RCLOL_LINUX_O_CLOEXEC) < 0)
++		return -2;
++	int rc = -1;
++	if (LINUX_SYSCALL(__NR_write, fds[1], src, len) == (long) len &&
++	    LINUX_SYSCALL(__NR_read, fds[0], dst, len) == (long) len)
++		rc = 0;
++	LINUX_SYSCALL(__NR_close, fds[0]);
++	LINUX_SYSCALL(__NR_close, fds[1]);
++	return rc;
++}
++
++// Fault-reporting copies to and from this process's own memory, the
++// SIGSYS-handler equivalent of XNU's copyin/copyout: process_vm_readv/writev
++// on our own pid return EFAULT for an inaccessible address instead of raising
++// SIGSEGV inside the handler. If the host denies those syscalls (ENOSYS, or
++// EPERM under a restrictive sandbox), the copy goes through a pipe, which is
++// just as fault-reporting and race-free. Only if no pipe can be created
++// either (fd exhaustion) is the access made directly, and then only when
++// /proc/self/maps shows the range mapped with the needed permission.
++// Returns 0 on success, -1 on a fault.
++static int darwin_copy_from_self(void* dst, uintptr_t src, size_t len)
++{
++	struct rclol_iovec local = { dst, len };
++	struct rclol_iovec remote = { (void*) src, len };
++	long r = LINUX_SYSCALL(__NR_process_vm_readv, LINUX_SYSCALL0(__NR_getpid),
++		&local, 1, &remote, 1, 0);
++	if (r == (long) len)
++		return 0;
++	if (r == -RCLOL_LINUX_EFAULT || (r >= 0 && r < (long) len))
++		return -1;
++	int p = darwin_copy_via_pipe(dst, (const void*) src, len);
++	if (p != -2)
++		return p;
++	if (!darwin_range_accessible(src, len, 0))
++		return -1;
++	const volatile unsigned char* s = (const volatile unsigned char*) src;
++	unsigned char* d = (unsigned char*) dst;
++	for (size_t i = 0; i < len; i++)
++		d[i] = s[i];
++	return 0;
++}
++
++static int darwin_copy_to_self(uintptr_t dst, const void* src, size_t len)
++{
++	struct rclol_iovec local = { (void*) src, len };
++	struct rclol_iovec remote = { (void*) dst, len };
++	long r = LINUX_SYSCALL(__NR_process_vm_writev, LINUX_SYSCALL0(__NR_getpid),
++		&local, 1, &remote, 1, 0);
++	if (r == (long) len)
++		return 0;
++	if (r == -RCLOL_LINUX_EFAULT || (r >= 0 && r < (long) len))
++		return -1;
++	int p = darwin_copy_via_pipe((void*) dst, src, len);
++	if (p != -2)
++		return p;
++	if (!darwin_range_accessible(dst, len, 1))
++		return -1;
++	volatile unsigned char* d = (volatile unsigned char*) dst;
++	const unsigned char* s = (const unsigned char*) src;
++	for (size_t i = 0; i < len; i++)
++		d[i] = s[i];
++	return 0;
++}
++
++static long darwin_raw_sigprocmask(int how, const sigset_t* set, sigset_t* oldset,
++	linux_sigset_t* saved)
++{
++	linux_sigset_t next = *saved;
++
++	if (set != NULL) {
++		linux_sigset_t in;
++		// Copy the caller's mask in with a fault-reporting read, like XNU's
++		// copyin: an unreadable set returns EFAULT and leaves the caller's mask
++		// unchanged (nothing is written back to *saved on this path).
++		sigset_t local_set;
++		if (darwin_copy_from_self(&local_set, (uintptr_t) set, sizeof(local_set)) != 0)
++			return -RCLOL_BSD_EFAULT;
++		sigset_bsd_to_linux(&local_set, &in);
++		switch (how) {
++		case RCLOL_DARWIN_SIG_BLOCK:
++			next |= in;
++			break;
++		case RCLOL_DARWIN_SIG_UNBLOCK:
++			next &= ~in;
++			break;
++		case RCLOL_DARWIN_SIG_SETMASK:
++			next = in;
++			break;
++		default:
++			return -RCLOL_BSD_EINVAL;
++		}
++		next = rclol_cpuid_fault_mask(next);
++		next = rclol_darwin_syscall_mask(next);
++	}
++
++	// Like XNU: commit the new mask, then copy the previous one out to oldset
++	// with a fault-reporting write. A failed copyout is ignored, as XNU does,
++	// so an unwritable oldset never undoes a successful mask change.
++	sigset_t old_local;
++	sigset_linux_to_bsd(saved, &old_local);
++	*saved = next;
++	if (oldset != NULL)
++		(void) darwin_copy_to_self((uintptr_t) oldset, &old_local, sizeof(old_local));
++	return 0;
++}
++
++static volatile int darwin_syscall_active = 0;
++static volatile int darwin_syscall_trace = 0;
++static volatile int darwin_syscall_probing = 0;
++static volatile int darwin_syscall_probe_hit = 0;
++
++static int env_flag_matches(const char* name, const char* expected)
++{
++	char buf[4096];
++	int fd = (int) LINUX_SYSCALL(__NR_openat, RCLOL_LINUX_AT_FDCWD, "/proc/self/environ", RCLOL_LINUX_O_RDONLY, 0);
++	if (fd < 0)
++		return 0;
++
++	size_t nlen = 0;
++	while (name[nlen] != '\0')
++		nlen++;
++	size_t vlen = 0;
++	while (expected[vlen] != '\0')
++		vlen++;
++
++	// Scan NUL-delimited NAME=VALUE entries without allocating.
++	char entry[256];
++	size_t elen = 0;
++	int overflow = 0;
++	int matched = 0;
++
++	for (;;) {
++		long got = LINUX_SYSCALL(__NR_read, fd, buf, sizeof(buf));
++		if (got <= 0)
++			break;
++		for (long i = 0; i < got; i++) {
++			char c = buf[i];
++			if (c == '\0') {
++				if (!overflow && elen == nlen + 1 + vlen && entry[nlen] == '=') {
++					int ok = 1;
++					for (size_t j = 0; j < nlen; j++) {
++						if (entry[j] != name[j]) { ok = 0; break; }
++					}
++					if (ok) {
++						for (size_t j = 0; j < vlen; j++) {
++							if (entry[nlen + 1 + j] != expected[j]) { ok = 0; break; }
++						}
++					}
++					if (ok) {
++						matched = 1;
++						break;
++					}
++				}
++				elen = 0;
++				overflow = 0;
++			} else if (elen < sizeof(entry)) {
++				entry[elen++] = c;
++			} else {
++				overflow = 1;
++			}
++		}
++		if (matched)
++			break;
++	}
++
++	LINUX_SYSCALL(__NR_close, fd);
++	return matched;
++}
++
++int rclol_darwin_syscall_active(void)
++{
++	return darwin_syscall_active != 0;
++}
++
++static void dispatch_darwin_syscall(
++	uint32_t raw_nr,
++	long a1, long a2, long a3, long a4, long a5, long a6, long a7, long a8,
++	linux_sigset_t* saved_mask,
++	long long* out_rax, long long* out_rdx, long long* out_efl)
++{
++	uint32_t cls = raw_nr >> 24;
++	uint32_t nr = raw_nr & 0x00ffffffU;
++	long ret = 0;
++	int is_err = 0;
++
++	if (cls == RCLOL_DARWIN_CLASS_BSD) {
++		if (nr == RCLOL_DARWIN_BSD_PIPE_NR) {
++			int fds[2] = { -1, -1 };
++			ret = sys_pipe(fds);
++			if ((unsigned long) ret >= (unsigned long) -4095L) {
++				*out_rax = -ret;
++				*out_efl |= 1LL;
++				is_err = 1;
++			} else {
++				*out_rax = (long long) fds[0];
++				*out_rdx = (long long) fds[1];
++				*out_efl &= ~1LL;
++			}
++		} else if (nr == RCLOL_DARWIN_BSD_SIGPROCMASK_NR || nr == RCLOL_DARWIN_BSD_PTHREAD_SIGMASK_NR) {
++			ret = darwin_raw_sigprocmask((int) a1, (const sigset_t*) a2, (sigset_t*) a3, saved_mask);
++			if (ret < 0) {
++				*out_rax = -ret;
++				*out_efl |= 1LL;
++				is_err = 1;
++			} else {
++				*out_rax = 0;
++				*out_rdx = 0;
++				*out_efl &= ~1LL;
++			}
++		} else if (nr < (sizeof(__bsd_syscall_table) / sizeof(__bsd_syscall_table[0])) &&
++		           __bsd_syscall_table[nr] != NULL) {
++			rclol_syscall8_fn fn = (rclol_syscall8_fn) __bsd_syscall_table[nr];
++			ret = fn(a1, a2, a3, a4, a5, a6, a7, a8);
++			if ((unsigned long) ret >= (unsigned long) -4095L) {
++				*out_rax = -ret;
++				*out_efl |= 1LL;
++				is_err = 1;
++			} else if ((nr == RCLOL_DARWIN_BSD_FORK_NR || nr == RCLOL_DARWIN_BSD_VFORK_NR) && ret == 0) {
++				// XNU fork ABI at the raw trap boundary: the child gets its
++				// own PID in RAX and RDX = 1 (the libsystem wrapper then
++				// turns that into 0); the parent gets the child PID in RAX
++				// and RDX = 0. An inline caller that reads RAX directly in
++				// the child must see the child PID, not 0.
++				*out_rax = (long long) LINUX_SYSCALL0(__NR_getpid);
++				*out_rdx = 1;
++				*out_efl &= ~1LL;
++			} else {
++				*out_rax = ret;
++				*out_rdx = 0;
++				*out_efl &= ~1LL;
++			}
++		} else {
++			__simple_printf("darwin_syscall_trap: unimplemented BSD syscall %u (raw 0x%x)\n", nr, raw_nr);
++			*out_rax = RCLOL_BSD_ENOSYS;
++			*out_efl |= 1LL;
++			is_err = 1;
++		}
++	} else if (cls == RCLOL_DARWIN_CLASS_MACH) {
++		if (nr < (sizeof(__mach_syscall_table) / sizeof(__mach_syscall_table[0])) &&
++		    __mach_syscall_table[nr] != NULL) {
++			rclol_syscall8_fn fn = (rclol_syscall8_fn) __mach_syscall_table[nr];
++			ret = fn(a1, a2, a3, a4, a5, a6, a7, a8);
++			*out_rax = ret;
++			*out_efl &= ~1LL;
++		} else {
++			__simple_printf("darwin_syscall_trap: unimplemented Mach trap %u (raw 0x%x)\n", nr, raw_nr);
++			*out_rax = RCLOL_MACH_KERN_FAILURE;
++			*out_efl &= ~1LL;
++		}
++	} else if (cls == RCLOL_DARWIN_CLASS_MACHDEP) {
++		if (nr == RCLOL_DARWIN_MACHDEP_SET_TSD_NR) {
++			// machdep slot 3 (thread_set_tsd_base) returns void, so calling it
++			// through rclol_syscall8_fn would copy an undefined value to RAX.
++			// Use a typed adapter and report success (XNU's handler cannot fail
++			// once the base is set).
++			typedef void (*rclol_set_tsd_fn)(void*, int);
++			((rclol_set_tsd_fn) __machdep_syscall_table[nr])((void*) a1, (int) a2);
++			*out_rax = 0;
++			*out_efl &= ~1LL;
++		} else if (nr < (sizeof(__machdep_syscall_table) / sizeof(__machdep_syscall_table[0])) &&
++		    __machdep_syscall_table[nr] != NULL) {
++			rclol_syscall8_fn fn = (rclol_syscall8_fn) __machdep_syscall_table[nr];
++			ret = fn(a1, a2, a3, a4, a5, a6, 0, 0);
++			*out_rax = ret;
++			*out_efl &= ~1LL;
++		} else {
++			__simple_printf("darwin_syscall_trap: unimplemented Machdep trap %u (raw 0x%x)\n", nr, raw_nr);
++			*out_rax = RCLOL_BSD_ENOSYS;
++			*out_efl |= 1LL;
++			is_err = 1;
++		}
++	} else {
++		__simple_printf("darwin_syscall_trap: unsupported Darwin syscall class %u nr %u\n", cls, nr);
++		*out_rax = RCLOL_BSD_ENOSYS;
++		*out_efl |= 1LL;
++		is_err = 1;
++	}
++
++	if (darwin_syscall_trace) {
++		__simple_printf("[rclol-syscall] raw=0x%x cls=%u nr=%u a1=0x%lx -> rax=%lld cf=%d\n",
++			raw_nr, cls, nr, (unsigned long) a1, *out_rax, is_err);
++	}
++}
++
++bool rclol_darwin_syscall_handle(struct linux_siginfo* info, struct linux_ucontext* ctxt)
++{
++	if (info == NULL || ctxt == NULL)
++		return false;
++	if (info->si_code != RCLOL_SYS_SECCOMP)
++		return false;
++
++	// Linux x86-64 siginfo_t._sifields._sigsys layout:
++	//   offset 16: void*    _call_addr
++	//   offset 24: int32_t  _syscall
++	//   offset 28: uint32_t _arch
++	const uint8_t* raw_info = (const uint8_t*) info;
++	uint32_t raw_nr = *(const uint32_t*) (raw_info + 24);
++	uint32_t arch = *(const uint32_t*) (raw_info + 28);
++
++	if (arch != RCLOL_AUDIT_ARCH_X86_64)
++		return false;
++	if (raw_nr < RCLOL_DARWIN_SYSCALL_MIN || raw_nr >= RCLOL_DARWIN_SYSCALL_MAX)
++		return false;
++
++	struct linux_gregset* regs = &ctxt->uc_mcontext.gregs;
++
++	if (darwin_syscall_probing && raw_nr == RCLOL_DARWIN_BSD_GETPID) {
++		darwin_syscall_probe_hit = 1;
++		regs->rax = LINUX_SYSCALL0(__NR_getpid);
++		regs->rdx = 0;
++		regs->efl &= ~1LL;
++		return true;
++	}
++
++	uint32_t cls = raw_nr >> 24;
++	uint32_t nr = raw_nr & 0x00ffffffU;
++
++	// XNU resolves the BSD indirect syscall (slot 0, SYS_syscall) before
++	// decoding arguments: the real number is the first argument and the rest
++	// shift down by one, with the sixth coming from the user stack. Resolve it
++	// here so an inline syscall(SYS_sigprocmask, ...) reaches the same handler
++	// and argument layout as the direct form.
++	int indirect = (cls == RCLOL_DARWIN_CLASS_BSD && nr == RCLOL_DARWIN_BSD_INDIRECT_NR);
++	if (indirect) {
++		// XNU uses the indirect number as given and rejects an out-of-range
++		// one; never mask it down, or e.g. 0x02000014 would run getpid. A
++		// nested indirect (target 0) is rejected the same way.
++		unsigned long target = (unsigned long) regs->rdi;
++		if (target == RCLOL_DARWIN_BSD_INDIRECT_NR || target >= RCLOL_DARWIN_BSD_INVALID_NR)
++			nr = RCLOL_DARWIN_BSD_INVALID_NR;
++		else
++			nr = (uint32_t) target;
++		raw_nr = (RCLOL_DARWIN_CLASS_BSD << 24) | nr;
++	}
++
++	// Stack words are read only for a supported target, so an unsupported
++	// slot is rejected by the dispatcher without touching the user stack.
++	int supported = 0;
++	int stack_args = 0;
++	if (cls == RCLOL_DARWIN_CLASS_BSD) {
++		supported = nr == RCLOL_DARWIN_BSD_PIPE_NR ||
++			nr == RCLOL_DARWIN_BSD_SIGPROCMASK_NR ||
++			nr == RCLOL_DARWIN_BSD_PTHREAD_SIGMASK_NR ||
++			(nr < (sizeof(__bsd_syscall_table) / sizeof(__bsd_syscall_table[0])) &&
++			 __bsd_syscall_table[nr] != NULL);
++		if (supported)
++			stack_args = indirect ? darwin_bsd_indirect_stack_args(nr)
++			                      : darwin_bsd_stack_args(nr);
++	} else if (cls == RCLOL_DARWIN_CLASS_MACH) {
++		supported = nr < (sizeof(__mach_syscall_table) / sizeof(__mach_syscall_table[0])) &&
++			__mach_syscall_table[nr] != NULL;
++		if (supported)
++			stack_args = darwin_mach_stack_args(nr);
++	}
++
++	// stack_args already counts only the words the target declares (an
++	// indirect call's sixth target argument is one of them), so a short call
++	// such as indirect getpid reads nothing from the stack.
++	long stack_words[3] = { 0, 0, 0 };
++	int stack_needed = stack_args;
++	if (stack_needed > 0 &&
++	    darwin_copy_from_self(stack_words, (uintptr_t) regs->rsp + sizeof(long),
++	                          (size_t) stack_needed * sizeof(long)) != 0) {
++		// Unreadable stack arguments: return the class error, as XNU does when
++		// copyin of the spilled arguments fails.
++		if (cls == RCLOL_DARWIN_CLASS_MACH) {
++			regs->rax = RCLOL_MACH_KERN_INVALID_ARGUMENT;
++			regs->efl &= ~1LL;
++		} else {
++			regs->rax = RCLOL_BSD_EFAULT;
++			regs->efl |= 1LL;
++		}
++		return true;
++	}
++
++	long a1, a2, a3, a4, a5, a6, a7, a8;
++	if (indirect) {
++		a1 = (long) regs->rsi;
++		a2 = (long) regs->rdx;
++		a3 = (long) regs->r10;
++		a4 = (long) regs->r8;
++		a5 = (long) regs->r9;
++		a6 = stack_words[0];
++		a7 = stack_words[1];
++		a8 = stack_words[2];
++	} else {
++		a1 = (long) regs->rdi;
++		a2 = (long) regs->rsi;
++		a3 = (long) regs->rdx;
++		a4 = (long) regs->r10;
++		a5 = (long) regs->r8;
++		a6 = (long) regs->r9;
++		a7 = stack_words[0];
++		a8 = stack_words[1];
++	}
++
++	dispatch_darwin_syscall(
++		raw_nr,
++		a1, a2, a3, a4, a5, a6, a7, a8,
++		&ctxt->uc_sigmask,
++		&regs->rax,
++		&regs->rdx,
++		&regs->efl);
++	return true;
++}
++
++void rclol_darwin_syscall_setup(void)
++{
++	if (env_flag_matches("RCLOL_SYSCALL_TRACE", "1"))
++		darwin_syscall_trace = 1;
++
++	// Ensure Linux SIGSYS is deliverable on this thread before probing or
++	// installing the seccomp trap filter.
++	linux_sigset_t sigsys_set = (1ull << (RCLOL_LINUX_SIGSYS - 1));
++	LINUX_SYSCALL(__NR_rt_sigprocmask, RCLOL_LINUX_SIG_UNBLOCK,
++		&sigsys_set, NULL, sizeof(linux_sigset_t));
++
++	// Check whether our seccomp filter is already inherited from an ancestor
++	// across fork/execve so we never stack duplicate BPF filters. This runs
++	// even with RCLOL_DARWIN_SYSCALL_TRAP=0: Linux keeps an inherited filter
++	// across execve, so raw Darwin syscalls still trap and SIGSYS must stay
++	// deliverable. The opt-out only stops this process from installing one;
++	// set it before the first Darling process starts to disable the trap.
++	// Without a filter the probe reaches Linux and fails with -ENOSYS.
++	darwin_syscall_probe_hit = 0;
++	darwin_syscall_probing = 1;
++	long probe_ret = 0;
++	__asm__ __volatile__(
++		"movl $0x2000014, %%eax\n"
++		"syscall\n"
++		: "=a"(probe_ret)
++		:
++		: "rcx", "r11", "rdx", "memory", "cc"
++	);
++	(void) probe_ret;
++	darwin_syscall_probing = 0;
++
++	if (darwin_syscall_probe_hit) {
++		darwin_syscall_active = 1;
++		return;
++	}
++	if (env_flag_matches("RCLOL_DARWIN_SYSCALL_TRAP", "0"))
++		return;
++
++	darwin_syscall_active = 1;
++
++	// BPF filter: trap only x86-64 syscalls with Darwin class-tagged numbers
++	// [0x01000000, 0x05000000). Every Linux syscall (< 0x10000) returns ALLOW.
++	struct rclol_sock_filter filter[] = {
++		/* [0] load seccomp_data.arch (offset 4) */
++		{ RCLOL_BPF_LD | RCLOL_BPF_W | RCLOL_BPF_ABS, 0, 0, 4 },
++		/* [1] if arch == AUDIT_ARCH_X86_64 continue, else jump to [6] ALLOW */
++		{ RCLOL_BPF_JMP | RCLOL_BPF_JEQ | RCLOL_BPF_K, 0, 4, RCLOL_AUDIT_ARCH_X86_64 },
++		/* [2] load seccomp_data.nr (offset 0) */
++		{ RCLOL_BPF_LD | RCLOL_BPF_W | RCLOL_BPF_ABS, 0, 0, 0 },
++		/* [3] if nr >= 0x01000000 continue, else jump to [6] ALLOW */
++		{ RCLOL_BPF_JMP | RCLOL_BPF_JGE | RCLOL_BPF_K, 0, 2, RCLOL_DARWIN_SYSCALL_MIN },
++		/* [4] if nr >= 0x05000000 jump to [6] ALLOW, else continue */
++		{ RCLOL_BPF_JMP | RCLOL_BPF_JGE | RCLOL_BPF_K, 1, 0, RCLOL_DARWIN_SYSCALL_MAX },
++		/* [5] return SECCOMP_RET_TRAP */
++		{ RCLOL_BPF_RET | RCLOL_BPF_K, 0, 0, RCLOL_SECCOMP_RET_TRAP },
++		/* [6] return SECCOMP_RET_ALLOW */
++		{ RCLOL_BPF_RET | RCLOL_BPF_K, 0, 0, RCLOL_SECCOMP_RET_ALLOW },
++	};
++	struct rclol_sock_fprog prog = {
++		.len = (uint16_t) (sizeof(filter) / sizeof(filter[0])),
++		.filter = filter,
++	};
++
++	LINUX_SYSCALL(__NR_prctl, RCLOL_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
++	long r = LINUX_SYSCALL(__NR_seccomp, RCLOL_SECCOMP_SET_MODE_FILTER, 0, &prog);
++	if (r < 0) {
++		darwin_syscall_active = 0;
++		__simple_printf("darwin_syscall_trap: seccomp(SECCOMP_SET_MODE_FILTER) failed: %ld\n", r);
++	}
++}
++
++#endif // __x86_64__
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index d20ce14cae3466f20b9d9a0ac0c3294e2f0a7ee1..78048f645495c1d8a4fe677f2ff2e4bd98d7da09 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -16,6 +16,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/linux_premigration/signal/cpuid_trace.h>
++#include <darling/emulation/linux_premigration/signal/darwin_syscall_trap.h>
+ 
+ #include <darlingserver/rpc.h>
+ 
+@@ -127,6 +128,7 @@ void sigexc_setup(void)
+ 	 * Still single-threaded here. No-op unless League and the flag file exist. */
+ #ifndef VARIANT_DYLD
+ 	rclol_cpuid_trace_setup();
++	rclol_darwin_syscall_setup();
+ #endif
+ 
+ #ifdef VARIANT_DYLD
+@@ -226,9 +228,17 @@ void darling_sigexc_self(void)
+ 
+ 		struct linux_sigaction sa;
+ 		sa.sa_sigaction = (linux_sig_handler*) sigexc_handler;
+-		sa.sa_mask = 0x7fffffff; // all other standard Unix signals should be blocked while the handler is run
+-		sa.sa_mask |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
+-		sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_ONSTACK;
++		if (i == LINUX_SIGSYS) {
++			/* darling-lol: raw Darwin syscall traps run synchronously as
++			 * SIGSYS on the caller's normal thread stack (not the shared
++			 * sigexc_altstack) with SIGSYS unblocked and SA_NODEFER. */
++			sa.sa_mask = 0;
++			sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_NODEFER;
++		} else {
++			sa.sa_mask = 0x7fffffff & ~(1ull << (LINUX_SIGSYS - 1)); // keep SIGSYS deliverable
++			sa.sa_mask |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
++			sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_ONSTACK;
++		}
+ 		sa.sa_restorer = sig_restorer;
+ 
+ 		LINUX_SYSCALL(__NR_rt_sigaction, i,
+@@ -383,6 +393,9 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 	/* Fault mode: a cpuid refused by CPUID faulting arrives as SIGSEGV. */
+ 	if (linux_signum == LINUX_SIGSEGV && rclol_cpuid_fault_handle(info, ctxt))
+ 		return;
++	/* Raw inline x86-64 Darwin syscall trapped by seccomp(SECCOMP_RET_TRAP). */
++	if (linux_signum == LINUX_SIGSYS && rclol_darwin_syscall_handle(info, ctxt))
++		return;
+ #endif
+ 
+ 	int status = dserver_rpc_interrupt_enter();
+@@ -517,8 +530,9 @@ normal:
+ 				set |= (1ull << (linux_signum-1));
+ 
+ 			// darling-lol: the guest's sa_mask (sigfillset, or SIGSEGV itself for
+-			// a SIGSEGV handler) must not block the cpuid faults of fault mode.
++			// a SIGSEGV handler) must not block cpuid faults or raw Darwin syscall traps.
+ 			set = rclol_cpuid_fault_mask(set);
++			set = rclol_darwin_syscall_mask(set);
+ 
+ 			LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */,
+ 				&set, NULL, sizeof(linux_sigset_t));
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+index cffcbe294498b41857bd4a218c80b71f60307527..ed0a52a59b6ee77a809bee91ae09df56f2b28cce 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+@@ -119,6 +119,10 @@ sysctl_handler(handle_msgbuf)
+ 
+ sysctl_handler(handle_proc)
+ {
++	if (nlen < 3)
++		return -ENOENT;
++	if (name[2] == KERN_PROC_ALL)
++		return _sysctl_proc(KERN_PROC_ALL, (nlen >= 4) ? name[3] : 0, (struct kinfo_proc*) old, oldlen);
+ 	if (nlen < 4)
+ 		return -ENOENT;
+ 	return _sysctl_proc(name[2], name[3], (struct kinfo_proc*) old, oldlen);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
+index 87ec832ff36fc6e9dca9d86038efa0a65222adde..ce8ec1c667fdae48365d56f8bb7a153a539999cb 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
+@@ -48,12 +48,12 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
+ 	char dents[1024];
+ 	long basep = 0;
+ 	int nproc = 0;
++	unsigned long capacity;
+ 	struct kinfo_proc_chain *first = NULL, *last = NULL;
+ 
+ 	if (buflen == NULL)
+ 		return -EFAULT;
+-	if (*buflen > 0 && out == NULL)
+-		return -EFAULT;
++	capacity = (out != NULL) ? *buflen : 0;
+ 
+ 	fd = sys_open_nocancel("/proc", BSD_O_RDONLY | BSD_O_DIRECTORY, 0);
+ 	if (fd < 0)
+@@ -76,7 +76,7 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
+ 			}
+ 
+ 			// Avoid loading process info unless really needed
+-			if (what != KERN_PROC_ALL || *buflen > 0)
++			if (what != KERN_PROC_ALL || (out != NULL && capacity > 0))
+ 			{
+ 				cur = load_proc(dent->d_name, what, flag);
+ 
+@@ -99,23 +99,35 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
+ 		}
+ 	}
+ 
+-	if (*buflen < nproc*sizeof(struct kinfo_proc))
+-	{
+-		*buflen = nproc*sizeof(struct kinfo_proc);
+-		ret = out ? -ENOSPC : 0;
+-	}
+-	else
++	if (ret == 0)
+ 	{
+-		struct kinfo_proc_chain *next;
+-		int i;
++		if (out == NULL)
++		{
++			// Mirror XNU's KERN_PROCSLOP (5 * sizeof(struct kinfo_proc))
++			// headroom on multi-process queries so processes spawned between
++			// the size probe and the fetch do not immediately fail.
++			int slop = (what == KERN_PROC_PID) ? 0 : 5;
++			*buflen = (unsigned long)(nproc + slop) * sizeof(struct kinfo_proc);
++			ret = 0;
++		}
++		else if (capacity < nproc*sizeof(struct kinfo_proc))
++		{
++			*buflen = nproc*sizeof(struct kinfo_proc);
++			ret = -ENOSPC;
++		}
++		else
++		{
++			struct kinfo_proc_chain *next;
++			int i;
+ 
+-		*buflen = nproc*sizeof(struct kinfo_proc);
++			*buflen = nproc*sizeof(struct kinfo_proc);
+ 
+-		next = first;
+-		for (i = 0; next != NULL; i++)
+-		{
+-			memcpy(&out[i], &next->kinfo, sizeof(struct kinfo_proc));
+-			next = next->next;
++			next = first;
++			for (i = 0; next != NULL; i++)
++			{
++				memcpy(&out[i], &next->kinfo, sizeof(struct kinfo_proc));
++				next = next->next;
++			}
+ 		}
+ 	}
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+index bcfd3f1dbd3648f0de0e01d91e3ddc964f764942..a8291c05a3c1b96d07a7d3979c7802169baf0c60 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+@@ -228,7 +228,7 @@ static bool parse_smaps_firstline(
+ 	uint64_t* vst_ino,
+ 	char* vip_path
+ );
+-static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize);
++static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize, bool only_vnodes);
+ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsize);
+ static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize);
+ static long _proc_pidinfo_tbsdinfo(int32_t pid, void* buffer, int32_t bufsize);
+@@ -254,7 +254,11 @@ long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int
+ 		// Usage example: https://github.com/fhunleth/android_external_lsof/blob/master/dialects/darwin/libproc/dproc.c
+ 		case PROC_PIDREGIONPATHINFO:
+ 		{
+-			return _proc_pidinfo_regionpathinfo(pid, arg, buffer, bufsize);
++			return _proc_pidinfo_regionpathinfo(pid, arg, buffer, bufsize, false);
++		}
++		case PROC_PIDREGIONPATHINFO2:
++		{
++			return _proc_pidinfo_regionpathinfo(pid, arg, buffer, bufsize, true);
+ 		}
+ 		case PROC_PIDT_SHORTBSDINFO:
+ 		{
+@@ -759,7 +763,30 @@ static void unexpand_smaps_path(char* path, __SIZE_TYPE__ path_size)
+ 	}
+ }
+ 
+-static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize)
++// Linux names shared anonymous memory after a pseudo file: MAP_SHARED|MAP_ANONYMOUS
++// shows up as "/dev/zero (deleted)", SysV shm as "/SYSV<key> (deleted)" and memfd as
++// "/memfd:<name> (deleted)". None is vnode-backed on macOS, so PROC_PIDREGIONPATHINFO2
++// must skip them. Real deleted files stay eligible.
++static bool smaps_path_is_shared_anon(const char* path)
++{
++	static const char deleted[] = " (deleted)";
++	__SIZE_TYPE__ len = strlen(path);
++	__SIZE_TYPE__ dlen = sizeof(deleted) - 1;
++
++	if (len == 9 && strncmp(path, "/dev/zero", 9) == 0)
++		return true;
++	if (len < dlen || strncmp(path + len - dlen, deleted, dlen) != 0)
++		return false;
++	if (len == 9 + dlen && strncmp(path, "/dev/zero", 9) == 0)
++		return true;
++	if (strncmp(path, "/SYSV", 5) == 0)
++		return true;
++	if (strncmp(path, "/memfd:", 7) == 0)
++		return true;
++	return false;
++}
++
++static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize, bool only_vnodes)
+ {
+ 	struct rdline_buffer buf;
+ 	int fd;
+@@ -794,6 +821,20 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
+ 		{
+ 			if ((my_rpi.prp_prinfo.pri_address + my_rpi.prp_prinfo.pri_size) > arg)
+ 			{
++				if (only_vnodes)
++				{
++					if (my_rpi.prp_vip.vip_path[0] != '/' || smaps_path_is_shared_anon(my_rpi.prp_vip.vip_path))
++					{
++						memset(&my_rpi, 0, sizeof(my_rpi));
++						continue;
++					}
++					unexpand_smaps_path(my_rpi.prp_vip.vip_path, sizeof(my_rpi.prp_vip.vip_path));
++					if (my_rpi.prp_vip.vip_path[0] == '\0')
++					{
++						memset(&my_rpi, 0, sizeof(my_rpi));
++						continue;
++					}
++				}
+ 				foundRegion = true;
+ 				break;
+ 			}
+@@ -802,9 +843,11 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
+ 	close_internal(fd);
+ 
+ 	if (!foundRegion)
+-		return -ESRCH;
++		return only_vnodes ? -EINVAL : -ESRCH;
+ 
+-	unexpand_smaps_path(my_rpi.prp_vip.vip_path, sizeof(my_rpi.prp_vip.vip_path));
++	if (!only_vnodes)
++		unexpand_smaps_path(my_rpi.prp_vip.vip_path, sizeof(my_rpi.prp_vip.vip_path));
++	my_rpi.prp_prinfo.pri_max_protection = my_rpi.prp_prinfo.pri_protection;
+ 	memcpy(buffer, &my_rpi, sizeof(my_rpi));
+ 	return sizeof(my_rpi);
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
+index 4b6d175a9e285f1bd2f28c5931b3d20b61834b28..74252816f9a209f234bf391c614f9076fd73829c 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
+@@ -7,6 +7,7 @@
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/linux_premigration/signal/darwin_syscall_trap.h>
+ #include <darling/emulation/linux_premigration/signal/sigexc.h>
+ 
+ #include <darlingserver/rpc.h>
+@@ -61,6 +62,7 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
+ 			sa.sa_sigaction = (linux_sig_handler*) nsa->sa_sigaction;
+ 
+ 		sigset_bsd_to_linux(&nsa->sa_mask, &sa.sa_mask);
++		sa.sa_mask = rclol_darwin_syscall_mask(sa.sa_mask);
+ 		sa.sa_flags = sigflags_bsd_to_linux(nsa->sa_flags) | LINUX_SA_RESTORER;
+ 		sa.sa_restorer = sig_restorer;
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigprocmask.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigprocmask.c
+index f613b233e76cea776cd763e8d544bf67ebfd112e..0808a3b288bcdffcceaf6385904a0bc7953320f8 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigprocmask.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigprocmask.c
+@@ -7,6 +7,7 @@
+ #include <darling/emulation/conversion/signal/duct_signals.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/linux_premigration/signal/cpuid_trace.h>
++#include <darling/emulation/linux_premigration/signal/darwin_syscall_trap.h>
+ 
+ static inline int spchow_bsd_to_linux(int how) { return how-1; }
+ 
+@@ -20,10 +21,12 @@ long sys_sigprocmask(int how, const sigset_t* set, sigset_t* oldset)
+ 	if (set != NULL)
+ 		sigset_bsd_to_linux(set, &in);
+ 
+-	// darling-lol: in cpuid fault mode every cpuid arrives as SIGSEGV, and the
+-	// kernel kills a process that takes that fault with the signal blocked.
++	// darling-lol: in cpuid fault mode every cpuid arrives as SIGSEGV, and raw
++	// Darwin syscall traps arrive as SIGSYS; blocking either kills the process.
+ 	if (set != NULL && linux_how != 1 /* LINUX_SIG_UNBLOCK */)
+ 		in = rclol_cpuid_fault_mask(in);
++	if (set != NULL && linux_how != 1 /* LINUX_SIG_UNBLOCK */)
++		in = rclol_darwin_syscall_mask(in);
+ 
+ 	ret = LINUX_SYSCALL(__NR_rt_sigprocmask, linux_how,
+ 			(set != NULL) ? &in : NULL, &out, sizeof(linux_sigset_t));

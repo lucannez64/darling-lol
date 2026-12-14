@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Gheghea <71325082+DavidutzDev@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 14:54:03 +0200
+Subject: fix(nvidia): keep threaded optimizations off for driver 580 (Pascal
+ black screen)
+
+Origin: other, darling-lol pull request #57 (merged as 9d55ef33acb5)
+Forwarded: no
+
+diff --git a/src/frameworks/OpenGL/OpenGL.c b/src/frameworks/OpenGL/OpenGL.c
+index 1ff212d34b544bef56f0857f85286f17bd1f87ca..5b5712ea27cf4798d1f4c0fc4b6d0f019688e055 100644
+--- a/src/frameworks/OpenGL/OpenGL.c
++++ b/src/frameworks/OpenGL/OpenGL.c
+@@ -309,6 +309,9 @@ CGLWindowRef CGLGetWindow(void *native_window) {
+ }
+ 
+ CGL_EXPORT void CGLDestroyWindow(CGLWindowRef window) {
++    /* CGLGetWindow returns NULL when eglCreateWindowSurface fails. */
++    if (window == NULL)
++        return;
+     p_eglDestroySurface(display, (EGLSurface) window);
+ }
+ 

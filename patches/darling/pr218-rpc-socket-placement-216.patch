@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 17:41:59 +0100
+Subject: fix(mldr): new threads no longer crash the Riot client when their
+ socket slot is taken
+
+Origin: other, darling-lol pull request #218 (merged as b0d35f41d1d7)
+Forwarded: no
+
+diff --git a/src/startup/mldr/elfcalls/threads.c b/src/startup/mldr/elfcalls/threads.c
+index 0d56b4eb728ce9989a8800a80ff0038a474b9de9..7e056a3d1ec67ed7c4f2e5ad13aa2fb91dd5d6cc 100644
+--- a/src/startup/mldr/elfcalls/threads.c
++++ b/src/startup/mldr/elfcalls/threads.c
+@@ -32,6 +32,8 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ #include <sys/socket.h>
+ #include <stdio.h>
+ #include <fcntl.h>
++#include <errno.h>
++#include <sys/resource.h>
+ 
+ #include "dthreads.h"
+ 
+@@ -216,7 +218,12 @@ static void* darling_thread_entry(void* p)
+ 	int new_rpc_fd = __mldr_create_rpc_socket();
+ 	if (new_rpc_fd < 0) {
+ 		// we can't do anything if we don't get our own separate connection to darlingserver
+-		fprintf(stderr, "Failed to create socket\n");
++		// darling-lol: say why, so a report tells a full table from a placement failure (#216)
++		int err = errno;
++		struct rlimit limit = { 0 };
++		getrlimit(RLIMIT_NOFILE, &limit);
++		fprintf(stderr, "Failed to create socket: %s (errno %d, RLIMIT_NOFILE %llu)\n",
++			strerror(err), err, (unsigned long long)limit.rlim_cur);
+ 		abort();
+ 	}
+ 
+diff --git a/src/startup/mldr/mldr.c b/src/startup/mldr/mldr.c
+index dff86b4688129f2eda65461c664ed2688dc81831..411e614a2f45149fd6cb363f7dc00b1c6b387060 100644
+--- a/src/startup/mldr/mldr.c
++++ b/src/startup/mldr/mldr.c
+@@ -873,8 +873,9 @@ static void socket_bitmap_put(socket_bitmap_t* bitmap, int socket) {
+ 
+ 	pthread_mutex_lock(&bitmap->mutex);
+ 
+-	// darling-lol: placed above the slots because its slot was taken (socket_bitmap_place).
+-	if (socket > bitmap->highest) {
++	// darling-lol: not a slot we track: its slot was taken and it was placed above the slots or below them all
++	// (socket_bitmap_place). There is no bit to clear; indexing with it wrote past the bitmap, or through NULL.
++	if (!bitmap->bits || socket > bitmap->highest || (size_t)(bitmap->highest - socket) >= bitmap->bit_length) {
+ 		goto out;
+ 	}
+ 
+@@ -952,8 +953,25 @@ static int socket_bitmap_place(int fd) {
+ 	}
+ 
+ 	int placed = fcntl(fd, F_DUPFD, slot);
++
++	/* darling-lol: EMFILE here only means every number from the slot up to the limit is taken (the slot by a foreign
++	 * descriptor, the rest by our sockets), not that the table is full. Failing aborted the new thread ("Failed to
++	 * create socket") and took RiotClientServices and the whole session down (#216). Take the highest free number
++	 * below the slot instead; F_DUPFD still never replaces a descriptor if another thread takes it first. */
++	for (int n = slot - 1; placed < 0 && (errno == EMFILE || errno == EINVAL) && n >= 0; --n) {
++		if (fcntl(n, F_GETFD) >= 0) {
++			continue; // in use; errno unchanged
++		}
++		if (errno != EBADF) {
++			break;
++		}
++		placed = fcntl(fd, F_DUPFD, n);
++	}
++
+ 	if (placed != slot) {
++		int saved_errno = errno;
+ 		socket_bitmap_put(&socket_bitmap, slot);
++		errno = saved_errno;
+ 	}
+ 	return placed;
+ }
+@@ -993,7 +1011,9 @@ int __mldr_create_rpc_socket(void) {
+ out:
+ 	return fd;
+ 
+-err_out:
++err_out:;
++	int saved_errno = errno;
++
+ 	if (fd >= 0) {
+ 		socket_bitmap_put(&socket_bitmap, fd);
+ 		close(fd);
+@@ -1003,6 +1023,8 @@ err_out:
+ 		close(pre_fd);
+ 	}
+ 
++	// darling-lol: the caller reports why (#216)
++	errno = saved_errno;
+ 	return -1;
+ };
+ 

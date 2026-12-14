@@ -43,7 +43,10 @@ if not 1 <= args.timeout <= 120:
     parser.error("timeout must be between 1 and 120 seconds")
 binary = (root / "build" / args.check).resolve()
 if not binary.is_file():
-    parser.error("probe has not been built")
+    parser.error(
+        "probe has not been built (default runtime installs set RCLOL_SKIP_PROBES=1; "
+        "run its overlay builder directly or reinstall with RCLOL_SKIP_PROBES=0)"
+    )
 
 def owned_guests():
     found = {}

@@ -45,7 +45,10 @@ class LaunchShortcutTests(unittest.TestCase):
         sandbox = self.root / 'bin'
         sandbox.mkdir()
         for name in REAL_BINARIES:
-            source = shutil.which(name)
+            # python3 on PATH may be a version-manager shim (pyenv, asdf) that
+            # is a bash script; this PATH has no bash, so link the interpreter
+            # running the suite instead.
+            source = sys.executable if name == 'python3' else shutil.which(name)
             self.assertTrue(source, name)
             os.symlink(source, sandbox / name)
         if notify:

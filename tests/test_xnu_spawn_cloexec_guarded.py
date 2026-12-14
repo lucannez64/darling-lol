@@ -8,9 +8,13 @@ Darling's own, are now skipped. Backport of upstream darling-xnu 814c501.
 """
 from pathlib import Path
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patch_file  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / 'patches/xnu.patch'
+PATCH = patch_file('xnu')
 EMU = 'darling/src/libsystem_kernel/emulation/'
 
 

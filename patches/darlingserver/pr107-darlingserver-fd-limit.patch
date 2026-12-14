@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kalah <58551020+lucannez64@users.noreply.github.com>
+Date: Tue, 20 Oct 2026 11:57:42 +0200
+Subject: Raise darlingserver's soft fd limit when the hard limit is fixed
+
+Origin: other, darling-lol pull request #107 (merged as c5828424f2c9)
+Forwarded: no
+
+diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
+index e2a8d5ef8853d5f15eec00dc6a78ae5806d66071..20cd16238355d3a4c50d3f05f96c71f682349a24 100644
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -53,6 +53,26 @@ int ftruncate(int fd, off_t length);
+ 
+ #define MFD_CLOEXEC 0x1
+ 
++/* darling-lol diagnostics: why shared-memory creation fails. */
++int* __errno_location(void);
++struct dtape_diag_rlimit { unsigned long cur, max; };
++int prlimit(int pid, int resource, const struct dtape_diag_rlimit* new_limit, struct dtape_diag_rlimit* old_limit);
++#define DTAPE_DIAG_RLIMIT_NOFILE 7
++
++static long dtape_diag_live_descriptors;
++static unsigned long dtape_diag_created_descriptors;
++
++static void dtape_diag_log_shortage(const char* what, int fd, uint64_t size) {
++	int err = *__errno_location();
++	struct dtape_diag_rlimit limit = {0, 0};
++	prlimit(0, DTAPE_DIAG_RLIMIT_NOFILE, NULL, &limit);
++	dtape_log_error("MEMDIAG %s failed errno=%d size=%#llx fd=%d live=%ld created=%lu nofile=%lu/%lu",
++	    what, err, (unsigned long long)size, fd,
++	    __atomic_load_n(&dtape_diag_live_descriptors, __ATOMIC_RELAXED),
++	    __atomic_load_n(&dtape_diag_created_descriptors, __ATOMIC_RELAXED),
++	    limit.cur, limit.max);
++}
++
+ void dtape_memory_init(void) {
+ 
+ };
+@@ -108,6 +128,12 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
+ 	desc->memfd = memfd;
+ 	desc->size = size;
+ 
++	long live = __atomic_add_fetch(&dtape_diag_live_descriptors, 1, __ATOMIC_RELAXED);
++	unsigned long created = __atomic_add_fetch(&dtape_diag_created_descriptors, 1, __ATOMIC_RELAXED);
++	if (created % 1024 == 0) {
++		dtape_log_error("MEMDIAG descriptors live=%ld created=%lu last_fd=%d", live, created, memfd);
++	}
++
+ 	return desc;
+ };
+ 
+@@ -122,6 +148,7 @@ static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* d
+ 
+ 	close(desc->memfd);
+ 	free(desc);
++	__atomic_sub_fetch(&dtape_diag_live_descriptors, 1, __ATOMIC_RELAXED);
+ };
+ 
+ static dtape_map_shared_entry_t* dtape_map_shared_entry_create(uint64_t address, uint64_t size, uint64_t page_offset, dtape_map_shared_descriptor_t* descriptor) {
+@@ -627,8 +654,13 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
+ 	dtape_map_shared_descriptor_t* desc = NULL;
+ 	if (permission & MAP_MEM_NAMED_CREATE) {
+ 		memfd = memfd_create("darling-mementry", MFD_CLOEXEC);
+-		if (memfd < 0 || ftruncate(memfd, map_size) < 0) {
+-			if (memfd >= 0) close(memfd);
++		if (memfd < 0) {
++			dtape_diag_log_shortage("named-create memfd_create", memfd, map_size);
++			return KERN_RESOURCE_SHORTAGE;
++		}
++		if (ftruncate(memfd, map_size) < 0) {
++			dtape_diag_log_shortage("named-create ftruncate", memfd, map_size);
++			close(memfd);
+ 			return KERN_RESOURCE_SHORTAGE;
+ 		}
+ 	} else {
+@@ -684,6 +716,7 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
+ 
+ 	desc = dtape_map_shared_descriptor_create(memfd, map_size);
+ 	if (desc == NULL) {
++		dtape_diag_log_shortage("named-entry descriptor malloc", memfd, map_size);
+ 		close(memfd);
+ 		return KERN_RESOURCE_SHORTAGE;
+ 	}
+diff --git a/src/darlingserver.cpp b/src/darlingserver.cpp
+index 2bf9cfb8bfffc7bffdcbf92e0a9092df6d133d18..54c42aad977e2deea54896f47f36774cddf78e79 100644
+--- a/src/darlingserver.cpp
++++ b/src/darlingserver.cpp
+@@ -640,8 +640,15 @@ int main(int argc, char** argv) {
+ 
+ 		// now set our increased rlimit
+ 		if (setrlimit(RLIMIT_NOFILE, &increased_limit) != 0) {
+-			fprintf(stderr, "Warning: failed to increase FD rlimit: %s\n", strerror(errno));
+-			//exit(1);
++			// darling-lol: a rootless user namespace cannot raise the hard limit.
++			// Still raise the soft limit to it: every named memory entry holds a
++			// memfd here, and Chromium's UX restart pushes past a 1024 soft limit,
++			// failing memfd_create with EMFILE.
++			increased_limit.rlim_cur = increased_limit.rlim_max = default_limit.rlim_max;
++			if (setrlimit(RLIMIT_NOFILE, &increased_limit) != 0) {
++				fprintf(stderr, "Warning: failed to increase FD rlimit: %s\n", strerror(errno));
++				//exit(1);
++			}
+ 		}
+ 
+ #endif

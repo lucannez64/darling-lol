@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sat, 17 Oct 2026 00:26:47 +0200
+Subject: Integrate runtime fixes with fullscreen and visible-cursor repairs
+
+Origin: other, darling-lol pull request #19 (merged as e490e2e3534f)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/CMakeLists.txt b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+index 64d35f512efd1241f67343fa9e0d68675bdb286f..40308eb2a2a6306f5b2d63025c0d9bf6f5635b9c 100644
+--- a/darling/src/libsystem_kernel/emulation/CMakeLists.txt
++++ b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+@@ -360,6 +360,11 @@ set(emulation_sources
+ 	${CMAKE_BINARY_DIR}/src/external/darlingserver/src/rpc.c
+ )
+ 
++# darling-lol: keep these at -O0 even when the tree is built optimized. bsdthread_register.c
++# sets %rsp from the thread argument in inline assembly and sigexc.c runs on the fault and
++# suspend signal stacks; both depend on the unoptimized stack layout.
++set_source_files_properties(src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
++	src/linux_premigration/signal/sigexc.c PROPERTIES COMPILE_OPTIONS "-O0")
+ set_source_files_properties(src/legacy_path/signal/duct_signals.c PROPERTIES COMPILE_FLAGS "-nostdinc")
+ set_source_files_properties(src/legacy_path/signal/sigexc.c PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/src/legacy_path/signal/exc.h)
+ set_source_files_properties(${CMAKE_BINARY_DIR}/src/external/darlingserver/src/rpc.c PROPERTIES
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
+index 2783a4a0754162deb4ef1015beae3882d9c70fb8..c6281e6e86a61ebee67a9800884f83f3ca86ce6a 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
+@@ -1609,9 +1609,10 @@ kern_return_t syscall_thread_switch_impl(
+ 				int option,
+ 				mach_msg_timeout_t option_time)
+ {
++	/* option_time is in milliseconds (mach_msg_timeout_t). */
+ 	struct timespec tv = {
+-		.tv_sec = 0,
+-		.tv_nsec = 1000000
++		.tv_sec = option_time / 1000,
++		.tv_nsec = (long) (option_time % 1000) * 1000000
+ 	};
+ 
+ 	/* darling-lol: opt-in trace (host file /tmp/rclol-select-trace) of who calls thread_switch and with which option:
+@@ -1648,8 +1649,13 @@ kern_return_t syscall_thread_switch_impl(
+ 		}
+ 	}
+ 
+-	// Sleep for 1ms
+-	__linux_nanosleep(&tv, &tv);
++	/* darling-lol perf: a plain yield (option_time == 0) only gives up the CPU; sleeping a
++	 * full millisecond there is longer than a frame budget at high refresh rates. Timed
++	 * switches (spin locks pass 1 ms) keep sleeping for the requested time. */
++	if (option_time == 0)
++		__linux_sched_yield_site("THRSW");
++	else
++		__linux_nanosleep(&tv, &tv);
+ 
+ 	// TODO: we could implement this with yield_to() in LKM
+ 	return KERN_SUCCESS;

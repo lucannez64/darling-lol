@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Sun, 25 Oct 2026 19:13:12 +0100
+Subject: Implement AppKit methods the League client calls as unimplemented
+
+Origin: other, darling-lol pull request #136 (merged as 33c5a66f702a)
+Forwarded: no
+
+diff --git a/AppKit/NSApplication.m b/AppKit/NSApplication.m
+index 5abc49b7c59f8aa62ce117e544b1a592d9b7738b..0313da8f7b3f23510ad5b18c7b67df809076a260 100644
+--- a/AppKit/NSApplication.m
++++ b/AppKit/NSApplication.m
+@@ -1019,7 +1019,10 @@ NSApplication *NSApp = nil;
+ }
+ 
+ - (void) activateIgnoringOtherApps: (BOOL) flag {
+-    NSUnimplementedMethod();
++    // NO must not take focus from another active app; the window server cannot say which app that is.
++    if (!flag)
++        return;
++    [_display activateProcessIdentifier: [[NSProcessInfo processInfo] processIdentifier]];
+ }
+ 
+ - (void) deactivate {
+diff --git a/AppKit/NSSpellChecker.m b/AppKit/NSSpellChecker.m
+index 1b1a57836240699c58fff79654010bc5430a6e03..a9c8324992012c64faf35dcbf73b24e9119f6593 100644
+--- a/AppKit/NSSpellChecker.m
++++ b/AppKit/NSSpellChecker.m
+@@ -565,7 +565,6 @@ static NSSpellChecker *shared = nil;
+ }
+ 
+ - (void) dismissCorrectionIndicatorForView: (NSView *) view {
+-    NSUnimplementedMethod();
+ }
+ 
+ #pragma mark -
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 1920e594ad498e4b8e8e281e8de95b554b7f8de7..0f44069ec05af8c698aeef3ab760e33bcab5dfdc 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -1172,7 +1172,6 @@ static void traceGeometryTree(NSView *view, unsigned depth, unsigned *remaining)
+ 
+ - (void) setContentMinSize: (NSSize) value {
+     _contentMinSize = value;
+-    NSUnimplementedMethod();
+ }
+ 
+ - (void) setContentMaxSize: (NSSize) value {
+@@ -1445,7 +1444,7 @@ static void traceGeometryTree(NSView *view, unsigned depth, unsigned *remaining)
+ }
+ 
+ - (void) setCollectionBehavior: (NSWindowCollectionBehavior) behavior {
+-    NSUnimplementedMethod();
++    _collectionBehavior = behavior;
+ }
+ 
+ - (void) setLevel: (NSInteger) value {
+@@ -1482,7 +1481,6 @@ static void traceGeometryTree(NSView *view, unsigned depth, unsigned *remaining)
+ 
+ - (void) setShowsResizeIndicator: (BOOL) value {
+     _showsResizeIndicator = value;
+-    NSUnimplementedMethod();
+ }
+ 
+ - (void) setShowsToolbarButton: (BOOL) value {
+@@ -1681,7 +1679,6 @@ static void traceGeometryTree(NSView *view, unsigned depth, unsigned *remaining)
+ }
+ 
+ - (BOOL) isOnActiveSpace {
+-    NSUnimplementedMethod();
+     return YES;
+ }
+ 
+@@ -1744,8 +1741,7 @@ static void traceGeometryTree(NSView *view, unsigned depth, unsigned *remaining)
+ }
+ 
+ - (NSWindowCollectionBehavior) collectionBehavior {
+-    NSUnimplementedMethod();
+-    return 0;
++    return _collectionBehavior;
+ }
+ 
+ - (NSPoint) convertBaseToScreen: (NSPoint) point {
+@@ -2144,7 +2140,7 @@ static void traceGeometryTree(NSView *view, unsigned depth, unsigned *remaining)
+ }
+ 
+ - (NSSelectionDirection) keyViewSelectionDirection {
+-    NSUnimplementedMethod();
++    // NSSelectionDirection is an int here; 0 is NSDirectSelection.
+     return 0;
+ }
+ 
+diff --git a/AppKit/X11.backend/X11Display.m b/AppKit/X11.backend/X11Display.m
+index 3a3c68f86fb41c6516ec18304096a5d6f6fb0385..1377c9086ff0cc1e4f52976ad287b910a555b85e 100644
+--- a/AppKit/X11.backend/X11Display.m
++++ b/AppKit/X11.backend/X11Display.m
+@@ -454,8 +454,25 @@ static void socketCallback(CFSocketRef s, CFSocketCallBackType type,
+     Window root = DefaultRootWindow(_display), parent = None;
+     Window *children = NULL;
+     unsigned int count = 0;
+-    if (!XQueryTree(_display, root, &root, &parent, &children, &count))
+-        return NO;
++    // Reparenting window managers put client windows under frames, so the root's children
++    // carry no _NET_WM_PID; _NET_CLIENT_LIST names the client windows themselves.
++    Atom clientListAtom = XInternAtom(_display, "_NET_CLIENT_LIST", False);
++    Atom listType = None;
++    int listFormat = 0;
++    unsigned long listItems = 0, listRemaining = 0;
++    unsigned char *list = NULL;
++    BOOL fromClientList = XGetWindowProperty(_display, root, clientListAtom, 0, 4096, False,
++                                             XA_WINDOW, &listType, &listFormat, &listItems,
++                                             &listRemaining, &list) == Success &&
++                          listType == XA_WINDOW && listFormat == 32 && list && listItems > 0;
++    if (fromClientList) {
++        children = (Window *)list;
++        count = (unsigned int)listItems;
++    } else {
++        if (list) XFree(list);
++        if (!XQueryTree(_display, root, &root, &parent, &children, &count))
++            return NO;
++    }
+ 
+     Atom pidAtom = XInternAtom(_display, "_NET_WM_PID", False);
+     Atom activeAtom = XInternAtom(_display, "_NET_ACTIVE_WINDOW", False);
+diff --git a/AppKit/include/AppKit/NSWindow.h b/AppKit/include/AppKit/NSWindow.h
+index 575c3581a5330050ad5c85bd43b8e33f127206c0..0eb69cb8e68d9aa07420c6e677f2465a5a07744c 100644
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -157,6 +157,7 @@ APPKIT_EXPORT const NSNotificationName NSWindowDidExposeNotification;
+     NSSize _maxSize;
+     NSSize _contentMinSize;
+     NSSize _contentMaxSize;
++    NSWindowCollectionBehavior _collectionBehavior;
+ 
+     NSWindow *_parentWindow;
+     NSMutableArray<NSWindow *> *_childWindows;
