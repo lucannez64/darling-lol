@@ -8,7 +8,7 @@ import fcntl
 import os
 from pathlib import Path
 import platform
-import selectors
+import select
 import struct
 import time
 
@@ -36,7 +36,7 @@ def role(args):
     return 'utility' if b'--type=utility' in args else 'unknown'
 
 
-def discover(events, proc_root):
+def discover(poller, watched, proc_root):
     # After a quick prefilter, recheck the helper identity with a pidfd open.
     # Never print the command line.
     for proc in proc_root.iterdir():
@@ -60,9 +60,10 @@ def discover(events, proc_root):
             fields = (proc / 'status').read_text().splitlines()
             pid = next(line.split()[-1] for line in fields if line.startswith('NSpid:'))
             label = f'host={proc.name} guest={pid} role={kind}'
-            if any(key.data == label for key in events.get_map().values()):
+            if label in watched.values():
                 continue
-            events.register(fd, selectors.EVENT_READ, label)
+            poller.register(fd, select.POLLIN)
+            watched[fd] = label
             fd = None
             report(label + ' observed')
         except (FileNotFoundError, ProcessLookupError, StopIteration):
@@ -79,7 +80,7 @@ def outcome(fd):
     request = PIDFD_INFO.pack(PIDFD_INFO_EXIT, 0)
     mask, status = PIDFD_INFO.unpack(fcntl.ioctl(fd, PIDFD_GET_INFO, request))
     if not mask & PIDFD_INFO_EXIT:
-        return 'exit status unavailable'
+        return None
     if os.WIFSIGNALED(status):
         return f'signal={os.WTERMSIG(status)}'
     if os.WIFEXITED(status):
@@ -107,30 +108,49 @@ def watch(path, proc_root=Path('/proc')):
     changes = libc.inotify_init1(os.O_CLOEXEC)
     if changes < 0:
         raise OSError(ctypes.get_errno(), 'Cannot initialize inotify')
-    with selectors.DefaultSelector() as events:
-        try:
-            if libc.inotify_add_watch(changes, os.fsencode(path.parent), IN_MODIFY) < 0:
-                raise OSError(ctypes.get_errno(), 'Cannot watch the decisions log directory')
-            events.register(changes, selectors.EVENT_READ)
-            discover(events, proc_root)
-            report('Watching helper starts and exits')
-            while True:
-                for key, _ in events.select():
-                    if key.fd == changes:
-                        if log_changed(os.read(changes, 65536), os.fsencode(path.name)):
-                            discover(events, proc_root)
-                        continue
-                    try:
-                        report(key.data + ' ' + outcome(key.fd))
-                    except OSError as error:
-                        report(key.data + f' status unavailable errno={error.errno}')
-                    events.unregister(key.fd)
-                    os.close(key.fd)
-        finally:
-            for key in events.get_map().values():
-                if key.fd != changes:
-                    os.close(key.fd)
-            os.close(changes)
+    poller = select.poll()
+    watched = {}
+    try:
+        if libc.inotify_add_watch(changes, os.fsencode(path.parent), IN_MODIFY) < 0:
+            raise OSError(ctypes.get_errno(), 'Cannot watch the decisions log directory')
+        poller.register(changes, select.POLLIN)
+        discover(poller, watched, proc_root)
+        report('Watching helper starts and exits')
+        while True:
+            for fd, event in poller.poll():
+                if fd == changes:
+                    if log_changed(os.read(changes, 65536), os.fsencode(path.name)):
+                        discover(poller, watched, proc_root)
+                    continue
+                label = watched[fd]
+                try:
+                    result = outcome(fd)
+                except OSError as error:
+                    report(label + f' status unavailable errno={error.errno}')
+                    poller.unregister(fd)
+                    watched.pop(fd)
+                    os.close(fd)
+                    continue
+                if result is not None:
+                    report(label + ' ' + result)
+                    poller.unregister(fd)
+                    watched.pop(fd)
+                    os.close(fd)
+                    continue
+                if event & (select.POLLHUP | select.POLLERR):
+                    report(label + ' exit status unavailable')
+                    poller.unregister(fd)
+                    watched.pop(fd)
+                    os.close(fd)
+                    continue
+                # Linux populates PIDFD_INFO_EXIT when the parent reaps the zombie,
+                # which also signals POLLHUP on the pidfd.
+                report(label + ' exited; waiting for reap')
+                poller.modify(fd, 0)
+    finally:
+        for fd in watched:
+            os.close(fd)
+        os.close(changes)
 
 
 if __name__ == '__main__':
