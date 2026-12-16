@@ -32,6 +32,12 @@ the client's log directory, with the last available line of its newest log file,
 turns a bare "runtime and guest processes are gone" into the reason the guest
 died, such as a dyld "Library not loaded" abort.
 
+Runtime crash: once darlingserver has been observed alive for this prefix, its
+disappearance while the session is still running means the runtime crashed. The
+supervisor stops waiting immediately, terminates the stuck loader, skips the
+pointless `darling shutdown` call, and cleans up any leftover guest processes
+instead of leaving the terminal hung.
+
 League Exit: LeagueClientUx 16.22 loses its link to LeagueClient early in a
 session, so its Exit button and window close only log "Failed to send quit
 message because there was no connection" and the client stays open. When a
@@ -1247,6 +1253,8 @@ def run_supervised(command, prefix, darling, stop_after=0, clean=True,
         previous[signum] = signal.signal(signum, forward)
     seen_client = False
     idle_since = None
+    seen_runtime = runtime_alive(prefix, proc_root)
+    runtime_died = False
     if league_exit is None:
         league_exit = os.environ.get('RCLOL_FINISH_LEAGUE_EXIT', '1') != '0'
     exit_watch = LeagueExitWatch(prefix) if league_exit else None
@@ -1288,6 +1296,16 @@ def run_supervised(command, prefix, darling, stop_after=0, clean=True,
             # the processes that still carry the socket may be the only proof.
             if namespace is None:
                 namespace = prefix_namespace(prefix, proc_root)
+            if runtime_alive(prefix, proc_root):
+                seen_runtime = True
+            elif seen_runtime:
+                # darlingserver died mid-session: guest processes cannot
+                # recover, and a stuck loader or game process would otherwise
+                # keep the supervisor (and idle timer) waiting forever.
+                runtime_died = True
+                log('darlingserver exited unexpectedly; stopping the session', out)
+                signal_child(signal.SIGTERM)
+                break
             if exit_watch is not None and exit_watch.poll():
                 finish_league_exit(prefix, namespace, proc_root=proc_root, kill=kill,
                                    sleep=sleep, out=out, own_namespace=own_namespace)
@@ -1337,6 +1355,8 @@ def run_supervised(command, prefix, darling, stop_after=0, clean=True,
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     status = code if code >= 0 else 128 - code
+    if runtime_died and status == 0:
+        status = 1
     if status != 0:
         # A crash used to look like a clean shutdown: say that the client
         # failed, and quote its newest log line so the cause is visible.
@@ -1349,10 +1369,11 @@ def run_supervised(command, prefix, darling, stop_after=0, clean=True,
         remaining = []
     else:
         namespace = namespace or prefix_namespace(prefix, proc_root)
-        note = '' if status == 0 else ' (client exited with status %d)' % status
-        remaining = cleanup(prefix, darling, namespace, proc_root=proc_root, run=run,
-                            kill=kill, sleep=sleep, out=out,
-                            own_namespace=own_namespace, note=note)
+        note = (' (darlingserver exited unexpectedly)' if runtime_died
+                else '' if status == 0 else ' (client exited with status %d)' % status)
+        remaining = cleanup(prefix, None if runtime_died else darling, namespace,
+                            proc_root=proc_root, run=run, kill=kill, sleep=sleep,
+                            out=out, own_namespace=own_namespace, note=note)
     if stop:
         log('interrupted by signal %d' % stop[0], out)
     if sessions is not None and sessions.path is not None:
