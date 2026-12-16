@@ -818,12 +818,13 @@ class RuntimeCrashTests(unittest.TestCase):
             93,
             b'/Applications/Riot Client.app/Contents/MacOS/RiotClientServices\0'
             b'--restart-timestamp=514570138\0')
-        polls = [0]
         output = io.StringIO()
 
         def sleep(_seconds):
-            polls[0] += 1
-            if polls[0] == 2 and server.exists():
+            if 'restarted itself' not in output.getvalue():
+                time.sleep(0.01)
+                return
+            if server.exists():
                 shutil.rmtree(server)
 
         with mock.patch.object(supervisor, 'cleanup', return_value=[]) as cleanup:
@@ -833,6 +834,7 @@ class RuntimeCrashTests(unittest.TestCase):
                 sleep=sleep, out=output, own_namespace=self.own_ns,
                 runtime_at_start='stopped', league_exit=False, league_load=False)
         self.assertEqual(code, 1)
+        self.assertIn('Riot Client restarted itself', output.getvalue())
         self.assertIn('darlingserver exited unexpectedly', output.getvalue())
         cleanup.assert_called_once()
         self.assertIsNone(cleanup.call_args.args[1])
