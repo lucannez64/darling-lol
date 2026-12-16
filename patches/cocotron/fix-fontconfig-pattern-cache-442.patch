@@ -20,7 +20,7 @@ Forwarded: no
 Signed-off-by: lucannez64 <58551020+lucannez64@users.noreply.github.com>
 
 diff --git a/Onyx2D/O2Font_freetype.m b/Onyx2D/O2Font_freetype.m
-index 5d31f7992f0fc9051471b63ff41d82ac01940d80..34e984cb9a43e1f635b61fa2dcc9b6b52a6d8c0b 100644
+index 5d31f7992f0fc9051471b63ff41d82ac01940d80..260bad10c26a2a1b185ca0eec392879bb4d4550a 100644
 --- a/Onyx2D/O2Font_freetype.m
 +++ b/Onyx2D/O2Font_freetype.m
 @@ -1,6 +1,8 @@
@@ -32,10 +32,48 @@ index 5d31f7992f0fc9051471b63ff41d82ac01940d80..34e984cb9a43e1f635b61fa2dcc9b6b5
  
  @implementation O2Font_freetype
  
-@@ -125,47 +127,97 @@ static BOOL fontFileIsScalable(NSString *path) {
+@@ -96,21 +98,24 @@ static void addAppFont(FcConfig *config, NSString *path) {
+ FcConfig *O2FontSharedFontConfig() {
+     static FcConfig *fontConfig = NULL;
+ 
+-    if (fontConfig == NULL) {
+-        fontConfig = FcInitLoadConfigAndFonts();
+-
+-        id appFontsPath = [[NSBundle mainBundle]
+-                objectForInfoDictionaryKey: @"ATSApplicationFontsPath"];
+-        if ([appFontsPath isKindOfClass: [NSString class]]) {
+-            addAppFont(fontConfig, appFontsPath);
+-        } else if ([appFontsPath isKindOfClass: [NSArray class]]) {
+-            for (NSString *path in appFontsPath) {
+-                addAppFont(fontConfig, path);
++    @synchronized([O2Font_freetype class]) {
++        if (fontConfig == NULL) {
++            FcConfig *cfg = FcInitLoadConfigAndFonts();
++
++            id appFontsPath = [[NSBundle mainBundle]
++                    objectForInfoDictionaryKey: @"ATSApplicationFontsPath"];
++            if ([appFontsPath isKindOfClass: [NSString class]]) {
++                addAppFont(cfg, appFontsPath);
++            } else if ([appFontsPath isKindOfClass: [NSArray class]]) {
++                for (NSString *path in appFontsPath) {
++                    addAppFont(cfg, path);
++                }
+             }
++            fontConfig = cfg;
+         }
+-    }
+ 
+-    return fontConfig;
++        return fontConfig;
++    }
  }
  
- + (NSString *) filenameForPattern: (NSString *) pattern {
+ static BOOL fontFileIsScalable(NSString *path) {
+@@ -124,48 +129,107 @@ static BOOL fontFileIsScalable(NSString *path) {
+     return scalable;
+ }
+ 
+-+ (NSString *) filenameForPattern: (NSString *) pattern {
 -    FcConfig *config = O2FontSharedFontConfig();
 -
 -    FcPattern *pat = FcNameParse((unsigned char *) [pattern UTF8String]);
@@ -52,8 +90,32 @@ index 5d31f7992f0fc9051471b63ff41d82ac01940d80..34e984cb9a43e1f635b61fa2dcc9b6b5
 -    FcPatternDestroy(pat);
 -    if (set == NULL) {
 -        return nil;
--    }
++static const NSUInteger kO2FontPatternCacheLimit = 512;
++
++static void cachePatternResult(NSMutableDictionary *cache, NSString *key, NSString *result) {
++    if ([cache count] >= kO2FontPatternCacheLimit) {
++        [cache removeAllObjects];
+     }
++    [cache setObject: (result != nil ? (id) result : (id) [NSNull null])
++              forKey: key];
++}
++
+++ (NSString *) filenameForPattern: (NSString *) pattern {
 +    NSString *key = pattern != nil ? pattern : @"";
++
++    @synchronized(self) {
++        static NSMutableDictionary *patternCache = nil;
++        if (patternCache == nil) {
++            patternCache = [[NSMutableDictionary alloc] init];
++        }
++
++        id cached = [patternCache objectForKey: key];
++        if (cached != nil) {
++            if (cached == [NSNull null]) {
++                return nil;
++            }
++            return [[cached retain] autorelease];
++        }
  
 -    NSString *fallback = nil;
 -    NSString *res = nil;
@@ -62,35 +124,16 @@ index 5d31f7992f0fc9051471b63ff41d82ac01940d80..34e984cb9a43e1f635b61fa2dcc9b6b5
 -        FcPatternGetString(set->fonts[i], FC_FILE, 0, &filename);
 -        if (filename == NULL) {
 -            continue;
-+    @synchronized(self) {
-+        static NSMutableDictionary *patternCache = nil;
-+        if (patternCache == nil) {
-+            patternCache = [[NSMutableDictionary alloc] init];
-         }
--        NSString *path = [NSString stringWithUTF8String: (char *) filename];
--        if (path == nil) {
--            continue;
-+
-+        id cached = [patternCache objectForKey: key];
-+        if (cached != nil) {
-+            if (cached == [NSNull null]) {
-+                return nil;
-+            }
-+            return [[cached retain] autorelease];
-         }
--        if (fallback == nil) {
--            fallback = path;
-+
 +        FcConfig *config = O2FontSharedFontConfig();
 +
 +        FcPattern *pat = FcNameParse((const FcChar8 *) [key UTF8String]);
 +        if (pat == NULL) {
-+            [patternCache setObject: [NSNull null] forKey: key];
++            cachePatternResult(patternCache, key, nil);
 +            return nil;
          }
--        if (fontFileIsScalable(path)) {
--            res = path;
--            break;
+-        NSString *path = [NSString stringWithUTF8String: (char *) filename];
+-        if (path == nil) {
+-            continue;
 +        FcConfigSubstitute(config, pat, FcMatchPattern);
 +        FcDefaultSubstitute(pat);
 +
@@ -115,15 +158,14 @@ index 5d31f7992f0fc9051471b63ff41d82ac01940d80..34e984cb9a43e1f635b61fa2dcc9b6b5
 +                FcPatternDestroy(match);
 +                if (path != nil && fontFileIsScalable(path)) {
 +                    FcPatternDestroy(pat);
-+                    [patternCache setObject: path forKey: key];
++                    cachePatternResult(patternCache, key, path);
 +                    return path;
 +                }
 +            }
          }
--    }
--    FcFontSetDestroy(set);
- 
--    return res != nil ? res : fallback;
+-        if (fallback == nil) {
+-            fallback = path;
++
 +        /* Fallback: walk the sorted list without charset trimming (trim=FcFalse)
 +         * to skip bitmap faces (the X11 .pcf fonts with units_per_EM == 0)
 +         * when FcFontMatch did not return a scalable face. */
@@ -131,9 +173,12 @@ index 5d31f7992f0fc9051471b63ff41d82ac01940d80..34e984cb9a43e1f635b61fa2dcc9b6b5
 +        FcFontSet *set = FcFontSort(config, pat, FcFalse, NULL, &fcResult);
 +        FcPatternDestroy(pat);
 +        if (set == NULL) {
-+            [patternCache setObject: [NSNull null] forKey: key];
++            cachePatternResult(patternCache, key, nil);
 +            return nil;
-+        }
+         }
+-        if (fontFileIsScalable(path)) {
+-            res = path;
+-            break;
 +
 +        NSString *fallback = nil;
 +        NSString *res = nil;
@@ -154,12 +199,14 @@ index 5d31f7992f0fc9051471b63ff41d82ac01940d80..34e984cb9a43e1f635b61fa2dcc9b6b5
 +                res = path;
 +                break;
 +            }
-+        }
+         }
+-    }
+-    FcFontSetDestroy(set);
 +        FcFontSetDestroy(set);
-+
+ 
+-    return res != nil ? res : fallback;
 +        NSString *resolved = res != nil ? res : fallback;
-+        [patternCache setObject: (resolved != nil ? (id) resolved : (id) [NSNull null])
-+                         forKey: key];
++        cachePatternResult(patternCache, key, resolved);
 +        return resolved;
 +    }
  }
