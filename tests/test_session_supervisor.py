@@ -737,6 +737,135 @@ class SupervisorModeTests(unittest.TestCase):
         cleanup.assert_not_called()
 
 
+class RuntimeCrashTests(unittest.TestCase):
+    """A mid-session darlingserver crash must stop the launcher instead of hanging."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.prefix = self.root / '.darling'
+        self.prefix.mkdir()
+        self.proc = self.root / 'proc'
+        self.proc.mkdir()
+        self.ns = 'pid:[4026532000]'
+        self.own_ns = 'pid:[4026531000]'
+        self.environ = b'__mldr_sockpath=%s\0' % os.fsencode(self.prefix / '.darlingserver.sock')
+
+    def start_server(self, pid=10):
+        proc = fake_process(self.proc, pid, comm='darlingserver')
+        (proc / 'cmdline').write_bytes(
+            b'/usr/local/bin/darlingserver\0' + os.fsencode(self.prefix) + b'\0')
+        (self.prefix / '.init.pid').write_text(f'{pid}\n')
+        return proc
+
+    def guest_proc(self, pid, cmdline):
+        proc = fake_process(self.proc, pid, comm='mldr', ns=self.ns, environ=self.environ)
+        (proc / 'cmdline').write_bytes(cmdline)
+        return proc
+
+    def test_dead_darlingserver_stops_stuck_loader_and_cleans_up_without_shutdown(self):
+        server = None
+        iokitd = self.guest_proc(50, b'/usr/sbin/iokitd\0')
+        polls = [0]
+        output = io.StringIO()
+        run_calls = []
+        signals = []
+
+        def sleep(_seconds):
+            nonlocal server
+            polls[0] += 1
+            if polls[0] == 1:
+                server = self.start_server(10)
+            elif polls[0] == 2 and server is not None:
+                shutil.rmtree(server)
+                server = None
+            time.sleep(0.01)
+
+        def kill(pid, signum):
+            signals.append((pid, signum))
+            if pid == 50 and iokitd.exists():
+                shutil.rmtree(iokitd)
+
+        started = time.monotonic()
+        code = supervisor.run_supervised(
+            [sys.executable, '-c', 'import time; time.sleep(30)'],
+            self.prefix, '/usr/local/bin/darling', proc_root=self.proc, poll=0,
+            run=lambda *a, **k: run_calls.append(a[0]), kill=kill, sleep=sleep,
+            out=output, own_namespace=self.own_ns, league_exit=False,
+            league_load=False)
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(code, 0)
+        self.assertLess(elapsed, 5)
+        self.assertIn('darlingserver exited unexpectedly; stopping the session', output.getvalue())
+        self.assertEqual(run_calls, [], 'cleanup must skip darling shutdown when server is already dead')
+        self.assertIn((50, signal.SIGTERM), signals)
+
+    def test_startup_before_darlingserver_appears_does_not_abort_early(self):
+        output = io.StringIO()
+        code = supervisor.run_supervised(
+            [sys.executable, '-c', 'import time; time.sleep(0.05)'],
+            self.prefix, None, proc_root=self.proc, poll=0,
+            run=lambda *_a, **_k: None, kill=lambda *_a: None,
+            sleep=lambda _s: time.sleep(0.01), out=output,
+            own_namespace=self.own_ns, league_exit=False, league_load=False)
+        self.assertEqual(code, 0)
+        self.assertNotIn('darlingserver exited unexpectedly', output.getvalue())
+
+    def test_dead_darlingserver_during_restarted_client_follow_returns_nonzero(self):
+        server = self.start_server(10)
+        restarted = self.guest_proc(
+            93,
+            b'/Applications/Riot Client.app/Contents/MacOS/RiotClientServices\0'
+            b'--restart-timestamp=514570138\0')
+        polls = [0]
+        output = io.StringIO()
+
+        def sleep(_seconds):
+            polls[0] += 1
+            if polls[0] == 2 and server.exists():
+                shutil.rmtree(server)
+
+        with mock.patch.object(supervisor, 'cleanup', return_value=[]) as cleanup:
+            code = supervisor.run_supervised(
+                ['true'], self.prefix, '/usr/local/bin/darling', proc_root=self.proc,
+                poll=0, run=lambda *_a, **_k: None, kill=lambda *_a: None,
+                sleep=sleep, out=output, own_namespace=self.own_ns,
+                runtime_at_start='stopped', league_exit=False, league_load=False)
+        self.assertEqual(code, 1)
+        self.assertIn('darlingserver exited unexpectedly', output.getvalue())
+        cleanup.assert_called_once()
+        self.assertIsNone(cleanup.call_args.args[1])
+        self.assertIn('darlingserver exited unexpectedly', cleanup.call_args.kwargs['note'])
+        self.assertTrue(restarted.exists())
+
+    def test_attached_session_stops_own_loader_without_cleaning_owned_runtime(self):
+        server = self.start_server(10)
+        polls = [0]
+        output = io.StringIO()
+
+        def sleep(_seconds):
+            polls[0] += 1
+            if polls[0] == 1 and server.exists():
+                shutil.rmtree(server)
+            time.sleep(0.01)
+
+        started = time.monotonic()
+        with mock.patch.object(supervisor, 'cleanup') as cleanup:
+            code = supervisor.run_supervised(
+                [sys.executable, '-c', 'import time; time.sleep(30)'],
+                self.prefix, '/usr/local/bin/darling', proc_root=self.proc,
+                poll=0, run=lambda *_a, **_k: None, kill=lambda *_a: None,
+                sleep=sleep, out=output, own_namespace=self.own_ns,
+                league_exit=False, league_load=False)
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(code, 0)
+        self.assertLess(elapsed, 5)
+        self.assertIn('darlingserver exited unexpectedly', output.getvalue())
+        self.assertIn('another session owns this runtime', output.getvalue())
+        cleanup.assert_not_called()
+
+
 class RiotClientRestartTests(unittest.TestCase):
     """Issue #269: a Riot Client self-update restart must not end the session."""
 
