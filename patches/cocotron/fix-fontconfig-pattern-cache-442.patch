@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <hery.dannez@gmail.com>
+Date: Tue, 15 Dec 2026 23:09:41 +0100
+Subject: Cache fontconfig pattern lookups and prefer FcFontMatch for scalable
+ faces
+
+Every +[O2Font_freetype filenameForPattern:] call ran FcFontSort with
+trim=FcTrue across the entire fontconfig set without caching. On hosts
+with thousands of fonts (such as Zorin OS mounted into Distrobox),
+repeated calls stalled Chromium's browser main thread for ~15 s during
+createWindow(), causing the network service to exit and leaving the main
+window unmapped.
+
+Memoize pattern-to-path lookups under @synchronized(self), try a direct
+FcFontMatch with FC_SCALABLE=FcTrue first, and pass trim=FcFalse to the
+FcFontSort fallback.
+
+Origin: other, darling-lol issue #442
+Forwarded: no
+Signed-off-by: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+
+diff --git a/Onyx2D/O2Font_freetype.m b/Onyx2D/O2Font_freetype.m
+index 5d31f7992f0fc9051471b63ff41d82ac01940d80..260bad10c26a2a1b185ca0eec392879bb4d4550a 100644
+--- a/Onyx2D/O2Font_freetype.m
++++ b/Onyx2D/O2Font_freetype.m
+@@ -1,6 +1,8 @@
+ #import <Onyx2D/O2Font_freetype.h>
+ #ifdef FREETYPE_PRESENT
+ #import <Onyx2D/O2Encoding.h>
++#import <Foundation/NSDictionary.h>
++#import <Foundation/NSNull.h>
+ 
+ @implementation O2Font_freetype
+ 
+@@ -96,21 +98,24 @@ static void addAppFont(FcConfig *config, NSString *path) {
+ FcConfig *O2FontSharedFontConfig() {
+     static FcConfig *fontConfig = NULL;
+ 
+-    if (fontConfig == NULL) {
+-        fontConfig = FcInitLoadConfigAndFonts();
+-
+-        id appFontsPath = [[NSBundle mainBundle]
+-                objectForInfoDictionaryKey: @"ATSApplicationFontsPath"];
+-        if ([appFontsPath isKindOfClass: [NSString class]]) {
+-            addAppFont(fontConfig, appFontsPath);
+-        } else if ([appFontsPath isKindOfClass: [NSArray class]]) {
+-            for (NSString *path in appFontsPath) {
+-                addAppFont(fontConfig, path);
++    @synchronized([O2Font_freetype class]) {
++        if (fontConfig == NULL) {
++            FcConfig *cfg = FcInitLoadConfigAndFonts();
++
++            id appFontsPath = [[NSBundle mainBundle]
++                    objectForInfoDictionaryKey: @"ATSApplicationFontsPath"];
++            if ([appFontsPath isKindOfClass: [NSString class]]) {
++                addAppFont(cfg, appFontsPath);
++            } else if ([appFontsPath isKindOfClass: [NSArray class]]) {
++                for (NSString *path in appFontsPath) {
++                    addAppFont(cfg, path);
++                }
+             }
++            fontConfig = cfg;
+         }
+-    }
+ 
+-    return fontConfig;
++        return fontConfig;
++    }
+ }
+ 
+ static BOOL fontFileIsScalable(NSString *path) {
+@@ -124,48 +129,107 @@ static BOOL fontFileIsScalable(NSString *path) {
+     return scalable;
+ }
+ 
+-+ (NSString *) filenameForPattern: (NSString *) pattern {
+-    FcConfig *config = O2FontSharedFontConfig();
+-
+-    FcPattern *pat = FcNameParse((unsigned char *) [pattern UTF8String]);
+-    FcConfigSubstitute(config, pat, FcMatchPattern);
+-    FcDefaultSubstitute(pat);
+-
+-    /* Prefer a scalable face. fontconfig happily ranks bitmap faces (the X11
+-     * .pcf fonts) above outline fonts for some generic families, and a bitmap
+-     * face has units_per_EM == 0: every metric derived from it is a division
+-     * by zero. Chromium subsequently hit a fatal check on the resulting
+-     * floating-point garbage, so walk the sorted list and skip them. */
+-    FcResult fcResult;
+-    FcFontSet *set = FcFontSort(config, pat, FcTrue, NULL, &fcResult);
+-    FcPatternDestroy(pat);
+-    if (set == NULL) {
+-        return nil;
++static const NSUInteger kO2FontPatternCacheLimit = 512;
++
++static void cachePatternResult(NSMutableDictionary *cache, NSString *key, NSString *result) {
++    if ([cache count] >= kO2FontPatternCacheLimit) {
++        [cache removeAllObjects];
+     }
++    [cache setObject: (result != nil ? (id) result : (id) [NSNull null])
++              forKey: key];
++}
++
+++ (NSString *) filenameForPattern: (NSString *) pattern {
++    NSString *key = pattern != nil ? pattern : @"";
++
++    @synchronized(self) {
++        static NSMutableDictionary *patternCache = nil;
++        if (patternCache == nil) {
++            patternCache = [[NSMutableDictionary alloc] init];
++        }
++
++        id cached = [patternCache objectForKey: key];
++        if (cached != nil) {
++            if (cached == [NSNull null]) {
++                return nil;
++            }
++            return [[cached retain] autorelease];
++        }
+ 
+-    NSString *fallback = nil;
+-    NSString *res = nil;
+-    for (int i = 0; i < set->nfont; i++) {
+-        FcChar8 *filename = NULL;
+-        FcPatternGetString(set->fonts[i], FC_FILE, 0, &filename);
+-        if (filename == NULL) {
+-            continue;
++        FcConfig *config = O2FontSharedFontConfig();
++
++        FcPattern *pat = FcNameParse((const FcChar8 *) [key UTF8String]);
++        if (pat == NULL) {
++            cachePatternResult(patternCache, key, nil);
++            return nil;
+         }
+-        NSString *path = [NSString stringWithUTF8String: (char *) filename];
+-        if (path == nil) {
+-            continue;
++        FcConfigSubstitute(config, pat, FcMatchPattern);
++        FcDefaultSubstitute(pat);
++
++        /* Fast path: ask fontconfig directly for a scalable match.
++         * FcFontMatch avoids sorting and charset-trimming every installed
++         * font, which can stall Chromium's browser main thread for ~15 s on
++         * systems with thousands of fonts (e.g. host fonts mounted into
++         * Distrobox). */
++        FcPattern *scalablePat = FcPatternDuplicate(pat);
++        if (scalablePat != NULL) {
++            FcPatternDel(scalablePat, FC_SCALABLE);
++            FcPatternAddBool(scalablePat, FC_SCALABLE, FcTrue);
++            FcResult matchResult;
++            FcPattern *match = FcFontMatch(config, scalablePat, &matchResult);
++            FcPatternDestroy(scalablePat);
++            if (match != NULL) {
++                FcChar8 *filename = NULL;
++                FcPatternGetString(match, FC_FILE, 0, &filename);
++                NSString *path = filename != NULL
++                        ? [NSString stringWithUTF8String: (char *) filename]
++                        : nil;
++                FcPatternDestroy(match);
++                if (path != nil && fontFileIsScalable(path)) {
++                    FcPatternDestroy(pat);
++                    cachePatternResult(patternCache, key, path);
++                    return path;
++                }
++            }
+         }
+-        if (fallback == nil) {
+-            fallback = path;
++
++        /* Fallback: walk the sorted list without charset trimming (trim=FcFalse)
++         * to skip bitmap faces (the X11 .pcf fonts with units_per_EM == 0)
++         * when FcFontMatch did not return a scalable face. */
++        FcResult fcResult;
++        FcFontSet *set = FcFontSort(config, pat, FcFalse, NULL, &fcResult);
++        FcPatternDestroy(pat);
++        if (set == NULL) {
++            cachePatternResult(patternCache, key, nil);
++            return nil;
+         }
+-        if (fontFileIsScalable(path)) {
+-            res = path;
+-            break;
++
++        NSString *fallback = nil;
++        NSString *res = nil;
++        for (int i = 0; i < set->nfont; i++) {
++            FcChar8 *filename = NULL;
++            FcPatternGetString(set->fonts[i], FC_FILE, 0, &filename);
++            if (filename == NULL) {
++                continue;
++            }
++            NSString *path = [NSString stringWithUTF8String: (char *) filename];
++            if (path == nil) {
++                continue;
++            }
++            if (fallback == nil) {
++                fallback = path;
++            }
++            if (fontFileIsScalable(path)) {
++                res = path;
++                break;
++            }
+         }
+-    }
+-    FcFontSetDestroy(set);
++        FcFontSetDestroy(set);
+ 
+-    return res != nil ? res : fallback;
++        NSString *resolved = res != nil ? res : fallback;
++        cachePatternResult(patternCache, key, resolved);
++        return resolved;
++    }
+ }
+ 
+ - (instancetype) initWithDataProvider: (O2DataProviderRef) provider {

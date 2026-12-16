@@ -51,3 +51,4 @@ pr401-client-pacing-present.patch
 pr411-mutter-fixed-size-keypad.patch
 pr419-window-icon-png-icns.patch
 pr423-window-icon-review.patch
+fix-fontconfig-pattern-cache-442.patch
