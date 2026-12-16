@@ -1199,7 +1199,7 @@ game runs. On a CPU with few cores this competes with the game.
 
 | Variable | Effect |
 |---|---|
-| `RCLOL_CLIENT_REFRESH_HZ=<1-1000>` | display rate the clients pace their display link, GL presenter and Metal presents to. The game ignores it and keeps `RCLOL_REFRESH_HZ`, the display rate the launcher detects. `30` roughly halved the Riot Client's video decode load on a 4-core i5-3470. Unset: the clients use `RCLOL_REFRESH_HZ` too. |
+| `RCLOL_CLIENT_REFRESH_HZ=<1-1000>` | display rate the clients pace their display link, GL presenter and Metal presents to. The game ignores it and keeps `RCLOL_REFRESH_HZ`, the display rate the launcher detects. `30` roughly halved the Riot Client's video decode load on a 4-core i5-3470. Default: capped at `60` when `RCLOL_REFRESH_HZ` is above `60` (so high-refresh displays do not drive `LeagueClientUx` at 144–240 Hz and starve Chromium's audio `SyncReader` during heavy UI screens); set `RCLOL_CLIENT_REFRESH_HZ=` (empty) to let the clients follow `RCLOL_REFRESH_HZ` instead. |
 | `RCLOL_METAL_PRESENT_PACING=0` | turn off the Metal present admission in the clients. With it on (the default), a client that presents faster than the display rate is held to one present per display tick; the first present after an idle period is not delayed. The game is never paced by it. |
 
 With `RCLOL_GPU_DIRECT_VSYNC=1` the GL presenter follows the real display and does not
