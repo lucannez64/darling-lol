@@ -120,6 +120,7 @@ FLAGS = (
     ("RCLOL_LAUNCH_PATCHLINE", "`live`", "patchline passed to the client"),
     ("RCLOL_GUEST_LOCALE", "`en_US.UTF-8`", "guest `LANG`/`LC_ALL`"),
     ("RCLOL_REFRESH_HZ", "detected (60 fallback)", "display link and frame pacing"),
+    ("RCLOL_CLIENT_REFRESH_HZ", "`60` when `RCLOL_REFRESH_HZ` > 60", "display rate the Riot and League clients pace to (empty follows `RCLOL_REFRESH_HZ`); the game ignores it"),
     ("RCLOL_CORE_DUMPS", "`0`", "`1` keeps core dumps"),
     ("RCLOL_GAME_PCORE_AFFINITY", "`0`", "`1` keeps the League game's threads on the performance cores"),
     ("DSERVER_PCORE_AFFINITY", "unset", "`1` pins darlingserver threads to performance cores"),
