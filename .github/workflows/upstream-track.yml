@@ -84,6 +84,8 @@ jobs:
               python "$check" || return 1
             done
           }
+          # validate.py reads every tracked file, so a patch the replay dropped has to leave the index first.
+          git add -A -- patches upstream
           step prepare python scripts/prepare.py --source build/darling-src &&
             step validate python scripts/validate.py &&
             step offline offline_checks &&

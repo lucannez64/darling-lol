@@ -102,13 +102,14 @@ def resolve_remote(url: str, ref: str) -> str:
     """A full commit id for `ref`: itself when it already is one, else what the remote's branch points at."""
     if len(ref) == 40 and all(c in '0123456789abcdef' for c in ref):
         return ref
-    result = subprocess.run(['git', 'ls-remote', url, ref], capture_output=True, text=True,
+    result = subprocess.run(['git', 'ls-remote', url, ref, ref + '^{}'], capture_output=True, text=True,
                             env=patchqueue._env())
-    lines = [line.split('\t') for line in result.stdout.splitlines() if line]
-    exact = [oid for oid, name in lines if name in (ref, f'refs/heads/{ref}', f'refs/tags/{ref}')]
-    if result.returncode or not exact:
-        raise QueueError(f'{url} has no branch or tag {ref!r}; pass a full commit id')
-    return exact[0]
+    refs = {name: oid for oid, name in (line.split('\t') for line in result.stdout.splitlines() if line)}
+    # An annotated tag lists its own object first; the commit it names is the peeled `^{}` entry.
+    for name in (ref + '^{}', ref, f'refs/heads/{ref}', f'refs/tags/{ref}^{{}}', f'refs/tags/{ref}'):
+        if result.returncode == 0 and name in refs:
+            return refs[name]
+    raise QueueError(f'{url} has no branch or tag {ref!r}; pass a full commit id')
 
 
 def gitlink(repo: Path, revision: str, path: str) -> str:
@@ -123,31 +124,60 @@ def gitlink(repo: Path, revision: str, path: str) -> str:
 
 # ---------------------------------------------------------------- targets
 
-def _parent(component: dict[str, Any], components: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """The component whose tree records this one's gitlink: the deepest enclosing one, else Darling."""
-    path = component['path']
-    if path == '.':
-        return None
-    enclosing = [other for other in components
-                 if other is not component and other['path'] != '.' and path.startswith(other['path'] + '/')]
-    if enclosing:
-        return max(enclosing, key=lambda other: len(other['path']))
-    return next(other for other in components if other['path'] == '.')
+def _submodule_url(repo: Path, revision: str, path: str) -> str:
+    """The URL `revision` records for the submodule at `path`; a relative one starts at the repository's own."""
+    listing = str(git(repo, 'config', f'--blob={revision}:.gitmodules', '--get-regexp', r'^submodule\..*\.(path|url)$'))
+    values = dict(line.split(' ', 1) for line in listing.splitlines() if ' ' in line)
+    for key, value in values.items():
+        url = values.get(key[:-len('path')] + 'url')
+        if key.endswith('.path') and value == path and url:
+            if not url.startswith(('./', '../')):
+                return url
+            base = str(git(repo, 'remote', 'get-url', 'origin')).strip().rstrip('/')
+            for part in url.split('/'):
+                if part == '..':
+                    base = base.rsplit('/', 1)[0]
+                elif part != '.':
+                    base += '/' + part
+            return base
+    raise QueueError(f'{path} has no URL in .gitmodules at {revision[:12]}')
 
 
-def plan_targets(manifest: dict[str, Any], darling: str, repos: dict[str, Path]) -> dict[str, str]:
-    """The new revision of every component, keyed by path; parents are read before their children."""
-    components = manifest['components']
-    targets: dict[str, str] = {}
-    for component in sorted(components, key=lambda c: (c['path'] != '.', c['path'].count('/'))):
-        parent = _parent(component, components)
-        if parent is None:
-            targets[component['path']] = darling
-            continue
-        parent_repo = repos[parent['path']]
-        fetch_commits(parent_repo, targets[parent['path']])
-        relative = component['path'] if parent['path'] == '.' else component['path'][len(parent['path']) + 1:]
-        targets[component['path']] = gitlink(parent_repo, targets[parent['path']], relative)
+def _nested_gitlink(repo: Path, revision: str, path: str, cache: Path, where: str = '') -> str:
+    """The gitlink at `path`, read through any submodule on the way that carries no patch of ours.
+
+    `git ls-tree` does not cross a submodule: once Metal has no patch left, Indium's gitlink is
+    still in Metal's tree and not in Darling's.
+    """
+    parts = path.split('/')
+    for length in range(1, len(parts)):
+        outer = '/'.join(parts[:length])
+        entry = str(git(repo, 'ls-tree', revision, '--', outer)).split()
+        if not entry:
+            break
+        if entry[0] == GITLINK_MODE:
+            full = where + outer
+            inner = cache_repo(cache, 'via--' + full.replace('/', '--'), _submodule_url(repo, revision, outer))
+            fetch_commits(inner, entry[2])
+            return _nested_gitlink(inner, entry[2], '/'.join(parts[length:]), cache, full + '/')
+    return gitlink(repo, revision, path)
+
+
+def plan_targets(manifest: dict[str, Any], darling: str, repos: dict[str, Path], cache: Path) -> dict[str, str]:
+    """The new revision of every component, keyed by path; parents are read before their children.
+
+    A component's gitlink is in the deepest enclosing component, else in Darling. Darling is always
+    in the plan, whether or not it still has a patch (and so a manifest entry) of its own.
+    """
+    targets = {'.': darling}
+    fetch_commits(repos['.'], darling)
+    paths = [component['path'] for component in manifest['components'] if component['path'] != '.']
+    for path in sorted(paths, key=lambda p: p.count('/')):
+        parent = max((other for other in targets if path.startswith(other + '/')), key=len, default='.')
+        relative = path if parent == '.' else path[len(parent) + 1:]
+        fetch_commits(repos[parent], targets[parent])
+        targets[path] = _nested_gitlink(repos[parent], targets[parent], relative, cache,
+                                        '' if parent == '.' else parent + '/')
     return targets
 
 
@@ -239,11 +269,11 @@ def rebase_all(root: Path, cache: Path, darling_ref: str = 'master',
     import patchkit
     manifest = patchkit.load_manifest(root)
     darling = resolve_remote(manifest['upstream'], darling_ref)
-    repos: dict[str, Path] = {}
+    repos = {'.': cache_repo(cache, 'darling', manifest['upstream'])}
     for component in manifest['components']:
-        url = manifest['upstream'] if component['path'] == '.' else component['repository']
-        repos[component['path']] = cache_repo(cache, patchseries.component_name(component), url)
-    targets = plan_targets(manifest, darling, repos)
+        if component['path'] != '.':
+            repos[component['path']] = cache_repo(cache, patchseries.component_name(component), component['repository'])
+    targets = plan_targets(manifest, darling, repos, cache)
     outcomes = []
     for component in manifest['components']:
         name = patchseries.component_name(component)
@@ -266,11 +296,39 @@ def rebase_all(root: Path, cache: Path, darling_ref: str = 'master',
     return darling, outcomes
 
 
+def _snapshot(root: Path) -> dict[Path, bytes]:
+    files = [root / 'upstream/manifest.json', *(p for p in (root / 'patches').rglob('*') if p.is_file())]
+    return {path: path.read_bytes() for path in files}
+
+
+def _restore(root: Path, before: dict[Path, bytes]) -> None:
+    """Put back every file that differs from the snapshot; one that never changed is not touched."""
+    for path in (root / 'patches').rglob('*'):
+        if path.is_file() and path not in before:
+            path.unlink()
+    for path, data in before.items():
+        if not path.is_file() or path.read_bytes() != data:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+
 def write_results(root: Path, cache: Path, darling: str, outcomes: list[Outcome]) -> None:
-    """Export the replayed queues and move every pin; only call when nothing conflicted."""
-    import patchkit
+    """Export the replayed queues and move every pin; only call when nothing conflicted.
+
+    The manifest and the queues only make sense together, so a failure puts all of them back.
+    """
     if any(o.status == 'conflict' for o in outcomes):
         raise QueueError('conflicts remain; nothing written')
+    before = _snapshot(root)
+    try:
+        _publish(root, cache, darling, outcomes)
+    except BaseException:
+        _restore(root, before)
+        raise
+
+
+def _publish(root: Path, cache: Path, darling: str, outcomes: list[Outcome]) -> None:
+    import patchkit
     manifest = patchkit.load_manifest(root)
     by_path = {o.path: o for o in outcomes}
     kept_components = []

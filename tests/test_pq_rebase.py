@@ -206,9 +206,65 @@ class PqRebaseTests(unittest.TestCase):
         result, _, data = self.rebase('master', '--dry-run')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(data['darling'], d2)
+        # An annotated tag is its own object; the pin and the replay need the commit it names.
+        git(self.darling.path, 'tag', '-a', 'v1', '-m', 'v1', d2)
+        git(self.darling.path, 'tag', 'light', d2)
+        for tag in ('v1', 'refs/tags/v1', 'light'):
+            result, _, data = self.rebase(tag, '--dry-run')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(data['darling'], d2, tag)
         result, _, _ = self.rebase('no-such-branch', '--dry-run')
         self.assertEqual(result.returncode, 1)
         self.assertIn("has no branch or tag 'no-such-branch'", result.stderr)
+
+    def drop_component(self, path):
+        entry = next(c for c in self.manifest['components'] if c['path'] == path)
+        self.manifest['components'].remove(entry)
+        self.write_manifest()
+
+    def test_darling_without_a_patch_of_its_own_still_moves_the_others(self):
+        self.drop_component('.')
+        d2 = self.upstream_moves({'z.c': lines('z')})
+        result, _, data = self.rebase(d2)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual({c['name']: c['status'] for c in data['components']}, {'lib': 'moved', 'inner': 'moved'})
+        self.assertEqual(self.read_manifest()['revision'], d2)
+
+    def test_a_nested_component_is_found_through_a_parent_without_patches(self):
+        # As Indium in Metal once upstream has every Metal patch: relative and absolute URLs.
+        self.drop_component('src/external/lib')
+        for url in ('../lib', self.lib.url):
+            with self.subTest(url=url):
+                self.darling.commit('modules', {
+                    '.gitmodules': f'[submodule "lib"]\n\tpath = src/external/lib\n\turl = {url}\n'})
+                d2 = self.upstream_moves({'z.c': lines('z', url)}, {'other.c': lines('new', url)})
+                result, _, data = self.rebase(d2, '--dry-run')
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                inner = next(c for c in data['components'] if c['name'] == 'inner')
+                self.assertEqual((inner['status'], inner['new']),
+                                 ('moved', git(self.inner.path, 'rev-parse', 'master')))
+
+    def test_a_failed_write_puts_every_queue_and_the_manifest_back(self):
+        # inner is upstreamed (its patch is deleted) and lib exported before the manifest is saved.
+        self.manifest['components'].reverse()
+        self.write_manifest()
+        d2 = self.upstream_moves({'b.c': lines('b1', 'B2', 'b3')}, {'inner.c': lines('one', 'TWO', 'three')})
+        before = self.snapshot()
+        script = ('import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1])\n'
+                  'import patchkit, pqrebase\n'
+                  'root, cache = Path(sys.argv[2]), Path(sys.argv[3])\n'
+                  'darling, outcomes = pqrebase.rebase_all(root, cache, sys.argv[4])\n'
+                  'def fail(manifest, where):\n'
+                  '    assert not (root / "patches/inner.patch").exists()\n'
+                  '    raise PermissionError("manifest")\n'
+                  'patchkit.save_manifest = fail\n'
+                  'try: pqrebase.write_results(root, cache, darling, outcomes)\n'
+                  'except PermissionError: sys.exit(7)\n')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        result = subprocess.run([sys.executable, '-c', script, str(ROOT / 'scripts'), str(self.root),
+                                 str(self.cache), d2], capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(self.snapshot(), before)
 
 
 if __name__ == '__main__':

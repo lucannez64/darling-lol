@@ -49,6 +49,8 @@ class UpstreamTrackWorkflowTests(unittest.TestCase):
         checks = self.steps['Prepare the Darling sources and run the checks']
         self.assertLess(checks.index('scripts/prepare.py --source build/darling-src'),
                         checks.index('scripts/validate.py'))
+        # A dropped patch must be staged as deleted: validate.py opens every tracked file.
+        self.assertLess(checks.index('git add -A -- patches upstream'), checks.index('scripts/validate.py'))
         self.assertLess(checks.index('scripts/validate.py'), checks.index('step offline offline_checks'))
         self.assertLess(checks.index('step offline offline_checks'), checks.index('unittest discover -s tests'))
         self.assertIn('for check in tools/riot-*-offline-check.py; do', checks)
