@@ -29,6 +29,71 @@ The LLVM version check compiles Iridium's actual dynamic loader against small st
 
 The patch check uses temporary base indexes and does not reset or modify the source checkout. The launcher check uses stub commands and never starts or contacts Riot or Darling. It checks installed-client and first-time-installer launches, strips inherited `DYLD_INSERT_LIBRARIES` even with the old VPX opt-in set, preserves Darling runtime library/framework paths, and checks that host file descriptors the launcher inherited (including multi-digit ones) are closed before the guest starts. The memory-installer check imports the installer and exercises its policy (default source is the prepared artifact; the artifact is never a destination of a different library) in temporary directories. The Foundation-installer check does the same for the overlay installer: it seeds a temporary framework from a stub SDK, replaces `Versions/C/Foundation`, keeps the standard symlinks, stages a backup, treats a re-run as current and refuses a non-Mach-O source. The installer handoff mock covers 28 scenarios, including HTTP 409, interrupted verification and preserving active downloads.
 
+## Account-free network and voice checks
+
+Run the host tests with `python3 -m unittest discover -s tests -p 'test_network_voice.py'`.
+The normal PR suite includes these tests. They compile the patched AUHAL format
+validator and vDSP gain function with host fixtures, run the UDP, HTTPS and
+WebSocket probes on Linux, and check the synthetic audio peer, marker handling
+and timeout cleanup. Install the OpenSSL CLI and development headers for libcurl
+and OpenSSL for these host tests.
+
+For native coverage, build and install the runtime for the revision under test
+first. With the clients and game closed, run from the project root:
+
+```sh
+python3 tests/network_voice/run.py
+python3 tests/network_voice/run.py --virtual-audio
+```
+
+Use `--build-only` to compile without starting Darling. For a separate configured
+tree, pass `--source` pointing to darling-src, `--sdk` pointing to the installed
+Darling SDK, and `--runtime` pointing to the directory containing RuntimeFrameworks
+and RuntimeLibraries. The runner rebuilds the probes, not Darling. Check that
+the installed runtime and overlays match the changes you intend to test.
+
+The runner uses a fresh prefix in /tmp and shuts down only that prefix. It
+prints the directory under build/ containing private binaries and per-probe logs.
+Each probe has a 60-second limit and must exit cleanly with every success marker
+exactly once. Expect nine PASS lines by default and ten with virtual audio.
+
+| Probe | What it checks |
+|---|---|
+| datagram | 64 interface-list queries and loopback UDP packets carrying generated PCM, with exact byte comparison |
+| returns | Secondary syscall results for local Unix and TCP sends plus TCP payload integrity |
+| media | Active Ethernet or Wi-Fi media on the first non-loopback IPv4 interface, required for this check |
+| formats | In-memory vDSP gain and interleaved Float32 stereo playback and capture format negotiation at 32 and 44.1 kHz respectively |
+| cancel | 100 localhost CFHost lookups cancelled with two caller lifetime patterns |
+| transfer | Guest libcurl rejects a self-signed certificate, accepts it with explicit trust, detects a truncated response and downloads the full body on retry |
+| websocket | A masked binary message, disconnection halfway through the response, fresh upgrade, successful exchange and close handshake |
+| session | HTTP responses with a host-only cookie, gzip, deflate and an unknown encoding, TLS alert mapping and NSURLSession lifecycle |
+| refusal | NSURLSession maps 32 consecutive refused loopback connections to NSURLErrorCannotConnectToHost without SIGPIPE |
+| loopback (optional) | Synthetic voice over UDP through AUHAL playback and capture, including one missing packet |
+
+Only loopback carries test traffic. The HTTPS server needs the OpenSSL CLI.
+Its certificate is temporary and trusted by one libcurl handle only. The
+separate NSURLSession TLS fixture requires TLS 1.2 or newer and deliberately
+rejects the handshake. The WebSocket check exercises guest sockets with a
+small test client. It does not run Chromium or connect to Riot.
+
+The refusal probe checks a CFNetwork race. Linux can report a newly created
+socket as writable before connect starts. Scheduling the socket too early
+can cause the HTTP stack to write a header on a failed connection and receive
+SIGPIPE. Runtimes with the CFNetwork fix register the socket after starting the
+nonblocking connect. This suite detects the race without changing the runtime.
+The default suite keeps refusals separate so a crash cannot mask TLS or lifecycle
+results. Use `--mixed-session` to also check a refusal immediately after cancelling
+an HTTP task. On older builds look for `FAIL SIGPIPE` in refusal.log or session.log.
+
+The optional duplex check requires PipeWire, pipewire-pulse, WirePlumber with
+the policy profile, and pactl. It starts a private server with hardware
+discovery disabled and requires auto_null and its monitor as the only devices.
+The guest verifies the private Pulse socket before starting AUHAL. A loopback
+peer sends a 1 kHz signal in 10 ms packets at 32 kHz, omitting packet 16.
+The receiver leaves silence for that packet and checks for at least 250 ms of
+matching tone at 44.1 kHz. No samples are saved. This covers synthetic audio,
+not physical devices, Vivox login or a live Riot voice session.
+
 ## NSURLSession lifecycle regression
 
 After configuring, building and installing the patched Darling runtime (including

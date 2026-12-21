@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:30:47 +0100
+Subject: fix(iokitd): publish per-prefix USB and HID serials instead of the
+ host's
+
+A device's serial is a real hardware identifier that the same device
+reports to every OS on the machine. iokitd publishes a stand-in: a
+SHA-256 stream of the per-prefix identity salt, the vendor/product IDs
+and the real serial, shaped like the original. Without a salt the
+serial is left out, since an unsalted hash of a published algorithm
+would map back to the real value.
+
+Upstream's HID services publish the same serials, and the address of a
+Bluetooth device, so they get the same stand-in. The salt is created
+when iokitd starts, because the MAC addresses derive from it too.
+
+Forwarded: not-needed
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+Signed-off-by: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 95b7187a540b1e13c9c44fa756cb2190e5ad2a25..a2011969a83053a2caf5341c8120160ac8959973 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -62,6 +62,7 @@ set(iokitd_sources
+ 	src/IOGraphicsAccelerator.mm
+ 	src/IOEthernetInterface.mm
+ 	src/IOUSBHostDevice.mm
++	src/HostSerials.mm
+ 	src/IOPMrootDomain.mm
+ 	src/HostBus.c
+ 	src/HostPowerInhibit.c
+diff --git a/src/HostSerials.h b/src/HostSerials.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..94af13a75c4612bad7a4752cf30221cff4c3e5e5
+--- /dev/null
++++ b/src/HostSerials.h
+@@ -0,0 +1,23 @@
++#ifndef IOKITD_HOSTSERIALS_H
++#define IOKITD_HOSTSERIALS_H
++
++#include <cstdint>
++#include <string>
++
++// darling-lol: serials of the host's devices never reach the guest. A serial is a
++// real hardware identifier: the same device reports it to every OS on the machine.
++// Everything iokitd publishes instead derives from one per-prefix random salt.
++
++// The per-prefix random salt in /private/etc/darling-identity-salt, created on first use.
++// False if it cannot be read or written. Every synthetic identifier derives from it,
++// the MAC addresses of libsystem_kernel (common/identity_mac.h) included.
++bool identitySalt(unsigned char salt[32]);
++
++// The stand-in for the serial of a USB or HID device: a SHA-256 stream of the salt, a
++// fixed string, the vendor/product IDs and the real serial, shaped like the original.
++// It stays stable for one device in one prefix, and is the same wherever iokitd
++// publishes that device. Empty without a salt, since the published algorithm would
++// otherwise let anyone map a known serial to its stand-in.
++std::string syntheticSerial(uint32_t vendorId, uint32_t productId, const std::string& real);
++
++#endif
+diff --git a/src/HostSerials.mm b/src/HostSerials.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..38d2b9e6f5c16b0fe244482bb47bc09eb14812c8
+--- /dev/null
++++ b/src/HostSerials.mm
+@@ -0,0 +1,76 @@
++#include "HostSerials.h"
++#include "HostUSBDevices.h"
++#include <CommonCrypto/CommonDigest.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <cstring>
++#include <vector>
++
++static const char identitySaltPath[] = "/private/etc/darling-identity-salt";
++
++// Returns the stored 32-byte salt, creating it on first use. False if it cannot be read or written.
++bool identitySalt(unsigned char salt[32])
++{
++	for (int attempt = 0; attempt < 2; attempt++)
++	{
++		int fd = open(identitySaltPath, O_RDONLY | O_CLOEXEC);
++		if (fd >= 0)
++		{
++			ssize_t n = read(fd, salt, 32);
++			close(fd);
++			if (n == 32)
++				return true;
++		}
++
++		unsigned char fresh[32];
++		int rnd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
++		if (rnd < 0)
++			return false;
++		bool gotRandom = read(rnd, fresh, sizeof(fresh)) == (ssize_t)sizeof(fresh);
++		close(rnd);
++		if (!gotRandom)
++			return false;
++
++		fd = open(identitySaltPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++		if (fd < 0)
++			continue; // another process created it first: read it on the next attempt
++		bool written = write(fd, fresh, sizeof(fresh)) == (ssize_t)sizeof(fresh);
++		close(fd);
++		if (!written)
++			return false;
++		std::memcpy(salt, fresh, sizeof(fresh));
++		return true;
++	}
++	return false;
++}
++
++std::string syntheticSerial(uint32_t vendorId, uint32_t productId, const std::string& real)
++{
++	if (real.empty())
++		return {};
++	unsigned char salt[32];
++	if (!identitySalt(salt))
++		return {};
++	static const char app[] = "darling-lol IOUSBHostDevice serial";
++	std::vector<unsigned char> stream;
++	for (uint32_t block = 0; stream.size() < real.size(); ++block)
++	{
++		const unsigned char ids[8] = {
++			static_cast<unsigned char>(vendorId >> 8), static_cast<unsigned char>(vendorId),
++			static_cast<unsigned char>(productId >> 8), static_cast<unsigned char>(productId),
++			static_cast<unsigned char>(block >> 24), static_cast<unsigned char>(block >> 16),
++			static_cast<unsigned char>(block >> 8), static_cast<unsigned char>(block),
++		};
++		CC_SHA256_CTX ctx;
++		CC_SHA256_Init(&ctx);
++		CC_SHA256_Update(&ctx, salt, sizeof(salt));
++		CC_SHA256_Update(&ctx, app, sizeof(app));
++		CC_SHA256_Update(&ctx, ids, sizeof(ids));
++		CC_SHA256_Update(&ctx, real.data(), static_cast<CC_LONG>(real.size()));
++		unsigned char digest[CC_SHA256_DIGEST_LENGTH];
++		CC_SHA256_Final(digest, &ctx);
++		stream.insert(stream.end(), digest, digest + sizeof(digest));
++	}
++	std::memset(salt, 0, sizeof(salt));
++	return HostUSBDevices::shapeSyntheticSerial(real, stream.data(), stream.size());
++}
+diff --git a/src/HostUSBDevices.h b/src/HostUSBDevices.h
+index e1c555518b0b3282afc2c65f06f3c26dfd787bf7..e8e4e50194ae61efae21deffebca3ed3e610195a 100644
+--- a/src/HostUSBDevices.h
++++ b/src/HostUSBDevices.h
+@@ -147,6 +147,56 @@ inline uint32_t locationIdFromSysfsName(const std::string& name, uint32_t bus)
+ 	return location;
+ }
+ 
++// Builds a stand-in for a real USB serial from a pseudorandom byte stream, one
++// byte per character, so it keeps the shape a device of that model reports: a
++// serial made only of digits stays digits; one made only of hex digits stays
++// hex in the same case; otherwise digits stay digits, letters stay letters of
++// the same case, and the separators "-._: " are kept. Every other character
++// would be copied from the host as is, so a serial holding one (non-ASCII text,
++// other punctuation), or holding no letter or digit at all, gets no stand-in.
++// Returns an empty string then, and when the stream is shorter than the serial.
++inline std::string shapeSyntheticSerial(const std::string& real, const unsigned char* stream, size_t streamLen)
++{
++	if (streamLen < real.size())
++		return {};
++	bool digits = true, upperHex = true, lowerHex = true, anyAlnum = false;
++	for (unsigned char c : real)
++	{
++		bool digit = c >= '0' && c <= '9';
++		bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
++		if (!digit && !letter && (c == 0 || !std::strchr("-._: ", c)))
++			return {};
++		anyAlnum = anyAlnum || digit || letter;
++		digits = digits && digit;
++		upperHex = upperHex && (digit || (c >= 'A' && c <= 'F'));
++		lowerHex = lowerHex && (digit || (c >= 'a' && c <= 'f'));
++	}
++	if (!anyAlnum)
++		return {};
++	if (digits)
++		upperHex = lowerHex = false;
++	std::string out;
++	out.reserve(real.size());
++	for (size_t i = 0; i < real.size(); ++i)
++	{
++		unsigned char c = static_cast<unsigned char>(real[i]);
++		unsigned b = stream[i];
++		if (upperHex)
++			out.push_back("0123456789ABCDEF"[b % 16]);
++		else if (lowerHex)
++			out.push_back("0123456789abcdef"[b % 16]);
++		else if (c >= '0' && c <= '9')
++			out.push_back(static_cast<char>('0' + b % 10));
++		else if (c >= 'A' && c <= 'Z')
++			out.push_back(static_cast<char>('A' + b % 26));
++		else if (c >= 'a' && c <= 'z')
++			out.push_back(static_cast<char>('a' + b % 26));
++		else
++			out.push_back(static_cast<char>(c));
++	}
++	return out;
++}
++
+ inline std::vector<DeviceInfo> discoverFromDir(const std::string& baseDir)
+ {
+ 	std::vector<DeviceInfo> result;
+diff --git a/src/IOHIDHostIdentity.mm b/src/IOHIDHostIdentity.mm
+index f1344eba151e4ea43e869e9bceca8c2edf4a923f..afbc4243cc01e100c81a17ce5496fe57eb4656f1 100644
+--- a/src/IOHIDHostIdentity.mm
++++ b/src/IOHIDHostIdentity.mm
+@@ -19,16 +19,37 @@
+ 
+ #include "IOHIDHostIdentity.h"
+ #include "HostInputIdentity.h"
++#include "HostSerials.h"
+ #import <Foundation/NSString.h>
+ #import <Foundation/NSValue.h>
+ 
++// darling-lol: replaces the serial a device reports (its USB serial, or the unique ID of
++// its event node, which is the address of a Bluetooth device) with the per-prefix
++// stand-in, the one IOUSBHostDevice publishes for the same device. VendorID and
++// ProductID are already set. Without a stand-in the device has no serial.
++static void replaceSerial(NSMutableDictionary* props)
++{
++	NSString* real = props[@"SerialNumber"];
++	if (!real)
++		return;
++	std::string serial = syntheticSerial([props[@"VendorID"] unsignedIntValue],
++		[props[@"ProductID"] unsignedIntValue], [real UTF8String]);
++	if (serial.empty())
++		[props removeObjectForKey: @"SerialNumber"];
++	else
++		props[@"SerialNumber"] = [NSString stringWithUTF8String: serial.c_str()];
++}
++
+ void IOHIDApplyHostIdentity(NSMutableDictionary* props, const char* eventPath)
+ {
+ 	struct iokitd_usb_identity usb;
+ 
+ 	props[@"CountryCode"] = @0;
+ 	if (!iokitd_input_usb_identity(eventPath, &usb))
++	{
++		replaceSerial(props);
+ 		return;
++	}
+ 
+ 	if (usb.manufacturer[0])
+ 		props[@"Manufacturer"] = [NSString stringWithUTF8String: usb.manufacturer];
+@@ -36,6 +57,7 @@ void IOHIDApplyHostIdentity(NSMutableDictionary* props, const char* eventPath)
+ 		props[@"Product"] = [NSString stringWithUTF8String: usb.product];
+ 	if (usb.serial[0])
+ 		props[@"SerialNumber"] = [NSString stringWithUTF8String: usb.serial];
++	replaceSerial(props);
+ 	if (usb.has_version)
+ 		props[@"VersionNumber"] = @(usb.version);
+ 	if (usb.has_location)
+diff --git a/src/IOPlatformExpertDevice.mm b/src/IOPlatformExpertDevice.mm
+index e4899c168158df6527cf98ee54049fb68acc89d7..33ee99e2d140336db673a4c732bf59fee5a1bc34 100644
+--- a/src/IOPlatformExpertDevice.mm
++++ b/src/IOPlatformExpertDevice.mm
+@@ -19,6 +19,7 @@
+ 
+ #include "IOPlatformExpertDevice.h"
+ #include "PlatformIdentity.h"
++#include "HostSerials.h"
+ #import <Foundation/NSString.h>
+ #import <Foundation/NSData.h>
+ #import <Foundation/NSDictionary.h>
+@@ -142,6 +143,13 @@ void IOPlatformExpertDevice::registerSelf(ServiceRegistry* targetServiceRegistry
+ {
+ 	static IOPlatformExpertDevice* device = new IOPlatformExpertDevice;
+ 
++	// darling-lol: create the salt now, whatever devices the host has: libsystem_kernel
++	// reads it for the MAC addresses and reports none without it.
++	unsigned char salt[32];
++	if (!identitySalt(salt))
++		os_log_error(OS_LOG_DEFAULT, "iokitd: no identity salt; device serials and MAC addresses are left out");
++	memset(salt, 0, sizeof(salt));
++
+ 	targetServiceRegistry->registerService(device);
+ 	// the entry is named after the model, as the root's platform child is on Intel Macs
+ 	NSData* model = device->m_properties[@"model"];
+diff --git a/src/IOUSBHostDevice.mm b/src/IOUSBHostDevice.mm
+index 0b1f3264f9ceff2bb4bacf1c07a1dabee1b199b5..fc22b14a9b735d2df9ec1c8e74107d8243cbbf35 100644
+--- a/src/IOUSBHostDevice.mm
++++ b/src/IOUSBHostDevice.mm
+@@ -1,4 +1,5 @@
+ #include "IOUSBHostDevice.h"
++#include "HostSerials.h"
+ #import <Foundation/NSArray.h>
+ #import <Foundation/NSDictionary.h>
+ #import <Foundation/NSNumber.h>
+@@ -11,6 +12,8 @@
+ IOUSBHostDevice::IOUSBHostDevice(const HostUSBDevices::DeviceInfo& info)
+ 	: m_info(info)
+ {
++	// never the host's own serial (HostSerials.h)
++	m_info.serial = syntheticSerial(info.vendorId, info.productId, info.serial);
+ }
+ 
+ const char* IOUSBHostDevice::className() const

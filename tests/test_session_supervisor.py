@@ -737,6 +737,137 @@ class SupervisorModeTests(unittest.TestCase):
         cleanup.assert_not_called()
 
 
+class RuntimeCrashTests(unittest.TestCase):
+    """A mid-session darlingserver crash must stop the launcher instead of hanging."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.prefix = self.root / '.darling'
+        self.prefix.mkdir()
+        self.proc = self.root / 'proc'
+        self.proc.mkdir()
+        self.ns = 'pid:[4026532000]'
+        self.own_ns = 'pid:[4026531000]'
+        self.environ = b'__mldr_sockpath=%s\0' % os.fsencode(self.prefix / '.darlingserver.sock')
+
+    def start_server(self, pid=10):
+        proc = fake_process(self.proc, pid, comm='darlingserver')
+        (proc / 'cmdline').write_bytes(
+            b'/usr/local/bin/darlingserver\0' + os.fsencode(self.prefix) + b'\0')
+        (self.prefix / '.init.pid').write_text(f'{pid}\n')
+        return proc
+
+    def guest_proc(self, pid, cmdline):
+        proc = fake_process(self.proc, pid, comm='mldr', ns=self.ns, environ=self.environ)
+        (proc / 'cmdline').write_bytes(cmdline)
+        return proc
+
+    def test_dead_darlingserver_stops_stuck_loader_and_cleans_up_without_shutdown(self):
+        server = None
+        iokitd = self.guest_proc(50, b'/usr/sbin/iokitd\0')
+        polls = [0]
+        output = io.StringIO()
+        run_calls = []
+        signals = []
+
+        def sleep(_seconds):
+            nonlocal server
+            polls[0] += 1
+            if polls[0] == 1:
+                server = self.start_server(10)
+            elif polls[0] == 2 and server is not None:
+                shutil.rmtree(server)
+                server = None
+            time.sleep(0.01)
+
+        def kill(pid, signum):
+            signals.append((pid, signum))
+            if pid == 50 and iokitd.exists():
+                shutil.rmtree(iokitd)
+
+        started = time.monotonic()
+        code = supervisor.run_supervised(
+            [sys.executable, '-c', 'import time; time.sleep(30)'],
+            self.prefix, '/usr/local/bin/darling', proc_root=self.proc, poll=0,
+            run=lambda *a, **k: run_calls.append(a[0]), kill=kill, sleep=sleep,
+            out=output, own_namespace=self.own_ns, league_exit=False,
+            league_load=False)
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(code, 0)
+        self.assertLess(elapsed, 5)
+        self.assertIn('darlingserver exited unexpectedly; stopping the session', output.getvalue())
+        self.assertEqual(run_calls, [], 'cleanup must skip darling shutdown when server is already dead')
+        self.assertIn((50, signal.SIGTERM), signals)
+
+    def test_startup_before_darlingserver_appears_does_not_abort_early(self):
+        output = io.StringIO()
+        code = supervisor.run_supervised(
+            [sys.executable, '-c', 'import time; time.sleep(0.05)'],
+            self.prefix, None, proc_root=self.proc, poll=0,
+            run=lambda *_a, **_k: None, kill=lambda *_a: None,
+            sleep=lambda _s: time.sleep(0.01), out=output,
+            own_namespace=self.own_ns, league_exit=False, league_load=False)
+        self.assertEqual(code, 0)
+        self.assertNotIn('darlingserver exited unexpectedly', output.getvalue())
+
+    def test_dead_darlingserver_during_restarted_client_follow_returns_nonzero(self):
+        server = self.start_server(10)
+        restarted = self.guest_proc(
+            93,
+            b'/Applications/Riot Client.app/Contents/MacOS/RiotClientServices\0'
+            b'--restart-timestamp=514570138\0')
+        output = io.StringIO()
+
+        def sleep(_seconds):
+            if 'restarted itself' not in output.getvalue():
+                time.sleep(0.01)
+                return
+            if server.exists():
+                shutil.rmtree(server)
+
+        with mock.patch.object(supervisor, 'cleanup', return_value=[]) as cleanup:
+            code = supervisor.run_supervised(
+                ['true'], self.prefix, '/usr/local/bin/darling', proc_root=self.proc,
+                poll=0, run=lambda *_a, **_k: None, kill=lambda *_a: None,
+                sleep=sleep, out=output, own_namespace=self.own_ns,
+                runtime_at_start='stopped', league_exit=False, league_load=False)
+        self.assertEqual(code, 1)
+        self.assertIn('Riot Client restarted itself', output.getvalue())
+        self.assertIn('darlingserver exited unexpectedly', output.getvalue())
+        cleanup.assert_called_once()
+        self.assertIsNone(cleanup.call_args.args[1])
+        self.assertIn('darlingserver exited unexpectedly', cleanup.call_args.kwargs['note'])
+        self.assertTrue(restarted.exists())
+
+    def test_attached_session_stops_own_loader_without_cleaning_owned_runtime(self):
+        server = self.start_server(10)
+        polls = [0]
+        output = io.StringIO()
+
+        def sleep(_seconds):
+            polls[0] += 1
+            if polls[0] == 1 and server.exists():
+                shutil.rmtree(server)
+            time.sleep(0.01)
+
+        started = time.monotonic()
+        with mock.patch.object(supervisor, 'cleanup') as cleanup:
+            code = supervisor.run_supervised(
+                [sys.executable, '-c', 'import time; time.sleep(30)'],
+                self.prefix, '/usr/local/bin/darling', proc_root=self.proc,
+                poll=0, run=lambda *_a, **_k: None, kill=lambda *_a: None,
+                sleep=sleep, out=output, own_namespace=self.own_ns,
+                league_exit=False, league_load=False)
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(code, 0)
+        self.assertLess(elapsed, 5)
+        self.assertIn('darlingserver exited unexpectedly', output.getvalue())
+        self.assertIn('another session owns this runtime', output.getvalue())
+        cleanup.assert_not_called()
+
+
 class RiotClientRestartTests(unittest.TestCase):
     """Issue #269: a Riot Client self-update restart must not end the session."""
 
@@ -992,6 +1123,112 @@ class ManagedWindowTests(unittest.TestCase):
             return Result()
 
         self.assertIsNone(supervisor.managed_client_window(run))
+
+
+def x11_listing(window_class):
+    """A fake xprop: one window of window_class, or no window when it is None."""
+    def run(command, **_kwargs):
+        class Result:
+            stdout = ''
+        if '_NET_CLIENT_LIST' in command:
+            Result.stdout = '_NET_CLIENT_LIST(WINDOW): window id # ' + ('0x1' if window_class else '')
+        else:
+            Result.stdout = 'WM_CLASS(STRING) = "%s"' % window_class
+        return Result()
+    return run
+
+
+class WaylandWindowLockTests(unittest.TestCase):
+    """RCLOL_WAYLAND=1 client windows are seen through the shim's flock (issue #436)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.lock = Path(self.tmp.name) / 'darling-lol-wayland-windows-1.lock'
+        self.lock.write_text('')
+
+    def held_by_child(self):
+        """Hold a shared flock from another process, like a guest client with a window."""
+        child = subprocess.Popen(
+            [sys.executable, '-c', 'import fcntl, sys\n'
+             'fd = open(sys.argv[1])\nfcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)\n'
+             'print("held", flush=True)\nsys.stdin.read()', str(self.lock)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.stdin.close)
+        self.assertEqual(child.stdout.readline().strip(), 'held')
+        return child
+
+    def locks_line(self, path, kind='FLOCK', waiter=False):
+        info = os.stat(path)
+        return '1: %s%s  ADVISORY  READ  4242 %02x:%02x:%d 0 EOF\n' % (
+            '-> ' if waiter else '', kind, os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+
+    @unittest.skipUnless(Path('/proc/locks').is_file(), 'needs /proc/locks')
+    def test_a_held_lock_is_a_window_and_its_release_is_not(self):
+        self.assertIs(supervisor.wayland_client_window(self.lock), False)
+        child = self.held_by_child()
+        self.assertIs(supervisor.wayland_client_window(self.lock), True)
+        child.stdin.close()
+        child.wait()
+        self.assertIs(supervisor.wayland_client_window(self.lock), False)
+
+    def test_only_a_flock_on_this_file_counts(self):
+        other = Path(self.tmp.name) / 'other.lock'
+        other.write_text('')
+        locks = Path(self.tmp.name) / 'locks'
+        locks.write_text(self.locks_line(other) + self.locks_line(self.lock, kind='POSIX') +
+                         self.locks_line(self.lock, waiter=True))
+        self.assertIs(supervisor.wayland_client_window(self.lock, locks), False)
+        locks.write_text(self.locks_line(other) + self.locks_line(self.lock))
+        self.assertIs(supervisor.wayland_client_window(self.lock, locks), True)
+
+    def test_unreadable_state_is_unknown(self):
+        locks = Path(self.tmp.name) / 'locks'
+        locks.write_text('')
+        self.assertIsNone(supervisor.wayland_client_window(None, locks))
+        self.assertIsNone(supervisor.wayland_client_window(Path(self.tmp.name) / 'missing.lock', locks))
+        self.assertIsNone(supervisor.wayland_client_window(self.lock, Path(self.tmp.name) / 'no-locks'))
+
+    def test_either_side_with_a_window_counts(self):
+        locks = Path(self.tmp.name) / 'locks'
+        locks.write_text(self.locks_line(self.lock))
+        self.assertIs(supervisor.client_windows(x11_listing(None), self.lock, locks), True)
+        locks.write_text('')
+        self.assertIs(supervisor.client_windows(x11_listing('riot client'), self.lock, locks), True)
+        self.assertIs(supervisor.client_windows(x11_listing(None), self.lock, locks), False)
+
+    def test_an_unknown_side_without_a_window_never_stops(self):
+        locks = Path(self.tmp.name) / 'locks'
+        locks.write_text('')
+        self.assertIsNone(supervisor.client_windows(x11_listing(None), self.lock, Path(self.tmp.name) / 'no'))
+
+        def no_xprop(_command, **_kwargs):
+            raise OSError('xprop missing')
+        self.assertIsNone(supervisor.client_windows(no_xprop, self.lock, locks))
+
+    def test_without_a_lock_only_x11_is_read(self):
+        self.assertIs(supervisor.client_windows(x11_listing(None)), False)
+        self.assertIs(supervisor.client_windows(x11_listing('leagueclientux')), True)
+
+    def test_idle_stop_fires_after_the_wayland_window_closes(self):
+        locks = Path(self.tmp.name) / 'locks'
+        locks.write_text(self.locks_line(self.lock))
+        windows = supervisor.client_windows(x11_listing(None), self.lock, locks)
+        seen, since, stop = supervisor.idle_decision(False, None, 100.0, windows, False, 60)
+        self.assertEqual((seen, since, stop), (True, None, False))
+        locks.write_text('')
+        windows = supervisor.client_windows(x11_listing(None), self.lock, locks)
+        seen, since, stop = supervisor.idle_decision(seen, since, 110.0, windows, False, 60)
+        self.assertEqual((since, stop), (110.0, False))
+        self.assertTrue(supervisor.idle_decision(seen, since, 171.0, windows, False, 60)[2])
+
+    def test_main_removes_the_lock_file(self):
+        with mock.patch.object(supervisor, 'run_supervised', return_value=0) as run:
+            self.assertEqual(supervisor.main(['--prefix', self.tmp.name, '--wayland-window-lock',
+                                              str(self.lock), '--', 'true']), 0)
+        self.assertEqual(run.call_args.kwargs['wayland_lock'], self.lock)
+        self.assertFalse(self.lock.exists())
 
 
 

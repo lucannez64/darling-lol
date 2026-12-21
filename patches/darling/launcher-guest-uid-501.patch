@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:32:31 +0100
+Subject: launcher: give the guest user the account 501:20
+
+The first account of a Mac is 501 in staff. Sessions and the prefix's account files use
+these ids; Linux file ownership, darlingserver and the namespaces keep the user's own.
+
+The files are refreshed before the container starts. If one cannot be written, the start
+fails, because a session would run as an account the files do not have. The writer uses
+mkstemp, and an unreadable file no longer counts as one with no service accounts.
+
+Ported from darling-lol pull request #396.
+
+Origin: other, darling-lol pull request #396
+Forwarded: not-needed
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+Signed-off-by: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+
+diff --git a/src/startup/darling.c b/src/startup/darling.c
+index 73b0168a9affa6421b64af943e0875c36015aa1a..9bb716220b3fff0c92d605b290587dd5cc865776 100644
+--- a/src/startup/darling.c
++++ b/src/startup/darling.c
+@@ -71,6 +71,12 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ 
+ char *prefix;
+ uid_t g_originalUid, g_originalGid;
++
++// darling-lol: the first account of a Mac is 501 in staff. Only shellspawn and the guest
++// account files use these ids. Linux file ownership and darlingserver use the host's.
++#define GUEST_UID 501
++#define GUEST_GID 20
++
+ bool g_fixPermissions = false;
+ char g_workingDirectory[4096];
+ static struct launcher_ids g_invokingIds;
+@@ -1459,7 +1465,9 @@ void setupIDs(int sockfd)
+ 	// The user's own ids, in every mode. Rootless used to send 0 (the user is 0 in darlingserver's user namespace),
+ 	// so the container's programs all ran as root (launchd's domain user/0); darlingserver now runs launchd in a user
+ 	// namespace of its own that maps the user's ids, as Root mode drops to them.
+-	int ids[2] = { g_originalUid, g_originalGid };
++	// darling-lol: the account in the prefix's files, which refreshAccountFiles wrote before
++	// the container started. The guest's ids are emulated, so they need not exist on Linux.
++	int ids[2] = { GUEST_UID, GUEST_GID };
+ 
+ 	pushShellspawnCommandData(sockfd, SHELLSPAWN_SETUIDGID, ids, sizeof(ids));
+ }
+@@ -2272,8 +2280,8 @@ void writeAccountFiles(void)
+ 	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+ 	{
+ 		int n = files[i].kind == 2
+-			? formatGroup(content, sizeof(content), pw, g_originalGid)
+-			: formatPasswd(content, sizeof(content), pw, g_originalUid, g_originalGid, files[i].kind);
++			? formatGroup(content, sizeof(content), pw, GUEST_GID)
++			: formatPasswd(content, sizeof(content), pw, GUEST_UID, GUEST_GID, files[i].kind);
+ 
+ 		snprintf(path, sizeof(path), "%s%s", prefix, files[i].path);
+ 
+@@ -2301,16 +2309,24 @@ static int writeFileIfChanged(const char* path, const char* content)
+ 			return 0;
+ 	}
+ 
+-	snprintf(tmp, sizeof(tmp), "%s.darling-tmp", path);
+-	file = fopen(tmp, "w");
+-	if (!file)
++	int n = snprintf(tmp, sizeof(tmp), "%s.darling-XXXXXX", path);
++	if (n < 0 || (size_t) n >= sizeof(tmp))
+ 		return -1;
+-	if (fwrite(content, 1, len, file) != len || fclose(file) != 0)
++	int fd = mkstemp(tmp);
++	if (fd < 0)
++		return -1;
++	file = fdopen(fd, "w");
++	if (!file)
+ 	{
++		close(fd);
+ 		unlink(tmp);
+ 		return -1;
+ 	}
+-	if (rename(tmp, path) != 0)
++	size_t written = fwrite(content, 1, len, file);
++	// mkstemp gives 0600; the guest's service accounts read these files.
++	int moded = fchmod(fd, 0644);
++	int closed = fclose(file);
++	if (written != len || moded != 0 || closed != 0 || rename(tmp, path) != 0)
+ 	{
+ 		unlink(tmp);
+ 		return -1;
+@@ -2336,9 +2352,9 @@ static int keepServiceAccounts(char* content, size_t len, const char* path)
+ 	FILE* file = fopen(path, "r");
+ 
+ 	if (!file)
+-		return 0;
++		return errno == ENOENT ? 0 : -1;
+ 	got = fread(existing, 1, sizeof(existing) - 1, file);
+-	whole = !ferror(file) && fgetc(file) == EOF;
++	whole = fgetc(file) == EOF && !ferror(file);
+ 	fclose(file);
+ 	if (!whole)
+ 		return -1;
+@@ -2405,7 +2421,7 @@ void refreshAccountFiles(void)
+ 	if (!pw)
+ 	{
+ 		fprintf(stderr, "Failed to find Linux /etc/passwd entry for current user\n");
+-		return;
++		exit(EXIT_FAILURE);
+ 	}
+ 
+ 	useInvokingIds();
+@@ -2414,8 +2430,8 @@ void refreshAccountFiles(void)
+ 	{
+ 		struct stat st;
+ 		int n = files[i].kind == 2
+-			? formatGroup(content, sizeof(content), pw, g_originalGid)
+-			: formatPasswd(content, sizeof(content), pw, g_originalUid, g_originalGid, files[i].kind);
++			? formatGroup(content, sizeof(content), pw, GUEST_GID)
++			: formatPasswd(content, sizeof(content), pw, GUEST_UID, GUEST_GID, files[i].kind);
+ 
+ 		snprintf(path, sizeof(path), "%s%s", prefix, files[i].path);
+ 		if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode))
+@@ -2423,7 +2439,11 @@ void refreshAccountFiles(void)
+ 		if (n < 0 || (size_t) n >= sizeof(content) ||
+ 			keepServiceAccounts(content, sizeof(content), path) != 0 ||
+ 			writeFileIfChanged(path, content) != 0)
++		{
++			// A session would run as an account these files do not have.
+ 			fprintf(stderr, "Failed to write %s within the prefix\n", files[i].path);
++			exit(EXIT_FAILURE);
++		}
+ 	}
+ 
+ 	restoreRootIds();

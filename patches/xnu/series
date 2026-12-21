@@ -20,3 +20,5 @@ rclol-workq-park-deadline.patch
 rclol-csops-blob.patch
 rclol-bsdthread-game-hooks.patch
 rclol-hv-vmm-compat.patch
+cpuid-trace-chain-single-step.patch
+link-address-identity.patch

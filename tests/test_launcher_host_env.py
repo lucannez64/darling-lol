@@ -68,8 +68,8 @@ class WaylandWindows(HostEnvFixture):
     ASSIGNMENTS = launcher_text('  XMODIFIERS=', '  "$darling_bin" "$A"')
     GUEST_PATH = '/.darling/guest'
     BRIDGE = ('RCLOL_WAYLAND_SOCKET', 'DARLING_WAYLAND_LIBRARY', 'RCLOL_WAYLAND_ACTIVATION_TOKEN', 'RCLOL_WAYLAND_SCOPE')
-    SEEN = 'printf "%s\\n" ' + ' '.join('"${%s-unset}"' % name for name in BRIDGE + (
-        'DARLING_APPKIT_BACKEND', 'WAYLAND_DISPLAY', 'XDG_ACTIVATION_TOKEN'))
+    WANTED = ('DARLING_APPKIT_BACKEND', 'WAYLAND_DISPLAY', 'XDG_ACTIVATION_TOKEN', 'RCLOL_WAYLAND_WINDOW_LOCK')
+    SEEN = 'printf "%s\\n" ' + ' '.join('"${%s-unset}"' % name for name in BRIDGE + WANTED)
 
     def setUp(self):
         super().setUp()
@@ -95,7 +95,7 @@ class WaylandWindows(HostEnvFixture):
         base.update(env)
         result = subprocess.run([SH, str(script)], env=base, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
-        names = self.BRIDGE + ('DARLING_APPKIT_BACKEND', 'WAYLAND_DISPLAY', 'XDG_ACTIVATION_TOKEN')
+        names = self.BRIDGE + self.WANTED
         values = dict(zip(names, result.stdout.splitlines()))
         for name in self.BRIDGE:
             self.assertEqual(values[name], 'unset', name)   # the former bridge never reaches the guest
@@ -109,11 +109,14 @@ class WaylandWindows(HostEnvFixture):
 
     def test_inherited_bridge_values_do_not_survive(self):
         socket_path = self.listen(self.runtime / 'wayland-1')
-        stale = {name: 'stale' for name in self.BRIDGE}
-        for flag in ('0', '1'):
-            values, _ = self.launch(RCLOL_WAYLAND=flag, WAYLAND_DISPLAY='wayland-1',
-                                    XDG_RUNTIME_DIR=str(self.runtime), **stale)
+        stale = {name: 'stale' for name in self.BRIDGE + ('RCLOL_WAYLAND_WINDOW_LOCK',)}
+        values, _ = self.launch(RCLOL_WAYLAND='0', WAYLAND_DISPLAY='wayland-1',
+                                XDG_RUNTIME_DIR=str(self.runtime), **stale)
+        self.assertEqual(values['RCLOL_WAYLAND_WINDOW_LOCK'], 'unset')
+        values, _ = self.launch(RCLOL_WAYLAND='1', WAYLAND_DISPLAY='wayland-1',
+                                XDG_RUNTIME_DIR=str(self.runtime), **stale)
         self.assertEqual(values['WAYLAND_DISPLAY'], socket_path)
+        self.assertNotEqual(values['RCLOL_WAYLAND_WINDOW_LOCK'], 'stale')
 
     def test_flag_one_selects_the_wayland_backend_with_the_host_socket_and_token(self):
         socket_path = self.listen(self.runtime / 'wayland-1')
@@ -122,9 +125,14 @@ class WaylandWindows(HostEnvFixture):
         self.assertEqual((values['DARLING_APPKIT_BACKEND'], values['WAYLAND_DISPLAY'], values['XDG_ACTIVATION_TOKEN']),
                          ('wayland', socket_path, 'token-1'))
         self.assertEqual(stderr, 'wayland: experimental native Wayland for the game and client windows '
-                                 '(socket %s)\n' % socket_path +
-                         'wayland: the client-window idle stop cannot see Wayland windows; it is off for this session\n')
+                                 '(socket %s)\n' % socket_path)
         self.assertNotIn('token-1', stderr)
+        # The Wayland backend locks this host file while a client window is up (#436).
+        lock = Path(values['RCLOL_WAYLAND_WINDOW_LOCK'])
+        self.assertEqual(lock.parent, self.runtime)
+        self.assertRegex(lock.name, r'^darling-lol-wayland-windows-\d+\.lock$')
+        self.assertTrue(lock.is_file())
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
 
     def test_an_explicit_backend_wins(self):
         self.listen(self.runtime / 'wayland-1')
@@ -144,12 +152,32 @@ class WaylandWindows(HostEnvFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
 
-    def test_wayland_windows_turn_off_the_x11_window_idle_stop(self):
+    def test_wayland_windows_keep_the_idle_stop_through_the_window_lock(self):
         self.listen(self.runtime / 'wayland-1')
-        self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='1'), '0')
-        self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='1', RCLOL_STOP_AFTER_CLIENT_SECONDS='90'), '0')
+        # The supervisor sees Wayland client windows through the backend's lock file, so the idle
+        # stop stays on; a closed client used to keep the runtime up until `darling shutdown` (#436).
+        self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='1'), 'unset')
+        self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='1', RCLOL_STOP_AFTER_CLIENT_SECONDS='90'), '90')
         self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='0'), 'unset')
         self.assertEqual(self.idle_stop_seconds(RCLOL_WAYLAND='game', RCLOL_STOP_AFTER_CLIENT_SECONDS='90'), '90')
+
+    def test_no_lock_file_turns_off_the_idle_stop(self):
+        # An absolute WAYLAND_DISPLAY works without XDG_RUNTIME_DIR, but then there is nowhere for the lock.
+        socket_path = self.listen(self.runtime / 'wayland-1')
+        script = Path(self.tmp.name) / 'wayland no lock.sh'
+        script.write_text('set -eu\nguest_path=' + self.GUEST_PATH + '\n' + self.BLOCK +
+                          'printf "%s|%s\\n" "${RCLOL_STOP_AFTER_CLIENT_SECONDS-unset}" "$wayland_window_lock"\n')
+        result = subprocess.run([SH, str(script)], env={'PATH': str(self.bin), 'HOME': str(self.home),
+                                                        'RCLOL_WAYLAND': '1', 'WAYLAND_DISPLAY': socket_path},
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '0|')
+        self.assertIn('wayland: no window lock file in XDG_RUNTIME_DIR; the client-window idle stop is off',
+                      result.stderr)
+
+    def test_supervisor_gets_the_same_window_lock(self):
+        supervisor = launcher_text('exec python3 "$runner_dir/session-supervisor.py"', ' -- \\\n')
+        self.assertIn('${wayland_window_lock:+--wayland-window-lock "$wayland_window_lock"}', supervisor)
 
     def test_the_former_game_scope_stays_on_x11_and_says_why(self):
         self.listen(self.runtime / 'wayland-1')
@@ -485,6 +513,90 @@ class ToolboxNvidia(HostEnvFixture):
         self.stage = ''
         values = self.launch()
         self.assertEqual(values['__EGL_VENDOR_LIBRARY_FILENAMES'], 'unset')
+class DenyImages(HostEnvFixture):
+    """The loader deny list is set only where a bundled SDK is certain to fail on the host.
+
+    Intel MKL, bundled in the Krisp voice SDK, identifies the CPU with cpuid. Under the
+    compat identity an AMD host contradicts it, MKL refuses the CPU and the SDK is used
+    anyway, which aborts the Riot Client in champ select (issue #443). The Voicemod SDK runs
+    AVX2 instructions unconditionally, so on a host without AVX2 the Riot Client dies with
+    SIGILL when Play is clicked (issue #447). Refusing a load is only correct where that
+    failure is certain, so a host that can run the SDK must not be affected.
+    """
+
+    BLOCK = launcher_text('rclol_host_cpu_vendor() {', '# True when the host has a DRM card')
+    TAIL = 'printf "%s\\n" "${RCLOL_DENY_IMAGES-unset}"'
+
+    AVX2 = 'fpu sse sse2 avx f16c fma avx2 bmi2'
+    NO_AVX2 = 'fpu sse sse2 avx f16c'
+
+    def exported(self, vendor, profile='compat', preset=None, flags=None):
+        cpuinfo = Path(self.tmp.name) / 'cpuinfo'
+        text = 'processor\t: 0\nvendor_id\t: %s\n' % vendor
+        if flags is not None:
+            text += 'flags\t\t: %s\n' % flags
+        # A second CPU with different flags must not change the answer: only the first
+        # flags line is read, like the vendor.
+        text += 'processor\t: 1\nvendor_id\t: %s\nflags\t\t: %s\n' % (vendor, self.AVX2)
+        cpuinfo.write_text(text)
+        extra = {'profile': profile, 'RCLOL_CPUINFO': str(cpuinfo)}
+        if preset is not None:
+            extra['RCLOL_DENY_IMAGES'] = preset
+        return self.run_block(self.BLOCK, self.TAIL, **extra)
+
+    def test_set_for_amd_under_the_compat_identity(self):
+        self.assertEqual(self.exported('AuthenticAMD'), 'libkrisp-audio-sdk')
+
+    def test_not_set_for_intel_where_the_sdk_works(self):
+        self.assertEqual(self.exported('GenuineIntel'), 'unset')
+
+    def test_set_under_the_host_identity_too(self):
+        # macOS never shipped on AMD, so the bundled MKL has no non-Intel path under either
+        # profile: refusing the load must not depend on which identity is presented.
+        self.assertEqual(self.exported('AuthenticAMD', profile='host'), 'libkrisp-audio-sdk')
+
+    def test_appends_to_an_existing_list(self):
+        self.assertEqual(self.exported('AuthenticAMD', preset='other-lib'),
+                         'other-lib:libkrisp-audio-sdk')
+
+    def test_voicemod_denied_without_avx2(self):
+        # Ivy Bridge, the host of issue #447: AVX but no AVX2.
+        self.assertEqual(self.exported('GenuineIntel', flags=self.NO_AVX2), 'libVoicemodUSDK')
+
+    def test_voicemod_kept_with_avx2(self):
+        self.assertEqual(self.exported('GenuineIntel', flags=self.AVX2), 'unset')
+
+    def test_avx2_is_matched_as_a_whole_flag(self):
+        # avx2 must be its own word; avx512 or a vendor flag that contains it does not count.
+        self.assertEqual(self.exported('GenuineIntel', flags='avx avx512f xavx2x'),
+                         'libVoicemodUSDK')
+
+    def test_voicemod_denied_under_the_host_identity_too(self):
+        # The missing instructions are a hardware limit, whichever identity is presented.
+        self.assertEqual(self.exported('GenuineIntel', profile='host', flags=self.NO_AVX2),
+                         'libVoicemodUSDK')
+
+    def test_both_images_denied_on_an_amd_host_without_avx2(self):
+        # An AMD FX or Phenom host hits both failures.
+        self.assertEqual(self.exported('AuthenticAMD', flags=self.NO_AVX2),
+                         'libkrisp-audio-sdk:libVoicemodUSDK')
+
+    def test_voicemod_appends_to_an_existing_list(self):
+        self.assertEqual(self.exported('GenuineIntel', preset='other-lib', flags=self.NO_AVX2),
+                         'other-lib:libVoicemodUSDK')
+
+    def test_cpuinfo_without_flags_stays_silent(self):
+        cpuinfo = Path(self.tmp.name) / 'cpuinfo'
+        cpuinfo.write_text('processor\t: 0\nvendor_id\t: GenuineIntel\n')
+        self.assertEqual(self.run_block(self.BLOCK, self.TAIL,
+                                        profile='compat', RCLOL_CPUINFO=str(cpuinfo)), 'unset')
+
+    def test_missing_cpuinfo_stays_silent(self):
+        missing = str(Path(self.tmp.name) / 'absent')
+        self.assertEqual(self.run_block(self.BLOCK, self.TAIL,
+                                        profile='compat', RCLOL_CPUINFO=missing), 'unset')
+
+
 class ShaderCacheDirectories(HostEnvFixture):
     """Host shader caches: the guest $HOME (/Users/<user>) does not exist on the host."""
 
@@ -524,3 +636,112 @@ class ShaderCacheDirectories(HostEnvFixture):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DesktopSessionReport(HostEnvFixture):
+    """The launcher's one-line session report and its GNOME/Xwayland notes."""
+    BLOCK = launcher_text('session_desktop=${XDG_CURRENT_DESKTOP:-unknown}',
+                          '# Experimental native Wayland')
+
+    def report(self, **env):
+        script = Path(self.tmp.name) / 'session.sh'
+        script.write_text('set -eu\n' + self.BLOCK)
+        base = {'PATH': str(self.bin), 'HOME': str(self.home)}
+        base.update(env)
+        result = subprocess.run([SH, str(script)], env=base,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stderr
+
+    def test_the_session_line_names_the_desktop_and_the_session_type(self):
+        self.assertEqual(
+            self.report(XDG_CURRENT_DESKTOP='GNOME', XDG_SESSION_TYPE='wayland', DISPLAY=':0'),
+            'session: GNOME (wayland)\n')
+        self.assertEqual(
+            self.report(XDG_CURRENT_DESKTOP='KDE', XDG_SESSION_TYPE='x11', DISPLAY=':0'),
+            'session: KDE (x11)\n')
+
+    def test_an_unknown_session_still_reports_one_line(self):
+        self.assertEqual(self.report(DISPLAY=':0'), 'session: unknown (unknown)\n')
+
+    def test_a_wayland_session_without_xwayland_warns_once(self):
+        stderr = self.report(XDG_CURRENT_DESKTOP='GNOME', XDG_SESSION_TYPE='wayland')
+        self.assertIn('Wayland session without DISPLAY', stderr)
+        self.assertIn('Xwayland', stderr)
+
+    def test_the_xwayland_warning_is_silent_with_a_display_or_native_client_windows(self):
+        with_display = self.report(XDG_CURRENT_DESKTOP='GNOME', XDG_SESSION_TYPE='wayland',
+                                   DISPLAY=':0')
+        self.assertNotIn('without DISPLAY', with_display)
+        # RCLOL_WAYLAND=1 puts the client windows on the compositor, so a
+        # missing X11 display is the expected state, not a problem.
+        native = self.report(XDG_CURRENT_DESKTOP='GNOME', XDG_SESSION_TYPE='wayland',
+                             RCLOL_WAYLAND='1')
+        self.assertNotIn('without DISPLAY', native)
+
+    def test_gnome_gets_the_mutter_focus_and_tearing_note_only_for_full_wayland(self):
+        full = self.report(XDG_CURRENT_DESKTOP='ubuntu:GNOME', XDG_SESSION_TYPE='wayland',
+                           DISPLAY=':0', RCLOL_WAYLAND='1')
+        self.assertIn('cannot take focus', full)
+        self.assertIn('RCLOL_WAYLAND=0', full)
+
+        for mode in ('game', '0'):
+            with self.subTest(mode=mode):
+                quiet = self.report(XDG_CURRENT_DESKTOP='GNOME', XDG_SESSION_TYPE='wayland',
+                                    DISPLAY=':0', RCLOL_WAYLAND=mode)
+                self.assertNotIn('cannot take focus', quiet)
+
+    def test_other_desktops_never_get_the_gnome_note(self):
+        stderr = self.report(XDG_CURRENT_DESKTOP='KDE', XDG_SESSION_TYPE='wayland',
+                             DISPLAY=':0', RCLOL_WAYLAND='1')
+        self.assertEqual(stderr, 'session: KDE (wayland)\n')
+
+
+class ClientRefreshCap(HostEnvFixture):
+    """High-refresh displays cap RCLOL_CLIENT_REFRESH_HZ at 60 Hz unless overridden."""
+    BLOCK = launcher_text(
+        '# --- darling-lol perf: scheduling & driver latency hints ---',
+        '# Vulkan WSI & Mesa optimizations',
+    )
+    # Inspect from a child shell so the test verifies export, not just shell assignment.
+    SEEN = SH + ' -c \'printf "%s:%s\\n" "${RCLOL_REFRESH_HZ-unset}" "${RCLOL_CLIENT_REFRESH_HZ-unset}"\''
+
+    def stub_xrandr(self, rate):
+        self.stub('xrandr', (
+            'cat <<\'EOF\'\n'
+            'Screen 0: minimum 320 x 200, current 2560 x 1440, maximum 16384 x 16384\n'
+            f'DP-1 connected primary 2560x1440+0+0\n'
+            f'   2560x1440     {rate}*+  144.00   60.00\n'
+            'EOF'
+        ))
+
+    def probe(self, **extra):
+        return self.run_block(self.BLOCK, self.SEEN, **extra)
+
+    def test_high_refresh_display_caps_clients_at_60_and_keeps_game_rate(self):
+        self.stub_xrandr('165.00')
+        self.assertEqual(self.probe(), '165:60')
+
+    def test_sixty_hz_or_lower_leaves_client_rate_unset(self):
+        for rate, expected in (('60.00', '60:unset'), ('50.00', '50:unset')):
+            with self.subTest(rate=rate):
+                self.stub_xrandr(rate)
+                self.assertEqual(self.probe(), expected)
+
+    def test_explicit_refresh_hz_above_60_also_caps_clients_at_60(self):
+        self.assertEqual(self.probe(RCLOL_REFRESH_HZ='144'), '144:60')
+
+    def test_explicit_client_refresh_hz_is_preserved(self):
+        self.stub_xrandr('165.00')
+        for value in ('30', '165'):
+            with self.subTest(value=value):
+                self.assertEqual(self.probe(RCLOL_CLIENT_REFRESH_HZ=value), f'165:{value}')
+
+    def test_explicit_empty_client_refresh_hz_opts_out_of_cap(self):
+        self.stub_xrandr('165.00')
+        self.assertEqual(self.probe(RCLOL_CLIENT_REFRESH_HZ=''), '165:')
+
+    def test_invalid_or_out_of_range_refresh_hz_does_not_fail(self):
+        for bad in ('abc', '1001', '99999999999999999999'):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.probe(RCLOL_REFRESH_HZ=bad), f'{bad}:unset')
