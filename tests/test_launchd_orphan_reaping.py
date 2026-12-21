@@ -1,102 +1,102 @@
-"""Run the patched launchd reaper against tracked and orphaned child fixtures."""
+"""Run launchd's orphan reaper against tracked and orphaned child fixtures.
+
+Children whose parent dies are reparented to the guest launchd, which only reaped PIDs it has a
+job record for, so leftover client processes stayed zombies until shutdown. darling-lol reaped
+them on a timer (jobmgr_reap_orphaned_children). #412: upstream darling (ecc27af9) has
+jobmgr_reap_orphans in src/launchd/src/core.c: waitid(WNOWAIT) peeks at each exited child, a
+tracked one is left for job_reap(), and the reaper runs on a 5 second timer and after every job
+reap. This compiles that function against fixtures.
+"""
 from pathlib import Path
+import re
 import shutil
+import sys
 import unittest
 
-import test_runtime_compatibility as sources
-import sys
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+import test_runtime_compatibility as sources  # noqa: E402
+from patch_sources import patched_text  # noqa: E402
+
+
+def core():
+    return patched_text('darling', 'src/launchd/src/core.c')
 
 
 @unittest.skipUnless(shutil.which('cc'), 'C compiler required')
 class OrphanReapingTests(unittest.TestCase):
     run_c = sources.CompatibilityChecks.run_c
 
-    def test_only_untracked_zombie_children_are_reaped(self):
-        patch = patch_file('darling').read_text()
-        section = patch.split('diff --git a/src/launchd/src/core.c ', 1)[1]
-        added = '\n'.join(line[1:] for line in section.splitlines()
-                          if line.startswith('+') and not line.startswith('+++'))
-        reaper = sources.function(added.replace('void\njobmgr_reap_orphaned_children',
-                                                'void jobmgr_reap_orphaned_children'),
-                                 'jobmgr_reap_orphaned_children')
+    def test_untracked_exited_children_are_reaped(self):
+        text = core()
+        start = text.index('void\njobmgr_reap_orphans(void)')
+        reaper = sources.function(text[start:].replace('void\njobmgr_reap_orphans', 'void jobmgr_reap_orphans', 1),
+                                  'jobmgr_reap_orphans')
         self.run_c(r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <errno.h>
 typedef int pid_t;
-typedef struct { int unused; } DIR;
-struct dirent { char d_name[16]; };
-struct proc_bsdshortinfo { int pbsi_ppid, pbsi_status; };
-struct job { int pid; bool anonymous; };
-struct manager {
-    struct job *job;
-    struct manager *child;
-};
+typedef struct { pid_t si_pid; } siginfo_t;
+typedef int idtype_t;
+#define P_ALL 0
+#define WEXITED 4
+#define WNOHANG 1
+#define WNOWAIT 0x1000000
+struct job { int pid; };
+struct manager { struct job *job; };
 typedef struct manager *jobmgr_t;
 typedef struct job *job_t;
-#define SZOMB 5
-#define PROC_PIDT_SHORTBSDINFO 1
-#define PROC_PIDT_SHORTBSDINFO_SIZE sizeof(struct proc_bsdshortinfo)
-#define WNOHANG 1
-#define LOG_DEBUG 1
-#define jobmgr_log(...) ((void)0)
 static jobmgr_t root_jobmgr;
-static unsigned cursor, waited;
-static DIR directory;
-static DIR *opendir(const char *path) {
-    assert(!strcmp(path, "/proc")); cursor = 0; return &directory;
+static pid_t exited[8];
+static int count;
+static unsigned reaped;
+static int waitid(idtype_t type, int id, siginfo_t *info, int options) {
+    assert(type == P_ALL && id == 0 && options == (WEXITED | WNOHANG | WNOWAIT));
+    info->si_pid = count ? exited[0] : 0;  /* WNOWAIT: the child stays waitable */
+    return 0;
 }
-static struct dirent *readdir(DIR *dir) {
-    static struct dirent entry;
-    assert(dir == &directory);
-    if (++cursor > 6) return NULL;
-    snprintf(entry.d_name, sizeof(entry.d_name), "%u", cursor);
-    return &entry;
-}
-static int closedir(DIR *dir) { assert(dir == &directory); return 0; }
-static pid_t getpid(void) { return 100; }
-static int proc_pidinfo(pid_t pid, int flavor, int arg, void *buffer, size_t size) {
-    struct proc_bsdshortinfo *info = buffer;
-    (void)flavor; (void)arg; assert(size == sizeof(*info));
-    info->pbsi_ppid = pid == 5 ? 200 : 100;
-    info->pbsi_status = pid == 6 ? 1 : SZOMB;
-    return sizeof(*info);
-}
-static job_t jobmgr_find_by_pid(jobmgr_t manager, pid_t pid, bool create) {
-    assert(!create);
-    return manager->job && manager->job->pid == pid ? manager->job : NULL;
+static pid_t waitpid(pid_t pid, int *status, int options) {
+    assert(status == NULL && options == WNOHANG);
+    for (int i = 0; i < count; i++) {
+        if (exited[i] == pid) {
+            for (int j = i; j + 1 < count; j++) exited[j] = exited[j + 1];
+            count--;
+            reaped |= 1u << pid;
+            return pid;
+        }
+    }
+    return 0;
 }
 static job_t jobmgr_find_by_pid_deep(jobmgr_t manager, pid_t pid, bool anon_okay) {
-    job_t job = jobmgr_find_by_pid(manager, pid, false);
-    if (job && (!job->anonymous || anon_okay)) return job;
-    return manager->child ? jobmgr_find_by_pid_deep(manager->child, pid, anon_okay) : NULL;
-}
-static pid_t waitpid(pid_t pid, int *status, int flags) {
-    assert(flags == WNOHANG); *status = 0; waited |= 1u << pid; return pid;
+    (void)anon_okay;
+    return manager->job && manager->job->pid == pid ? manager->job : NULL;
 }
 ''' + reaper + r'''
 int main(void) {
-    struct job root_job = {1, false}, session_job = {2, false}, anonymous_job = {3, true};
-    struct manager nested = {&anonymous_job, NULL};
-    struct manager session = {&session_job, &nested};
-    struct manager root = {&root_job, &session};
+    struct job tracked = {2};
+    struct manager root = {&tracked};
     root_jobmgr = &root;
-    jobmgr_reap_orphaned_children();
-    /* Root, session and anonymous jobs retain their wait status. Only PID 4
-     * is an untracked zombie child; PID 5 has another parent, PID 6 is alive. */
-    assert(waited == (1u << 4));
-    root_jobmgr = NULL;
-    jobmgr_reap_orphaned_children();
-    assert(waited == (1u << 4));
+    /* untracked zombies are all reaped */
+    exited[0] = 4; exited[1] = 5; count = 2;
+    jobmgr_reap_orphans();
+    assert(reaped == ((1u << 4) | (1u << 5)) && count == 0);
+    /* a tracked child keeps its status for job_reap(), which runs the reaper again afterwards */
+    reaped = 0; exited[0] = 2; exited[1] = 6; count = 2;
+    jobmgr_reap_orphans();
+    assert(reaped == 0 && count == 2);
+    waitpid(2, NULL, WNOHANG); reaped = 0; /* job_reap() */
+    jobmgr_reap_orphans();
+    assert(reaped == (1u << 6) && count == 0);
+    return 0;
 }
 ''')
+
+    def test_reaper_runs_on_a_timer_and_after_each_job_reap(self):
+        text = core()
+        self.assertRegex(text, r'kevent_mod\(\(uintptr_t\)&orphan_reap_timer, EVFILT_TIMER, EV_ADD, NOTE_SECONDS, 5, jmr\)')
+        self.assertRegex(text, r'kev->ident == \(uintptr_t\)&orphan_reap_timer\) \{\s*jobmgr_reap_orphans\(\);')
+        self.assertRegex(text, r'Job was implicitly reaped by the kernel\."\);\s*\}\s*#ifdef DARLING\s*jobmgr_reap_orphans\(\);')
+        self.assertIsNone(re.search(r'\bjobmgr_reap_orphaned_children\b', text))
 
 
 if __name__ == '__main__':

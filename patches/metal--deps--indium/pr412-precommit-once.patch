@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:42:56 +0100
+Subject: perf(metal): prepare each texture once per command buffer
+
+commit() calls precommit() for every use of a texture by every encoder. A
+CAMetalDrawable's precommit() records a blit of its whole image, plus the
+hand-over from OpenGL for a DMA-BUF, and a view forwards to the texture
+it was made from. A command buffer that samples, renders to and blits
+into one drawable, directly or through views, recorded that blit once per
+use. Each texture is now prepared once per command buffer, keyed by the
+texture its views come from.
+
+darling-lol carried this before the ecc27af9 rebase.
+
+Origin: darling-lol tests/test_indium_drawable_precommit.py
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/src/indium/command-buffer.cpp b/src/indium/command-buffer.cpp
+index 8eb51ee8c928ff9244650116e3181e1d42ea9a8b..666293414a820bc3edc847d61a5ce104ad0a0f98 100644
+--- a/src/indium/command-buffer.cpp
++++ b/src/indium/command-buffer.cpp
+@@ -265,35 +265,46 @@ void Indium::PrivateCommandBuffer::commit() {
+ 
+ 		_committed = true;
+ 
++		// darling-lol: each texture is prepared once per command buffer. A CAMetalDrawable's precommit() records a blit
++		// of its whole image (and, for a DMA-BUF, the hand-over from OpenGL), and a view forwards to the texture it was
++		// made from, so a command buffer that samples, renders to and blits into one drawable, directly or through
++		// views, would record that blit once for every use.
++		std::vector<std::shared_ptr<Texture>> preparedTextures;
++		const auto precommitTexture = [&](const std::shared_ptr<Texture>& texture) {
++			auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture);
++			if (!privateTexture) {
++				return;
++			}
++			auto root = texture;
++			while (auto parent = root->parentTexture()) {
++				root = parent;
++			}
++			if (std::find(preparedTextures.begin(), preparedTextures.end(), root) != preparedTextures.end()) {
++				return;
++			}
++			preparedTextures.push_back(root);
++			privateTexture->precommit(shared_from_this());
++		};
++
+ 		for (const auto& encoder: _commandEncoders) {
+ 			if (auto renderEncoder = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(encoder)) {
+ 				for (const auto& texture: renderEncoder->readOnlyTextures()) {
+-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
+-						privateTexture->precommit(shared_from_this());
+-					}
++					precommitTexture(texture);
+ 				}
+ 				for (const auto& texture: renderEncoder->readWriteTextures()) {
+-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
+-						privateTexture->precommit(shared_from_this());
+-					}
++					precommitTexture(texture);
+ 				}
+ 			} else if (auto blitEncoder = std::dynamic_pointer_cast<PrivateBlitCommandEncoder>(encoder)) {
+ 				for (const auto& texture: blitEncoder->readOnlyTextures()) {
+-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
+-						privateTexture->precommit(shared_from_this());
+-					}
++					precommitTexture(texture);
+ 				}
+ 				for (const auto& texture: blitEncoder->readWriteTextures()) {
+-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
+-						privateTexture->precommit(shared_from_this());
+-					}
++					precommitTexture(texture);
+ 				}
+ 			} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
+ 				// a drawable that a kernel wrote has the same work to do as one that was rendered to
+ 				for (const auto& texture: computeEncoder->usedTextures()) {
+-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
+-						privateTexture->precommit(shared_from_this());
+-					}
++					precommitTexture(texture);
+ 				}
+ 			}
+ 

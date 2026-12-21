@@ -28,8 +28,21 @@ def function(source, name):
 @unittest.skipUnless(shutil.which('cc') and shutil.which('patch'), 'C compiler and patch required')
 class CompatibilityChecks(unittest.TestCase):
     def patched(self, name, path):
-        component = next(c for c in json.loads((ROOT / 'upstream/manifest.json').read_text())['components']
-                         if combined_path(c) == 'patches/' + name + '.patch')
+        components = json.loads((ROOT / 'upstream/manifest.json').read_text())['components']
+        component = next((c for c in components if combined_path(c) == 'patches/' + name + '.patch'), None)
+        if component is None:
+            # #412: a component whose queue upstream absorbed left the manifest; read the
+            # file at the submodule revision the pinned superproject records.
+            darling = next(c for c in components if c['path'] == '.')
+            top = ROOT / 'build/darling-src'
+            if not (top / '.git').exists():
+                self.skipTest('prepared Darling sources required')
+            entry = subprocess.check_output(['git', '-C', str(top), 'ls-tree', darling['revision'],
+                                             'src/external/' + name], text=True).split()
+            if not entry:
+                raise KeyError(name)
+            return subprocess.check_output(['git', '-C', str(top / 'src/external' / name), 'show',
+                                            entry[2] + ':' + path]).decode()
         repo = ROOT / 'build/darling-src' / component['path']
         if not (repo / '.git').exists():
             self.skipTest('prepared Darling sources required')
@@ -74,16 +87,28 @@ class CompatibilityChecks(unittest.TestCase):
 #include <stdlib.h>
 #include <assert.h>
 typedef int kern_return_t;
-typedef void *task_t;
 typedef unsigned task_exc_guard_behavior_t;
-#define KERN_NOT_SUPPORTED 46
+struct task { task_exc_guard_behavior_t task_exc_guard; };
+typedef struct task *task_t;
+#define TASK_NULL ((task_t) 0)
+#define KERN_SUCCESS 0
+#define KERN_INVALID_ARGUMENT 4
+#define KERN_FAILURE 5
+#define KERN_INVALID_TASK 16
+#define KERN_INVALID_VALUE 18
+#define TASK_EXC_GUARD_ALL 0xffu
 #define dtape_stub_unsafe(...) abort()
 ''' + ''.join(bodies) + '''
 int main(void) {
+    /* #412: upstream darlingserver keeps the guard behaviour and answers the footprint limit
+     * as XNU without CONFIG_MEMORYSTATUS (a failed MIG reply carries no out values). */
+    struct task task = {0};
     int old = 123;
-    assert(task_set_exc_guard_behavior(NULL, 0) == KERN_NOT_SUPPORTED);
-    assert(task_set_phys_footprint_limit(NULL, 100, &old) == KERN_NOT_SUPPORTED && old == 0);
-    assert(task_set_phys_footprint_limit(NULL, 100, NULL) == KERN_NOT_SUPPORTED);
+    assert(task_set_exc_guard_behavior(NULL, 0) == KERN_INVALID_TASK);
+    assert(task_set_exc_guard_behavior(&task, 0x100) == KERN_INVALID_VALUE && task.task_exc_guard == 0);
+    assert(task_set_exc_guard_behavior(&task, 0x11) == KERN_SUCCESS && task.task_exc_guard == 0x11);
+    assert(task_set_phys_footprint_limit(&task, 100, &old) == KERN_FAILURE);
+    assert(task_set_phys_footprint_limit(NULL, 100, NULL) == KERN_FAILURE);
     uint32_t debugger = 123;
     assert(PE_i_can_has_debugger(&debugger) == 0 && debugger == 0);
     assert(PE_i_can_has_debugger(NULL) == 0);
@@ -113,14 +138,19 @@ static int sys_kill(int a, int b, int c) { ++calls; return 0; }
 static int dserver_rpc_ptrace_sigexc(int a, bool b) { ++calls; return 0; }
 static int dserver_rpc_tid_for_thread(void *a, int *b) { ++calls; *b = 1; return 0; }
 static int dserver_rpc_ptrace_thupdate(int a, int b) { ++calls; return 0; }
-/* ptrace.c includes csops.h; the extracted body keeps the call, not the include. */
-static int dc_cs_target_allows_debug(int pid) { (void)pid; return 1; }
+/* #412: upstream xnu 31198b9c implements PT_ATTACH and records PT_DENY_ATTACH in darlingserver;
+ * the extracted body keeps calls to ptrace.c's own static helpers. */
+static int dserver_rpc_cs_deny_attach(void) { ++calls; return 0; }
+static void tracee_add(int pid) { (void)pid; }
+static void tracee_remove(int pid) { (void)pid; }
+static void resume_stopped_at_start(int pid) { (void)pid; }
+static long ptrace_continue(int pid, void* addr, int data) { (void)pid; (void)addr; (void)data; ++calls; return 0; }
 ''' + header + function(source, 'sys_ptrace') + '''
 int main(void) {
     for (int i = 0; i < 1000; ++i) assert(sys_ptrace(0x7fffffff, 0, NULL, 0) == -EINVAL);
     assert(calls == 0);
-    assert(sys_ptrace(XNU_PT_ATTACH, 0, NULL, 0) == -ENOSYS && calls == 0);
-    assert(sys_ptrace(XNU_PT_DENY_ATTACH, 0, NULL, 0) == 0 && calls == 0);
-    assert(sys_ptrace(XNU_PT_PTRACE_ME, 0, NULL, 0) == 0 && calls == 1);
+    assert(sys_ptrace(XNU_PT_DENY_ATTACH, 0, NULL, 0) == 0 && calls == 1);
+    assert(sys_ptrace(XNU_PT_PTRACE_ME, 0, NULL, 0) == 0 && calls == 2);
+    assert(sys_ptrace(XNU_PT_ATTACH, 5, NULL, 0) == 0 && calls > 2);
 }
 ''')

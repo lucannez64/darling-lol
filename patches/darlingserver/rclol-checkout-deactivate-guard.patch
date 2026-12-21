@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:23:57 +0100
+Subject: checkout: a mismatched call cannot take the server down
+
+Thread::deactivateCall throws when the dying thread was interrupted for a
+signal with another call saved. Checkout called it unguarded, so the
+exception escaped processCall and aborted darlingserver; log it instead.
+
+Origin: other, darling-lol checkout thread release (pre-#412 darlingserver.patch)
+Forwarded: no
+
+diff --git a/src/call.cpp b/src/call.cpp
+index 503c32ffe376dc4cac8aa8fbf50021e5ccfad99a..72968e31902645e2d822e906e2fddedbc49ed86f 100644
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -485,7 +485,13 @@ void DarlingServer::Call::Checkout::processCall() {
+ 		// normally performed by Thread::pushCallReply before replying directly.
+ 		auto self = shared_from_this();
+ 		if (auto thread = _thread.lock()) {
+-			thread->deactivateCall(self);
++			// darling-lol: deactivateCall throws when the thread was interrupted for a signal with
++			// another call saved; a dying thread's bookkeeping must not take the server down.
++			try {
++				thread->deactivateCall(self);
++			} catch (const std::exception& e) {
++				callLog.warning() << "Checkout: could not deactivate the dying thread's call: " << e.what() << callLog.endLog;
++			}
+ 		}
+ 		_thread.reset();
+ 		_sendReply(code);

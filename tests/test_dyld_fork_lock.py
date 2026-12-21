@@ -10,20 +10,18 @@ give the child a fresh mutex at the forking thread's depth. Backport of
 upstream darling-dyld 6c8ddff.
 """
 from pathlib import Path
+import sys
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / 'patches/dyld.patch'
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from patch_sources import patched_text  # noqa: E402
+
 
 
 def new_side(path):
-    """Context and added lines of `path`'s section in the dyld patch."""
-    sections = PATCH.read_text().split('diff --git ')
-    matches = [s for s in sections if s.startswith(f'a/{path} b/{path}\n')]
-    if len(matches) != 1:
-        raise AssertionError(f'expected one {path} section in the patch, found {len(matches)}')
-    return '\n'.join(line[1:] for line in matches[0].splitlines()
-                     if line[:1] in (' ', '+') and not line.startswith('+++'))
+    """`path` as built. #412: upstream carries this dyld change, so darling-lol no longer patches it
+    and the file is read at the submodule revision the pinned Darling superproject records."""
+    return patched_text('dyld', path)
 
 
 class DyldForkLockTests(unittest.TestCase):

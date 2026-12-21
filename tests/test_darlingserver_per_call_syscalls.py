@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import patch_file, patched_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,29 +29,34 @@ def patched(path):
 
 
 class MainLoopTests(unittest.TestCase):
+    # #412: upstream darlingserver aca01f82 does the same with its own _wakeupArmed member
+    # (src/server.cpp): the eventfd is read only once it fired, and its one-shot registration
+    # changes only with _canWrite. The pre-#412 "stays armed while replies are queued" condition
+    # is gone: in the epoll loop a full socket wakes the loop through the listener's
+    # EPOLLOUT|EPOLLET registration, and MessageQueue::pushAndSend signals the eventfd for the
+    # replies it could not send; the io_uring loop retries sends with ringTagSendRetry.
     def setUp(self):
-        self.loop = patched('src/server.cpp')
+        self.loop = patched_text('darlingserver', 'src/server.cpp')
 
     def test_eventfd_is_read_only_after_it_fired(self):
-        self.assertRegex(self.loop, r'if \(wakeupFired\) \{\s*wakeupFired = false;\s*'
-                                    r'eventfd_t value;\s*eventfd_read\(_wakeupFD, &value\);')
-        # both message loops (epoll and io_uring) read it, and each only after it fired
-        guarded = re.findall(r'if \(wakeupFired\) \{\s*wakeupFired = false;\s*eventfd_t value;\s*'
+        guarded = re.findall(r'if \(!_wakeupArmed\) \{\s*(?:_wakeupArmed = true;\s*)?eventfd_t value;\s*'
                              r'eventfd_read\(_wakeupFD, &value\);', self.loop)
+        # both message loops (epoll and io_uring) read it, and each only after it fired
+        self.assertEqual(len(guarded), 2)
         self.assertEqual(self.loop.count('eventfd_read(_wakeupFD'), len(guarded))
 
     def test_epoll_registration_changes_only_when_the_wanted_state_does(self):
-        self.assertRegex(self.loop, r'if \(wantWakeup != wakeupArmed\) \{\s*'
+        self.assertRegex(self.loop, r'if \(_wakeupArmed != _canWrite\) \{[^}]*'
                                     r'if \(epoll_ctl\(_epollFD, EPOLL_CTL_MOD, _wakeupFD, &settings\) < 0\)')
-        self.assertIn('wakeupArmed = wantWakeup;', self.loop)
+        self.assertIn('_wakeupArmed = _canWrite;', self.loop)
 
     def test_a_fired_wakeup_is_recorded_as_disarmed(self):
         # One-shot: the kernel disarms it when it fires, so the loop must re-arm it.
-        self.assertRegex(self.loop, r'event->data\.ptr == &_wakeupFD\) \{[^}]*'
-                                    r'wakeupArmed = false;\s*wakeupFired = true;')
+        self.assertRegex(self.loop, r'event->data\.ptr == &_wakeupFD\) \{[^}]*_wakeupArmed = false;')
 
-    def test_the_wakeup_stays_wanted_while_replies_are_queued(self):
-        self.assertIn('bool wantWakeup = _canWrite || !_outbox.empty();', self.loop)
+    def test_a_full_socket_wakes_the_epoll_loop(self):
+        self.assertIn('settings.events = EPOLLIN | EPOLLOUT | EPOLLET;', self.loop)
+        self.assertIn('_canWrite = _outbox.sendMany(_listenerSocket);', self.loop)
 
 
 class ImpersonationLookupTests(unittest.TestCase):

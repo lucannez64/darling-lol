@@ -116,7 +116,7 @@ def wayland_client_window(runtime_dir=None, locks=Path('/proc/locks')):
     """Return True when a native Wayland client window of any session is up.
 
     With RCLOL_WAYLAND=1 the client windows are Wayland toplevels that X11
-    never lists. The Wayland shim holds a shared flock on the launcher's
+    never lists. The Wayland backend holds a shared flock on the launcher's
     $XDG_RUNTIME_DIR/darling-lol-wayland-windows-<pid>.lock while its process
     has a toplevel, so a flock on such a file in /proc/locks is a window on
     screen. Lock files that exist but cannot be checked count as a window.

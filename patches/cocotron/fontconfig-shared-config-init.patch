@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:32:31 +0100
+Subject: fix(onyx2d): build the shared fontconfig configuration once
+
+O2FontSharedFontConfig published its configuration before the application's fonts were
+added and without a lock, so two threads could build it at the same time.
+
+Upstream already keeps the font file a name resolves to (fontFileCache) and sorts without
+trimming, which covers the rest of darling-lol issue #442.
+
+Origin: other, darling-lol issue #442
+Forwarded: not-needed
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+Signed-off-by: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+
+diff --git a/Onyx2D/O2Font_freetype.m b/Onyx2D/O2Font_freetype.m
+index 1c713244254d24801a836465f8c127866f4cce17..52bf2633928b364f7a5d84b5c22f77ce06553649 100644
+--- a/Onyx2D/O2Font_freetype.m
++++ b/Onyx2D/O2Font_freetype.m
+@@ -331,30 +331,35 @@ static void addSystemFontDirectory(FcConfig *config) {
+ FcConfig *O2FontSharedFontConfig() {
+     static FcConfig *fontConfig = NULL;
+ 
+-    if (fontConfig == NULL) {
++    // darling-lol: two threads can ask for their first font at the same time, so the
++    // configuration is built under the lock and published once its fonts are complete.
++    @synchronized([O2Font_freetype class]) {
++        if (fontConfig == NULL) {
+ #ifdef DARLING
+-        fontConfig = FcInitLoadConfig();
+-        if (fontConfig != NULL) {
+-            addPrefixCacheDirectory(fontConfig);
+-            FcConfigBuildFonts(fontConfig);
+-            addSystemFontDirectory(fontConfig);
+-        }
++            FcConfig *config = FcInitLoadConfig();
++            if (config != NULL) {
++                addPrefixCacheDirectory(config);
++                FcConfigBuildFonts(config);
++                addSystemFontDirectory(config);
++            }
+ #else
+-        fontConfig = FcInitLoadConfigAndFonts();
++            FcConfig *config = FcInitLoadConfigAndFonts();
+ #endif
+ 
+-        id appFontsPath = [[NSBundle mainBundle]
+-                objectForInfoDictionaryKey: @"ATSApplicationFontsPath"];
+-        if ([appFontsPath isKindOfClass: [NSString class]]) {
+-            addAppFont(fontConfig, appFontsPath);
+-        } else if ([appFontsPath isKindOfClass: [NSArray class]]) {
+-            for (NSString *path in appFontsPath) {
+-                addAppFont(fontConfig, path);
++            id appFontsPath = [[NSBundle mainBundle]
++                    objectForInfoDictionaryKey: @"ATSApplicationFontsPath"];
++            if ([appFontsPath isKindOfClass: [NSString class]]) {
++                addAppFont(config, appFontsPath);
++            } else if ([appFontsPath isKindOfClass: [NSArray class]]) {
++                for (NSString *path in appFontsPath) {
++                    addAppFont(config, path);
++                }
+             }
++            fontConfig = config;
+         }
+-    }
+ 
+-    return fontConfig;
++        return fontConfig;
++    }
+ }
+ 
+ // Answers of O2FontCopyInstalledFamilyForStandardFamily, dropped when fonts are registered.

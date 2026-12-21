@@ -20,8 +20,9 @@ GATED = {
     BASE + 'src/xnu_syscall/bsd/impl/unistd/chmod_extended.c': 'dc_sip_check_write',
     BASE + 'src/xnu_syscall/bsd/impl/unistd/fchmod_extended.c': 'dc_sip_check_fd',
     BASE + 'include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c': 'dc_sip_check_',
-    BASE + 'src/xnu_syscall/bsd/impl/stat/mkfifo.c': 'dc_sip_check_write',
-    BASE + 'src/xnu_syscall/bsd/impl/unistd/mknod.c': 'dc_sip_check_write',
+    # Upstream mkfifo() and mknod() call mkfifoat() and mknodat(), so those carry the check.
+    BASE + 'src/xnu_syscall/bsd/impl/stat/mkfifoat.c': 'dc_sip_check_write',
+    BASE + 'src/xnu_syscall/bsd/impl/unistd/mknodat.c': 'dc_sip_check_write',
 }
 
 STUBS = r'''
@@ -77,10 +78,15 @@ static int syscall_result;
 static int dc_sip_check_write(const char* path) { (void) path; ++sip_calls; return sip_result; }
 static int dc_sip_check_fd(int fd) { (void) fd; ++sip_calls; return sip_result; }
 static int errno_linux_to_bsd(int value) { return value; }
-static int xattr_errno_to_bsd(int value) { return value; }
-static const char* xattr_name_to_linux(const char* name, char* buffer, __SIZE_TYPE__ size) {
-    (void) name; (void) buffer; (void) size; return "user.example";
+#define DARWIN_XATTR_NOFOLLOW 1
+#define XATTR_LINUX_NAME_BUFSIZE 256
+static int errno_linux_xattr_to_bsd(int value) { return value; }
+static int xattr_name_to_linux(const char* name, char* buffer) {
+    (void) name; strcpy(buffer, "user.example"); return 0;
 }
+#define __simple_snprintf snprintf
+#include <stdio.h>
+static int dev_bsd_to_linux(int dev) { return dev; }
 static int vchroot_expand(struct vchroot_expand_args* args) { (void) args; return 0; }
 static int get_perthread_wd(void) { return LINUX_AT_FDCWD; }
 static int atfd(int fd) { (void) fd; return LINUX_AT_FDCWD; }
@@ -151,8 +157,8 @@ int main(void) {
     def test_mode_and_node_wrappers_refuse_protected_paths(self):
         self.run_c(STUBS + self.body(GATED_CHMOD_EXTENDED, 'sys_chmod_extended')
                    + self.body(GATED_FCHMOD_EXTENDED, 'sys_fchmod_extended')
-                   + self.body(GATED_MKFIFO, 'sys_mkfifo')
-                   + self.body(GATED_MKNOD, 'sys_mknod') + r'''
+                   + self.body(GATED_MKFIFO, 'sys_mkfifoat')
+                   + self.body(GATED_MKNOD, 'sys_mknodat') + r'''
 int main(void) {
     reset(0);
     sip_result = -EPERM;
@@ -164,11 +170,11 @@ int main(void) {
     assert(sip_calls == 1 && sys_calls == 0);
     reset(0);
     sip_result = -EPERM;
-    assert(sys_mkfifo("/System/Library/fifo", 0600) == -EPERM);
+    assert(sys_mkfifoat(LINUX_AT_FDCWD, "/System/Library/fifo", 0600) == -EPERM);
     assert(sip_calls == 1 && sys_calls == 0);
     reset(0);
     sip_result = -EPERM;
-    assert(sys_mknod("/System/Library/node", 0600, 0) == -EPERM);
+    assert(sys_mknodat(LINUX_AT_FDCWD, "/System/Library/node", 0600, 0) == -EPERM);
     assert(sip_calls == 1 && sys_calls == 0);
 
     /* The no-op fchmod_extended call stays a no-op and never touches SIP. */
@@ -180,7 +186,7 @@ int main(void) {
     assert(sys_chmod_extended("/Users/zero/x", 501, 20, 0644, NULL) == 0);
     assert(sip_calls == 1 && sys_calls == 2);
     reset(0);
-    assert(sys_mkfifo("/Users/zero/fifo", 0600) == 0);
+    assert(sys_mkfifoat(LINUX_AT_FDCWD, "/Users/zero/fifo", 0600) == 0);
     assert(sip_calls == 1 && sys_calls == 1);
 }
 ''')
@@ -193,6 +199,12 @@ int main(void) {
 #define ATTR_CMN_CHGTIME 0x800
 #define ATTR_CMN_ACCTIME 0x1000
 #define ATTR_CMN_ACCESSMASK 0x20000
+#define ATTR_CMN_EXTENDED_SECURITY 0x400000
+#define ATTR_CMN_UUID 0x800000
+#define ATTR_CMN_GRPUUID 0x1000000
+static int setattrlist_check_security(const char* value, int acl, const char* base, __SIZE_TYPE__ size) {
+    (void) value; (void) acl; (void) base; (void) size; return 0;
+}
 #define COMMON_SUPPORTED (ATTR_CMN_MODTIME|ATTR_CMN_ACCTIME|ATTR_CMN_ACCESSMASK)
 #define VOLUME_SUPPORTED 0
 #define DIR_SUPPORTED 0
@@ -248,8 +260,8 @@ GATED_PATH_REMOVEXATTR = BASE + 'src/xnu_syscall/bsd/impl/xattr/removexattr.c'
 GATED_FREMOVEXATTR = BASE + 'src/xnu_syscall/bsd/impl/xattr/fremovexattr.c'
 GATED_CHMOD_EXTENDED = BASE + 'src/xnu_syscall/bsd/impl/unistd/chmod_extended.c'
 GATED_FCHMOD_EXTENDED = BASE + 'src/xnu_syscall/bsd/impl/unistd/fchmod_extended.c'
-GATED_MKFIFO = BASE + 'src/xnu_syscall/bsd/impl/stat/mkfifo.c'
-GATED_MKNOD = BASE + 'src/xnu_syscall/bsd/impl/unistd/mknod.c'
+GATED_MKFIFO = BASE + 'src/xnu_syscall/bsd/impl/stat/mkfifoat.c'
+GATED_MKNOD = BASE + 'src/xnu_syscall/bsd/impl/unistd/mknodat.c'
 
 if __name__ == '__main__':
     unittest.main()

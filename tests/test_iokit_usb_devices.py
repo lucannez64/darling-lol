@@ -32,6 +32,13 @@ def new_file_from_patch(patch_path, relpath):
     return ''.join(line[1:] for line in lines)
 
 
+def added_to_file(patch_path, relpath):
+    section = patch_path.read_text().split(f'diff --git a/{relpath} b/{relpath}\n', 1)[1]
+    section = section.split('\ndiff --git ', 1)[0]
+    return ''.join(line[1:] + '\n' for line in section.splitlines()
+                   if line.startswith('+') and not line.startswith('+++'))
+
+
 class IokitUsbDevicesTests(unittest.TestCase):
     def test_iokitd_and_iokituser_patches_wire_usb_enumeration(self):
         iokitd = IOKITD_PATCH.read_text()
@@ -190,27 +197,41 @@ int main(int argc, char** argv) {{
         mm = new_file_from_patch(IOKITD_PATCH, 'src/IOUSBHostDevice.mm')
         ctor = mm[mm.index('IOUSBHostDevice::IOUSBHostDevice('):]
         ctor = ctor[:ctor.index('\n}\n')]
-        self.assertIn('m_info.serial = syntheticSerial(info);', ctor)
+        self.assertIn('m_info.serial = syntheticSerial(info.vendorId, info.productId, info.serial);', ctor)
 
-        synth = mm[mm.index('static std::string syntheticSerial('):]
+        serials = new_file_from_patch(IOKITD_PATCH, 'src/HostSerials.mm')
+        synth = serials[serials.index('std::string syntheticSerial('):]
         synth = synth[:synth.index('\n}\n')]
         # No salt, no serial: an unsalted hash of a published algorithm maps
         # back to the real value.
         self.assertRegex(synth, r'if \(!identitySalt\(salt\)\)\s*return \{\};')
         for part in ('CC_SHA256_Update(&ctx, salt, sizeof(salt));',
-                     'info.vendorId >> 8', 'info.productId >> 8',
-                     'CC_SHA256_Update(&ctx, info.serial.data()',
-                     'HostUSBDevices::shapeSyntheticSerial(info.serial'):
+                     'vendorId >> 8', 'productId >> 8',
+                     'CC_SHA256_Update(&ctx, real.data()',
+                     'HostUSBDevices::shapeSyntheticSerial(real'):
             self.assertIn(part, synth)
         # The properties read only m_info, which the constructor rewrote.
         props = mm[mm.index('NSDictionary* IOUSBHostDevice::getProperties()'):]
         self.assertNotIn('info.serial', props.replace('m_info.serial', ''))
 
-        # The salt is the one IOPlatformExpertDevice derives the platform
-        # UUID and serial from, shared through its header.
-        iokitd = IOKITD_PATCH.read_text()
-        self.assertIn('bool identitySalt(unsigned char salt[32]);', iokitd)
-        self.assertNotIn('static bool identitySalt(', iokitd)
+        # The salt is created when iokitd starts, whatever devices the host has:
+        # libsystem_kernel derives the MAC addresses from it too.
+        platform = added_to_file(IOKITD_PATCH, 'src/IOPlatformExpertDevice.mm')
+        self.assertIn('if (!identitySalt(salt))', platform)
+        self.assertIn('bool identitySalt(unsigned char salt[32]);',
+                      new_file_from_patch(IOKITD_PATCH, 'src/HostSerials.h'))
+        self.assertIn('+\tsrc/HostSerials.mm\n', IOKITD_PATCH.read_text())
+
+    def test_published_hid_serials_are_the_same_stand_ins(self):
+        # Upstream's HID services publish the USB serial, or the address of a
+        # Bluetooth device, of the same hardware.
+        hid = added_to_file(IOKITD_PATCH, 'src/IOHIDHostIdentity.mm')
+        helper = hid[hid.index('static void replaceSerial('):]
+        helper = helper[:helper.index('\n}\n')]
+        self.assertIn('syntheticSerial([props[@"VendorID"] unsignedIntValue],', helper)
+        self.assertIn('[props removeObjectForKey: @"SerialNumber"];', helper)
+        # Both ways out of IOHIDApplyHostIdentity: with and without a USB identity.
+        self.assertEqual(hid.count('\treplaceSerial(props);'), 2)
 
     @unittest.skipUnless(shutil.which('c++'), 'no C++ compiler')
     def test_synthetic_usb_serial_keeps_the_shape_of_the_real_one(self):

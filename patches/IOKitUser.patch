@@ -1,45 +1,5 @@
-diff --git a/IOKitLib.c b/IOKitLib.c
-index 81ed8f7..fd964ee 100644
---- a/IOKitLib.c
-+++ b/IOKitLib.c
-@@ -110,6 +110,7 @@ gIOKitLibSerializeOptions = kIOCFSerializeToBinary;
- 
- extern 	mach_port_t 	mach_task_self();
- const 	mach_port_t 	kIOMasterPortDefault = MACH_PORT_NULL;
-+const 	mach_port_t 	kIOMainPortDefault = MACH_PORT_NULL; /* darling-lol: macOS 12 name, linked by the current Riot Client */
- 
- static mach_port_t
- __IOGetDefaultMasterPort()
-@@ -884,6 +885,15 @@ IONotificationPortGetRunLoopSource(
-     CFMachPortContext 	    context;
-     Boolean		            cfReusedPort = false;
- 
-+#ifdef DARLING
-+    /* A notification port can still be absent when allocation fails or
-+     * the IOKit service is unavailable. Keep the accessor tolerant of
-+     * that failure; CFRunLoopAddSource already ignores NULL sources.
-+     * Normal power registration is implemented by iokitd. */
-+    if (!notify)
-+        return NULL;
-+#endif
-+
-     if (notify->source)
-         return (notify->source);
-     
-@@ -934,6 +944,11 @@ mach_port_t
- IONotificationPortGetMachPort(
- 	IONotificationPortRef	notify )
- {
-+#ifdef DARLING
-+    /* See IONotificationPortGetRunLoopSource: fail soft on NULL. */
-+    if (!notify)
-+        return MACH_PORT_NULL;
-+#endif
-     return( notify->wakePort );
- }
- 
 diff --git a/IOCFPlugIn.c b/IOCFPlugIn.c
-index 6336aa3..81f56d9 100644
+index d1c4c99..c9da064 100644
 --- a/IOCFPlugIn.c
 +++ b/IOCFPlugIn.c
 @@ -24,6 +24,13 @@
@@ -56,7 +16,7 @@ index 6336aa3..81f56d9 100644
  
  #if 0 // for local logging
  #include <asl.h>
-@@ -217,6 +224,12 @@ IOCreatePlugInInterfaceForService(io_service_t service,
+@@ -229,6 +236,12 @@ IOCreatePlugInInterfaceForService(io_service_t service,
      IOCFPlugInInterface **	interface;
      Boolean		haveOne;
  
@@ -568,3 +528,35 @@ index 3a41021..9fdd688 100644
  
  __private_extern__
  const char _IOKIT_USB_IOUSBLIB_C_subproj_workaround[] = "_IOKIT_USB_IOUSBLIB_C_";
+diff --git a/IOKitLib.c b/IOKitLib.c
+index bcda16c..df192ca 100644
+--- a/IOKitLib.c
++++ b/IOKitLib.c
+@@ -925,6 +925,15 @@ IONotificationPortGetRunLoopSource(
+     CFMachPortContext 	    context;
+     Boolean		            cfReusedPort = false;
+ 
++#ifdef DARLING
++    /* A notification port can still be absent when allocation fails or
++     * the IOKit service is unavailable. Keep the accessor tolerant of
++     * that failure; CFRunLoopAddSource already ignores NULL sources.
++     * Normal power registration is implemented by iokitd. */
++    if (!notify)
++        return NULL;
++#endif
++
+     if (notify->source)
+         return (notify->source);
+     
+@@ -975,6 +984,11 @@ mach_port_t
+ IONotificationPortGetMachPort(
+ 	IONotificationPortRef	notify )
+ {
++#ifdef DARLING
++    /* See IONotificationPortGetRunLoopSource: fail soft on NULL. */
++    if (!notify)
++        return MACH_PORT_NULL;
++#endif
+     return( notify->wakePort );
+ }
+ 

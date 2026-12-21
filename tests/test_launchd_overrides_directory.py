@@ -40,7 +40,7 @@ class LaunchdOverridesDirectoryTests(unittest.TestCase):
         section = startup_patch()
         context = '\n'.join(line[1:] for line in section.splitlines()
                             if line.startswith((' ', '+')) and not line.startswith('+++'))
-        self.assertRegex(context, r'if\s*\(pidInit == 0\)\s*\{\s*setupLaunchdState\(\);')
+        self.assertRegex(context, r'orphanedInit, prefix\);\s*return 1;\s*\}\s*setupLaunchdState\(\);')
         self.assertEqual(len(re.findall(r'^\+\s*setupLaunchdState\(\);', section, re.M)), 1)
 
     def test_prefix_state_creation_preserves_existing_database_and_modes(self):

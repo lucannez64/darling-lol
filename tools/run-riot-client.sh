@@ -75,12 +75,24 @@ case "$profile" in
   ;;
 esac
 export RCLOL_PLATFORM_PROFILE="$profile"
-# Enable Darling SIP enforcement (M7/M8) under the compatibility profile unless
-# explicitly overridden via DARLING_SIP_ENFORCE or RCLOL_SIP_ENFORCE=0.
-if [ "$profile" = compat ] && [ -z "${DARLING_SIP_ENFORCE+x}" ]; then
- if [ "${RCLOL_SIP_ENFORCE:-1}" != 0 ]; then
-  export DARLING_SIP_ENFORCE=1
- fi
+# System Integrity Protection is on under the compatibility profile, as on a stock Mac,
+# unless RCLOL_SIP_ENFORCE=0; DARLING_SIP_ENFORCE=0/1 still overrides it either way.
+# Darling takes it from csr-active-config in the org.darlinghq.security domain, which
+# ensure-darling-sip.py writes below; the xnu SIP gates follow it.
+sip_mode=off
+if [ "$profile" = compat ] && [ "${RCLOL_SIP_ENFORCE:-1}" != 0 ]; then
+ sip_mode=on
+fi
+case "${DARLING_SIP_ENFORCE-}" in
+ '') ;;
+ 0|off|false|no) sip_mode=off ;;
+ *) sip_mode=on ;;
+esac
+unset DARLING_SIP_ENFORCE
+# Upstream XNU gates Mach VM max-protection enforcement behind this variable
+# (darling-xnu 4b917bd0); keep it active unless the caller overrides it.
+if [ -z "${DARLING_ENFORCE_MAX_PROTECTION+x}" ]; then
+ export DARLING_ENFORCE_MAX_PROTECTION=1
 fi
 [ -z "$cpu_brand" ] || export RCLOL_CPU_BRAND="$cpu_brand"
 case "$memory_bytes" in ''|*[!0-9]*) ;; *) export RCLOL_MEMORY_BYTES="$memory_bytes";; esac
@@ -185,8 +197,8 @@ if [ "$profile" = compat ]; then
   *) export DARLING_METAL_GPU_NAME="${DARLING_METAL_GPU_NAME:-$gpu_name}";;
  esac
  case "$gpu_vram" in ''|*[!0-9]*) ;; *) export DARLING_METAL_VRAM_MB="${DARLING_METAL_VRAM_MB:-$gpu_vram}";; esac
- # The kernel patch defaults to unified memory; 0 is the compatibility value.
- export DARLING_METAL_HOST_UNIFIED_MEMORY="${DARLING_METAL_HOST_UNIFIED_MEMORY:-0}"
+ # Upstream Metal always reports unified memory, unless the GPUHasUnifiedMemory key of
+ # org.darlinghq.platform says otherwise; the former DARLING_METAL_HOST_UNIFIED_MEMORY is gone.
  # profile=compat aligns guest cpuid via perf_event_open; Debian and hardened
  # kernels default kernel.perf_event_paranoid > 2 and reject it with EACCES.
  # RCLOL_PERF_EVENT_PARANOID_PATH is a test-only override.
@@ -221,11 +233,8 @@ print(doctor.probe_perf_event_open())' "$runner_dir/doctor.py" 2>/dev/null || tr
    *) echo "WARNING: perf_event_open is refused ($perf_open) although kernel.perf_event_paranoid allows it: a seccomp filter (container or Flatpak sandbox) or a security module blocks it, so profile=compat cpuid alignment will be inactive (see docs/TROUBLESHOOTING.md)" >&2;;
   esac
  fi
-else
- # HOST leaves the Metal name to the real host card and asks it to report the
- # host's memory model. User-supplied DARLING_METAL_* overrides still win.
- export DARLING_METAL_HOST_UNIFIED_MEMORY="${DARLING_METAL_HOST_UNIFIED_MEMORY:-1}"
 fi
+# HOST leaves the Metal name to the real host card. User-supplied DARLING_METAL_* overrides still win.
 
 # Opt-in partial recovery: if Darling is alive but a previous client tree is
 # windowless, stop only that client/CEF tree and reuse the runtime. Never
@@ -353,7 +362,13 @@ fi
 runtime_at_start=$(python3 "$runner_dir/session-supervisor.py" --prefix "$prefix_dir" --probe-runtime)
 python3 "$runner_dir/ensure-darling-runtime.py"
 python3 "$runner_dir/ensure-darling-service-accounts.py"
+python3 "$runner_dir/ensure-darling-sip.py" "$sip_mode" ||
+ echo "Could not set Darling SIP $sip_mode; it keeps its previous setting" >&2
 python3 "$runner_dir/ensure-league-runtime-layout.py"
+# Darling's AppKit leaves Control+C/V/X as Command and pointer confinement to fullscreen game
+# windows off unless the user's org.darlinghq.AppKit domain turns them on.
+python3 "$runner_dir/ensure-appkit-preferences.py" "$guest_home" ||
+ echo 'Could not write the AppKit settings; copy and paste and pointer confinement may be off' >&2
 # Security's system trust domain (SecTrustSettingsCopyCertificates) needs a root keychain and
 # trust record built from the host CA bundle. Only a changed bundle starts Darling; a failure
 # is reported but does not stop the launch.
@@ -363,14 +378,6 @@ python3 "$runner_dir/ensure-darling-root-certificates.py" ||
 unset RCLOL_APP_ARGS RCLOL_APP_ARGS_SLOT RCLOL_APP_ARG2 RCLOL_APP_ARG2_SLOT
 unset RCLOL_APP_ARG3 RCLOL_APP_ARG3_SLOT RCLOL_UX_ARG1 RCLOL_UX_ARG1_SLOT
 unset RCLOL_UX_ARG2 RCLOL_UX_ARG2_SLOT
-# The paired runtime presents completed GPU textures without CPU readback.
-# Explicit 0 or an empty value selects the CPU fallback for diagnostics.
-# Metal values come from tools/system.prop: HOST reports the real host GPU;
-# COMPAT is the default MacBookPro16,1 presentation.
-for option in RCLOL_GPU_DIRECT_PRESENT RCLOL_GPU_DIRECT_ASYNC RCLOL_GPU_DIRECT_VSYNC DARLING_CA_PRESENT_AT_COMMIT DARLING_CA_SKIP_LOCAL_IOSURFACE_RENDER RCLOL_FORWARD_MOUSE_MOVED RCLOL_MOUSE_CONFINEMENT; do
- eval 'value=${'"$option"'-1}'
- case "$value" in 0|'') unset "$option";; *) export "$option=$value";; esac
-done
 prefix=$prefix_dir
 # Resolve the loader before the environment filter replaces PATH with the Mac layout.
 darling_bin=$(command -v darling) || {
@@ -397,14 +404,14 @@ fi
 case "$session_desktop" in
  *GNOME*|*gnome*)
   if [ "${RCLOL_WAYLAND:-0}" = 1 ]; then
-   echo "session: on GNOME a client window cannot take focus without recent user input, and Mutter offers no tearing control, so \"VSync off\" does not reach native Wayland windows. RCLOL_WAYLAND=game keeps the clients on Xwayland." >&2
+   echo "session: on GNOME a client window cannot take focus without recent user input, and Mutter offers no tearing control, so \"VSync off\" does not reach native Wayland windows. RCLOL_WAYLAND=0 keeps the windows on Xwayland." >&2
   fi
   ;;
 esac
-# Experimental native Wayland, off by default. RCLOL_WAYLAND=1 covers the game window and the
-# League client and Riot Client windows (scope all); RCLOL_WAYLAND=game covers the game window
-# only (scope game), and the clients stay on Xwayland. The game process loads
-# libDarlingWayland.dylib next to libDarlingXShm.dylib and talks to the host compositor socket.
+# Experimental native Wayland, off by default. RCLOL_WAYLAND=1 runs every guest window (the game,
+# the League client and the Riot Client) on Darling's Wayland backend (DARLING_APPKIT_BACKEND=wayland),
+# which talks to the host compositor socket. The backend is chosen per process, so there is no
+# game-only mode any more (RCLOL_WAYLAND=game, from darling-lol's former Wayland bridge).
 # Native code uses host Linux paths, so the socket is passed unchanged (no /Volumes/SystemRoot).
 # Prints the socket for WAYLAND_DISPLAY $1 in XDG_RUNTIME_DIR $2; an absolute $1 is used as it is.
 wayland_socket_path() {
@@ -416,45 +423,46 @@ wayland_socket_path() {
 wayland_mode=${RCLOL_WAYLAND:-0}
 case "$wayland_mode" in
  0|'') wayland_mode=0 ;;
- 1|game) ;;
- *) echo "wayland: RCLOL_WAYLAND=$wayland_mode is not 0, 1 or game; treating it as 0" >&2; wayland_mode=0 ;;
+ 1) ;;
+ game) echo "wayland: RCLOL_WAYLAND=game is no longer supported (the backend is per process); use 1 for every window. Staying on X11" >&2; wayland_mode=0 ;;
+ *) echo "wayland: RCLOL_WAYLAND=$wayland_mode is not 0 or 1; treating it as 0" >&2; wayland_mode=0 ;;
 esac
-# Only the values below reach the guest; an inherited value must not survive a launch without them.
-unset RCLOL_WAYLAND_SOCKET RCLOL_WAYLAND_ACTIVATION_TOKEN RCLOL_WAYLAND_SCOPE RCLOL_WAYLAND_WINDOW_LOCK
+# Variables of the former Wayland bridge must not reach the guest from the caller's environment, and an
+# inherited window lock must not survive a launch without one.
+unset RCLOL_WAYLAND_SOCKET RCLOL_WAYLAND_ACTIVATION_TOKEN RCLOL_WAYLAND_SCOPE DARLING_WAYLAND_LIBRARY RCLOL_WAYLAND_WINDOW_LOCK
 wayland_socket=
-wayland_library=
 wayland_token=
-wayland_scope=
 wayland_window_lock=
 if [ "$wayland_mode" != 0 ]; then
  wayland_path=$(wayland_socket_path "${WAYLAND_DISPLAY:-}" "${XDG_RUNTIME_DIR:-}")
  if [ -S "$wayland_path" ]; then
   wayland_socket=$wayland_path
-  wayland_library=${DARLING_WAYLAND_LIBRARY:-$guest_path/libDarlingWayland.dylib}
   # The activation token is short-lived; it is forwarded for xdg-activation focus and never printed.
   wayland_token=${XDG_ACTIVATION_TOKEN:-}
-  if [ "$wayland_mode" = 1 ]; then
-   wayland_scope=all
-   echo "wayland: experimental native Wayland for the game and client windows (socket $wayland_path)" >&2
-   # Wayland windows never appear in X11 _NET_CLIENT_LIST, where the supervisor looks for client windows.
-   # The Wayland shim holds a shared flock on this file while its process has a window, and the supervisor
-   # reads that from /proc/locks; without it the session would outlive a closed client until a manual
-   # `darling shutdown` (#436). $$ becomes the supervisor, which removes the file when the session ends.
-   wayland_window_lock="${XDG_RUNTIME_DIR:-}/darling-lol-wayland-windows-$$.lock"
-   if [ -z "${XDG_RUNTIME_DIR:-}" ] || ! (umask 077; : >"$wayland_window_lock") 2>/dev/null; then
-    wayland_window_lock=
-    if [ "${RCLOL_STOP_AFTER_CLIENT_SECONDS:-60}" != 0 ]; then
-     echo "wayland: no window lock file in XDG_RUNTIME_DIR; the client-window idle stop is off for this session" >&2
-    fi
-    RCLOL_STOP_AFTER_CLIENT_SECONDS=0
+  echo "wayland: experimental native Wayland for the game and client windows (socket $wayland_path)" >&2
+  # Wayland windows never appear in X11 _NET_CLIENT_LIST, where the supervisor looks for client windows.
+  # Darling's Wayland backend (wayland-window-lock.patch) holds a shared flock on this file while its process
+  # has a window, and the supervisor reads that from /proc/locks; without it the session would outlive a closed
+  # client until a manual `darling shutdown` (#436). $$ becomes the supervisor, which removes the file when the
+  # session ends.
+  wayland_window_lock="${XDG_RUNTIME_DIR:-}/darling-lol-wayland-windows-$$.lock"
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] || ! (umask 077; : >"$wayland_window_lock") 2>/dev/null; then
+   wayland_window_lock=
+   if [ "${RCLOL_STOP_AFTER_CLIENT_SECONDS:-60}" != 0 ]; then
+    echo "wayland: no window lock file in XDG_RUNTIME_DIR; the client-window idle stop is off for this session" >&2
    fi
-  else
-   wayland_scope=game
-   echo "wayland: experimental native Wayland for the game window (socket $wayland_path)" >&2
+   RCLOL_STOP_AFTER_CLIENT_SECONDS=0
   fi
  else
-  echo "wayland: RCLOL_WAYLAND=$wayland_mode but no Wayland socket at $wayland_path; the game stays on X11" >&2
+  echo "wayland: RCLOL_WAYLAND=$wayland_mode but no Wayland socket at $wayland_path; the windows stay on X11" >&2
  fi
+fi
+# Upstream Cocotron auto-selects Wayland whenever WAYLAND_DISPLAY is set; keep X11 explicit
+# unless RCLOL_WAYLAND enabled Wayland or the caller overrode DARLING_APPKIT_BACKEND.
+if [ -n "$wayland_socket" ]; then
+ appkit_backend=${DARLING_APPKIT_BACKEND:-wayland}
+else
+ appkit_backend=${DARLING_APPKIT_BACKEND:-x11}
 fi
 # The client saves its locale in RiotClientSettings.yaml and prefers it over --locale, so
 # an explicit RCLOL_LOCALE is ignored once a session has run in another language. The
@@ -716,10 +724,9 @@ exec python3 "$runner_dir/session-supervisor.py" --prefix "$prefix" \
   ${dyld_library_path:+DYLD_LIBRARY_PATH="$dyld_library_path"} \
   ${dyld_framework_path:+DYLD_FRAMEWORK_PATH="$dyld_framework_path"} \
   DARLING_XSHM_LIBRARY="${DARLING_XSHM_LIBRARY:-$guest_path/libDarlingXShm.dylib}" \
-  ${wayland_socket:+RCLOL_WAYLAND_SOCKET="$wayland_socket"} \
-  ${wayland_socket:+RCLOL_WAYLAND_SCOPE="$wayland_scope"} \
-  ${wayland_socket:+DARLING_WAYLAND_LIBRARY="$wayland_library"} \
-  ${wayland_token:+RCLOL_WAYLAND_ACTIVATION_TOKEN="$wayland_token"} \
+  ${wayland_socket:+WAYLAND_DISPLAY="$wayland_socket"} \
+  DARLING_APPKIT_BACKEND="$appkit_backend" \
+  ${wayland_token:+XDG_ACTIVATION_TOKEN="$wayland_token"} \
   ${wayland_window_lock:+RCLOL_WAYLAND_WINDOW_LOCK="$wayland_window_lock"} \
   "$darling_bin" "$A" --region="${RCLOL_REGION:-@REGION@}" --locale="${RCLOL_LOCALE:-@LOCALE@}" \
     "$@" \

@@ -1333,11 +1333,12 @@ def cmd_pq(args: argparse.Namespace) -> int:
                 was_series = patchseries.is_series(comp)
                 old_patch = None if was_series else (root / comp["patch"])
                 entries = patchqueue.export(comp, repo, args.base, args.branch, root, convert=args.convert)
-                # Keep the manifest's key order: "series" takes the place of "patch".
-                fields = [(("series", f"patches/{name}/series") if key == "patch" else (key, value))
-                          for key, value in comp.items()]
-                comp.clear()
-                comp.update(fields)
+                if args.convert:
+                    # Keep the manifest's key order: "series" takes the place of "patch".
+                    fields = [(("series", f"patches/{name}/series") if key == "patch" else (key, value))
+                              for key, value in comp.items()]
+                    comp.clear()
+                    comp.update(fields)
                 if args.base:
                     comp["revision"] = git_run(["git", "-C", str(repo), "rev-parse", f"{args.base}^{{commit}}"],
                                                check=True).stdout.strip()
@@ -1347,10 +1348,13 @@ def cmd_pq(args: argparse.Namespace) -> int:
                 if "new_files" in comp:
                     comp["new_files"] = new
                 save_manifest(manifest, root)
-                if old_patch is not None:
-                    old_patch.unlink(missing_ok=True)
-                verb = "Wrote" if was_series else "Converted to"
-                print(f"{verb} {comp['series']}: {len(entries)} patch(es)")
+                if not patchseries.is_series(comp):
+                    print(f"Wrote {comp['patch']}")
+                else:
+                    if old_patch is not None:
+                        old_patch.unlink(missing_ok=True)
+                    verb = "Wrote" if was_series else "Converted to"
+                    print(f"{verb} {comp['series']}: {len(entries)} patch(es)")
     except patchqueue.QueueError as exc:
         raise PatchkitError(str(exc)) from exc
     return 0

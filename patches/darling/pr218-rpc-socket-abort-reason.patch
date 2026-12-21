@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:49:33 +0100
+Subject: fix(mldr): say why a thread's darlingserver socket could not be made
+
+A thread that gets no RPC socket aborts with "Failed to create socket",
+which does not tell a full descriptor table from a placement failure. Print
+the error, its number and the RLIMIT_NOFILE soft limit (#216).
+
+darling-lol carried this before the ecc27af9 rebase.
+
+Origin: darling-lol tests/test_rpc_socket_placement.py
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/src/startup/mldr/elfcalls/threads.c b/src/startup/mldr/elfcalls/threads.c
+index b514d72c643b3abdfbe2c948dfe3d736f3d7d760..f1b732fc1565fd30be104a615304e96802f199e7 100644
+--- a/src/startup/mldr/elfcalls/threads.c
++++ b/src/startup/mldr/elfcalls/threads.c
+@@ -34,6 +34,7 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ #include <fcntl.h>
+ #include <errno.h>
+ #include <limits.h>
++#include <sys/resource.h>
+ 
+ #include "dthreads.h"
+ #include "../loader.h"
+@@ -255,7 +256,12 @@ static void* darling_thread_entry(void* p)
+ 	int new_rpc_fd = __mldr_create_rpc_socket();
+ 	if (new_rpc_fd < 0) {
+ 		// we can't do anything if we don't get our own separate connection to darlingserver
+-		fprintf(stderr, "Failed to create socket\n");
++		// darling-lol: say why, so a report tells a full table from a placement failure (#216)
++		int err = errno;
++		struct rlimit limit = { 0 };
++		getrlimit(RLIMIT_NOFILE, &limit);
++		fprintf(stderr, "Failed to create socket: %s (errno %d, RLIMIT_NOFILE %llu)\n",
++			strerror(err), err, (unsigned long long)limit.rlim_cur);
+ 		abort();
+ 	}
+ 

@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:52:12 +0100
+Subject: fix(tools): a rootless workspace install checks only its own prefix
+
+`make install` runs tools/shutdown-user.sh. Inside darling-lol's rootless
+namespace the install runs as namespace root, so the script would take its
+root branch and shut down every container it finds. When DARLING_WORKSPACE
+is set, hand over to the workspace's read-only nix-idle.py preflight
+instead: it checks only DPREFIX, fails the install while that prefix is in
+use, and never signals a process.
+
+darling-lol carried this before the ecc27af9 rebase.
+
+Origin: darling-lol tests/test_nix_repairs.py
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/tools/shutdown-user.sh b/tools/shutdown-user.sh
+index 5ace584d4db9bcfe8ecdf3122690ac6e149d48a0..d2d5c9d0b7cc19ad04a648942b9144b3463c3427 100755
+--- a/tools/shutdown-user.sh
++++ b/tools/shutdown-user.sh
+@@ -14,6 +14,15 @@ setting_enabled() {
+ 	return 1
+ }
+ 
++# darling-lol: a rootless workspace install owns only its own workspace and
++# prefix, never every container on the machine. Its read-only preflight checks
++# that prefix and fails the install while it is in use; it never signals a process.
++if [ -n "${DARLING_WORKSPACE:-}" ]
++then
++	: "${DPREFIX:?rootless install requires an explicit prefix}"
++	exec python3 "$DARLING_WORKSPACE/scripts/nix-idle.py"
++fi
++
+ INSTALL_PREFIX=${1:-}
+ if [ -z "$INSTALL_PREFIX" ]
+ then

@@ -8,10 +8,10 @@ Origin: other, darling-lol pull request #217 (merged as 8b6952e5dd17)
 Forwarded: no
 
 diff --git a/src/thread.cpp b/src/thread.cpp
-index c07ba94168571e3254a718520b4f3623138964a3..59aa110562eba0bc7a63a9375b15d8bcf287e77b 100644
+index 9fc4edf2c2548e98ed3edfb1984a0f55f2d1cebb..38792930b7e8338036497e732169b26b0f81b766 100644
 --- a/src/thread.cpp
 +++ b/src/thread.cpp
-@@ -53,6 +53,120 @@
+@@ -89,6 +89,120 @@ static inline void darling_dserver_makecontext_arm64(ucontext_t* ucp, void (*fun
  #define USE_THREAD_GUARD_PAGES 1
  #define IDLE_THREAD_STACK_COUNT 8
  
@@ -131,51 +131,51 @@ index c07ba94168571e3254a718520b4f3623138964a3..59aa110562eba0bc7a63a9375b15d8bc
 +
  static thread_local std::shared_ptr<DarlingServer::Thread> currentThreadVar = nullptr;
  static thread_local bool returningToThreadTop = false;
- static thread_local ucontext_t backToThreadTopContext;
-@@ -350,14 +464,14 @@ void DarlingServer::Thread::microthreadWorker() {
+ 
+@@ -533,14 +647,14 @@ void DarlingServer::Thread::microthreadWorker() {
  #if DSERVER_ASAN
- 		__sanitizer_start_switch_fiber(NULL, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
+ 		__sanitizer_start_switch_fiber(NULL, self->_stack.base, self->_stack.size);
  #endif
--		setcontext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
-+		dsSetContext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
+-		setcontext(&self->_syscallReturnHereDuringInterrupt);
++		dsSetContext(&self->_syscallReturnHereDuringInterrupt);
  	} else {
  #if DSERVER_ASAN
  		// we're exiting normally, so we might not re-enter this microthread; tell ASAN to drop the fake stack
- 		__sanitizer_start_switch_fiber(NULL, asanOldStackBottom, asanOldStackSize);
+ 		__sanitizer_start_switch_fiber(NULL, self->_asanOldStackBottom, self->_asanOldStackSize);
  #endif
  
--		setcontext(&backToThreadTopContext);
-+		dsSetContext(&backToThreadTopContext);
+-		setcontext(&self->_topContext);
++		dsSetContext(&self->_topContext);
  	}
  	__builtin_unreachable();
  };
-@@ -381,13 +495,13 @@ void DarlingServer::Thread::microthreadContinuation() {
+@@ -564,13 +678,13 @@ void DarlingServer::Thread::microthreadContinuation() {
  #if DSERVER_ASAN
- 		__sanitizer_start_switch_fiber(NULL, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
+ 		__sanitizer_start_switch_fiber(NULL, self->_stack.base, self->_stack.size);
  #endif
--		setcontext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
-+		dsSetContext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
+-		setcontext(&self->_syscallReturnHereDuringInterrupt);
++		dsSetContext(&self->_syscallReturnHereDuringInterrupt);
  	} else {
  #if DSERVER_ASAN
  		// see microthreadWorker()
- 		__sanitizer_start_switch_fiber(NULL, asanOldStackBottom, asanOldStackSize);
+ 		__sanitizer_start_switch_fiber(NULL, self->_asanOldStackBottom, self->_asanOldStackSize);
  #endif
--		setcontext(&backToThreadTopContext);
-+		dsSetContext(&backToThreadTopContext);
+-		setcontext(&self->_topContext);
++		dsSetContext(&self->_topContext);
  	}
  	__builtin_unreachable();
  };
-@@ -432,7 +546,7 @@ void DarlingServer::Thread::doWork() {
+@@ -615,7 +729,7 @@ void DarlingServer::Thread::doWork() {
  
  	_runningCondvar.notify_all();
  
--	getcontext(&backToThreadTopContext);
-+	dsGetContext(&backToThreadTopContext);
+-	getcontext(&_topContext);
++	dsGetContext(&_topContext);
  
  	if (returningToThreadTop) {
  		// someone jumped back to the top of the microthread
-@@ -503,7 +617,7 @@ void DarlingServer::Thread::doWork() {
- 			__sanitizer_start_switch_fiber(&asanOldFakeStack, _stack.base, _stack.size);
+@@ -694,7 +808,7 @@ void DarlingServer::Thread::doWork() {
+ 			__sanitizer_start_switch_fiber(&_asanOldFakeStack, _stack.base, _stack.size);
  #endif
  
 -			setcontext(&_resumeContext);
@@ -183,7 +183,7 @@ index c07ba94168571e3254a718520b4f3623138964a3..59aa110562eba0bc7a63a9375b15d8bc
  		} else {
  			if (!_pendingCall) {
  				// if we don't actually have a pending call, we have nothing to do
-@@ -520,7 +634,7 @@ void DarlingServer::Thread::doWork() {
+@@ -711,7 +825,7 @@ void DarlingServer::Thread::doWork() {
  			stackPool.allocate(_stack);
  
  			ucontext_t newContext;
@@ -192,8 +192,8 @@ index c07ba94168571e3254a718520b4f3623138964a3..59aa110562eba0bc7a63a9375b15d8bc
  			newContext.uc_stack.ss_sp = _stack.base;
  			newContext.uc_stack.ss_size = _stack.size;
  			newContext.uc_stack.ss_flags = 0;
-@@ -531,7 +645,7 @@ void DarlingServer::Thread::doWork() {
- 			__sanitizer_start_switch_fiber(&asanOldFakeStack, _stack.base, _stack.size);
+@@ -722,7 +836,7 @@ void DarlingServer::Thread::doWork() {
+ 			__sanitizer_start_switch_fiber(&_asanOldFakeStack, _stack.base, _stack.size);
  #endif
  
 -			setcontext(&newContext);
@@ -201,25 +201,25 @@ index c07ba94168571e3254a718520b4f3623138964a3..59aa110562eba0bc7a63a9375b15d8bc
  		}
  
  		// inform the compiler that it shouldn't do anything that would live past the setcontext calls
-@@ -602,7 +716,7 @@ void DarlingServer::Thread::suspend(std::function<void()> continuationCallback,
+@@ -795,7 +909,7 @@ doneWorking:
  
- 	unlockMeWhenSuspending = unlockMe;
+ 	_unlockMeWhenSuspending = unlockMe;
  
 -	getcontext(&_resumeContext);
 +	dsGetContext(&_resumeContext);
  
  	_rwlock.lock();
  	if (_suspended) {
-@@ -620,7 +734,7 @@ void DarlingServer::Thread::suspend(std::function<void()> continuationCallback,
- 		__sanitizer_start_switch_fiber((continuationCallback) ? nullptr : &asanOldFakeStack, asanOldStackBottom, asanOldStackSize);
+@@ -813,7 +927,7 @@ doneWorking:
+ 		__sanitizer_start_switch_fiber((_continuationCallback) ? nullptr : &_asanOldFakeStack, _asanOldStackBottom, _asanOldStackSize);
  #endif
  
--		setcontext(&backToThreadTopContext);
-+		dsSetContext(&backToThreadTopContext);
+-		setcontext(&_topContext);
++		dsSetContext(&_topContext);
  		__builtin_unreachable();
  	} else {
  		// we've been resumed
-@@ -690,7 +804,7 @@ void DarlingServer::Thread::setupKernelThread(std::function<void()> startupCallb
+@@ -885,7 +999,7 @@ void DarlingServer::Thread::setupKernelThread(std::function<void()> startupCallb
  	std::unique_lock lock(_rwlock);
  	_continuationCallback = startupCallback;
  	_suspended = true;
@@ -228,39 +228,51 @@ index c07ba94168571e3254a718520b4f3623138964a3..59aa110562eba0bc7a63a9375b15d8bc
  };
  
  void DarlingServer::Thread::startKernelThread(std::function<void()> startupCallback) {
-@@ -776,7 +890,7 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
- 			__sanitizer_start_switch_fiber(nullptr, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
+@@ -972,7 +1086,7 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
+ 			__sanitizer_start_switch_fiber(nullptr, self->_stack.base, self->_stack.size);
  		}
  #endif
--		setcontext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
-+		dsSetContext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
+-		setcontext(&self->_syscallReturnHereDuringInterrupt);
++		dsSetContext(&self->_syscallReturnHereDuringInterrupt);
  		__builtin_unreachable();
  	}
  
-@@ -784,7 +898,7 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
+@@ -980,7 +1094,7 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
  #if DSERVER_ASAN
- 	__sanitizer_start_switch_fiber(nullptr, asanOldStackBottom, asanOldStackSize);
+ 	__sanitizer_start_switch_fiber(nullptr, self->_asanOldStackBottom, self->_asanOldStackSize);
  #endif
--	setcontext(&backToThreadTopContext);
-+	dsSetContext(&backToThreadTopContext);
+-	setcontext(&self->_topContext);
++	dsSetContext(&self->_topContext);
  	__builtin_unreachable();
  };
  
-@@ -1451,7 +1565,7 @@ void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {
+@@ -2089,7 +2203,7 @@ void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {
  #if DSERVER_ASAN
- 	__sanitizer_start_switch_fiber(&asanOldFakeStack, stack, stackSize);
+ 	__sanitizer_start_switch_fiber(&_asanOldFakeStack, stack, stackSize);
  #endif
 -	setcontext(&_resumeContext);
 +	dsSetContext(&_resumeContext);
  	__builtin_unreachable();
  };
  
-@@ -1551,7 +1665,7 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
- 	dtape_thread_sigexc_enter(currentThreadVar->_dtapeThread);
+@@ -2181,7 +2295,7 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transpare
+ 	dtape_thread_sigexc_enter(self->_dtapeThread, transparent);
  
- 	currentThreadVar->_didSyscallReturnDuringInterrupt = false;
--	getcontext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
-+	dsGetContext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
+ 	self->_didSyscallReturnDuringInterrupt = false;
+-	getcontext(&self->_syscallReturnHereDuringInterrupt);
++	dsGetContext(&self->_syscallReturnHereDuringInterrupt);
  
- 	if (!currentThreadVar->_didSyscallReturnDuringInterrupt) {
- 		if (interruptedContinuation) {
+ 	if (!self->_didSyscallReturnDuringInterrupt) {
+ 		if (interrupt.continuation) {
+diff --git a/tests/host/microthread-inc.sh b/tests/host/microthread-inc.sh
+index 93894a5eec4b524bdaa335c4e4f41afbfa84e0e3..36e3a291576986d9b2e6a9017dd035e1030419a1 100755
+--- a/tests/host/microthread-inc.sh
++++ b/tests/host/microthread-inc.sh
+@@ -4,6 +4,7 @@ root=$1
+ out=$2
+ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ awk '
++	/^#if defined\(__x86_64__\) && defined\(__GLIBC__\)/ { on = 1 }
+ 	/^static thread_local .*currentThreadVar =/ { on = 1 }
+ 	/^static DarlingServer::Log threadLog/ { on = 0 }
+ 	on { print }

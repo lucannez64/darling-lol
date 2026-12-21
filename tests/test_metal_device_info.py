@@ -1,6 +1,10 @@
-"""Compile tools/test-metal-device-info.cpp against MTLDeviceInfo.h as shipped in patches/metal.patch."""
+"""Compile tools/test-metal-device-info.cpp against MTLDeviceInfo.h as the metal queue leaves it.
+
+#412: upstream Metal (ecc27af9 gitlink) ships private-include/Metal/MTLDeviceInfo.h and MTLDevice
+delegates supportsFamily/supportsFeatureSet to it (src/Metal/MTLDevice.mm); the queue adds the
+MacBookPro16,1 presentation helpers.
+"""
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
@@ -8,22 +12,18 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import patched_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = 'private-include/Metal/MTLDeviceInfo.h'
 
 
 def header_from_patch():
-    """MTLDeviceInfo.h is a new file in the patch, so its text is the section's added lines."""
-    patch = patch_file('metal').read_text()
-    section = re.search(r'(?ms)^diff --git a/%s b/%s\n.*?^@@ [^\n]*\n(.*?)(?=^diff --git |\Z)' % (HEADER, HEADER), patch)
-    if not section:
-        raise AssertionError(HEADER + ' is not a new file in patches/metal.patch')
-    lines = section.group(1).splitlines(keepends=True)
-    if not all(line.startswith('+') for line in lines):
-        raise AssertionError(HEADER + ' section has context or removed lines')
-    return ''.join(line[1:] for line in lines)
+    return patched_text('metal', HEADER)
+
+
+def device_source():
+    return patched_text('metal', 'src/Metal/MTLDevice.mm')
 
 
 class MetalDeviceInfoTests(unittest.TestCase):
@@ -49,26 +49,17 @@ class MetalDeviceInfoTests(unittest.TestCase):
             self.assertIn('PASS feature set queries', result.stdout)
 
     def test_mtldevice_delegates_family_and_feature_set_queries(self):
-        patch = patch_file('metal').read_text()
-        self.assertIn(
-            '+- (BOOL)supportsFamily: (NSUInteger)family { return MTLDeviceInfo::supportsFamily(family) ? YES : NO; }',
-            patch,
-        )
-        self.assertIn(
-            '+- (BOOL)supportsFeatureSet: (NSUInteger)featureSet { return MTLDeviceInfo::supportsFeatureSet(featureSet) ? YES : NO; }',
-            patch,
-        )
-        self.assertNotIn('+- (BOOL)supportsFamily: (NSUInteger)family { return YES; }', patch)
-        self.assertNotIn('+- (BOOL)supportsFeatureSet: (NSUInteger)featureSet { return YES; }', patch)
+        source = device_source()
+        self.assertRegex(source, r'- \(BOOL\)supportsFamily: \(MTLGPUFamily\)gpuFamily\s*\{\s*return MTLDeviceInfo::supportsFamily\(gpuFamily\);')
+        self.assertRegex(source, r'- \(BOOL\)supportsFeatureSet: \(MTLFeatureSet\)featureSet\s*\{\s*return MTLDeviceInfo::supportsFeatureSet\(featureSet\);')
+        self.assertNotRegex(source, r'supports(?:Family|FeatureSet):[^{]*\{\s*return YES;')
 
     def test_mtldevice_reports_the_working_set_of_its_mac_name(self):
         # The VRAM override must not be applied to a device named as the UHD 630.
-        patch = patch_file('metal').read_text()
-        self.assertIn(
-            '+\tworkingSet = MTLDeviceInfo::reportedWorkingSet(nameOverridden ? nullptr : mac, vramOverride, workingSet);',
-            patch,
-        )
-        self.assertNotIn('+\t\tworkingSet = vramOverride;', patch)
+        source = device_source()
+        self.assertIn('workingSet = MTLDeviceInfo::reportedWorkingSet(nameOverridden ? nullptr : mac, vramOverride, workingSet);',
+                      source)
+        self.assertNotIn('workingSet = vramOverride;', source)
 
 
 if __name__ == '__main__':

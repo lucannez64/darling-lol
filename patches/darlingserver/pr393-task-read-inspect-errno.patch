@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:31:57 +0100
+Subject: duct-tape: task_read_for_pid and task_inspect_for_pid answer as XNU's
+ BSD calls
+
+Upstream routes both through task_for_pid_internal, so a failure returns
+KERN_FAILURE (EIO in the guest), leaves the caller's port name unwritten,
+and with the code signing policy off any user gets a read port of a root
+daemon. XNU (bsd/vm/vm_unix.c) returns EPERM, EINVAL or ESRCH, always copies
+out the name (MACH_PORT_NULL on failure) and applies the POSIX check (root,
+self or same uid) before the signing policy, which stays upstream's
+task_port_allowed hook.
+
+Origin: other, darling-lol pull request #393 (merged as 485db20)
+Forwarded: no
+
+diff --git a/duct-tape/src/task.c b/duct-tape/src/task.c
+index 7747e10e7370a473e18eb9148447351e07cf8929..3bcd4ddf83f9c9009235161b909e6b89a451a903 100644
+--- a/duct-tape/src/task.c
++++ b/duct-tape/src/task.c
+@@ -20,6 +20,7 @@
+ #include <mach/mach_traps.h>
+ #include <mach/mach_port.h>
+ #include <ipc/ipc_hash.h>
++#include <sys/errno.h>
+ 
+ #include <stdlib.h>
+ 
+@@ -1231,12 +1232,86 @@ kern_return_t task_name_for_pid(struct task_name_for_pid_args* args) {
+ 	return task_for_pid_internal(args->target_tport, args->pid, args->t, TASK_FLAVOR_NAME);
+ };
+ 
++// BSD task_read_for_pid/task_inspect_for_pid as XNU's bsd/vm/vm_unix.c: an errno, never a
++// kern_return_t; the port name is always written (MACH_PORT_NULL on failure); and besides the
++// code signing policy, the caller must pass the POSIX check (root, itself or the same uid),
++// which XNU applies whatever the signing policy.
++static int task_flavor_for_pid_internal(mach_port_name_t target_tport, int pid, uintptr_t t, mach_task_flavor_t flavor) {
++	int error = 0;
++	task_t receiving_task = TASK_NULL;
++	dtape_task_t* looked_up_task = NULL;
++	ipc_port_t right = IPC_PORT_NULL;
++	mach_port_name_t out_name = MACH_PORT_NULL;
++
++	if (pid == 0) {
++		error = EPERM;
++		goto out;
++	}
++
++	receiving_task = port_name_to_task(target_tport);
++	if (receiving_task == TASK_NULL) {
++		error = EINVAL;
++		goto out;
++	}
++
++	looked_up_task = dtape_hooks->task_lookup(pid, true, true);
++	if (!looked_up_task) {
++		error = ESRCH;
++		goto out;
++	}
++
++	{
++		dtape_task_t* caller_task = dtape_task_for_xnu_task(current_task());
++		if (caller_task != looked_up_task) {
++			uint32_t caller_uid = caller_task->xnu_task.audit_token.val[1];
++			uint32_t target_uid = looked_up_task->xnu_task.audit_token.val[1];
++			if (caller_uid != 0 && caller_uid != target_uid) {
++				error = EPERM;
++				goto out;
++			}
++			if (!dtape_hooks->task_port_allowed(caller_task->context, looked_up_task->context,
++			        flavor == TASK_FLAVOR_READ ? dtape_task_port_flavor_read : dtape_task_port_flavor_inspect)) {
++				error = EPERM;
++				goto out;
++			}
++		}
++	}
++
++	// consumes the lookup reference
++	if (flavor == TASK_FLAVOR_READ) {
++		right = convert_task_read_to_port(&looked_up_task->xnu_task);
++	} else {
++		right = convert_task_inspect_to_port(&looked_up_task->xnu_task);
++	}
++	looked_up_task = NULL;
++
++	if (right != IPC_PORT_NULL) {
++		// consumes the send right
++		out_name = ipc_port_copyout_send(right, receiving_task->itk_space);
++		right = IPC_PORT_NULL;
++		if (!MACH_PORT_VALID(out_name)) {
++			out_name = MACH_PORT_NULL;
++		}
++	}
++
++out:
++	// XNU ignores this copyout's result and always writes the name.
++	(void) copyout(&out_name, t, sizeof(out_name));
++	if (looked_up_task) {
++		dtape_task_release(looked_up_task);
++	}
++	if (receiving_task != TASK_NULL) {
++		task_deallocate(receiving_task);
++	}
++	return error;
++};
++
+ int dtape_task_read_for_pid(uint32_t target_tport, int32_t pid, uint64_t t) {
+-	return task_for_pid_internal(target_tport, pid, t, TASK_FLAVOR_READ);
++	return task_flavor_for_pid_internal(target_tport, pid, (uintptr_t) t, TASK_FLAVOR_READ);
+ };
+ 
+ int dtape_task_inspect_for_pid(uint32_t target_tport, int32_t pid, uint64_t t) {
+-	return task_for_pid_internal(target_tport, pid, t, TASK_FLAVOR_INSPECT);
++	return task_flavor_for_pid_internal(target_tport, pid, (uintptr_t) t, TASK_FLAVOR_INSPECT);
+ };
+ 
+ kern_return_t pid_for_task(struct pid_for_task_args* args) {

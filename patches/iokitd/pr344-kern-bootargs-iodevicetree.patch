@@ -8,12 +8,17 @@ Origin: other, darling-lol pull request #344 (merged as d06fc95987e0)
 Forwarded: no
 
 diff --git a/src/IOPlatformExpertDevice.mm b/src/IOPlatformExpertDevice.mm
-index 5fb277c6d0132ca04ea3f2509735aa695d91edde..a7c8d95a4112866ce700425d25b6fa7b20780940 100644
+index 32811d6cbde62f6ee477c28c05346a63387234e1..945197a9d884f86ac96bb86a41913c8b806296e4 100644
 --- a/src/IOPlatformExpertDevice.mm
 +++ b/src/IOPlatformExpertDevice.mm
-@@ -145,4 +145,5 @@ void IOPlatformExpertDevice::registerSelf(ServiceRegistry* targetServiceRegistry
+@@ -140,9 +140,9 @@ void IOPlatformExpertDevice::registerSelf(ServiceRegistry* targetServiceRegistry
+ 	static IOPlatformExpertDevice* device = new IOPlatformExpertDevice;
  
  	targetServiceRegistry->registerService(device);
- 	device->registerInPlane(kIOServicePlane, "Platform", IORegistryEntry::root());
-+	device->registerInPlane(kIODeviceTreePlane, "Platform", IORegistryEntry::root());
+-
+ 	// the entry is named after the model, as the root's platform child is on Intel Macs
+ 	NSData* model = device->m_properties[@"model"];
+ 	std::string name = model ? (const char*) [model bytes] : "IOPlatformExpertDevice";
+ 	device->registerInPlane(kIOServicePlane, name.c_str(), IORegistryEntry::root());
++	device->registerInPlane(kIODeviceTreePlane, name.c_str(), IORegistryEntry::root());
  }

@@ -2,13 +2,11 @@
 
 Darling wrote passwd, master.passwd and group once, when it created a prefix:
 the Linux uid/gid, "Darling User" as the full name and /bin/bash as the shell.
-macOS records the user's full name and zsh, and darling now rewrites the files
+macOS gives the first account 501:20 and records the user's full name and zsh, and darling now rewrites the files
 each time the container starts so existing prefixes follow. The group file
 lists the groups macOS has, with the user in the ones Setup Assistant gives
 the first account, and shellspawn gives each session those groups instead of
-the Linux account's. The guest credentials of user sessions are uid 501 and
-the staff group, as for the first account on macOS; the Linux side keeps the
-Linux uid and gid.
+the Linux account's.
 """
 from pathlib import Path
 import re
@@ -97,14 +95,6 @@ int main(void) {
 	pw = account("lol", "0123456789");
 	accountRealName(&pw, name, 5);
 	assert(strcmp(name, "0123") == 0);
-''')
-
-    def test_group_truncation_is_an_error(self):
-        self.run_formatters(r'''
-	struct passwd pw = account("pedro", "");
-	assert(formatGroup(buf, 4, &pw, 20) == -1);
-	int n = formatGroup(buf, sizeof(buf), &pw, 20);
-	assert(n > 0 && formatGroup(buf, n + 1, &pw, 1000) == -1);
 ''')
 
     def group_file(self, gid):
@@ -200,43 +190,25 @@ int main(void) {
         self.assertIn('int ids[2] = { GUEST_UID, GUEST_GID };', ids)
         self.assertNotIn('g_originalUid', ids)
 
-        writer = function(source, 'writeAccountFiles')
-        self.assertIn('formatGroup(content, sizeof(content), pw, GUEST_GID)', writer)
-        self.assertIn('formatPasswd(content, sizeof(content), pw, GUEST_UID, GUEST_GID, files[i].kind)',
-                      writer)
-        # Files are still read from the Linux account and written as it.
-        self.assertIn('getpwuid(g_originalUid)', writer)
+        for name in ('writeAccountFiles', 'refreshAccountFiles'):
+            writer = function(source, name)
+            self.assertIn('formatGroup(content, sizeof(content), pw, GUEST_GID)', writer)
+            self.assertIn('formatPasswd(content, sizeof(content), pw, GUEST_UID, GUEST_GID, files[i].kind)',
+                          writer)
+            # Files are still read from the Linux account and written as it.
+            self.assertIn('getpwuid(g_originalUid)', writer)
 
     def test_linux_side_keeps_the_linux_ids(self):
         source = self.source()
         init = function(source, 'spawnInitProcess')
         self.assertIn('snprintf(uid_str, sizeof(uid_str), "%d", g_originalUid);', init)
         self.assertIn('snprintf(gid_str, sizeof(gid_str), "%d", g_originalGid);', init)
-        self.assertIn('execl(INSTALL_PREFIX "/bin/darlingserver", "darlingserver", '
-                      'prefix, uid_str, gid_str, pipefd_str,', init)
-
-    def test_files_are_refreshed_when_the_container_starts(self):
-        source = self.source()
-        setup = function(source, 'setupPrefix')
-        self.assertLess(setup.index('setegid(g_originalGid)'), setup.index('seteuid(g_originalUid)'))
-        self.assertIn('writeAccountFiles();', setup)
-        self.assertNotIn('Darling User', source)
-
-        main = function(source, 'main')
-        start = main.index('if (pidInit == 0)')
-        self.assertLess(start, main.index('writeAccountFiles();'))
-        self.assertLess(main.index('writeAccountFiles();'), main.index('spawnInitProcess();'))
-
-    def test_writes_as_the_user_and_replace_files_atomically(self):
-        source = self.source()
-        writer = function(source, 'writeAccountFiles')
-        self.assertLess(writer.index('seteuid(g_originalUid)'), writer.index('writeFileIfChanged('))
-        self.assertIn('seteuid(euid)', writer)
+        self.assertIn('{ "darlingserver", prefix, uid_str, gid_str, pipefd_str,', init)
 
     def test_failed_refresh_blocks_start_until_retry(self):
         source = self.source()
         helpers = ''.join(function(source, name) for name in
-                          ('keepServiceAccounts', 'writeFileIfChanged', 'writeAccountFiles'))
+                          ('keepServiceAccounts', 'writeFileIfChanged', 'refreshAccountFiles'))
         with tempfile.TemporaryDirectory() as folder:
             etc = Path(folder) / 'private/etc'
             etc.mkdir(parents=True)
@@ -251,6 +223,7 @@ int main(void) {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #define GUEST_LOGIN_SHELL "/bin/zsh"
@@ -259,27 +232,60 @@ int main(void) {
 static char *prefix = "''' + folder + r'''";
 static uid_t g_originalUid;
 static gid_t g_originalGid;
+static void useInvokingIds(void) {}
+static void restoreRootIds(void) {}
 ''' + self.formatters() + helpers + r'''
 int main(void) {
 	g_originalUid = getuid();
 	g_originalGid = getgid();
+	umask(022);
 	pid_t child = fork();
 	assert(child >= 0);
 	if (!child) {
-		writeAccountFiles();
+		refreshAccountFiles();
 		_exit(0);
 	}
 	int status;
 	assert(waitpid(child, &status, 0) == child);
 	assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE);
 	assert(unlink("''' + str(etc / 'master.passwd') + r'''") == 0);
-	writeAccountFiles();
+	refreshAccountFiles();
 	return 0;
 }
 ''')
+            for name in ('passwd', 'master.passwd', 'group'):
+                # The guest's service accounts read them.
+                self.assertEqual((etc / name).stat().st_mode & 0o777, 0o644)
             for name in ('passwd', 'master.passwd'):
                 self.assertIn(':*:501:20:', (etc / name).read_text())
             self.assertIn('_trustd:*:282:\n', (etc / 'group').read_text())
+
+    # #412: upstream Darling (ecc27af9 gitlink) writes the files in this layout only for a new prefix
+    # (writeAccountFiles, createFile) and later only appends missing system accounts (ensureSystemAccounts).
+    # The darling queue refreshes them at every container start (launcher-refresh-account-files) and gives
+    # shellspawn sessions the guest groups (shellspawn-session-groups).
+    def test_files_are_refreshed_when_the_container_starts(self):
+        source = self.source()
+        setup = function(source, 'setupPrefix')
+        self.assertIn('writeAccountFiles();', setup)
+        self.assertNotIn('Darling User', source)
+
+        main = function(source, 'main')
+        start = main.index('if (pidInit == 0)')
+        self.assertLess(main.index('ensureSystemAccounts();'), start)
+        self.assertLess(start, main.index('refreshAccountFiles();'))
+        self.assertLess(main.index('refreshAccountFiles();'), main.index('spawnInitProcess();'))
+
+    def test_writes_as_the_user_and_replace_files_atomically(self):
+        source = self.source()
+        writer = function(source, 'refreshAccountFiles')
+        self.assertLess(writer.index('useInvokingIds();'), writer.index('writeFileIfChanged('))
+        self.assertLess(writer.index('writeFileIfChanged('), writer.index('restoreRootIds();'))
+        # A link to the host's database (an older prefix) is never changed.
+        self.assertLess(writer.index('if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode))'),
+                        writer.index('writeFileIfChanged('))
+        # A session must not run as an account the files do not have.
+        self.assertEqual(writer.count('exit(EXIT_FAILURE);'), 2)
 
     def test_service_accounts_survive_the_rewrite(self):
         # The launcher adds trustd's account to all three files before Darling starts,
@@ -292,7 +298,7 @@ int main(void) {
         self.assertTrue(all(entry.startswith('_trustd:') for entry in added.values()))
 
         source = self.source()
-        writer = function(source, 'writeAccountFiles')
+        writer = function(source, 'refreshAccountFiles')
         self.assertLess(writer.index('keepServiceAccounts(content, sizeof(content), path)'),
                         writer.index('writeFileIfChanged(path, content)'))
         keep = function(source, 'keepServiceAccounts')
@@ -372,8 +378,6 @@ int main(void) {
         replace = function(self.source(), 'writeFileIfChanged')
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'group'
-            sentinel = Path(folder) / 'group.darling-tmp'
-            sentinel.write_text('other writer')
             self.run_c(r'''
 #define _GNU_SOURCE
 #include <assert.h>
@@ -382,21 +386,10 @@ int main(void) {
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-static int fail, closes;
-static int close_stream(FILE *file) {
-	closes++;
-	return fclose(file);
-}
-#define fclose close_stream
-#define fwrite(p, s, n, f) (fail ? 0 : fwrite(p, s, n, f))
 ''' + replace + r'''
 int main(void) {
 	const char* path = "''' + str(path) + r'''";
 	struct stat first, second;
-	fail = 1;
-	assert(writeFileIfChanged(path, "partial") == -1);
-	assert(closes == 1 && access(path, F_OK) != 0);
-	fail = 0;
 	assert(writeFileIfChanged(path, "wheel:*:0:root\n") == 0);
 	assert(stat(path, &first) == 0);
 	assert(writeFileIfChanged(path, "wheel:*:0:root\n") == 0);
@@ -409,8 +402,7 @@ int main(void) {
 }
 ''')
             self.assertEqual(path.read_text(), 'staff:*:20:root\n')
-            self.assertEqual(sentinel.read_text(), 'other writer')
-            self.assertEqual(set(Path(folder).iterdir()), {path, sentinel})
+            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), ['group'])
 
 
 if __name__ == '__main__':

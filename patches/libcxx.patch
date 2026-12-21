@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 55144f764..4fb7a278d 100644
+index 5a8483c6f..e6891ca0c 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -52,11 +52,23 @@ set(cxx_sources
+@@ -88,11 +88,23 @@ set(cxx_sources
  add_darling_object_library(cxx_obj ${cxx_sources})
  make_fat(cxx_obj)
  

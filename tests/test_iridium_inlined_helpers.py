@@ -21,6 +21,7 @@ from patch_sources import patch_file  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT / 'tests'))
+import iridium_identity  # noqa: E402
 import llvm_tools  # noqa: E402
 import test_iridium_lifetime_markers as lifetime  # noqa: E402
 
@@ -37,9 +38,9 @@ VALID = {
     'iridium-lifetime-markers': ('OpAccessChain',),
     'iridium-unsigned-division': ('OpUDiv', 'OpUMod', 'OpShiftRightLogical'),
 }
-# fixture -> the error its translation must stop with
+# fixture -> the error its translation must stop with (upstream Iridium's wording, on stderr, since #412)
 REJECTED = {
-    'iridium-bool-ordered-compare': 'Unsupported AIR boolean comparison',
+    'iridium-bool-ordered-compare': 'ordered comparison of booleans',
 }
 
 SKIP = lifetime.SKIP or (None if shutil.which('spirv-val') and shutil.which('spirv-dis')
@@ -65,8 +66,8 @@ class IridiumInlinedHelpersTest(unittest.TestCase):
         cls.translator = work / 'translate'
         subprocess.run(['clang++', '-O0', '-std=c++17', '-w',
                         f'-DHOST_LLVM_LIBNAME="{library}"',
-                            # Iridium with the translation cache (#211) refuses to build without an identity.
-                            '-DIRIDIUM_SOURCE_HASH="host-test-translator-identity"',
+                            # iridium.cpp includes the <iridium-id.hpp> CMake generates (#412)
+                            iridium_identity.write_headers(tree, work / 'generated'),
                         '-I' + llvm_tools.config('--includedir'),
                         '-I' + str(tree / 'include'), '-I' + str(tree / 'private-include'),
                         str(ROOT / 'tools/riot-air-translate-check.cpp'),
@@ -109,7 +110,7 @@ class IridiumInlinedHelpersTest(unittest.TestCase):
             with self.subTest(fixture=fixture):
                 run, module = self.translate(fixture)
                 self.assertIn('0 passed, 1 failed', run.stdout, run.stdout + run.stderr)
-                self.assertIn(reason, run.stdout)
+                self.assertIn(reason, run.stdout + run.stderr)
                 self.assertFalse(module.exists(), 'a module was written for unsupported input')
 
 

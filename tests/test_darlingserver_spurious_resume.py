@@ -14,20 +14,17 @@ import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import patch_file, patched_text  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parents[1]
 PATCH = patch_file('darlingserver')
 
 
 def new_side(path):
-    """Context and added lines of `path`'s section in the darlingserver patch."""
-    sections = PATCH.read_text().split('diff --git ')
-    matches = [s for s in sections if s.startswith(f'a/{path} b/{path}\n')]
-    if len(matches) != 1:
-        raise AssertionError(f'expected one {path} section in the patch, found {len(matches)}')
-    return '\n'.join(line[1:] for line in matches[0].splitlines()
-                     if line[:1] in (' ', '+') and not line.startswith('+++'))
+    """`path` as built. #412: upstream darlingserver aca01f82 carries this fix
+    (duct-tape/src/thread.c thread_block_parameter and thread_continuation_callback keep
+    waiting on THREAD_WAITING), so read the pinned file with the darlingserver queue applied."""
+    return patched_text('darlingserver', path)
 
 
 class SpuriousResumeTests(unittest.TestCase):

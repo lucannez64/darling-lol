@@ -1,0 +1,974 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:13:03 +0100
+Subject: xnu: refuse writes to SIP-protected paths while csr-active-config
+ restricts the filesystem
+
+Upstream csrctl() reports darlingserver's csr-active-config but protects no
+file. Port darling-lol's SIP filesystem gates: path and descriptor writers
+(open for writing, mkdir, rmdir, unlink, link, symlink, rename, truncate,
+chmod, chown, utimes, futimes, mkfifo, mknod, xattr writers, setattrlist and
+shared writable mmap) refuse /System, /bin, /sbin, /usr (except /usr/local)
+and /Library/Apple, including hard-link aliases learned through the inode
+table, while the process's csr-active-config lacks CSR_ALLOW_UNRESTRICTED_FS.
+
+The switch is the upstream org.darlinghq.security configuration instead of
+the former DARLING_SIP_ENFORCE environment variable: darlingserver records
+csr-active-config per process at start, so it is asked for once per exec.
+mkfifo and mknod are now gated in mkfifoat and mknodat, which they call.
+
+Origin: other, darling-lol pull requests #169 (merged as 115de76), #185 (merged as 3e2387f), #320 (merged as d74065b)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/CMakeLists.txt b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+index ee68bf439d3626898633c2ffa0d9565a02c0a099..2059d674f57924b0061dcafeca56e3ac3810c2f6 100644
+--- a/darling/src/libsystem_kernel/emulation/CMakeLists.txt
++++ b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+@@ -186,6 +186,7 @@ set(xnu_syscall_bsd_sources
+ 	src/xnu_syscall/bsd/impl/misc/clonefile.c
+ 	src/xnu_syscall/bsd/impl/misc/csops.c
+ 	src/xnu_syscall/bsd/impl/misc/csrctl.c
++	src/xnu_syscall/bsd/impl/misc/sip.c
+ 	src/xnu_syscall/bsd/impl/misc/fileport_makefd.c
+ 	src/xnu_syscall/bsd/impl/misc/fileport_makeport.c
+ 	src/xnu_syscall/bsd/impl/misc/fsctl.c
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c
+index 517c9057c05dd189e503a6fd2a784929334623b2..874bb94cd2625b31783eb435165283a229c12088 100644
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c
+@@ -5,6 +5,7 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/common_at.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+@@ -144,6 +145,18 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
+ 	if ((alist->forkattr & FORK_SUPPORTED) != alist->forkattr)
+ 		return -EINVAL;
+ 
++	/* Times and the access mask mutate the inode; refuse protected files
++	 * before the first write, like utimes() and fchmodat() already do. */
++	if (alist->commonattr & COMMON_SUPPORTED) {
++#if HAS_PATH
++		rv = dc_sip_check_write(vc.path);
++#else
++		rv = dc_sip_check_fd(fd);
++#endif
++		if (rv != 0)
++			return rv;
++	}
++
+ 	next = (char*) attributeBuffer;
+ 
+ 	// Look at everything that will not be applied before changing anything. The attributes follow each other in the
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/sip.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/sip.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f71f4550d0bd1dad335ec6615f900317deb39ed3
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/sip.h
+@@ -0,0 +1,19 @@
++#ifndef _DARLING_SIP_H
++#define _DARLING_SIP_H
++
++#include <stdint.h>
++
++/* darling-lol: System Integrity Protection's filesystem restrictions.
++ *
++ * Upstream csrctl() reports the csr-active-config darlingserver holds (the
++ * org.darlinghq.security domain) and protects no file. These checks refuse
++ * writes to the paths SIP protects on macOS (/System, /bin, /sbin, /usr except
++ * /usr/local, /Library/Apple) while that configuration lacks
++ * CSR_ALLOW_UNRESTRICTED_FS, as macOS does. Each returns 0 or -EPERM. */
++int dc_sip_enabled(void);
++int dc_sip_check_write(const char* host_path);
++int dc_sip_check_tree_move(const char* host_path);
++int dc_sip_check_guest_write(const char* guest_path);
++int dc_sip_check_fd(int fd);
++
++#endif
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/openat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/openat.c
+index bed9dcc5b224b8d2ad6d0338d541cbe19b3b783d..ad09db157d14615602961c0e4ab8d0f218d05b52 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/openat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/openat.c
+@@ -14,6 +14,8 @@
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+ 
+ #include <darlingserver/rpc.h>
+ 
+@@ -123,6 +125,12 @@ long sys_openat_common(int fd, const char* filename, int flags, unsigned int mod
+ 		return errno_linux_to_bsd(ret);
+ 	}
+ 
++	if (flags & (BSD_O_WRONLY | BSD_O_RDWR | BSD_O_CREAT | BSD_O_TRUNC | BSD_O_APPEND)) {
++		ret = dc_sip_check_write(vc.path);
++		if (ret != 0)
++			return ret;
++	}
++
+ 	// /dev/bpfN has no Linux counterpart; it is emulated on packet sockets.
+ 	int bpf_minor = bpf_device_minor(vc.path);
+ 	if (bpf_minor >= 0)
+@@ -141,6 +149,14 @@ long sys_openat_common(int fd, const char* filename, int flags, unsigned int mod
+ 		ret = errno_linux_to_bsd(ret);
+ 	else if (linux_flags & LINUX_O_PATH)
+ 		ret = reopen_non_symlink(ret, linux_flags);
++	if (ret >= 0 && (flags & (BSD_O_WRONLY | BSD_O_RDWR | BSD_O_CREAT | BSD_O_TRUNC | BSD_O_APPEND))) {
++		// the path check above cannot see a protected file reached through a hard link
++		int sip = dc_sip_check_fd(ret);
++		if (sip != 0) {
++			close_internal(ret);
++			ret = sip;
++		}
++	}
+ 
+ 	return nofile_limit_check_new(ret);
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sip.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sip.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..33f84e0ee4f4d7496c0a8b8c2f7bd33356e78a46
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sip.c
+@@ -0,0 +1,302 @@
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
++
++#include <errno.h>
++#include <stddef.h>
++#include <string.h>
++#define PRIVATE
++#include <sys/csr.h>
++#include <stdint.h>
++
++#include <darling/emulation/common/base.h>
++#include <darling/emulation/conversion/duct_errno.h>
++#include <darling/emulation/conversion/common_at.h>
++#include <darling/emulation/conversion/stat/common.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/linux_premigration/vchroot_expand.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/csops.h>
++
++// darlingserver records the csr-active-config in effect when a process starts
++// (dserver_cs_state_t), so it is fixed until the next exec and asked for once,
++// like cs_own_policy(). 0 means not asked yet, 1 off, 2 on. A failed request is
++// not cached and counts as off.
++int dc_sip_enabled(void) {
++	static int cached = 0;
++	int value = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++
++	if (value == 0) {
++		dserver_cs_state_t state;
++		if (cs_get_state(0, &state) != 0)
++			return 0;
++		value = (state.csr_active_config & CSR_ALLOW_UNRESTRICTED_FS) ? 1 : 2;
++		__atomic_store_n(&cached, value, __ATOMIC_RELAXED);
++	}
++	return value == 2;
++}
++
++
++static int has_path(const char* path, const char* component) {
++	size_t length = strlen(component);
++	const char* match = path;
++
++	while ((match = strstr(match, component)) != NULL) {
++		if (match[length] == '\0' || match[length] == '/')
++			return 1;
++		match += length;
++	}
++	return 0;
++}
++
++static int path_is(const char* path, const char* root) {
++	size_t length = strlen(root);
++	return strncmp(path, root, length) == 0 &&
++	       (path[length] == '\0' || path[length] == '/');
++}
++
++/* Lexically collapse "." and ".." before the policy check. vchroot_expand()
++ * resolves symlinks, but callers can still pass redundant components; without
++ * this, "/usr/local/../private/etc" would hit the /usr/local exception before
++ * the protected-path check. */
++static int normalize_path(const char* path, char* out, __SIZE_TYPE__ capacity) {
++	__SIZE_TYPE__ o = 0;
++	const char* p = path;
++
++	if (path == NULL || path[0] != '/' || capacity < 2)
++		return -1;
++	out[o++] = '/';
++	while (*p != '\0') {
++		const char* start;
++		__SIZE_TYPE__ length;
++
++		while (*p == '/')
++			p++;
++		if (*p == '\0')
++			break;
++		start = p;
++		while (*p != '\0' && *p != '/')
++			p++;
++		length = (__SIZE_TYPE__)(p - start);
++		if (length == 1 && start[0] == '.')
++			continue;
++		if (length == 2 && start[0] == '.' && start[1] == '.') {
++			if (o > 1) {
++				if (out[o - 1] == '/')
++					o--;
++				while (o > 1 && out[o - 1] != '/')
++					o--;
++			}
++			continue;
++		}
++		if (o > 1 && out[o - 1] != '/') {
++			if (o + 1 >= capacity)
++				return -1;
++			out[o++] = '/';
++		}
++		if (o + length >= capacity)
++			return -1;
++		memcpy(out + o, start, length);
++		o += length;
++	}
++	out[o] = '\0';
++	return 0;
++}
++
++
++/* SIP's hardlink defense is inode-based: a protected path registers its
++ * (dev, ino), and a write to an outside path with the same inode is denied.
++ * The fixed table is intentionally small; a full VFS would evict entries. */
++#define SIP_INODE_CAPACITY 4096
++struct sip_inode {
++	uint64_t dev;
++	uint64_t ino;
++};
++static struct sip_inode sip_inodes[SIP_INODE_CAPACITY];
++static __SIZE_TYPE__ sip_inode_count;
++static volatile int sip_inode_lock;
++static volatile int sip_inode_overflow;
++
++static void sip_inode_lock_acquire(void) {
++	while (__sync_lock_test_and_set(&sip_inode_lock, 1))
++		;
++}
++
++static void sip_inode_lock_release(void) {
++	__sync_lock_release(&sip_inode_lock);
++}
++
++static int sip_inode_is_protected(uint64_t dev, uint64_t ino) {
++	__SIZE_TYPE__ i;
++	int found = 0;
++
++	sip_inode_lock_acquire();
++	for (i = 0; i < sip_inode_count; i++) {
++		if (sip_inodes[i].dev == dev && sip_inodes[i].ino == ino) {
++			found = 1;
++			break;
++		}
++	}
++	sip_inode_lock_release();
++	return found;
++}
++
++static void sip_inode_remember(uint64_t dev, uint64_t ino) {
++	__SIZE_TYPE__ i;
++
++	sip_inode_lock_acquire();
++	for (i = 0; i < sip_inode_count; i++) {
++		if (sip_inodes[i].dev == dev && sip_inodes[i].ino == ino) {
++			sip_inode_lock_release();
++			return;
++		}
++	}
++	if (sip_inode_count < SIP_INODE_CAPACITY) {
++		sip_inodes[sip_inode_count].dev = dev;
++		sip_inodes[sip_inode_count].ino = ino;
++		sip_inode_count++;
++	} else {
++		sip_inode_overflow = 1;
++	}
++	sip_inode_lock_release();
++}
++
++#ifdef __NR_newfstatat
++#	define SIP_NR_STAT __NR_newfstatat
++#else
++#	define SIP_NR_STAT __NR_fstatat64
++#endif
++
++static int sip_stat_inode(const char* host_path, uint64_t* dev, uint64_t* ino) {
++	struct linux_stat st;
++
++	if (LINUX_SYSCALL(SIP_NR_STAT, LINUX_AT_FDCWD, host_path, &st, 0) < 0)
++		return -1;
++	*dev = (uint64_t) st.st_dev;
++	*ino = (uint64_t) st.st_ino;
++	return 0;
++}
++
++static void sip_remember_path(const char* host_path) {
++	uint64_t dev, ino;
++
++	if (host_path != NULL && sip_stat_inode(host_path, &dev, &ino) == 0)
++		sip_inode_remember(dev, ino);
++}
++
++int dc_sip_check_guest_write(const char* guest_path) {
++	if (!dc_sip_enabled() || guest_path == NULL)
++		return 0;
++	if (path_is(guest_path, "/usr/local"))
++		return 0;
++	if (sip_inode_overflow)
++		return -EPERM;
++	if (path_is(guest_path, "/System") || path_is(guest_path, "/bin") ||
++	    path_is(guest_path, "/sbin") || path_is(guest_path, "/usr") ||
++	    path_is(guest_path, "/Library/Apple"))
++		return -EPERM;
++	return 0;
++}
++
++int dc_sip_check_fd(int fd) {
++	struct linux_stat st;
++	char path[4096];
++	struct vchroot_fdpath_args args = { .fd = fd, .path = path, .maxlen = sizeof(path) };
++	uint64_t dev = 0, ino = 0;
++	int check;
++
++	if (!dc_sip_enabled())
++		return 0;
++	if (LINUX_SYSCALL(__NR_fstat, fd, &st) == 0) {
++		dev = (uint64_t) st.st_dev;
++		ino = (uint64_t) st.st_ino;
++		if (sip_inode_is_protected(dev, ino))
++			return -EPERM;
++	}
++	check = vchroot_fdpath(&args);
++	if (check == -LINUX_ENAMETOOLONG)
++		return -EPERM;
++	if (check != 0)
++		return 0;
++	check = dc_sip_check_guest_write(args.path);
++	if (check != 0 && dev != 0)
++		sip_inode_remember(dev, ino);
++	return check;
++}
++
++int dc_sip_check_write(const char* host_path) {
++	char normalized[4096];
++	struct vchroot_unexpand_args unexpanded;
++	const char* path = host_path;
++	const char* host_stat_path = host_path;
++	int guest_path = 0;
++
++	if (!dc_sip_enabled() || host_path == NULL)
++		return 0;
++	if (normalize_path(host_path, normalized, sizeof(normalized)) == 0) {
++		path = normalized;
++		host_stat_path = normalized;
++	}
++
++	/* Map back to the guest namespace so a host prefix containing /System,
++	 * /usr or /bin cannot cause false refusals, and a user path such as
++	 * /Users/alice/System is not mistaken for the protected root. */
++	if (strlen(path) < sizeof(unexpanded.path)) {
++		strcpy(unexpanded.path, path);
++		if (vchroot_unexpand(&unexpanded) == 0 && unexpanded.path[0] == '/') {
++			path = unexpanded.path;
++			guest_path = 1;
++		}
++	}
++
++    // Restrictions cover aliases learned in this process (or inherited on fork),
++    // including /usr/local. Independent/exec processes have their own registry.
++    {
++        uint64_t dev, ino;
++        if (sip_stat_inode(host_stat_path, &dev, &ino) == 0 && sip_inode_is_protected(dev, ino))
++            return -EPERM;
++    }
++	if (guest_path) {
++		if (path_is(path, "/usr/local"))
++			return 0;
++		if (sip_inode_overflow)
++			return -EPERM;
++		if (path_is(path, "/System") || path_is(path, "/bin") ||
++		    path_is(path, "/sbin") || path_is(path, "/usr") ||
++		    path_is(path, "/Library/Apple")) {
++			sip_remember_path(host_stat_path);
++			return -EPERM;
++		}
++		return 0;
++	}
++
++	/* Fallback for an uninitialized vchroot: be conservative. */
++	if (sip_inode_overflow)
++		return -EPERM;
++	if (has_path(path, "/System") || has_path(path, "/bin") ||
++	    has_path(path, "/sbin") || has_path(path, "/usr") ||
++	    has_path(path, "/Library/Apple")) {
++		if (has_path(path, "/usr/local"))
++			return 0;
++		sip_remember_path(host_stat_path);
++		return -EPERM;
++	}
++	return 0;
++}
++
++/* Renaming an ancestor would move protected paths outside their policy roots. */
++int dc_sip_check_tree_move(const char* host_path) {
++    static const char* const roots[] = {
++        "/System", "/bin", "/sbin", "/usr", "/Library/Apple", NULL
++    };
++    char normalized[4096];
++    struct vchroot_unexpand_args u;
++    if (!dc_sip_enabled()) return 0;
++    if (!host_path || normalize_path(host_path, normalized, sizeof(normalized)) != 0 ||
++        strlen(normalized) >= sizeof(u.path)) return -EPERM;
++    strcpy(u.path, normalized);
++    if (vchroot_unexpand(&u) != 0 || u.path[0] != '/') return -EPERM;
++    size_t length = strlen(u.path);
++    for (unsigned i = 0; roots[i]; i++) {
++        if (length == 1 || (strncmp(roots[i], u.path, length) == 0 && roots[i][length] == '/'))
++            return -EPERM;
++    }
++    return dc_sip_check_write(host_path);
++}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
+index 364bde83fa709464b83ffb95adf56f843b7bc98a..58da2f642abb28323d9dca8efda2e33ec4c069b6 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
+@@ -1,5 +1,6 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
+ #include <darling/emulation/common/dc_mseal.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <stdint.h>
+ #include <unistd.h>
+@@ -446,6 +447,12 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
+ 
+ 	linux_prot = prot_bsd_to_linux(prot);
+ 
++	if ((prot & PROT_WRITE) && (flags & MAP_SHARED) && !(flags & MAP_ANON) && fd >= 0) {
++		int sip = dc_sip_check_fd(fd);
++		if (sip != 0)
++			return (void*)(long) sip;
++	}
++
+ 	// if (flags & MAP_32BIT)
+ 	// 	linux_flags |= LINUX_MAP_32BIT;
+ 	if (flags & MAP_ANON)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkdirat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkdirat.c
+index e16d09fae2c55d583247653e862e55a0f572caf2..e68c21240384c4cc8fac5c032428cc82f16fcab9 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkdirat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkdirat.c
+@@ -9,6 +9,7 @@
+ #include <darling/emulation/conversion/common_at.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
+ #include <darling/emulation/other/mach/lkm.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ extern char* strcpy(char* dst, const char* src);
+ 
+@@ -28,6 +29,9 @@ long sys_mkdirat(int fd, const char* path, unsigned int mode)
+ 	ret = vchroot_expand(&vc);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
+ 
+ 	ret = LINUX_SYSCALL(__NR_mkdirat, vc.dfd, vc.path, mode);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkfifoat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkfifoat.c
+index 9fc7c7813977c718e54ca6ea99ce106f3fc8ad15..3a28bfd111407b343c785625567b8c8a92d84bd3 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkfifoat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkfifoat.c
+@@ -9,6 +9,7 @@
+ #include <darling/emulation/conversion/common_at.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
+ #include <darling/emulation/other/mach/lkm.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #define LINUX_S_IFIFO 0010000
+ 
+@@ -31,6 +32,10 @@ long sys_mkfifoat(int fd, const char* path, unsigned int mode)
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
++
+ 	ret = LINUX_SYSCALL(__NR_mknodat, vc.dfd, vc.path, mode | LINUX_S_IFIFO, 0);
+ 
+ 	if (ret < 0)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/rmdir.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/rmdir.c
+index dd9f2324489428e41647bfe4165922728ec9b4e9..e2d410ab4902b00a64d574e1e845bb22e3efe896 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/rmdir.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/rmdir.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/stat/rmdir.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <sys/errno.h>
+ 
+@@ -28,6 +29,9 @@ long sys_rmdir(const char* path)
+ 	ret = vchroot_expand(&vc);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
+ 
+ 	ret = LINUX_SYSCALL(__NR_unlinkat, vc.dfd, vc.path, LINUX_AT_REMOVEDIR);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/futimes.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/futimes.c
+index 92387c1c54a00f478ac7c021e4424ba5a9746c03..823e85d819b0fd43df92534d83adadcdb02f3fdb 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/futimes.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/futimes.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/time/futimes.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <stddef.h>
+ 
+@@ -13,6 +14,10 @@ long sys_futimes(int fd, struct bsd_timeval* tv)
+ 	int ret;
+ 	struct linux_utimensat_timespec lts[2];
+ 
++	ret = dc_sip_check_fd(fd);
++	if (ret != 0)
++		return ret;
++
+ 	if (tv)
+ 		utimes_timeval_to_timespec(tv, lts);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/utimes.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/utimes.c
+index a590801a9a86c24ce24b1fdcf45028da601556ac..e854295ed3510a8ccdff438ea3239b5468da615f 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/utimes.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/utimes.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/time/utimes.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+@@ -22,6 +23,9 @@ long sys_utimes(const char* path, struct bsd_timeval* tv)
+ 	ret = vchroot_expand(&vc);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
+ 
+ 	// utimensat on every architecture (arm64 has no utimes syscall), with
+ 	// the microseconds converted to nanoseconds.
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/chmod_extended.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/chmod_extended.c
+index e2c56348da87bd9b5e6937038ccd8fb7df056f49..9dfdac84eefccc75e2172e48762dbd519431705d 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/chmod_extended.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/chmod_extended.c
+@@ -4,6 +4,7 @@
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/common/bsdthread/per_thread_wd.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
+ 
+ long sys_chmod_extended(const char* path, int uid, int gid, int mode, void* xsec)
+@@ -19,6 +20,10 @@ long sys_chmod_extended(const char* path, int uid, int gid, int mode, void* xsec
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
++
+ 	#if defined(__NR_chmod)
+ 		ret = LINUX_SYSCALL(__NR_chmod, vc.path, mode);
+ 	#else
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmod.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmod.c
+index 13c130aef640b798e4277395ec099f9027e9b262..dcbfcfac053df6605f824389bf5ec39d9a7aaa9c 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmod.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmod.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchmod.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+@@ -8,6 +9,9 @@ long sys_fchmod(int fd, int mode)
+ {
+ 	int ret;
+ 
++	ret = dc_sip_check_fd(fd);
++	if (ret != 0)
++		return ret;
+ 	ret = LINUX_SYSCALL2(__NR_fchmod, fd, mode);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmod_extended.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmod_extended.c
+index 87f0d9052b4a9b0e983707639cb64fc2942767e8..8abba577b6a6920f6af1c1732f39df688373dee2 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmod_extended.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmod_extended.c
+@@ -5,6 +5,7 @@
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ long sys_fchmod_extended(int fd, int uid, int gid, int mode, void* xsec)
+@@ -16,6 +17,10 @@ long sys_fchmod_extended(int fd, int uid, int gid, int mode, void* xsec)
+ 		return 0;
+ 	}
+ 
++	ret = dc_sip_check_fd(fd);
++	if (ret != 0)
++		return ret;
++
+ 	ret = LINUX_SYSCALL2(__NR_fchmod, fd, mode);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmodat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmodat.c
+index 85ed734cc51027b731f30f3bb4bb66fddd90c954..c283ef6fccb85e7a25b37f9d0375d59cb224f360 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmodat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmodat.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchmodat.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <sys/stat.h>
+ #include <sys/errno.h>
+@@ -71,6 +72,9 @@ long sys_fchmodat(int fd, const char* path, int mode, int flag)
+ 	ret = vchroot_expand(&vc);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
+ 
+ 	linux_flags = atflags_bsd_to_linux(flag);
+ 	if (linux_flags == LINUX_AT_INVALID)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchown.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchown.c
+index 1abab55bf69cd62c139f612eeecb890c4342522d..f6f7bf550a5b87453c11180e035c42202b508d86 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchown.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchown.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchown.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+@@ -19,6 +20,7 @@ long sys_fchown(int fd, int uid, int gid)
+ 
+ 	return ret;
+ #else
+-	return 0;
++	int ret = dc_sip_check_fd(fd);
++	return ret != 0 ? ret : 0;
+ #endif
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchownat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchownat.c
+index 50281c877db27bfef437564251e77bd289dbf877..31fb1341c566f914d68f24a8b0d93b53774ee6ea 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchownat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchownat.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchownat.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <sys/errno.h>
+ 
+@@ -39,6 +40,19 @@ long sys_fchownat(int fd, const char* path, int uid, int gid, int flag)
+ 
+ 	return ret;
+ #else
++	int ret;
++	struct vchroot_expand_args vc;
++
++	vc.flags = (flag & BSD_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
++	vc.dfd = atfd(fd);
++	strcpy(vc.path, path);
++	ret = vchroot_expand(&vc);
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
++	/* Ownership changes are not implemented in this tree. */
+ 	return 0;
+ #endif
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/ftruncate.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/ftruncate.c
+index 67ed554d8415ddb39b3c62cd1109be628be04d14..61943e8ff963e71f006bcf061edd8c24e6e2a81a 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/ftruncate.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/ftruncate.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/ftruncate.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+@@ -8,6 +9,9 @@ long sys_ftruncate(int fd, long long length)
+ {
+ 	int ret;
+ 
++	ret = dc_sip_check_fd(fd);
++	if (ret != 0)
++		return ret;
+ #ifdef __NR_ftruncate64
+ 	ret = LINUX_SYSCALL(__NR_ftruncate64, fd, LL_ARG(length));
+ #else
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/lchown.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/lchown.c
+index ad5b120c5f91870d2f27593e6b044509cadbce14..387b89eaa82cce7250cc2aa2559e30619737f411 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/lchown.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/lchown.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/lchown.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <darling/emulation/other/mach/lkm.h>
+ #include <darling/emulation/common/base.h>
+@@ -32,6 +33,18 @@ long sys_lchown(const char* path, int uid, int gid)
+ 
+ 	return ret;
+ #else
++	int ret;
++	struct vchroot_expand_args vc;
++
++	vc.flags = 0;
++	vc.dfd = get_perthread_wd();
++	strcpy(vc.path, path);
++	ret = vchroot_expand(&vc);
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
+ 	return 0;
+ #endif
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/linkat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/linkat.c
+index 323b729217ec65e5b1a3bbfaa497988bc72cd0a2..f55007c47b27d8374d30a6a101fe9486985d305c 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/linkat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/linkat.c
+@@ -1,4 +1,5 @@
+ #include <sys/errno.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <darling/emulation/other/mach/lkm.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/link.h>
+@@ -75,6 +76,12 @@ long sys_linkat(int fd, const char* path, int fdlink, const char* link, int flag
+ 	ret = vchroot_expand(&vc2);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
++	ret = dc_sip_check_write(vc2.path);
++	if (ret != 0)
++		return ret;
+ 
+ 	linux_flags = atflags_bsd_to_linux(flag);
+ 	if (linux_flags == LINUX_AT_INVALID)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/mknodat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/mknodat.c
+index f31c067a6343b6f17e31e7f3057e8d94453c0e16..07c523d43ba5b494b1bba0588d6016ed77033399 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/mknodat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/mknodat.c
+@@ -9,6 +9,7 @@
+ #include <darling/emulation/conversion/stat/dev.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
+ #include <darling/emulation/other/mach/lkm.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ extern char* strcpy(char* dst, const char* src);
+ 
+@@ -29,6 +30,10 @@ long sys_mknodat(int fd, const char* path, int mode, int dev)
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
++
+ 	ret = LINUX_SYSCALL(__NR_mknodat, vc.dfd, vc.path, mode, dev_bsd_to_linux(dev));
+ 
+ 	if (ret < 0)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/renameat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/renameat.c
+index 23a1912a9f63c3cd5d446f8ef788d61cb2c4e429..18e147ed1f91c5ff6023adf7447893b0f6f7db08 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/renameat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/renameat.c
+@@ -8,6 +8,7 @@
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/conversion/common_at.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ extern char* strcpy(char* dst, const char* src);
+ 
+@@ -32,6 +33,12 @@ long sys_renameat(int oldfd, const char* oldpath, int newfd, const char* newpath
+ 	ret = vchroot_expand(&vc2);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
++	ret = dc_sip_check_tree_move(vc.path);
++	if (ret != 0)
++		return ret;
++	ret = dc_sip_check_tree_move(vc2.path);
++	if (ret != 0)
++		return ret;
+ 
+ 	ret = LINUX_SYSCALL(__NR_renameat, vc.dfd, vc.path, vc2.dfd, vc2.path);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/symlinkat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/symlinkat.c
+index bd02b0a4ef2f9eec4dfe52fd1344a1e7909221a4..c47231fa8fcd3a525926dae73285a6cd831d0541 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/symlinkat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/symlinkat.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/symlinkat.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <sys/errno.h>
+ 
+@@ -23,6 +24,9 @@ long sys_symlinkat(const char* path, int fd, const char* link)
+ 	ret = vchroot_expand(&vc);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
+ 
+ 	ret = LINUX_SYSCALL(__NR_symlinkat, path, vc.dfd, vc.path);
+ 	if (ret < 0)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/truncate.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/truncate.c
+index 1bbacffbc536a2b16dc67d304ccf36173a39ceb0..f01c60cb6565509b4ec71676f993645f443aef5c 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/truncate.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/truncate.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/truncate.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <darling/emulation/other/mach/lkm.h>
+ #include <darling/emulation/common/base.h>
+@@ -20,6 +21,9 @@ long sys_truncate(const char* path, long long length)
+ 	ret = vchroot_expand(&vc);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
+ 
+ #ifdef __NR_truncate64
+ 	ret = LINUX_SYSCALL(__NR_truncate64, vc.path, LL_ARG(length));
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/unlinkat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/unlinkat.c
+index 905e5d6bcbf639213c2cd7721da58e3164acbd68..07eca8965baca1d3506e85955050c60b58bc815e 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/unlinkat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/unlinkat.c
+@@ -9,6 +9,7 @@
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/conversion/common_at.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ 
+ extern char* strcpy(char* dst, const char* src);
+@@ -27,6 +28,9 @@ long sys_unlinkat(int fd, const char* path, int flag)
+ 	ret = vchroot_expand(&vc);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
+ 
+ 	linux_flags = atflags_bsd_to_linux(flag);
+ 	if (linux_flags == LINUX_AT_INVALID)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fremovexattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fremovexattr.c
+index f1c746f4718d8a522ae9809ae1ae2cc1fe99df7f..ef1f87da99e0e8ba8928e825da98ec7ff788072e 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fremovexattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fremovexattr.c
+@@ -1,5 +1,6 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/xattr/fremovexattr.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/xattr/xattr_utils.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+@@ -10,6 +11,10 @@ long sys_fremovexattr(int fd, const char* name, int options)
+ 	int ret;
+ 	char linux_name[XATTR_LINUX_NAME_BUFSIZE];
+ 
++	ret = dc_sip_check_fd(fd);
++	if (ret != 0)
++		return ret;
++
+ 	ret = xattr_name_to_linux(name, linux_name);
+ 	if (ret < 0)
+ 		return ret;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fsetxattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fsetxattr.c
+index a484b7753cf7ad1c9ed48aaa5f1e1bb2e68f1b18..8ba5cda0d321d5d03f0b3812a25c81cf6c29366f 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fsetxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fsetxattr.c
+@@ -1,5 +1,6 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/xattr/fsetxattr.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/xattr/xattr_utils.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <sys/errno.h>
+ 
+@@ -17,6 +18,10 @@ long sys_fsetxattr(int fd, const char* name, const void* value,
+ 	if (pos != 0)
+ 		return -ERANGE;
+ 
++	ret = dc_sip_check_fd(fd);
++	if (ret != 0)
++		return ret;
++
+ 	ret = xattr_name_to_linux(name, linux_name);
+ 	if (ret < 0)
+ 		return ret;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/removexattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/removexattr.c
+index 94a6b917b4a20a72dc4560ff98d762c1cf5d471f..9f7b085dfdcff1e9169fba240496085b51f7a00c 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/removexattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/removexattr.c
+@@ -1,5 +1,6 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/xattr/removexattr.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/xattr/xattr_utils.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+@@ -22,6 +23,10 @@ long sys_removexattr(const char* path, const char* name, int options)
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
++
+ 	ret = xattr_name_to_linux(name, linux_name);
+ 	if (ret < 0)
+ 		return ret;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c
+index 251bd57f88bb2fb7d3104f52682bcec2252b469b..27c7508358f68fcf18665d785cc1c0f812cf16cb 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c
+@@ -1,5 +1,6 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/xattr/setxattr.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/xattr/xattr_utils.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/sip.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+@@ -26,6 +27,10 @@ long sys_setxattr(const char* path, const char* name, const void* value,
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
++	ret = dc_sip_check_write(vc.path);
++	if (ret != 0)
++		return ret;
++
+ 	ret = xattr_name_to_linux(name, linux_name);
+ 	if (ret < 0)
+ 		return ret;

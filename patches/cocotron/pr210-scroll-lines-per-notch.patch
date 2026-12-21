@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 20:22:15 +0100
+Subject: feat(coregraphics): a wheel notch scrolls RCLOL_SCROLL_SPEED lines
+ again
+
+Upstream posts one line per wheel notch, on X11 and on Wayland, and the
+clients' pages crawl at that speed; #210 had made it three lines,
+configurable with RCLOL_SCROLL_SPEED (1 to 20). Scale the line scrolls
+of a wheel by it again, in both backends, with the Wayland axis values
+scaled alike; smooth pixel scrolling stays as the device reports it.
+
+Origin: vendor
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/CoreGraphics/CGSScrollSpeed.h b/CoreGraphics/CGSScrollSpeed.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..caebb8ff636c2bee2984c3adbb180b72e5ff9d56
+--- /dev/null
++++ b/CoreGraphics/CGSScrollSpeed.h
+@@ -0,0 +1,19 @@
++#pragma once
++
++/* darling-lol #210: lines one wheel notch scrolls. A macOS wheel scrolls more than one line per notch once it
++ * accelerates, and the clients' pages crawl at one; RCLOL_SCROLL_SPEED (1 to 20, default 3) sets it for the line
++ * scrolls of a wheel, on X11 and on Wayland. Smooth (pixel) scrolling is left as the device reports it. */
++
++#include <stdint.h>
++#include <stdlib.h>
++
++static inline int32_t CGSScrollLinesPerNotch(void)
++{
++	static int32_t lines;
++	if (!lines) {
++		const char *setting = getenv("RCLOL_SCROLL_SPEED");
++		long requested = setting ? strtol(setting, NULL, 10) : 3;
++		lines = requested >= 1 && requested <= 20 ? (int32_t) requested : 3;
++	}
++	return lines;
++}
+diff --git a/CoreGraphics/Wayland.backend/CGSWaylandPointer.m b/CoreGraphics/Wayland.backend/CGSWaylandPointer.m
+index 9f5b3c6f01def7fce1b5ea02638850839eae79d1..d6702a61e4e293060cfa4e4a9582959404b9620e 100644
+--- a/CoreGraphics/Wayland.backend/CGSWaylandPointer.m
++++ b/CoreGraphics/Wayland.backend/CGSWaylandPointer.m
+@@ -24,6 +24,7 @@
+ #import "CGSWindowWayland.h"
+ #import "WaylandLibrary.h"
+ #import "WaylandProtocol.h"
++#import "../CGSScrollSpeed.h"
+ #import <CoreGraphics/CGEvent.h>
+ #import <CoreGraphics/CGEventSource.h>
+ #import <CoreGraphics/CGSNativeConnection.h>
+@@ -950,6 +951,13 @@ static int64_t wholeLines(double lines) {
+         if (event == NULL)
+             return;
+     } else {
++        // darling-lol #210: a notch scrolls RCLOL_SCROLL_SPEED lines (CGSScrollSpeed.h); the axis values set
++        // below scale with it, so the event's lines, points and fixed-point lines agree
++        const int32_t notch = CGSScrollLinesPerNotch();
++        unitsX *= notch;
++        unitsY *= notch;
++        stepsXValue *= notch;
++        stepsYValue *= notch;
+         int64_t linesX = hasSteps ? wholeLines(stepsXValue) : wholeLines(unitsX / AxisUnitsPerLine);
+         int64_t linesY = hasSteps ? wholeLines(stepsYValue) : wholeLines(unitsY / AxisUnitsPerLine);
+         event = CGEventCreateScrollWheelEvent2((CGEventSourceRef) _source, kCGScrollEventUnitLine, 2,
+diff --git a/CoreGraphics/X11.backend/CGSX11Pointer.m b/CoreGraphics/X11.backend/CGSX11Pointer.m
+index 62c44e35fb366dbdaf6bcc1b6c7aefdff905df43..a0cd9b39145e1f18d2337f0cc3307a8fb3743674 100644
+--- a/CoreGraphics/X11.backend/CGSX11Pointer.m
++++ b/CoreGraphics/X11.backend/CGSX11Pointer.m
+@@ -23,6 +23,7 @@
+ #import "CGSConnectionX11.h"
+ #import "CGSWindowX11.h"
+ #import "CGSX11Tablet.h"
++#import "../CGSScrollSpeed.h"
+ #import <CoreGraphics/CGEvent.h>
+ #import <CoreGraphics/CGEventSource.h>
+ #import <CoreGraphics/CGSNativeConnection.h>
+@@ -322,6 +323,11 @@ static int64_t buttonNumberForX(unsigned int xButton) {
+         root = CGPointMake(_relative.virtualX, _relative.virtualY);
+         window = _relativeWindow;
+     }
++    if (!continuous) {
++        // darling-lol #210: a notch scrolls RCLOL_SCROLL_SPEED lines (CGSScrollSpeed.h)
++        vertical *= CGSScrollLinesPerNotch();
++        horizontal *= CGSScrollLinesPerNotch();
++    }
+     CGEventRef event = CGEventCreateScrollWheelEvent2((CGEventSourceRef) _source,
+                                                       continuous ? kCGScrollEventUnitPixel : kCGScrollEventUnitLine, 2,
+                                                       vertical, horizontal, 0);

@@ -1,20 +1,23 @@
-"""Metal render-target barriers must flush depth writes, so effects that sample scene depth see it (issue #213)."""
+"""Metal render-target barriers must flush depth writes, so effects that sample scene depth see it (issue #213).
+
+#412: upstream Indium's memoryBarrier() flushes depth writes into attachment
+access; the indium queue (pr229-render-target-shader-read) adds the shader read
+that texture sampling needs.
+"""
 from pathlib import Path
 import re
 import unittest
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import patched_text  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def added(name):
-    patch = patch_file('metal--deps--indium').read_text()
-    marker = f'diff --git a/{name} b/{name}\n'
-    section = patch.split(marker, 1)[1].split('\ndiff --git ', 1)[0]
-    return ''.join(line[1:] + '\n' for line in section.splitlines() if line.startswith('+'))
+    """`name` as built. #412: upstream Indium carries this change, so the whole patched file is checked."""
+    return patched_text('metal--deps--indium', name)
 
 
 def flags(text, prefix):
@@ -22,20 +25,23 @@ def flags(text, prefix):
 
 
 def memory_barrier():
+    """The fragment-to-fragment path of memoryBarrier(), the only one recorded with render targets."""
     encoder = added('src/indium/render-command-encoder.cpp')
     body = encoder.split('void Indium::PrivateRenderCommandEncoder::memoryBarrier(', 1)[1]
-    return body.split('\n}\n', 1)[0]
+    body = body.split('\n};\n', 1)[0]
+    return body.split('} else if (before == RenderStages::Fragment) {', 1)[1].split('} else {', 1)[0]
 
 
 def self_dependency():
     encoder = added('src/indium/render-command-encoder.cpp')
-    body = encoder.split('VkSubpassDependency dependency {};', 1)[1]
-    return body.split('dependencies.push_back(dependency);', 1)[0]
+    body = encoder.split('auto& fragment = dependencies.emplace_back();', 1)[1]
+    return body.split('auto& vertex = dependencies.emplace_back();', 1)[0]
 
 
 class DepthBarrierChecks(unittest.TestCase):
     def render_target_lines(self, text):
-        return '\n'.join(re.findall(r'if \(scope & 4\)[^;]*;', text, re.S))
+        block = text.split('if (!!(scope & BarrierScope::RenderTargets)) {', 1)[1]
+        return block.split('\n\t\t}\n', 1)[0]
 
     def test_render_target_scope_flushes_depth_into_texture_reads(self):
         targets = self.render_target_lines(memory_barrier())

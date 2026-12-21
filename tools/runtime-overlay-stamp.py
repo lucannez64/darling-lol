@@ -119,7 +119,6 @@ TOOL_NON_BUILDERS = frozenset((
     'tools/recover-stale-client.py',
     'tools/riot_overlay_audit.py',
     'tools/riot_overlay_verify.py',
-    'tools/run-deferred-handoff-tests.sh',
     'tools/run-keychain-compat.py',
     'tools/run-process-name-check.py',
     'tools/run-riot-client.sh',

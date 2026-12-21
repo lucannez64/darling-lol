@@ -7,17 +7,17 @@ Origin: other, darling-lol pull request #264 (merged as bea97ff07e55)
 Forwarded: no
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 5b239443907abf76e37630c07cc0888d83eb6f54..3c784cb0e1de7ef1759de30330b3f96ffbac2501 100644
+index 9e231f288d20913ab95071ceee13f33fef4a41a6..e22ac9ed9b36b0308065edcfc9008c6f9278cb84 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -41,6 +41,7 @@ set(iokitd_sources
+@@ -58,6 +58,7 @@ set(iokitd_sources
+ 	src/PowerAssertions.mm
  	src/PowerSources.mm
  	src/PowerAssertionsX11.mm
- 	src/IOPlatformExpertDevice.mm
 +	src/IOGraphicsAccelerator.mm
  	src/IOPMrootDomain.mm
- 	src/IOInterestNotification.mm
- 	src/LogindSleep.c
+ 	src/HostBus.c
+ 	src/HostPowerInhibit.c
 diff --git a/src/IOGraphicsAccelerator.h b/src/IOGraphicsAccelerator.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..cec7e35d67c174d9822f341d791eefdde59dbbf7
@@ -510,13 +510,13 @@ index 0000000000000000000000000000000000000000..7ab4623b95d36ef1a5a0832d0288495d
 +
 +#endif
 diff --git a/src/IORegistryEntry.h b/src/IORegistryEntry.h
-index e955bd4261ff69bb493aae1de685380b1aaa534c..94bbd92cd198867de0d76466904e3eab738cf293 100644
+index f4609a1216f491b579ff9ab76d451b9c46f927aa..29509d5b92cc19c189f234960aea98ef2673091d 100644
 --- a/src/IORegistryEntry.h
 +++ b/src/IORegistryEntry.h
-@@ -32,6 +32,10 @@ public:
- 	static IORegistryEntry* findById(uint64_t id);
- 	
- 	void registerInPlane(const char* plane, const char* pathName, IORegistryEntry* parent);
+@@ -45,6 +45,10 @@ public:
+ 	// Removes the entry from the plane, from its parents; its own children
+ 	// stay attached to it.
+ 	void detachFromPlane(const char* plane);
 +
 +	// Pins the entry to an ID that another component already uses to address it.
 +	// Refuses zero and IDs another live entry owns.
@@ -525,11 +525,11 @@ index e955bd4261ff69bb493aae1de685380b1aaa534c..94bbd92cd198867de0d76466904e3eab
  	// The key is the plane name, e.g. kIOServicePlane (as declared in IOKit/IOKitKeys.h)
  	std::unordered_map<std::string, std::string> m_name;
 diff --git a/src/IORegistryEntry.mm b/src/IORegistryEntry.mm
-index 7026e1c4fe3e7d1ae1b9dd23ccd7ff9a16894e15..0dda172d24678f04eb63f670111c6c488b7cd508 100644
+index 21e53988160be589887465a048d12e426345f961..2ddfc6854e4e3507deda55bb1d8434e95e8d443a 100644
 --- a/src/IORegistryEntry.mm
 +++ b/src/IORegistryEntry.mm
-@@ -41,6 +41,29 @@ IORegistryEntry::~IORegistryEntry()
- 		for (auto* child : plane.second) child->m_parents[plane.first].erase(this);
+@@ -59,6 +59,29 @@ void IORegistryEntry::changeID(uint64_t newID)
+ 	m_entriesById.emplace(m_id, this);
  }
  
 +bool IORegistryEntry::assignId(uint64_t id)
@@ -558,52 +558,27 @@ index 7026e1c4fe3e7d1ae1b9dd23ccd7ff9a16894e15..0dda172d24678f04eb63f670111c6c48
  IORegistryEntry* IORegistryEntry::findById(uint64_t id)
  {
  	std::shared_lock l(m_entriesByIdMutex);
-diff --git a/src/IOService.mm b/src/IOService.mm
-index 25904fa4d9d3b8ec46cbeea08ff26c5633c7d19c..b5ce8df1b2cbebd135c7abd059ac12872d282779 100644
---- a/src/IOService.mm
-+++ b/src/IOService.mm
-@@ -24,6 +24,8 @@
- #include <cstring>
- #include <os/log.h>
- #import <Foundation/NSArray.h>
-+#import <Foundation/NSNumber.h>
-+#include <IOKit/IOKitKeys.h>
- 
- extern "C" {
- #include "iokitmigServer.h"
-@@ -44,6 +46,15 @@ bool IOService::matches(NSDictionary* dict)
- 		NSObject* ourProp = ourProps[key];
- 		NSObject* expectedValue = dict[key];
- 
-+		// IORegistryEntryIDMatching() addresses an entry by ID instead of by property.
-+		if ([key isEqualToString: @kIORegistryEntryIDKey])
-+		{
-+			if (![expectedValue isKindOfClass: [NSNumber class]]
-+			    || [expectedValue unsignedLongLongValue] != id())
-+				return false;
-+			continue;
-+		}
-+
- 		if ([ourProp isKindOfClass:[NSArray class]])
- 		{
- 			NSArray* array = (NSArray*) ourProp;
 diff --git a/src/main.mm b/src/main.mm
-index e23aea06cf4d7b9dec5e4c57988ef05d85c30445..b809b847f782c0696477ebb88044432890bb602b 100644
+index 037aec300bf93643c3df436df82bb1e7fb2979be..e10262334218d69e72e5c1983691339fbde49cc6 100644
 --- a/src/main.mm
 +++ b/src/main.mm
-@@ -32,6 +32,7 @@
- #include "IODisplayConnectX11.h"
+@@ -37,6 +37,7 @@
+ #include "IOHostBlockStorage.h"
  #include "PowerAssertions.h"
  #include "IOSurfaceRoot.h"
 +#include "IOGraphicsAccelerator.h"
  #include "IOPlatformExpertDevice.h"
  #include "IOPMrootDomain.h"
- 
-@@ -151,6 +152,7 @@ static void discoverAllDevices()
- 	IORegistryEntry::root();
- 	IODisplayConnectX11::discoverDevices(registry);
- 	IOPlatformExpertDevice::registerSelf(registry);
+ #include "HostInputMonitor.h"
+@@ -140,7 +141,10 @@ static void discoverAllDevices()
+ 	// that a display is never published twice.
+ 	size_t drmDisplays = IODisplayConnectDRM::discoverDevices(registry);
+ 	IODisplayConnectX11::discoverDevices(registry, drmDisplays == 0);
+-	IOHostGPU::registerSelf(registry);
++	// darling-lol: IOGraphicsAccelerator publishes compat/host GPU accelerators with
++	// pinned registry IDs matching Metal/Dawn and system_profiler (replacing IOHostGPU
++	// so real host GPU IDs are not duplicated or leaked under profile=compat).
 +	IOGraphicsAccelerator::registerSelf(registry);
+ 	DarlingGPURegistry::registerSelf(registry);
+ 	IOBlockStorageDriver::registerSelf(registry);
  	IOSurfaceRoot::registerSelf(registry);
- 	IOPMrootDomain::registerSelf(registry);
- }

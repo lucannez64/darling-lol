@@ -64,7 +64,8 @@ class LinkAddressTests(unittest.TestCase):
                 self.assertIn('#include <darling/emulation/common/identity_mac.h>', added('xnu', path))
                 self.assertIn('darling_identity_mac(curr->lifr_name, name_len,', added('xnu', path))
                 # The host address is never copied into the record.
-                self.assertNotRegex(added('xnu', path), r'memcpy\(LLADDR\(dl\)')
+                self.assertNotRegex(added('xnu', path), r'memcpy\([^;]*sa_data')
+                self.assertRegex(removed('xnu', path), r'memcpy\(LLADDR\(dl\), \w+\.lifr_hwaddr\.sa_data')
         self.assertIn('\tsrc/common/identity_mac.c\n', section('xnu', f'{EMULATION}/CMakeLists.txt'))
         loader = new_file('xnu', f'{EMULATION}/src/common/identity_mac.c')
         self.assertIn('sys_open(DARLING_IDENTITY_SALT_PATH, BSD_O_RDONLY, 0)', loader)
@@ -134,19 +135,17 @@ int main(void) {
 
 class EdidSerialTests(unittest.TestCase):
     def test_published_edid_is_the_rewritten_copy(self):
-        mm = added('iokitd', 'src/IODisplayConnectX11.mm')
+        # makeProperties builds the properties of DRM connectors and of the X11 fallback.
+        mm = added('iokitd', 'src/IODisplayConnect.mm')
         self.assertIn('#include "DisplayIdentity.h"', mm)
+        self.assertIn('#include "HostSerials.h"', mm)
         helper = mm[mm.index('static NSData* publishedEDID('):]
         helper = helper[:helper.index('\n}\n')]
         self.assertIn('identitySalt(salt)', helper)
         self.assertIn('DisplayIdentity::rewriteSerials(copy.data(), copy.size(),', helper)
         self.assertIn('stream.empty() ? nullptr : stream.data()', helper)
-        # The published EDID and the serial number read after it come from the copy.
-        self.assertIn('NSData* published = publishedEDID(prop, nitems);', mm)
-        self.assertIn('prop = (unsigned char*) [published bytes];', mm)
-        self.assertIn('[props setObject: published', mm)
-        self.assertIn('[props setObject: [NSData dataWithBytes: prop length: nitems]',
-                      removed('iokitd', 'src/IODisplayConnectX11.mm'))
+        # The EDID and the serial fields parsed after it all come from the copy.
+        self.assertIn('edid = publishedEDID((const unsigned char*) [edid bytes], [edid length]);', mm)
 
     @unittest.skipUnless(shutil.which('c++'), 'no C++ compiler')
     def test_serials_are_replaced_and_the_checksum_kept(self):

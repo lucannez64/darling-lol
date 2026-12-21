@@ -8,30 +8,30 @@ Origin: other, darling-lol pull request #337 (merged as b381dc1760e9)
 Forwarded: no
 
 diff --git a/duct-tape/include/darlingserver/duct-tape/hooks.h b/duct-tape/include/darlingserver/duct-tape/hooks.h
-index c88845f6daef24a1f0a98a858f761b9f08a0a0a5..b761e496c4a70decff60e69b1d84162c224888fe 100644
+index 8ca18a17f85b374cf0f71be556a4295aa95fee74..9a9ad22b51f7f21350ddbcbded64fc04963b78c5 100644
 --- a/duct-tape/include/darlingserver/duct-tape/hooks.h
 +++ b/duct-tape/include/darlingserver/duct-tape/hooks.h
-@@ -58,6 +58,7 @@ typedef bool (*dtape_hook_task_allows_debug_f)(void* caller_context, void* targe
- typedef dtape_task_t* (*dtape_hook_task_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
- typedef void (*dtape_hook_task_get_memory_info_f)(void* task_context, dtape_memory_info_t* memory_info);
+@@ -71,6 +71,7 @@ typedef bool (*dtape_hook_task_get_memory_info_f)(void* task_context, dtape_memo
+ typedef bool (*dtape_hook_task_get_cpu_times_f)(void* task_context, dtape_task_cpu_times_t* cpu_times);
+ typedef bool (*dtape_hook_task_get_event_counts_f)(void* task_context, dtape_task_event_counts_t* event_counts);
  typedef bool (*dtape_hook_task_get_memory_region_info_f)(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info);
 +typedef bool (*dtape_hook_task_get_page_info_f)(void* task_context, uintptr_t page_address, dtape_page_info_t* page_info);
  typedef uintptr_t (*dtape_hook_task_allocate_pages_f)(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags);
  typedef int (*dtape_hook_task_free_pages_f)(void* task_context, uintptr_t address, size_t page_count);
  typedef uintptr_t (*dtape_hook_task_map_file_f)(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags);
-@@ -110,6 +111,7 @@ typedef struct dtape_hooks {
- 	dtape_hook_task_lookup_eternal_f task_lookup_eternal;
- 	dtape_hook_task_get_memory_info_f task_get_memory_info;
+@@ -153,6 +154,7 @@ typedef struct dtape_hooks {
+ 	dtape_hook_task_get_cpu_times_f task_get_cpu_times;
+ 	dtape_hook_task_get_event_counts_f task_get_event_counts;
  	dtape_hook_task_get_memory_region_info_f task_get_memory_region_info;
 +	dtape_hook_task_get_page_info_f task_get_page_info;
  	dtape_hook_task_allocate_pages_f task_allocate_pages;
  	dtape_hook_task_free_pages_f task_free_pages;
  	dtape_hook_task_map_file_f task_map_file;
 diff --git a/duct-tape/include/darlingserver/duct-tape/types.h b/duct-tape/include/darlingserver/duct-tape/types.h
-index b53134d5c2c265c2b7615c940f3ee894c68f4e34..d1aad40ddd40d3afec49f22e6b109abe8396d15d 100644
+index 06f1cd30fafb39ba678983c51e4860953a0664b0..42ea657f0863e676899aa67be2d62fbb7b3bd14b 100644
 --- a/duct-tape/include/darlingserver/duct-tape/types.h
 +++ b/duct-tape/include/darlingserver/duct-tape/types.h
-@@ -51,6 +51,12 @@ typedef struct dtape_memory_region_info {
+@@ -89,6 +89,12 @@ typedef struct dtape_memory_region_info {
  	bool shared;
  } dtape_memory_region_info_t;
  
@@ -45,18 +45,22 @@ index b53134d5c2c265c2b7615c940f3ee894c68f4e34..d1aad40ddd40d3afec49f22e6b109abe
  	dtape_memory_flag_none = 0,
  	dtape_memory_flag_fixed = 1ULL << 0,
 diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
-index 20cd16238355d3a4c50d3f05f96c71f682349a24..132ff616fb9d1f44f55f26fe3d05ee98e601f602 100644
+index 8af2da63d45e7899e65bf83318846a25d8f157a8..e3cbace58d3d526c63af715ed49d7532f7208746 100644
 --- a/duct-tape/src/memory.c
 +++ b/duct-tape/src/memory.c
-@@ -959,23 +959,193 @@ kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size
+@@ -1411,41 +1411,193 @@ kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size
  	return KERN_SUCCESS;
  };
  
+-kern_return_t mach_vm_page_info(vm_map_t map, mach_vm_address_t address, vm_page_info_flavor_t flavor, vm_page_info_t info, mach_msg_type_number_t* count) {
+-	if (map == VM_MAP_NULL) {
+-		// the port did not name a task whose memory the caller may look at
+-		return KERN_INVALID_ARGUMENT;
 +static vm_prot_t dtape_prot_from_region(dtape_memory_protection_t region_prot) {
 +	vm_prot_t prot = VM_PROT_NONE;
 +	if (region_prot & dtape_memory_protection_read) {
 +		prot |= VM_PROT_READ;
-+	}
+ 	}
 +	if (region_prot & dtape_memory_protection_write) {
 +		prot |= VM_PROT_WRITE;
 +	}
@@ -65,7 +69,9 @@ index 20cd16238355d3a4c50d3f05f96c71f682349a24..132ff616fb9d1f44f55f26fe3d05ee98
 +	}
 +	return prot;
 +}
-+
+ 
+-	if (!count) {
+-		return KERN_INVALID_ARGUMENT;
 +static vm_prot_t dtape_max_prot_from_prot(vm_prot_t prot) {
 +	if ((prot & VM_PROT_EXECUTE) && !(prot & VM_PROT_WRITE)) {
 +		return VM_PROT_READ | VM_PROT_EXECUTE;
@@ -75,10 +81,16 @@ index 20cd16238355d3a4c50d3f05f96c71f682349a24..132ff616fb9d1f44f55f26fe3d05ee98
 +	}
 +	if (prot == VM_PROT_NONE) {
 +		return VM_PROT_NONE;
-+	}
+ 	}
 +	return VM_PROT_READ | VM_PROT_WRITE;
 +}
-+
+ 
+-	// validate the request as XNU does, so unknown flavors keep their usual error
+-	switch (flavor) {
+-		case VM_PAGE_INFO_BASIC:
+-			// XNU also accepts one int less (the structure was once unpadded)
+-			if (*count != VM_PAGE_INFO_BASIC_COUNT && *count != VM_PAGE_INFO_BASIC_COUNT - 1) {
+-				return KERN_INVALID_ARGUMENT;
 +static kern_return_t dtape_query_page_basic(
 +	vm_map_t map,
 +	mach_vm_address_t address,
@@ -106,7 +118,10 @@ index 20cd16238355d3a4c50d3f05f96c71f682349a24..132ff616fb9d1f44f55f26fe3d05ee98
 +			pinfo.cs_valid = false;
 +			if (dtape_hooks->task_get_page_info != NULL) {
 +				(void)dtape_hooks->task_get_page_info(map->dtape_task->context, page_addr, &pinfo);
-+			}
+ 			}
+-			break;
+-		default:
+-			return KERN_INVALID_ARGUMENT;
 +
 +			if (pinfo.pagemap_valid) {
 +				uint64_t entry = pinfo.pagemap_entry;
@@ -148,8 +163,11 @@ index 20cd16238355d3a4c50d3f05f96c71f682349a24..132ff616fb9d1f44f55f26fe3d05ee98
 +			object_id = (vm_object_id_t)(region_info.start_address >> 12);
 +			offset = region_info.map_offset + (memory_object_offset_t)(page_addr - region_info.start_address);
 +		}
-+	}
-+
+ 	}
+ 
+-	// Page accounting is not implemented; let the caller handle unsupported queries.
+-	*count = 0;
+-	return KERN_NOT_SUPPORTED;
 +	if (disposition_out) *disposition_out = disposition;
 +	if (ref_count_out) *ref_count_out = ref_count;
 +	if (object_id_out) *object_id_out = object_id;
@@ -157,10 +175,7 @@ index 20cd16238355d3a4c50d3f05f96c71f682349a24..132ff616fb9d1f44f55f26fe3d05ee98
 +	return KERN_SUCCESS;
 +}
 +
- kern_return_t mach_vm_page_info(vm_map_t map, mach_vm_address_t address, vm_page_info_flavor_t flavor, vm_page_info_t info, mach_msg_type_number_t* count) {
--	// Page accounting is not implemented; let the caller handle unsupported queries.
--	if (count) *count = 0;
--	return KERN_NOT_SUPPORTED;
++kern_return_t mach_vm_page_info(vm_map_t map, mach_vm_address_t address, vm_page_info_flavor_t flavor, vm_page_info_t info, mach_msg_type_number_t* count) {
 +	if (!count) {
 +		return KERN_INVALID_ARGUMENT;
 +	}
@@ -179,10 +194,9 @@ index 20cd16238355d3a4c50d3f05f96c71f682349a24..132ff616fb9d1f44f55f26fe3d05ee98
  };
  
  kern_return_t mach_vm_page_query(vm_map_t map, mach_vm_offset_t offset, int* disposition, int* ref_count) {
--	// Page accounting is not implemented; let the caller handle unsupported queries.
- 	if (disposition) *disposition = 0;
- 	if (ref_count) *ref_count = 0;
--	return KERN_NOT_SUPPORTED;
+-	return vm_map_page_query_internal(map, offset, disposition, ref_count);
++	if (disposition) *disposition = 0;
++	if (ref_count) *ref_count = 0;
 +	if (map == VM_MAP_NULL) {
 +		return KERN_INVALID_ARGUMENT;
 +	}
@@ -250,7 +264,7 @@ index 20cd16238355d3a4c50d3f05f96c71f682349a24..132ff616fb9d1f44f55f26fe3d05ee98
  };
  
  kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection) {
-@@ -1112,6 +1282,19 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
+@@ -1729,6 +1881,19 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
  	kern_return_t kr = KERN_FAILURE;
  	dtape_memory_region_info_t region_info;
  
@@ -270,16 +284,7 @@ index 20cd16238355d3a4c50d3f05f96c71f682349a24..132ff616fb9d1f44f55f26fe3d05ee98
  	if (depth != NULL) {
  		*depth = 0;
  	}
-@@ -1121,7 +1304,7 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
- 	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, addr_to_check, &region_info)) {
- 		addr_to_check = dtape_hooks->task_get_next_region(map->dtape_task->context, addr_to_check);
- 		if (addr_to_check == 0) {
--			kr = KERN_NO_SPACE;
-+			kr = KERN_INVALID_ADDRESS;
- 			goto out;
- 		}
- 		if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, addr_to_check, &region_info)) {
-@@ -1133,29 +1316,49 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
+@@ -1741,29 +1906,49 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
  	*address = region_info.start_address;
  	*size = region_info.page_count * sysconf(_SC_PAGESIZE);
  
@@ -352,33 +357,33 @@ index 20cd16238355d3a4c50d3f05f96c71f682349a24..132ff616fb9d1f44f55f26fe3d05ee98
  
  	kr = KERN_SUCCESS;
 diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
-index 19b1f62719ab7f765c08dd13fc67d98c16582d35..9b659deab223eee42379b3618026317cb0cdcfd9 100644
+index 7ca3795a6976c6b4a3a100bebc634878b38d0643..f8bda700a9e5cddc58044d2c3b5a522280b8e2a9 100644
 --- a/internal-include/darlingserver/process.hpp
 +++ b/internal-include/darlingserver/process.hpp
-@@ -104,6 +104,7 @@ namespace DarlingServer {
- 		// reused descriptor number would hit an unrelated file.
- 		mutable std::mutex _mapsMutex;
- 		mutable int _mapsFd = -1;
+@@ -165,6 +165,7 @@ namespace DarlingServer {
+ 		std::weak_ptr<Process> _parentProcess;
+ 		// a fork child whose forking process was gone when it checked in; no one waits for it in fork()
+ 		bool _forkParentGone = false;
 +		mutable int _pagemapFd = -1;
- 		int _procmapQuery(uint64_t address, uint64_t flags, void* query) const;
  		bool _startSuspended = false;
- 		bool _pendingReplacement = false;
-@@ -214,6 +215,7 @@ namespace DarlingServer {
- 
- 		MemoryInfo memoryInfo() const;
- 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
+ 		bool _stoppedAtStart = false;
+ 		// execs announced at checkout and not yet completed by the new image's main-thread check-in
+@@ -318,6 +319,7 @@ namespace DarlingServer {
+ 		// counts the resident pages of the mapping that starts at `startAddress`, split into pages only this process
+ 		// maps and pages shared with other mappings (from `/proc/<pid>/smaps`); false if there is no such mapping
+ 		bool regionResidency(uintptr_t startAddress, uint64_t& privatePages, uint64_t& sharedPages) const;
 +		bool queryPageInfo(uintptr_t pageAddress, uint64_t& pagemapEntry, bool& pagemapValid, bool& csValid) const;
  
  		std::shared_ptr<Process> tracerProcess() const;
  		bool setTracerProcess(std::shared_ptr<Process> tracerProcess);
 diff --git a/src/process.cpp b/src/process.cpp
-index f6b87cf5971bab639361293b3760195a57bcbd24..925b0f169e612d2daa501c828c4819c464cfdab5 100644
+index 7967eda4526cde4bb6258e463c09135e9a02dc9e..ce6fe05e2770d22da9d85c75eeac3d9913366130 100644
 --- a/src/process.cpp
 +++ b/src/process.cpp
-@@ -150,6 +150,10 @@ DarlingServer::Process::~Process() {
- 		close(_mapsFd);
- 		_mapsFd = -1;
- 	}
+@@ -162,6 +162,10 @@ DarlingServer::Process::~Process() {
+ 	processLog.info() << *this << ": process being destroyed" << processLog.endLog;
+ 	_closeMapsDescriptor();
+ 	_closeSmapsDescriptor();
 +	if (_pagemapFd >= 0) {
 +		close(_pagemapFd);
 +		_pagemapFd = -1;
@@ -386,7 +391,7 @@ index f6b87cf5971bab639361293b3760195a57bcbd24..925b0f169e612d2daa501c828c4819c4
  };
  
  DarlingServer::Process::ID DarlingServer::Process::id() const {
-@@ -762,6 +766,56 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
+@@ -1160,6 +1164,53 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
  	throw std::system_error(EFAULT, std::generic_category());
  };
  
@@ -399,10 +404,7 @@ index f6b87cf5971bab639361293b3760195a57bcbd24..925b0f169e612d2daa501c828c4819c4
 +		return false;
 +	}
 +
-+	{
-+		std::shared_lock lock(_csMutex);
-+		csValid = (_csState.flags & DC_CS_VALID) != 0;
-+	}
++	csValid = (codeSigningState().flags & 0x00000001u /* CS_VALID */) != 0;
 +
 +	long pageSize = sysconf(_SC_PAGESIZE);
 +	if (pageSize <= 0) {
@@ -444,10 +446,10 @@ index f6b87cf5971bab639361293b3760195a57bcbd24..925b0f169e612d2daa501c828c4819c4
  
  void DarlingServer::Process::_registerName(uint32_t name, uintptr_t pointer) {
 diff --git a/src/server.cpp b/src/server.cpp
-index 68368e13f02812c3ccecf707285f12163914b431..8cc3b399c64fc7d679663422efd84eea63da45ad 100644
+index 33f279adfaf4e7ac11ec0cd1c001d6d700b0c360..f9311f5fe6af792ecb4d7b2ff8221ae6263a5c10 100644
 --- a/src/server.cpp
 +++ b/src/server.cpp
-@@ -408,6 +408,22 @@ struct DTapeHooks {
+@@ -418,6 +418,22 @@ struct DTapeHooks {
  		return true;
  	};
  
@@ -470,9 +472,9 @@ index 68368e13f02812c3ccecf707285f12163914b431..8cc3b399c64fc7d679663422efd84eea
  	static uintptr_t dtape_hook_task_allocate_pages(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags) {
  		try {
  			return static_cast<DarlingServer::Process*>(task_context)->allocatePages(page_count, protection, address_hint, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
-@@ -524,6 +540,7 @@ struct DTapeHooks {
- 		.task_lookup_eternal = dtape_hook_task_lookup_eternal,
- 		.task_get_memory_info = dtape_hook_task_get_memory_info,
+@@ -606,6 +622,7 @@ struct DTapeHooks {
+ 		.task_get_cpu_times = dtape_hook_task_get_cpu_times,
+ 		.task_get_event_counts = dtape_hook_task_get_event_counts,
  		.task_get_memory_region_info = dtape_hook_task_get_memory_region_info,
 +		.task_get_page_info = dtape_hook_task_get_page_info,
  		.task_allocate_pages = dtape_hook_task_allocate_pages,

@@ -45,7 +45,7 @@ class DarwinSyscallTrapTests(unittest.TestCase):
 
         # SIGSYS must run on the caller's normal thread stack (not sigexc_altstack),
         # with sa_mask = 0 and SA_NODEFER, and other handlers must not block SIGSYS.
-        self.assertIn('if (i == LINUX_SIGSYS) {', sigexc)
+        self.assertIn('if (linux_signum == LINUX_SIGSYS) {', sigexc)
         self.assertIn('sa.sa_mask = 0;', sigexc)
         self.assertIn(
             'sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_NODEFER;',
@@ -53,15 +53,15 @@ class DarwinSyscallTrapTests(unittest.TestCase):
         )
         self.assertIn('sa.sa_mask = 0x7fffffff & ~(1ull << (LINUX_SIGSYS - 1));', sigexc)
 
-        # SIGSYS fast path must run before dserver_rpc_interrupt_enter().
+        # SIGSYS fast path must run before forwarding to app handlers or Mach exceptions.
         hook = 'if (linux_signum == LINUX_SIGSYS && rclol_darwin_syscall_handle(info, ctxt))\n\t\treturn;'
         handler = sigexc[sigexc.index('void sigexc_handler('):]
         self.assertIn(hook, handler)
-        self.assertLess(handler.index(hook), handler.index('dserver_rpc_interrupt_enter();'))
+        self.assertLess(handler.index(hook), handler.index('emulate_arm64_sigill'))
 
         # Guest handler masks must keep SIGSYS deliverable.
-        forward = sigexc[sigexc.index('if (!(sig_flags[linux_signum] & LINUX_SA_NODEFER))'):]
-        forward = forward[:forward.index('&set, NULL, sizeof(linux_sigset_t));')]
+        forward = sigexc[sigexc.index('if (!(sig_flags[linux_signum] & BSD_SA_NODEFER))'):]
+        forward = forward[:forward.index('// The guard covers only Darling\'s own handler code.')]
         self.assertIn('set = rclol_darwin_syscall_mask(set);', forward)
 
     def test_sigprocmask_and_sigaction_keep_sigsys_deliverable(self):
@@ -70,7 +70,7 @@ class DarwinSyscallTrapTests(unittest.TestCase):
         self.assertLess(procmask.index('rclol_darwin_syscall_mask('), procmask.index('__NR_rt_sigprocmask'))
 
         sigact = patched_lines(SIGACTION_C)
-        self.assertIn('sa.sa_mask = rclol_darwin_syscall_mask(sa.sa_mask);', sigact)
+        self.assertIn('sa.sa_mask = rclol_darwin_syscall_mask(sa_mask);', sigact)
 
     @unittest.skipUnless(shutil.which('cc') and platform.machine() == 'x86_64', 'x86_64 C compiler required')
     def test_mask_helper_clears_only_sigsys_when_active(self):

@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:19:36 +0100
+Subject: xnu: a KERN_PROC_ALL size probe never loads every process
+
+sysctl(KERN_PROC_ALL) with a NULL output buffer only asks for the size, but
+_sysctl_proc() decided whether to load each process from *buflen alone, so a
+caller passing a non-zero length with no buffer made it ask darlingserver
+about every pid and read its /proc files for nothing. Load process
+information only when there is a buffer to fill.
+
+Origin: other, darling-lol pull request #382 (merged as 550a971)
+Forwarded: no
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
+index 28a503f089ae50696669cdd7e9f040b1f75a91be..97cb27b104803edeb5fa7aa2ccb184c417ae0bb3 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
+@@ -100,7 +100,7 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
+ 	if (kernel_proc_matches(what, flag))
+ 	{
+ 		// Avoid loading process info unless really needed
+-		if (what != KERN_PROC_ALL || *buflen > 0)
++		if (what != KERN_PROC_ALL || (out != NULL && *buflen > 0))
+ 		{
+ 			first = last = load_kernel_proc();
+ 			if (first != NULL)
+@@ -184,8 +184,9 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
+ 				continue;
+ 			}
+ 
+-			// Avoid loading process info unless really needed
+-			if (what != KERN_PROC_ALL || *buflen > 0)
++			// Avoid loading process info unless really needed: a size probe (out == NULL)
++			// only counts, whatever *buflen holds on the way in
++			if (what != KERN_PROC_ALL || (out != NULL && *buflen > 0))
+ 			{
+ 				// load_proc asks darlingserver whether the pid is one of its processes
+ 				cur = load_proc(dent->d_name, what, flag);

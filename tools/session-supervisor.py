@@ -19,7 +19,7 @@ Optional idle stop: with RCLOL_STOP_AFTER_CLIENT_SECONDS=N, the supervisor
 stops the session once a managed League/Riot window has been absent for N
 seconds and no game process is running. It is off by default and never stops
 when the window state cannot be read. With native Wayland client windows
-(RCLOL_WAYLAND=1), --wayland-window-lock names a file the Wayland shim holds a
+(RCLOL_WAYLAND=1), --wayland-window-lock names a file the Wayland backend holds a
 shared flock on while its process has a window; /proc/locks then shows it.
 
 Riot Client self-update: after updating itself the Riot Client launcher starts
@@ -815,7 +815,7 @@ def wayland_client_window(lock, locks=Path('/proc/locks')):
     """True/False for a native Wayland window of this session; None when it cannot be read.
 
     With RCLOL_WAYLAND=1 the client windows are Wayland toplevels that X11 never
-    lists. The Wayland shim holds a shared flock on `lock` while its process has
+    lists. Darling's Wayland backend holds a shared flock on `lock` while its process has
     a toplevel, so a lock on that file in /proc/locks is a window on screen. The
     lock dies with its process. Reading /proc/locks takes no lock itself, so it
     never makes the guest wait.
@@ -831,7 +831,7 @@ def wayland_client_window(lock, locks=Path('/proc/locks')):
     for line in table.splitlines():
         fields = line.split()
         if '->' in fields or 'FLOCK' not in fields:
-            continue  # a waiter, or a POSIX/OFD lock the shim never takes
+            continue  # a waiter, or a POSIX/OFD lock the backend never takes
         for field in fields:
             parts = field.split(':')
             if len(parts) != 3:
@@ -1412,7 +1412,7 @@ def main(argv=None):
                         default=env_seconds('RCLOL_STOP_AFTER_CLIENT_SECONDS'),
                         help='stop after the client window has been gone this many seconds')
     parser.add_argument('--wayland-window-lock', type=Path,
-                        help='lock file the native Wayland shim holds while a window is up '
+                        help='lock file the native Wayland backend holds while a window is up '
                              '(removed when the session ends)')
     parser.add_argument('--no-clean', action='store_true',
                         help='leave the runtime alone after the child exits')

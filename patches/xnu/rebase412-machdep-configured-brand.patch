@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:28:48 +0100
+Subject: xnu: machdep.cpu.brand_string honours the configured CPUBrandString
+
+Our machdep table replaces upstream's, which reports the platform
+identity's CPUBrandString when one is configured. Keep RCLOL_CPU_BRAND
+first, then the configured string, then the host's model name.
+
+Origin: upstream, darling-xnu 31198b9c sysctl_machdep.c configured_brand_string()
+Forwarded: not-needed
+
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
+index 0b76800d3150268d1f67932933483dc85cca409c..1e470f1d2cdb7c2246486b39e1cae996b103fc8c 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
+@@ -13,6 +13,17 @@ extern char *strstr(const char *s, const char *find), *strchr(const char *s, int
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/misc/readline.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/misc/platform_identity.h>
++
++// The configured CPU brand string (`CPUBrandString`), if there is one.
++static const char* configured_brand_string(void)
++{
++	const dserver_platform_identity_t* identity = platform_identity();
++
++	if (!identity || identity->cpu_brand_string[0] == '\0')
++		return NULL;
++	return identity->cpu_brand_string;
++}
+ 
+ extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
+ extern int strncmp(const char* str1, const char* str2, __SIZE_TYPE__ n);;
+@@ -206,6 +217,8 @@ static sysctl_handler(handle_brand_string)
+ 	char cpuinfo[4096];
+ 
+ 	if (brand == NULL || brand[0] == '\0')
++		brand = configured_brand_string();
++	if (brand == NULL)
+ 	{
+ 		brand = "Unknown CPU";
+ 		if (read_string("/Volumes/SystemRoot/proc/cpuinfo", cpuinfo, (int)sizeof(cpuinfo)))

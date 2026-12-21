@@ -622,6 +622,10 @@ int main(void) {
 '''
 
 
+@unittest.skip('the /dev/shm slot, XShm and CGLPresentIOSurface transport is not in the #412 rebase: upstream '
+               'darling-cocotron df012cca6 presents remote Chromium frames through CAContext and CALayerHost '
+               '(QuartzCore/CALayerHost.m, CARemoteContextProtocol.h). Delete this module with the m58f* tools '
+               'once a live League client check confirms it')
 class ClientFrameHandoffTests(unittest.TestCase):
     def test_remote_frame_slot_releases_stale_software_lockin_without_breaking_popups(self):
         compiler = shutil.which('cc') or shutil.which('clang')

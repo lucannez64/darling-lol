@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:55:56 +0100
+Subject: fix(onyx2d): bound a JPEG 2000 icon before decoding it and load
+ OpenJPEG once
+
+Two fixes from the review of the JPEG 2000 icon decoder:
+
+ - The header gives every component's size, so an oversized image is
+   refused before decode allocates its sample buffers. Decode can
+   expand a JP2 palette and replace the components, so they are still
+   read and checked again afterwards.
+ - The host OpenJPEG lookup ran under a static state flag, so a second
+   thread could see the library as loaded before its function table was
+   filled. It now runs under pthread_once.
+
+Origin: other, darling-lol pull request #423 (merged as c55d74b04a8e)
+Forwarded: no
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: darling-lol <pq@darling-lol.invalid>
+
+diff --git a/Onyx2D/O2ImageSource_ICNS.m b/Onyx2D/O2ImageSource_ICNS.m
+index 77a1849547fee4d9f3671dc9df44330250fd92ea..e9605f476d60e3b53f3e08ee7af4da59ef634ff0 100644
+--- a/Onyx2D/O2ImageSource_ICNS.m
++++ b/Onyx2D/O2ImageSource_ICNS.m
+@@ -22,6 +22,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <Onyx2D/O2Image.h>
+ #import <Onyx2D/O2ImageSource_ICNS.h>
+ #import <Onyx2D/O2ImageSource_PNG.h>
++#include <pthread.h>
++#include <stdbool.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -159,10 +161,23 @@ static uint8_t *icnsDecodeJPEG2000(const ICNSOpenJPEG *opj, const uint8_t *bytes
+     opj->stream_set_user_data_length(stream, length);
+     if (!opj->read_header(stream, codec, &image) || image == NULL)
+         goto done;
++    // The header already gives every component's size: refuse an oversized
++    // image before decode allocates its sample buffers.
++    uint32_t count = image->numcomps;
++    if (count < 1 || count > 4 || image->comps == NULL)
++        goto done;
++    for (uint32_t c = 0; c < count; c++) {
++        const ICNSOpenJPEGComponent *component = &image->comps[c];
++        if (component->w == 0 || component->h == 0 ||
++            component->w > kICNSMaxJPEG2000Edge || component->h > kICNSMaxJPEG2000Edge)
++            goto done;
++    }
+     if (!opj->decode(codec, stream, image) || !opj->end_decompress(codec, stream))
+         goto done;
+ 
+-    uint32_t count = image->numcomps;
++    // A JP2 palette (pclr) is expanded during decode: OpenJPEG then replaces
++    // image->comps and image->numcomps, so read and check them again.
++    count = image->numcomps;
+     if (count < 1 || count > 4 || image->comps == NULL)
+         goto done;
+     uint32_t w = image->comps[0].w, h = image->comps[0].h;
+@@ -212,15 +227,16 @@ extern const struct elf_calls *_elfcalls;
+ #include <dlfcn.h>
+ #endif
+ 
+-/* OpenJPEG from the host, or NULL when it is not installed. Looked up once;
+- * a missing library or symbol only disables JPEG 2000 icons. */
+-static const ICNSOpenJPEG *icnsOpenJPEG(void) {
+-    static ICNSOpenJPEG api;
+-    static int state; // 0: not tried, 1: loaded, -1: unavailable
++/* OpenJPEG from the host, or NULL when it is not installed. Looked up once,
++ * under pthread_once so concurrent first callers wait for the lookup; a
++ * missing library or symbol only disables JPEG 2000 icons. */
++static ICNSOpenJPEG icnsOpenJPEGAPI;
++static bool icnsOpenJPEGLoaded;
++static pthread_once_t icnsOpenJPEGOnce = PTHREAD_ONCE_INIT;
++
++static void icnsLoadOpenJPEG(void) {
++    ICNSOpenJPEG api;
+ 
+-    if (state != 0)
+-        return state > 0 ? &api : NULL;
+-    state = -1;
+ #ifdef DARLING
+     void *library = _elfcalls->dlopen("libopenjp2.so.7");
+ #define ICNS_OPENJPEG_SYMBOL(name) _elfcalls->dlsym(library, name)
+@@ -229,10 +245,10 @@ static const ICNSOpenJPEG *icnsOpenJPEG(void) {
+ #define ICNS_OPENJPEG_SYMBOL(name) dlsym(library, name)
+ #endif
+     if (library == NULL)
+-        return NULL;
++        return;
+ #define ICNS_OPENJPEG_LOAD(field, name)                                        \
+     if ((*(void **) &api.field = ICNS_OPENJPEG_SYMBOL(name)) == NULL)          \
+-        return NULL;
++        return;
+     ICNS_OPENJPEG_LOAD(create_decompress, "opj_create_decompress")
+     ICNS_OPENJPEG_LOAD(set_default_decoder_parameters, "opj_set_default_decoder_parameters")
+     ICNS_OPENJPEG_LOAD(setup_decoder, "opj_setup_decoder")
+@@ -250,8 +266,13 @@ static const ICNSOpenJPEG *icnsOpenJPEG(void) {
+     ICNS_OPENJPEG_LOAD(image_destroy, "opj_image_destroy")
+ #undef ICNS_OPENJPEG_LOAD
+ #undef ICNS_OPENJPEG_SYMBOL
+-    state = 1;
+-    return &api;
++    icnsOpenJPEGAPI = api;
++    icnsOpenJPEGLoaded = true;
++}
++
++static const ICNSOpenJPEG *icnsOpenJPEG(void) {
++    pthread_once(&icnsOpenJPEGOnce, icnsLoadOpenJPEG);
++    return icnsOpenJPEGLoaded ? &icnsOpenJPEGAPI : NULL;
+ }
+ 
+ typedef struct O2ICNSNode {
