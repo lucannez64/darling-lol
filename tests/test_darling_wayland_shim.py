@@ -84,5 +84,80 @@ class WaylandShimBuild(unittest.TestCase):
         self.assertIn('wl_surface_set_opaque_region', shim)
 
 
+WINDOW_LOCK_HARNESS = r'''
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <unistd.h>
+#define LOG(...) ((void) 0)
+%s
+/* True when another open file description can take an exclusive lock, so nobody holds a shared one. */
+static bool lock_free(const char *path) {
+    int probe = open(path, O_RDONLY);
+    assert(probe >= 0);
+    bool free_now = flock(probe, LOCK_EX | LOCK_NB) == 0;
+    close(probe);
+    return free_now;
+}
+int main(int argc, char **argv) {
+    const char *path = argv[1];
+    assert(argc == 3);
+    if (strcmp(argv[2], "stdin-closed") == 0) {
+        close(0); /* open() then returns descriptor 0 */
+        window_lock_toplevel(true);
+        assert(window_lock.fd == 0);
+        assert(!lock_free(path));
+        window_lock_toplevel(false);
+        assert(lock_free(path));
+        window_lock_toplevel(true); /* must reuse descriptor 0, not open a second one */
+        assert(window_lock.fd == 0);
+        window_lock_toplevel(false);
+        assert(lock_free(path));
+        return 0;
+    }
+    window_lock_toplevel(true);
+    assert(!lock_free(path));
+    window_lock_toplevel(true);
+    window_lock_toplevel(false); /* one of two windows closed: still held */
+    assert(!lock_free(path));
+    window_lock_toplevel(false);
+    assert(lock_free(path));
+    return 0;
+}
+'''
+
+
+@unittest.skipIf(not shutil.which('cc'), 'cc missing')
+class WaylandWindowLock(unittest.TestCase):
+    """The shim's shared flock that tells the supervisor a native Wayland window is up (#436)."""
+
+    def run_harness(self, mode):
+        shim = (ROOT / 'tools/darling-wayland.c').read_text()
+        start = shim.index('static struct {\n    bool opened;')
+        end = shim.index('/* ------------------------------------------------------------------ cursor */')
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'lock.c'
+            binary = Path(tmp) / 'lock'
+            lock = Path(tmp) / 'windows.lock'
+            lock.touch()
+            source.write_text(WINDOW_LOCK_HARNESS % shim[start:end])
+            subprocess.run(['cc', '-Wall', '-Werror', '-Wno-unused-function', '-o', str(binary), str(source)],
+                           check=True, capture_output=True, text=True)
+            result = subprocess.run([str(binary), str(lock), mode], capture_output=True, text=True,
+                                    env={'RCLOL_WAYLAND_WINDOW_LOCK': str(lock)}, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_held_until_the_last_toplevel_closes(self):
+        self.run_harness('two-windows')
+
+    def test_descriptor_zero_is_released(self):
+        self.run_harness('stdin-closed')
+
+
 if __name__ == '__main__':
     unittest.main()

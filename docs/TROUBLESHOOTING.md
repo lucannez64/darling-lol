@@ -99,6 +99,82 @@ python3 scripts/preflight.py --json
 
 If a required check is stricter than your setup, `RCLOL_SKIP_PREFLIGHT=1 ./scripts/build.sh` (and the same for `scripts/install-runtime.sh`) skips the gate for that run. Include the preflight output when reporting a setup failure, and keep `--json` output when a tool needs to parse it.
 
+## Debian 13 (trixie) and the FFmpeg major
+
+A native install needs Debian 13 (trixie) or newer; Debian 12 (bookworm) ships
+FFmpeg 5, which the AudioToolbox audio converter cannot build against, and the
+installer stops with `Debian 13 (trixie) or newer is required (FFmpeg 7, 8 or
+9)`. Use `bash scripts/install-native.sh --toolbox` on an older release.
+
+Three FFmpeg majors are accepted, each as a consistent ABI set:
+
+| FFmpeg | `libavcodec`/`libavformat`/`libavutil`/`libswresample` | Ships on |
+|---|---|---|
+| 7 | 61/61/59/5 | Debian 13 (trixie) |
+| 8 | 62/62/60/6 | Fedora 44, Debian 14 (forky), Ubuntu 26.04 |
+| 9 | 63/63/61/7 | Arch Linux, Fedora 45+ |
+
+A mixed set (for example an FFmpeg 7 `libavcodec` next to an FFmpeg 8
+`libavutil`, from an interrupted partial upgrade) is refused with
+`Incompatible or mismatched FFmpeg libraries detected`. Align the four
+development packages instead of downgrading unrelated system packages.
+
+Darling generates its `/usr/lib/native/libav*.dylib` wrappers from the
+`DT_SONAME` of the libraries present at build time, so a build on FFmpeg 7 binds
+`libavcodec.so.61` and friends. After a host FFmpeg major upgrade — a Debian
+trixie to forky upgrade, for example — the client aborts with
+`Cannot load libavformat.so.61 (ELF)`. Rebuild the wrappers against the new
+libraries:
+
+```sh
+git pull
+bash scripts/update.sh
+```
+
+Never create fake ABI symlinks such as `libavformat.so.61 -> libavformat.so.62`:
+the two ABIs differ and the guest crashes later instead of sooner. On a native
+install, `scripts/install-native.sh` prints the pinned major once when it is not
+the newest supported one, and `scripts/update.sh` names the SONAMEs each rebuild
+binds (`FFmpeg 7 detected: this update rebuilds the Darling AV wrappers against
+libav*.so.61 and friends`). The update warns and continues when the installed
+majors are not one supported set, so a partial upgrade is visible before the
+build rather than after it. The rootless Nix path builds against the FFmpeg the
+flake pins and is unaffected.
+
+Debian's own package names changed across releases (the Mesa stubs became
+`libgl-dev`, `libegl-dev` and `libglu-dev`; `libfreetype6-dev` became
+`libfreetype-dev`), so the installer carries both names per entry and keeps the
+one `apt-cache policy` can install. A release that renames another package fails
+in `apt-get install` with that package named; add its new name next to the old
+one in `scripts/install-native.sh`.
+
+## GNOME sessions
+
+- **The session line.** Every launch prints one `session: <desktop> (<type>)`
+  line on stderr, for example `session: ubuntu:GNOME (wayland)`. Include it when
+  reporting a window, focus or input problem.
+- **Named client windows.** The hidden window entries are opt-in
+  (`--window-entries`) and only help GNOME, because only `gnome-shell` matches a
+  window to a desktop entry by `StartupWMClass`. See
+  [setup](SETUP.md#named-windows-in-the-gnome-overview-opt-in).
+  `darling-lol --doctor` reports them under *Desktop environment*, and warns
+  when entries are installed in a session that cannot use them; remove them with
+  `scripts/create-shortcuts.sh --no-window-entries`.
+- **Xwayland.** The clients and the game use X11 unless `RCLOL_WAYLAND=1` moves
+  the client windows to the compositor. GNOME starts Xwayland by default; in a
+  Wayland session without `DISPLAY` the launcher warns, because the clients
+  cannot appear. Reopen the client after creating window entries: the shell
+  matches a window to its entry when the window is created.
+- **Mutter limits with `RCLOL_WAYLAND=1`.** A client window cannot take focus
+  without recent user input, and GNOME implements no tearing control, so "VSync
+  off" does not reach native Wayland windows. The launcher prints both as one
+  `session:` note. `RCLOL_WAYLAND=0` keeps every window on Xwayland; see
+  [experimental native Wayland](#experimental-native-wayland-windows-rclol_wayland).
+
+## Build stops because clang itself crashed
+
+A compiler that dies with a signal while compiling one file is not a source failure. With clang 23.1 this happened once in the inliner (`cgscc(devirt<4>(inline,...))`) on `src/external/security/OSX/libsecurity_keychain/lib/Item.cpp` at `-O3 -march=native`; the same file compiled cleanly when retried, and the full `./scripts/build.sh` at `JOBS=10` then finished. Finished objects are kept, so running `./scripts/build.sh` again resumes where it stopped. If the same file crashes every time, retry with `JOBS=2`, then report the file and the compiler's stack trace.
+
 ## Toolbox install fails with an old Fedora container
 
 With `--toolbox`, the installer validates the distribution and the FFmpeg libraries inside the container, and requires Fedora 44 or newer there. Two ways the created container can end up older than that:
@@ -1511,10 +1587,15 @@ now warns and stays on X11.
   `RCLOL_HIDE_LEAGUE_SPLASH`, and the X11 occlusion of client windows. Client
   frames go through `wl_shm` rather than GPU-direct presentation. The
   process-based `RCLOL_CLOSE_CLIENT_IN_GAME` helper still works.
-- The session supervisor finds client windows through X11, so the client-window
-  idle stop (`RCLOL_STOP_AFTER_CLIENT_SECONDS`) is off with `RCLOL_WAYLAND=1`,
-  and the session can stay up after the client windows close. Ctrl+C in the
-  launcher terminal stops it.
+- The client-window idle stop (`RCLOL_STOP_AFTER_CLIENT_SECONDS`) works
+  with Wayland windows. X11 cannot list them, so each client process holds
+  a shared lock on `$XDG_RUNTIME_DIR/darling-lol-wayland-windows-<pid>.lock`
+  while it has a window, and the supervisor reads it from `/proc/locks`. Before
+  this the idle stop was off, so a closed client kept the old session running
+  and the next launch reused it until `darling shutdown`
+  ([#436](https://github.com/lucannez64/darling-lol/issues/436)). Without
+  `XDG_RUNTIME_DIR` the launcher says so and the idle stop is off again; Ctrl+C
+  in the launcher terminal stops the session.
 - The compositor decides focus. A client cannot take focus by itself (for
   example when a match is found) without a recent user interaction. Expect a
   "ready" notification instead of the client coming to the front.
@@ -1886,3 +1967,34 @@ user-only event to find out, and warn when that fails while
 `perf_event_paranoid` allows it. Start the launcher outside that sandbox, or
 allow `perf_event_open` in its seccomp profile (Podman/Docker:
 `--security-opt seccomp=` with a profile that permits it).
+
+## Noise suppression does nothing on a non-Intel host
+
+The launcher asks dyld to refuse `libkrisp-audio-sdk` when the host CPU vendor is not
+`GenuineIntel`, because its bundled Intel MKL has no non-Intel fallback — macOS never
+shipped on AMD — so MKL rejects the CPU, the SDK stays uninitialised, and the caller
+corrupts memory (issue #443). This applies under either presentation profile, not only
+the compatibility identity. The toggle stays visible and enabled, but no noise filtering
+is applied and voice chat otherwise works normally.
+
+This is intentional and only applies where the SDK cannot work: on an Intel host the
+variable is never set, the SDK loads, and noise suppression behaves as usual. A crash
+here would mean the refusal stopped being applied, so `Intel MKL ERROR: CPU 0 is not
+supported` in the client's stderr is the signal to look for.
+
+## Voice effects are missing on a CPU without AVX2
+
+On a host CPU without AVX2 (Intel Sandy Bridge and Ivy Bridge, AMD FX and older) the
+launcher also asks dyld to refuse `libVoicemodUSDK`. That SDK, which the Riot Client
+loads when Play is clicked, runs AVX2 instructions without checking for them first,
+because every Mac that runs the presented macOS has AVX2. Darling reports the host's
+real AVX2 support everywhere, so nothing can make that code run: loading it killed
+`RiotClientServices` with `SIGILL` and the League client with it (issue #447). This is
+a hardware limit, so it applies under either presentation profile.
+
+With the refusal the client no longer loads the SDK, so voice-changer effects are
+unavailable; that the rest of the client, voice chat included, then works normally has
+not yet been confirmed on such a host. The launcher reads the `avx2` flag from
+`/proc/cpuinfo` and never sets the refusal on a CPU that lists it. A
+`LOLSIGFAIL ... sig=4` line naming `libVoicemodUSDK.dylib` would mean the refusal
+stopped being applied.

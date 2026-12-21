@@ -13,3 +13,4 @@ audiotoolbox-converter-dispose-check.patch
 opengl-deferred-x11-registration.patch
 shellspawn-session-groups.patch
 launcher-refresh-account-files.patch
+launcher-guest-uid-501.patch

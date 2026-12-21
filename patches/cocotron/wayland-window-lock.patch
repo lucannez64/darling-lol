@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:33:56 +0100
+Subject: feat(wayland): tell the session supervisor when a window is up
+
+X11 lists no Wayland window, so the darling-lol session supervisor could not see that the
+client windows were closed. A process now holds a shared flock on RCLOL_WAYLAND_WINDOW_LOCK
+while it has an xdg_toplevel, as darling-lol's former Wayland bridge did.
+
+Origin: other, darling-lol issue #436
+Forwarded: not-needed
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+Signed-off-by: lucannez64 <58551020+lucannez64@users.noreply.github.com>
+
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index 28e59be5e2ef5a5b367c6d86b9189218b5df85df..1841af482f9cf41caa655c4f488e88a4ae75460d 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -66,6 +66,7 @@ typedef enum {
+     WaylandSurfaceRole _surfaceRole;
+     struct wl_proxy *_xdgSurface;
+     struct wl_proxy *_toplevel;
++    BOOL _countedToplevel; // darling-lol: counted for the session supervisor (see countToplevel)
+     // The menu bar, when the compositor has wlr-layer-shell: it has this role instead of the xdg ones.
+     struct wl_proxy *_layerSurface;
+     // org_kde_plasma_surface of the toplevel while it is not an application window (see
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 8ea62229cf3c99f7dc6e85ff090ddedffeb98cad..783f644281c617d69e16948ffe8b71297d52da15 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -46,8 +46,10 @@
+ #import <Onyx2D/O2Context_builtin_FT.h>
+ #import <Onyx2D/O2Surface.h>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <elfcalls.h>
+ #include <string.h>
++#include <sys/file.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ #include <limits.h>
+@@ -91,6 +93,36 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
+     WaylandMarshal(proxy, opcode, NULL, flags, args);
+ }
+ 
++// darling-lol: the launcher's session supervisor ends the session once no client window has been up for a while. X11
++// lists no Wayland window, so a process holds a shared flock on RCLOL_WAYLAND_WINDOW_LOCK (a host path the launcher
++// creates) while it has a toplevel, and the supervisor reads /proc/locks. The lock goes away with the process.
++static void countToplevel(BOOL *counted, BOOL present) {
++    static NSUInteger toplevels = 0;
++    static BOOL opened = NO;
++    static int fd = -1;
++
++    if (*counted == present)
++        return;
++    *counted = present;
++    toplevels += present ? 1 : -1;
++    if (toplevels > (present ? 1 : 0))
++        return;
++    if (!opened) {
++        opened = YES;
++        const char *path = getenv("RCLOL_WAYLAND_WINDOW_LOCK");
++        if (path != NULL && path[0] == '/') {
++            // Not created here: without the file, the supervisor does not watch this session.
++            char guest[PATH_MAX];
++            if (snprintf(guest, sizeof(guest), "/Volumes/SystemRoot%s", path) < (int) sizeof(guest))
++                fd = open(guest, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++            if (fd < 0)
++                NSLog(@"Wayland backend: window lock unavailable: %s", strerror(errno));
++        }
++    }
++    if (fd >= 0 && flock(fd, present ? LOCK_SH | LOCK_NB : LOCK_UN) != 0)
++        NSLog(@"Wayland backend: window lock failed: %s", strerror(errno));
++}
++
+ - (instancetype) initWithDelegate: (NSWindow *) delegate {
+     if ((self = [super init]) == nil)
+         return nil;
+@@ -785,6 +817,7 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
+     [_cgsWindow orderWindow: kCGSOrderOut relativeTo: nil];
+     _surfaceCommitted = YES;
+     _toplevel = _xdgSurface = _layerSurface = NULL;
++    countToplevel(&_countedToplevel, NO);
+     [_surfaceOutputs removeAllObjects];
+ 
+     _mapped = NO;
+@@ -1730,6 +1763,7 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
+     _toplevel = [window toplevelProxy];
+     _popup = [window popupProxy];
+     _layerSurface = [window layerSurfaceProxy];
++    countToplevel(&_countedToplevel, _toplevel != NULL);
+ 
+     if (_toplevel != NULL) {
+         [self updateTitle];

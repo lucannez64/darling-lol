@@ -38,7 +38,7 @@
       "revision": "df012cca6a248c3a2eb6e8f865d85aa92756ecb8",
       "repository": "https://github.com/darlinghq/darling-cocotron.git",
       "series": "patches/cocotron/series",
-      "modified_files": 10,
+      "modified_files": 13,
       "new_files": [
         "QuartzCore/CAMetalPresentAdmission.h",
         "CoreGraphics/CGSScrollSpeed.h"
@@ -77,7 +77,7 @@
       "revision": "5e30a5f48a7423220ac54dcdaeed912ac1019fb9",
       "repository": "https://github.com/darlinghq/darling-dyld.git",
       "patch": "patches/dyld.patch",
-      "modified_files": 1,
+      "modified_files": 2,
       "new_files": []
     },
     {
@@ -93,7 +93,7 @@
       "revision": "4dbb5fea6cdc165aa46c6e56fe89151e9e62ec46",
       "repository": "https://github.com/darlinghq/darling-iokitd.git",
       "series": "patches/iokitd/series",
-      "modified_files": 6,
+      "modified_files": 8,
       "new_files": [
         "src/PlatformIdentity.h",
         "src/IOGraphicsAccelerator.h",
@@ -106,7 +106,10 @@
         "src/IODTNVRAM.mm",
         "src/HostUSBDevices.h",
         "src/IOUSBHostDevice.h",
-        "src/IOUSBHostDevice.mm"
+        "src/IOUSBHostDevice.mm",
+        "src/DisplayIdentity.h",
+        "src/HostSerials.h",
+        "src/HostSerials.mm"
       ]
     },
     {
@@ -176,7 +179,7 @@
       "revision": "31198b9cc16861a417a1e37118daf876d3e6d5c4",
       "repository": "https://github.com/darlinghq/darling-xnu.git",
       "series": "patches/xnu/series",
-      "modified_files": 50,
+      "modified_files": 51,
       "new_files": [
         "darling/src/libsystem_kernel/emulation/include/common/cpu_frequency.h",
         "darling/src/libsystem_kernel/emulation/include/common/cpu_identity.h",
@@ -187,7 +190,9 @@
         "darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/darwin_syscall_trap.h",
         "darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/darwin_syscall_trap.c",
         "darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/sip.h",
-        "darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sip.c"
+        "darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sip.c",
+        "darling/src/libsystem_kernel/emulation/include/common/identity_mac.h",
+        "darling/src/libsystem_kernel/emulation/src/common/identity_mac.c"
       ]
     },
     {

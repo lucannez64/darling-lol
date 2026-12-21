@@ -98,6 +98,50 @@ fi
 case "$memory_bytes" in ''|*[!0-9]*) ;; *) export RCLOL_MEMORY_BYTES="$memory_bytes";; esac
 export RCLOL_GPU_NAME="$gpu_name"
 export RCLOL_GPU_VRAM_MB="$gpu_vram"
+# The host CPU vendor from a cpuinfo file. $1 replaces /proc/cpuinfo in tests.
+rclol_host_cpu_vendor() {
+ awk -F': *' '/^vendor_id/ {print $2; exit}' "$1" 2>/dev/null
+}
+# Prints yes or no for whether the first flags line of a cpuinfo file lists avx2; prints
+# nothing when the file has no flags line. The kernel lists avx2 only when the OS also
+# saves the YMM state, so this is the usable feature, not just the CPUID bit.
+rclol_host_has_avx2() {
+ awk '/^flags[ \t]*:/ { for (i = 1; i <= NF; i++) if ($i == "avx2") { print "yes"; exit } print "no"; exit }' "$1" 2>/dev/null
+}
+# Appends one image name to the dyld deny list.
+rclol_deny_image() {
+ if [ -n "${RCLOL_DENY_IMAGES:-}" ]; then
+  export RCLOL_DENY_IMAGES="${RCLOL_DENY_IMAGES}:$1"
+ else
+  export RCLOL_DENY_IMAGES="$1"
+ fi
+}
+# Intel MKL, bundled inside some voice SDKs, identifies the CPU with cpuid and ships no
+# non-Intel fallback, because macOS never ran on AMD. On a host whose real vendor is not
+# GenuineIntel MKL therefore rejects the CPU and leaves the SDK uninitialised; its caller
+# ignores that failure and corrupts memory, aborting the process (issue #443). This does not
+# depend on which identity the profile presents, so it applies under profile=host as well,
+# where the same MKL build fails just the same. Fails open when the vendor cannot be read.
+# RCLOL_DENY_IMAGES is the generic mechanism in dyld; image names are policy, so they live
+# here.
+rclol_host_cpu_vendor_now=$(rclol_host_cpu_vendor "${RCLOL_CPUINFO:-/proc/cpuinfo}") ||
+	rclol_host_cpu_vendor_now=
+if [ -n "$rclol_host_cpu_vendor_now" ] && [ "$rclol_host_cpu_vendor_now" != GenuineIntel ]; then
+ rclol_deny_image libkrisp-audio-sdk
+fi
+# The Voicemod SDK, which the Riot Client dlopens from RiotGamesApi.framework, runs AVX2
+# instructions with no cpuid check, because every Mac that runs the presented macOS has
+# AVX2. On a host without it (Sandy Bridge, Ivy Bridge, early AMD FX) RiotClientServices
+# dies with SIGILL when Play is clicked and takes the League client down with it (issue
+# #447). Darling reports the host's real AVX2 bit in every view (commpage, hw.optional,
+# the trapped cpuid leaves), so nothing can make that code run; refusing the load leaves
+# the client without voice effects instead. A hardware limit, so it does not depend on the
+# profile either. Fails open when the flags cannot be read.
+rclol_host_has_avx2_now=$(rclol_host_has_avx2 "${RCLOL_CPUINFO:-/proc/cpuinfo}") ||
+	rclol_host_has_avx2_now=
+if [ "$rclol_host_has_avx2_now" = no ]; then
+ rclol_deny_image libVoicemodUSDK
+fi
 # True when the host has a DRM card and every card is NVIDIA (vendor 0x10de), so not on
 # a hybrid laptop. $1 replaces /sys/class/drm in tests.
 host_gpus_all_nvidia() {
@@ -345,6 +389,25 @@ case "$guest_home" in
  "$prefix"/*) guest_path=/${guest_home#"$prefix"/} ;;
  *) echo "RIOT_GUEST_HOME must be inside DPREFIX" >&2; exit 1 ;;
 esac
+# One line naming the desktop session, so a launch log carries it without being
+# asked for. The clients and the game reach the host through Xwayland unless
+# RCLOL_WAYLAND=1 moves the client windows to the compositor, so a Wayland
+# session without an X11 display cannot show them. GNOME is named because its
+# window entries (scripts/create-shortcuts.sh) and the Mutter limits below apply
+# to it only.
+session_desktop=${XDG_CURRENT_DESKTOP:-unknown}
+session_type=${XDG_SESSION_TYPE:-unknown}
+echo "session: $session_desktop ($session_type)" >&2
+if [ "$session_type" = wayland ] && [ -z "${DISPLAY:-}" ] && [ "${RCLOL_WAYLAND:-0}" != 1 ]; then
+ echo "WARNING: Wayland session without DISPLAY: the Riot Client and the League client need Xwayland, which GNOME starts by default. Start it, or set RCLOL_WAYLAND=1 for the experimental native Wayland client windows (see docs/SETUP.md)." >&2
+fi
+case "$session_desktop" in
+ *GNOME*|*gnome*)
+  if [ "${RCLOL_WAYLAND:-0}" = 1 ]; then
+   echo "session: on GNOME a client window cannot take focus without recent user input, and Mutter offers no tearing control, so \"VSync off\" does not reach native Wayland windows. RCLOL_WAYLAND=0 keeps the windows on Xwayland." >&2
+  fi
+  ;;
+esac
 # Experimental native Wayland, off by default. RCLOL_WAYLAND=1 runs every guest window (the game,
 # the League client and the Riot Client) on Darling's Wayland backend (DARLING_APPKIT_BACKEND=wayland),
 # which talks to the host compositor socket. The backend is chosen per process, so there is no
@@ -364,10 +427,12 @@ case "$wayland_mode" in
  game) echo "wayland: RCLOL_WAYLAND=game is no longer supported (the backend is per process); use 1 for every window. Staying on X11" >&2; wayland_mode=0 ;;
  *) echo "wayland: RCLOL_WAYLAND=$wayland_mode is not 0 or 1; treating it as 0" >&2; wayland_mode=0 ;;
 esac
-# Variables of the former Wayland bridge must not reach the guest from the caller's environment.
-unset RCLOL_WAYLAND_SOCKET RCLOL_WAYLAND_ACTIVATION_TOKEN RCLOL_WAYLAND_SCOPE DARLING_WAYLAND_LIBRARY
+# Variables of the former Wayland bridge must not reach the guest from the caller's environment, and an
+# inherited window lock must not survive a launch without one.
+unset RCLOL_WAYLAND_SOCKET RCLOL_WAYLAND_ACTIVATION_TOKEN RCLOL_WAYLAND_SCOPE DARLING_WAYLAND_LIBRARY RCLOL_WAYLAND_WINDOW_LOCK
 wayland_socket=
 wayland_token=
+wayland_window_lock=
 if [ "$wayland_mode" != 0 ]; then
  wayland_path=$(wayland_socket_path "${WAYLAND_DISPLAY:-}" "${XDG_RUNTIME_DIR:-}")
  if [ -S "$wayland_path" ]; then
@@ -375,12 +440,19 @@ if [ "$wayland_mode" != 0 ]; then
   # The activation token is short-lived; it is forwarded for xdg-activation focus and never printed.
   wayland_token=${XDG_ACTIVATION_TOKEN:-}
   echo "wayland: experimental native Wayland for the game and client windows (socket $wayland_path)" >&2
-  # The supervisor finds client windows through X11 _NET_CLIENT_LIST, where Wayland windows never appear,
-  # so its window idle stop would end the session about a minute after launch.
-  if [ "${RCLOL_STOP_AFTER_CLIENT_SECONDS:-60}" != 0 ]; then
-   echo "wayland: the client-window idle stop cannot see Wayland windows; it is off for this session" >&2
+  # Wayland windows never appear in X11 _NET_CLIENT_LIST, where the supervisor looks for client windows.
+  # Darling's Wayland backend (wayland-window-lock.patch) holds a shared flock on this file while its process
+  # has a window, and the supervisor reads that from /proc/locks; without it the session would outlive a closed
+  # client until a manual `darling shutdown` (#436). $$ becomes the supervisor, which removes the file when the
+  # session ends.
+  wayland_window_lock="${XDG_RUNTIME_DIR:-}/darling-lol-wayland-windows-$$.lock"
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] || ! (umask 077; : >"$wayland_window_lock") 2>/dev/null; then
+   wayland_window_lock=
+   if [ "${RCLOL_STOP_AFTER_CLIENT_SECONDS:-60}" != 0 ]; then
+    echo "wayland: no window lock file in XDG_RUNTIME_DIR; the client-window idle stop is off for this session" >&2
+   fi
+   RCLOL_STOP_AFTER_CLIENT_SECONDS=0
   fi
-  RCLOL_STOP_AFTER_CLIENT_SECONDS=0
  else
   echo "wayland: RCLOL_WAYLAND=$wayland_mode but no Wayland socket at $wayland_path; the windows stay on X11" >&2
  fi
@@ -624,7 +696,8 @@ fi
 
 exec python3 "$runner_dir/session-supervisor.py" --prefix "$prefix" \
   --darling "${darling_bin:-darling}" --runtime-at-start "$runtime_at_start" \
-  --guest-log "$prefix_dir$guest_path/Library/Logs/Riot Games/Riot Client" -- \
+  --guest-log "$prefix_dir$guest_path/Library/Logs/Riot Games/Riot Client" \
+  ${wayland_window_lock:+--wayland-window-lock "$wayland_window_lock"} -- \
   python3 "$runner_dir/exec-guest.py" env -u ELECTRON_RUN_AS_NODE -u DYLD_INSERT_LIBRARIES \
   -u DYLD_LIBRARY_PATH -u DYLD_FRAMEWORK_PATH EGL_PLATFORM=x11 \
   MAC_CHROMIUM_TMPDIR="${MAC_CHROMIUM_TMPDIR:-/private/tmp}" \
@@ -637,6 +710,7 @@ exec python3 "$runner_dir/session-supervisor.py" --prefix "$prefix" \
   ${wayland_socket:+WAYLAND_DISPLAY="$wayland_socket"} \
   DARLING_APPKIT_BACKEND="$appkit_backend" \
   ${wayland_token:+XDG_ACTIVATION_TOKEN="$wayland_token"} \
+  ${wayland_window_lock:+RCLOL_WAYLAND_WINDOW_LOCK="$wayland_window_lock"} \
   "$darling_bin" "$A" --region="${RCLOL_REGION:-@REGION@}" --locale="${RCLOL_LOCALE:-@LOCALE@}" \
     "$@" \
     --log-dir="$guest_path/Library/Logs/Riot Games/Riot Client"

@@ -44,16 +44,17 @@ python3 scripts/prepare.py --check-only --source /path/to/darling-src
 To judge a suite run, save the whole output to a file and read the summary
 back from it. Do not pipe the suite through `tail`: with stdout piped, Python
 block-buffers the test output while the `Ran ...`/`OK`/`FAILED` summary goes to
-stderr, so the summary can flush first and `tail` drops it.
+stderr, so the summary can flush first and `tail` drops it. The exit code goes
+in `rc`, not `status`, which is read-only in zsh.
 
 ```sh
 log=$(mktemp)
 echo "log=$log"
-status=0
-python3 -m unittest discover -s tests >"$log" 2>&1 || status=$?
-echo "exit=$status"
+rc=0
+python3 -m unittest discover -s tests >"$log" 2>&1 || rc=$?
+echo "exit=$rc"
 grep -E '^(Ran |OK|FAILED)' "$log" || true
-[ "$status" -eq 0 ]
+[ "$rc" -eq 0 ]
 ```
 
 Run the patch check when patches or pins change. Pass a prepared Darling
@@ -112,7 +113,7 @@ guest probes; do not run the guest probes on your own.
 | `scripts/patchkit.py` | Patch-stack status, hunk/manifest verification, single-file resplice, patch queue and overlay ledger |
 | `scripts/configure.py` | Render local paths, region and locale into `build/config.json` and `build/runtime/tools/*` |
 | `scripts/install-runtime.sh` | Install the paired per-user runtime overlays; never copies game files |
-| `scripts/update.sh` | After `git pull`: re-apply changed patches, rebuild and reinstall the runtime; stops a Toolbox container it started |
+| `scripts/update.sh` | After `git pull`: re-apply changed patches, rebuild and reinstall the runtime; report the FFmpeg ABI the AV wrappers are rebuilt against; stops a Toolbox container it started |
 | `scripts/run.sh` | Thin launcher: no arguments, optional `gamemoderun`, delegates to `run-riot-client.sh` |
 | `scripts/installer.sh` | Run Riot's installer inside the prefix for one region code |
 | `scripts/uninstall.sh` | Remove Riot software from the prefix; destructive; keeps the Darling runtime |
@@ -199,9 +200,13 @@ guest probes; do not run the guest probes on your own.
 ## Project invariants
 
 - Desktop window entries are opt-in (`--window-entries` or
-  `DARLING_LOL_WINDOW_ENTRIES=1`), hidden (`NoDisplay=true`), and use
-  `StartupWMClass` values `LeagueClientUx`, `LeagueofLegends` and `Riot Client`.
-  The launcher itself matches `RiotClientServices`.
+  `DARLING_LOL_WINDOW_ENTRIES=1`; `--no-window-entries` turns them off), hidden
+  (`NoDisplay=true`), and use `StartupWMClass` values
+  `LeagueClientUx`, `LeagueofLegends` and `Riot Client`.
+  The launcher itself matches `RiotClientServices`. The installer and `create-desktop-entry.sh` never
+  create them by default; only the interactive `create-shortcuts.sh` offers
+  them in a GNOME session. They are generated locally only: no entry is
+  committed and the launcher entry keeps no third-party product name.
 - The build is x86-64 only and uses Unix Makefiles. Keep `CMAKE_BUILD_TYPE`
   empty: `Release` breaks the objc4 debug macros. Global flags stay
   `-O3 -march=native -mtune=generic`; `bsdthread_register.c` and `sigexc.c`

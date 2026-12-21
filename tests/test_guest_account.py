@@ -2,7 +2,7 @@
 
 Darling wrote passwd, master.passwd and group once, when it created a prefix:
 the Linux uid/gid, "Darling User" as the full name and /bin/bash as the shell.
-macOS records the user's full name and zsh, and darling now rewrites the files
+macOS gives the first account 501:20 and records the user's full name and zsh, and darling now rewrites the files
 each time the container starts so existing prefixes follow. The group file
 lists the groups macOS has, with the user in the ones Setup Assistant gives
 the first account, and shellspawn gives each session those groups instead of
@@ -182,6 +182,84 @@ int main(void) {
 }
 ''')
 
+    def test_sessions_run_as_uid_501_in_staff(self):
+        source = self.source()
+        self.assertIn('#define GUEST_UID 501', source)
+        self.assertIn('#define GUEST_GID 20', source)
+        ids = function(source, 'setupIDs')
+        self.assertIn('int ids[2] = { GUEST_UID, GUEST_GID };', ids)
+        self.assertNotIn('g_originalUid', ids)
+
+        for name in ('writeAccountFiles', 'refreshAccountFiles'):
+            writer = function(source, name)
+            self.assertIn('formatGroup(content, sizeof(content), pw, GUEST_GID)', writer)
+            self.assertIn('formatPasswd(content, sizeof(content), pw, GUEST_UID, GUEST_GID, files[i].kind)',
+                          writer)
+            # Files are still read from the Linux account and written as it.
+            self.assertIn('getpwuid(g_originalUid)', writer)
+
+    def test_linux_side_keeps_the_linux_ids(self):
+        source = self.source()
+        init = function(source, 'spawnInitProcess')
+        self.assertIn('snprintf(uid_str, sizeof(uid_str), "%d", g_originalUid);', init)
+        self.assertIn('snprintf(gid_str, sizeof(gid_str), "%d", g_originalGid);', init)
+        self.assertIn('{ "darlingserver", prefix, uid_str, gid_str, pipefd_str,', init)
+
+    def test_failed_refresh_blocks_start_until_retry(self):
+        source = self.source()
+        helpers = ''.join(function(source, name) for name in
+                          ('keepServiceAccounts', 'writeFileIfChanged', 'refreshAccountFiles'))
+        with tempfile.TemporaryDirectory() as folder:
+            etc = Path(folder) / 'private/etc'
+            etc.mkdir(parents=True)
+            (etc / 'master.passwd').write_text('x' * 8192)
+            (etc / 'group').write_text('_trustd:*:282:\n')
+            self.run_c(r'''
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <pwd.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define GUEST_LOGIN_SHELL "/bin/zsh"
+#define GUEST_UID 501
+#define GUEST_GID 20
+static char *prefix = "''' + folder + r'''";
+static uid_t g_originalUid;
+static gid_t g_originalGid;
+static void useInvokingIds(void) {}
+static void restoreRootIds(void) {}
+''' + self.formatters() + helpers + r'''
+int main(void) {
+	g_originalUid = getuid();
+	g_originalGid = getgid();
+	umask(022);
+	pid_t child = fork();
+	assert(child >= 0);
+	if (!child) {
+		refreshAccountFiles();
+		_exit(0);
+	}
+	int status;
+	assert(waitpid(child, &status, 0) == child);
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE);
+	assert(unlink("''' + str(etc / 'master.passwd') + r'''") == 0);
+	refreshAccountFiles();
+	return 0;
+}
+''')
+            for name in ('passwd', 'master.passwd', 'group'):
+                # The guest's service accounts read them.
+                self.assertEqual((etc / name).stat().st_mode & 0o777, 0o644)
+            for name in ('passwd', 'master.passwd'):
+                self.assertIn(':*:501:20:', (etc / name).read_text())
+            self.assertIn('_trustd:*:282:\n', (etc / 'group').read_text())
+
     # #412: upstream Darling (ecc27af9 gitlink) writes the files in this layout only for a new prefix
     # (writeAccountFiles, createFile) and later only appends missing system accounts (ensureSystemAccounts).
     # The darling queue refreshes them at every container start (launcher-refresh-account-files) and gives
@@ -206,8 +284,8 @@ int main(void) {
         # A link to the host's database (an older prefix) is never changed.
         self.assertLess(writer.index('if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode))'),
                         writer.index('writeFileIfChanged('))
-        # A missing Linux account must not stop the container from starting.
-        self.assertNotIn('exit(', writer)
+        # A session must not run as an account the files do not have.
+        self.assertEqual(writer.count('exit(EXIT_FAILURE);'), 2)
 
     def test_service_accounts_survive_the_rewrite(self):
         # The launcher adds trustd's account to all three files before Darling starts,
@@ -236,6 +314,7 @@ int main(void) {
                                       + added['group'] + '\n')
             self.run_c(r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -300,8 +379,10 @@ int main(void) {
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'group'
             self.run_c(r'''
+#define _GNU_SOURCE
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>

@@ -60,6 +60,26 @@ class ProcessSnapshotTests(unittest.TestCase):
         self.assertIn('101\t100\tS\tmldr', text)
         self.assertNotIn('100\t1\tS\tsystemd', text)
 
+    def test_thread_states_list_wait_channels_of_live_processes(self):
+        task = self.proc / '101' / 'task'
+        for tid, state, wchan, comm in ((101, 'S', 'futex_wait_queue', 'mldr'),
+                                        (105, 'R', '0', 'CrRendererMain')):
+            folder = task / str(tid)
+            folder.mkdir(parents=True)
+            (folder / 'stat').write_text('%d (%s) %s 100 0 0\n' % (tid, comm, state))
+            (folder / 'wchan').write_text(wchan)
+            (folder / 'comm').write_text(comm + '\n')
+        rows = crash_report.process_snapshot(self.proc)
+        text = crash_report.thread_states(crash_report.relevant_processes(rows), self.proc)
+        self.assertIn('pid 101 mldr: 2 thread(s)', text)
+        self.assertIn('101\tS\tfutex_wait_queue\tmldr', text)
+        self.assertIn('105\tR\t-\tCrRendererMain', text)
+        self.assertNotIn('pid 102', text)  # zombies have no threads to read
+
+    def test_thread_states_explain_an_empty_session(self):
+        text = crash_report.thread_states([], self.proc)
+        self.assertIn('while the client is still stuck', text)
+
     def test_format_includes_everything_on_request(self):
         rows = crash_report.process_snapshot(self.proc)
         text = crash_report.format_processes(rows, crash_report.relevant_processes(rows),
@@ -197,6 +217,7 @@ class BuildTests(unittest.TestCase):
             self.assertIn('lol-report/README.txt', names)
             self.assertIn('lol-report/report.json', names)
             self.assertIn('lol-report/processes.txt', names)
+            self.assertIn('lol-report/threads.txt', names)
             self.assertIn('lol-report/logs/dserver.log.tail', names)
             self.assertIn('lol-report/logs/kernel.txt', names)
             self.assertIn('lol-report/coredumps.txt', names)
@@ -310,6 +331,51 @@ class BuildTests(unittest.TestCase):
             self.assertNotIn(secret, text)
         self.assertIn('region=EUW', text)
         self.assertIn('https://auth.test/userinfo', text)
+
+    def test_escaped_json_account_fields_are_masked(self):
+        # Riot logs embed JSON payloads as strings, so keys arrive escaped (#449).
+        line = ('Got message {\\"puuid\\":\\"synthetic-puuid-1\\",\\"accountId\\":987654321,'
+                '\\"summonerId\\":\\"synthetic-sid\\",\\"gameName\\":\\"Synthetic Name\\",'
+                '\\"tagLine\\":\\"SYN1\\",\\"queueId\\":480} '
+                'GET /lol-summoner/v2/summoners/by-puuid/synthetic-puuid-2 '
+                'double {\\\\\\"riotId\\\\\\":\\\\\\"Synthetic#TAG\\\\\\"}')
+        masked = crash_report.mask_log_secrets(line)
+        for secret in ('synthetic-puuid-1', '987654321', 'synthetic-sid', 'Synthetic Name',
+                       'SYN1', 'synthetic-puuid-2', 'Synthetic#TAG'):
+            self.assertNotIn(secret, masked)
+        self.assertIn('\\"puuid\\":\\"<redacted>\\"', masked)
+        self.assertIn('\\"queueId\\":480', masked)
+        self.assertIn('/by-puuid/<redacted>', masked)
+        # A bare number takes the key's escape depth, so the outer string stays valid.
+        self.assertIn('\\"accountId\\":\\"<redacted>\\"', masked)
+
+    def test_masked_json_stays_valid_at_every_escape_depth(self):
+        # Escaped quotes inside a value, and a value that ends in a backslash.
+        for name in ('Alpha "SecretSuffix"', 'Alpha SecretSuffix\\', 'A\\"SecretSuffix\\\\'):
+            inner = {'displayName': name, 'accountId': 987654321, 'queueId': 480}
+            once = json.dumps(inner)
+            twice = json.dumps({'payload': once})
+            for text in (once, twice, json.dumps({'payload': twice})):
+                with self.subTest(name=name, text=text):
+                    masked = crash_report.mask_log_secrets(text)
+                    self.assertNotIn('SecretSuffix', masked)
+                    self.assertNotIn('987654321', masked)
+                    decoded = json.loads(masked)
+                    while isinstance(decoded, dict) and 'payload' in decoded:
+                        decoded = json.loads(decoded['payload'])
+                    self.assertEqual(decoded['displayName'], '<redacted>')
+                    self.assertEqual(decoded['queueId'], 480)
+
+    def test_unterminated_value_is_masked_to_the_end_of_the_line(self):
+        masked = crash_report.mask_log_secrets('puuid="abc SecretTail\nnext line')
+        self.assertNotIn('SecretTail', masked)
+        self.assertIn('\nnext line', masked)
+
+    def test_bare_values_are_masked_through_backslashes(self):
+        for line in ('password=abc\\def', 'password=\\secret'):
+            masked = crash_report.mask_log_secrets(line)
+            self.assertNotIn('def', masked)
+            self.assertNotIn('secret', masked.split('=', 1)[1])
 
     def test_client_logs_can_be_left_out(self):
         self.add_client_logs()

@@ -32,6 +32,16 @@ def text(path):
 
 
 class CFNetworkHTTPS(unittest.TestCase):
+    def test_connect_starts_before_run_loop_registration(self):
+        # Scheduling the socket first let its callbacks run on another run loop before the
+        # connection attempt had started.
+        code = text('src/Stream/CFSocketStream.c')
+        connect = code[code.index('_SocketStreamConnect_NoLock(_CFSocketStreamContext* ctxt, CFDataRef address) {'):]
+        connect = connect[:connect.index('\n}\n')]
+        self.assertEqual(connect.count('_CFTypeScheduleOnMultipleRunLoops('), 1)
+        self.assertLess(connect.index('CFSocketConnectToAddress('),
+                        connect.index('_CFTypeScheduleOnMultipleRunLoops('))
+
     def test_negotiated_streams_offer_tls12(self):
         lines = source('src/Stream/CFSocketStream.c')
         self.assertTrue(any('SSLSetProtocolVersionMax(security, kTLSProtocol12)' in line for line in lines))

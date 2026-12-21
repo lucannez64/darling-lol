@@ -150,6 +150,25 @@ example with your chosen unicast OUI). It only affects a missing ROM; run
 `scripts/clean-prefix.sh` to regenerate an existing one. An OUI does not make a
 generated identity Apple-issued.
 
+USB devices are published with their host vendor, product and string
+descriptors, but never with the host serial: a peripheral reports the same
+serial to every OS on the machine. iokitd publishes a stand-in derived from the
+per-prefix salt in `private/etc/darling-identity-salt` (the one the host-derived
+UUID and serial use), the vendor and product IDs and the real serial. It keeps
+the original's length and character classes, stays stable for one device in one
+prefix, and changes when `scripts/clean-prefix.sh` removes the salt. When no
+salt can be read or created, the device has no serial.
+
+Two other hardware identifiers get the same treatment. `getifaddrs`
+(`NET_RT_IFLIST`) and `SIOCGIFCONF` report, for each Ethernet-type interface,
+an address derived with SipHash-2-4 keyed by the salt from the interface name
+and the host address, under one of the Apple OUIs above; without a readable
+salt the interface has no link address. The display EDID keeps the monitor's
+vendor, product, date and modes, but its serial number (bytes 12-15) and serial
+text descriptor are replaced by salt-derived values of the same shape, with the
+block checksum fixed; a monitor that reports no serial number keeps 0, and
+without a salt both are cleared.
+
 Provisioning replaces the known shared serial `C02ZL0GVMD6N` and UUID
 `6F3B2A1E-8C4D-4E5F-9A7B-1D2C3E4F5A6B`, along with the latter's derived fields
 (including a standalone `system-id` or `provisioning_UDID` derived from it).
@@ -351,3 +370,30 @@ reports come from that macOS build's kernel collection, so every Mac running
 23H124 reports the same ones; a per-prefix value would describe no real build.
 `python3 -m unittest tests.test_kext_request` checks the list and the request
 handling without starting Darling.
+
+## Guest account
+
+`darling` writes the prefix's `/etc/passwd`, `/etc/master.passwd` and
+`/etc/group` when it creates the prefix and again each time it starts the
+container, so existing prefixes follow; a file is replaced only when its
+content changes. The layout is the one macOS 15 gives the first local account:
+
+- the user keeps the Linux login name and `/Users/<name>`, with uid 501, the
+  `staff` group (gid 20), `/bin/zsh` as the login shell and the first GECOS
+  field of the Linux account (or the login name) as the full name;
+- `/etc/group` lists the macOS groups, with the user in `staff`, `everyone`,
+  `localaccounts`, `admin`, `_appstore`, `_lpadmin`, `_lpoperator`,
+  `_developer`, `_analyticsusers`, `_appserverusr` and `_appserveradm`, the
+  groups Setup Assistant gives that account. The `com.apple.access_*` groups
+  that Sharing settings add are left out;
+- shellspawn sets each session's groups from that file before dropping to the
+  user, as `initgroups` does at login, so `getgroups` no longer reports the
+  Linux account's groups.
+
+Uid 501 and gid 20 are darlingserver's per-process guest credentials only.
+The Linux processes, the files in the prefix and darlingserver's own
+privilege drop keep the Linux uid and gid, and `stat` in the guest already
+reports the session's uid as the owner of every file. The refresh preserves
+service accounts such as `_trustd` and replaces other local edits. If a file
+cannot be refreshed, startup stops and the next launch retries the refresh.
+Per-user caches keyed by uid may start empty on the first launch after migration.

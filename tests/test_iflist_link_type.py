@@ -29,8 +29,9 @@ class InterfaceListLinkType(unittest.TestCase):
         self.lines = added_lines()
 
     def test_ethernet_gets_type_and_address(self):
-        self.assertIn('if (tmp.lifr_hwaddr.sa_family == 1) // ARPHRD_ETHER', self.lines)
         self.assertIn('dl->sdl_type = IFT_ETHER;', self.lines)
+        # The address is the per-prefix one (test_hardware_identifiers.py).
+        self.assertIn('if (tmp.lifr_hwaddr.sa_family == 1 // ARPHRD_ETHER', self.lines)
 
     def test_other_links_have_no_address(self):
         self.assertIn('dl->sdl_type = IFT_LOOP;', self.lines)
