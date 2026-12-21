@@ -695,3 +695,53 @@ class DesktopSessionReport(HostEnvFixture):
         stderr = self.report(XDG_CURRENT_DESKTOP='KDE', XDG_SESSION_TYPE='wayland',
                              DISPLAY=':0', RCLOL_WAYLAND='1')
         self.assertEqual(stderr, 'session: KDE (wayland)\n')
+
+
+class ClientRefreshCap(HostEnvFixture):
+    """High-refresh displays cap RCLOL_CLIENT_REFRESH_HZ at 60 Hz unless overridden."""
+    BLOCK = launcher_text(
+        '# --- darling-lol perf: scheduling & driver latency hints ---',
+        '# Vulkan WSI & Mesa optimizations',
+    )
+    # Inspect from a child shell so the test verifies export, not just shell assignment.
+    SEEN = SH + ' -c \'printf "%s:%s\\n" "${RCLOL_REFRESH_HZ-unset}" "${RCLOL_CLIENT_REFRESH_HZ-unset}"\''
+
+    def stub_xrandr(self, rate):
+        self.stub('xrandr', (
+            'cat <<\'EOF\'\n'
+            'Screen 0: minimum 320 x 200, current 2560 x 1440, maximum 16384 x 16384\n'
+            f'DP-1 connected primary 2560x1440+0+0\n'
+            f'   2560x1440     {rate}*+  144.00   60.00\n'
+            'EOF'
+        ))
+
+    def probe(self, **extra):
+        return self.run_block(self.BLOCK, self.SEEN, **extra)
+
+    def test_high_refresh_display_caps_clients_at_60_and_keeps_game_rate(self):
+        self.stub_xrandr('165.00')
+        self.assertEqual(self.probe(), '165:60')
+
+    def test_sixty_hz_or_lower_leaves_client_rate_unset(self):
+        for rate, expected in (('60.00', '60:unset'), ('50.00', '50:unset')):
+            with self.subTest(rate=rate):
+                self.stub_xrandr(rate)
+                self.assertEqual(self.probe(), expected)
+
+    def test_explicit_refresh_hz_above_60_also_caps_clients_at_60(self):
+        self.assertEqual(self.probe(RCLOL_REFRESH_HZ='144'), '144:60')
+
+    def test_explicit_client_refresh_hz_is_preserved(self):
+        self.stub_xrandr('165.00')
+        for value in ('30', '165'):
+            with self.subTest(value=value):
+                self.assertEqual(self.probe(RCLOL_CLIENT_REFRESH_HZ=value), f'165:{value}')
+
+    def test_explicit_empty_client_refresh_hz_opts_out_of_cap(self):
+        self.stub_xrandr('165.00')
+        self.assertEqual(self.probe(RCLOL_CLIENT_REFRESH_HZ=''), '165:')
+
+    def test_invalid_or_out_of_range_refresh_hz_does_not_fail(self):
+        for bad in ('abc', '1001', '99999999999999999999'):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.probe(RCLOL_REFRESH_HZ=bad), f'{bad}:unset')

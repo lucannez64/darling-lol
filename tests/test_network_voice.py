@@ -19,7 +19,7 @@ import zlib
 
 HERE = Path(__file__).parent / 'network_voice'
 sys.path.insert(0, str(HERE.parent))
-from patch_sources import patch_file  # noqa: E402
+from patch_sources import patched_text  # noqa: E402
 spec = importlib.util.spec_from_file_location('network_voice', HERE / 'run.py')
 suite = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(suite)
@@ -100,12 +100,13 @@ class NetworkVoiceTests(unittest.TestCase):
                 self.assertTrue(commands[1][-1].startswith('http://127.0.0.1:'))
 
     def test_patched_voice_formats_and_gain(self):
-        # Exercise the actual added functions without the macOS framework headers.
-        additions = '\n'.join(line[1:] for line in patch_file('darling').read_text().splitlines()
-                              if line.startswith('+') and not line.startswith('+++'))
+        # Exercise the actual functions, which upstream carries since ecc27af9 (#412), without
+        # the macOS framework headers.
         functions = []
-        for signature in ('bool AUHAL::ValidFormat', 'void vDSP_vsmul'):
-            match = re.search('^' + re.escape(signature) + r'\([^;]+?\)\n\{.*?^\}', additions,
+        for signature, path in (
+                ('bool AUHAL::ValidFormat', 'src/CoreAudio/CoreAudioComponent/AUHAL.cpp'),
+                ('void vDSP_vsmul', 'src/frameworks/Accelerate/vecLib/vDSP/src/arith.c')):
+            match = re.search('^' + re.escape(signature) + r'\([^;]+?\)\n\{.*?^\}', patched_text('darling', path),
                               re.MULTILINE | re.DOTALL)
             self.assertIsNotNone(match, signature)
             functions.append(match.group())

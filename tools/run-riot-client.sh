@@ -570,6 +570,23 @@ if [ -z "${RCLOL_REFRESH_HZ-}" ] && command -v xrandr >/dev/null 2>&1; then
     END { if (!found && first != "") print first }')
 fi
 if [ -n "${RCLOL_REFRESH_HZ-}" ]; then export RCLOL_REFRESH_HZ; fi
+# Cap the Chromium-based clients (Riot Client, LeagueClientUx) at 60 Hz by default on
+# high-refresh displays: driving their UI compositing at 144-240 Hz saturates CrRendererMain
+# during heavy screens (such as ARAM champ select) and can starve Chromium's audio SyncReader.
+# The League game process ignores RCLOL_CLIENT_REFRESH_HZ and keeps RCLOL_REFRESH_HZ.
+# Set RCLOL_CLIENT_REFRESH_HZ explicitly (e.g. 30, 144, or empty to follow RCLOL_REFRESH_HZ)
+# to override.
+if [ -z "${RCLOL_CLIENT_REFRESH_HZ+set}" ]; then
+  case "${RCLOL_REFRESH_HZ-}" in
+    ''|*[!0-9]*|?????*) ;;
+    *)
+      if [ "$RCLOL_REFRESH_HZ" -gt 60 ] && [ "$RCLOL_REFRESH_HZ" -le 1000 ]; then
+        RCLOL_CLIENT_REFRESH_HZ=60
+      fi
+      ;;
+  esac
+fi
+if [ -n "${RCLOL_CLIENT_REFRESH_HZ-}" ]; then export RCLOL_CLIENT_REFRESH_HZ; fi
 # Vulkan WSI & Mesa optimizations
 export MESA_NO_ERROR="${MESA_NO_ERROR:-1}"
 # Mesa resolves its shader disk cache below $HOME, which inside the guest is
