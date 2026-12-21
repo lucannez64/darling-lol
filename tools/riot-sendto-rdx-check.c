@@ -39,7 +39,7 @@ __asm__(
 	".globl _capture_write\n"
 	"_capture_write:\n\tjmp _write\n");
 
-static void show(const char* label, struct syscall_return2 r)
+static int check(const char* label, struct syscall_return2 r)
 {
 	if (r.value < 0)
 		printf("%s: rv=-1 errno=%d (%s), rdx=0x%lx\n", label, errno,
@@ -48,6 +48,7 @@ static void show(const char* label, struct syscall_return2 r)
 		printf("%s: rv=%ld, rdx=0x%lx%s\n", label, r.value,
 		       (unsigned long)r.secondary,
 		       r.secondary != 0 ? "  <-- Chromium sees a bogus return" : "");
+	return r.value != 5 || r.secondary != 0;
 }
 
 static int tcp_pair(int* client_out)
@@ -98,23 +99,26 @@ int main(void)
 	       sizeof(struct syscall_return2), sizeof(struct syscall_return2),
 	       sizeof(struct syscall_return2));
 
-	if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0) {
-		r = capture_sendto(pair[0], buf, 5, 0, NULL, 0);
-		show("unix stream sendto(5)", r);
-		close(pair[0]);
-		close(pair[1]);
-	}
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
+		return 1;
+	r = capture_sendto(pair[0], buf, 5, 0, NULL, 0);
+	int failures = check("unix stream sendto(5)", r);
+	close(pair[0]);
+	close(pair[1]);
 
 	server = tcp_pair(&client);
-	if (server >= 0) {
-		r = capture_sendto(client, buf, 5, 0, NULL, 0);
-		show("tcp sendto(5)", r);
-		r = capture_send(client, buf, 5, 0);
-		show("tcp send(5)", r);
-		r = capture_write(client, buf, 5);
-		show("tcp write(5)", r);
-		close(client);
-		close(server);
-	}
+	if (server < 0)
+		return 1;
+	failures += check("tcp sendto(5)", capture_sendto(client, buf, 5, 0, NULL, 0));
+	failures += check("tcp send(5)", capture_send(client, buf, 5, 0));
+	failures += check("tcp write(5)", capture_write(client, buf, 5));
+	close(client);
+	if (recv(server, buf, sizeof(buf), MSG_WAITALL) != 15 ||
+	    memcmp(buf, "probeprobeprobe", 15) != 0)
+		failures++;
+	close(server);
+	if (failures)
+		return 1;
+	puts("SOCKET_RETURN_PASS");
 	return 0;
 }
