@@ -15,6 +15,7 @@ It never reads or starts the game; it only parses files that are already on disk
 Usage:
     python3 tools/perf-baseline.py                    # every match in the prefix
     python3 tools/perf-baseline.py --last 5           # the five newest matches
+    python3 tools/perf-baseline.py --last 1 --worst 3  # slowest samples with game times
     python3 tools/perf-baseline.py --json
     python3 tools/perf-baseline.py --append baseline.csv
     python3 tools/perf-baseline.py --prefix /path/to/prefix --csv path/to/netstats.csv
@@ -71,11 +72,11 @@ def read_rows(path):
         for row in csv.DictReader(handle):
             try:
                 frametime = float(row.get(FRAMETIME_COLUMN) or '')
-                game_time = float(row.get(TIME_COLUMN) or 0)
+                game_time = float(row[TIME_COLUMN]) if row.get(TIME_COLUMN) else None
             except (TypeError, ValueError):
                 continue
             if (math.isfinite(frametime) and 0 < frametime <= MAX_FRAMETIME_SECONDS
-                    and math.isfinite(game_time) and 0 <= game_time <= MAX_GAME_SECONDS):
+                    and (game_time is None or 0 <= game_time <= MAX_GAME_SECONDS)):
                 yield game_time, frametime
 
 
@@ -96,19 +97,20 @@ def percentile(values, fraction):
     return ordered[index]
 
 
-def measure(path, measured=None):
-    """Return one match's metrics as a flat dict."""
+def measure(path, measured=None, worst=None):
+    """Return one match's metrics, optionally including the slowest samples."""
     samples = list(read_rows(path))
     if not samples:
         return None
-    times = [time_value for time_value, _ in samples]
+    times = [time_value or 0 for time_value, _ in samples]
     frames = [frametime for _, frametime in samples]
     intervals = [later - earlier for earlier, later in zip(times, times[1:]) if later > earlier]
     interval = statistics.median(intervals) if intervals else SAMPLE_SECONDS
     seconds = max(times) - min(times) + interval if len(times) > 1 else interval
-    focus = sorted(frames)[-max(1, math.ceil(len(frames) / 4)):]
+    slowest = sorted(samples, key=lambda sample: sample[1], reverse=True)
+    focus = [frame for _, frame in reversed(slowest[:math.ceil(len(frames) / 4)])]
     median = statistics.median(frames)
-    return {
+    result = {
         'measured': measured or time.strftime('%Y-%m-%dT%H:%M:%S'),
         'match': match_label(path),
         'file': Path(path).name,
@@ -124,6 +126,13 @@ def measure(path, measured=None):
         'hitches': sum(1 for frametime in frames if frametime >= median * HITCH_FACTOR),
         'host': host_summary(),
     }
+    if worst:
+        result['worst_samples'] = [
+            {'game_seconds': seconds, 'frame_ms': round(frame * 1000, 2),
+             'fps': round(1 / frame, 1)}
+            for seconds, frame in slowest[:worst]
+        ]
+    return result
 
 
 def host_summary():
@@ -144,11 +153,11 @@ def host_summary():
     return ' / '.join(part for part in (model, cpu) if part) or 'unknown'
 
 
-def collect(paths, limit=None):
+def collect(paths, limit=None, worst=None):
     """Measure usable matches; --last counts matches, not file paths."""
     results = []
     for path in paths:
-        result = measure(path)
+        result = measure(path, worst=worst)
         if result:
             results.append(result)
             if limit and len(results) >= limit:
@@ -170,6 +179,14 @@ def render(results):
             result['sample_p95_ms'], result['sample_p99_ms'],
             result['slowest_quarter_fps'], result['slowest_quarter_ms'],
             result['hitches']))
+    if results[0].get('worst_samples'):
+        lines.extend(['', '%-17s %9s %9s %8s' % ('match', 'game time', 'frame ms', 'fps')])
+        for result in results:
+            for sample in result['worst_samples']:
+                seconds = sample['game_seconds']
+                stamp = '%d:%02d' % divmod(int(seconds), 60) if seconds is not None else '-'
+                lines.append('%-17s %9s %9.2f %8.1f' % (
+                    result['match'], stamp, sample['frame_ms'], sample['fps']))
     lines.append('')
     lines.append('avgfps = 1 / mean sampled frame time. p50/p95/p99 are percentiles of')
     lines.append('the ten-second samples, not of individual frames. slowfps/slowms cover')
@@ -198,16 +215,20 @@ def main(argv=None):
     parser.add_argument('--csv', type=Path, action='append',
                         help='measure this netstats.csv (repeatable); skips discovery')
     parser.add_argument('--last', type=int, help='only the N newest matches')
+    parser.add_argument('--worst', type=int, metavar='N',
+                        help='show the N slowest samples per match with game times')
     parser.add_argument('--json', action='store_true', help='print JSON instead of a table')
     parser.add_argument('--append', type=Path, help='append one CSV row per match to this file')
     args = parser.parse_args(argv)
 
+    if args.worst is not None and args.worst < 1:
+        parser.error('--worst must be a positive integer')
     if args.csv:
         paths = args.csv
     else:
         prefix = args.prefix or default_prefix()
         paths = discover(prefix)
-    results = collect(paths, args.last)
+    results = collect(paths, args.last, args.worst)
 
     if args.json:
         print(json.dumps({'schema': 1, 'tool': 'darling-lol perf-baseline',

@@ -20,12 +20,20 @@ Run these on the machine you played on, after a match:
 darling-lol --doctor                 # host, GPU, Vulkan, session, prefix checks
 darling-lol --doctor --report doctor.json   # same checks as a JSON attachment
 darling-lol --perf                   # frame pacing from the game's own logs
+darling-lol --perf --last 1 --worst 3  # three slowest samples in the newest match
 darling-lol --perf --json            # the same numbers as JSON
 ```
 
 `darling-lol --doctor` needs no runtime and starts nothing, so it is safe to run
 at any time. `darling-lol --perf` reads the `netstats.csv` files that League
 already writes; it does not touch the client or the game.
+
+For a standalone CSV, run `python3 tools/perf-baseline.py --csv path/to/netstats.csv --worst 3`.
+The extra table ranks up to three ten-second samples per match by frame time,
+slowest first. Game time comes from `game.time` in minutes and seconds.
+A dash means the timestamp was missing. Equal frame times keep file order.
+With `--json`, each match includes `worst_samples` with `game_seconds` (null if
+missing), `frame_ms` and `fps`. The `--append` CSV keeps its summary columns.
 
 Open an issue titled `Compatibility: <distro> / <GPU>` and attach `doctor.json`
 plus the `perf --json` output. Do not paste a full `~/.darling` log or your home

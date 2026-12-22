@@ -156,6 +156,42 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(code, 0)
         document = json.loads(stream.getvalue())
         self.assertEqual(document['matches'][0]['samples'], 4)
+        self.assertNotIn('worst_samples', document['matches'][0])
+
+    def test_worst_samples_per_match(self):
+        other = write_match(self.root, [0.01], 'second')
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            code = perf.main(['--csv', str(self.path), '--csv', str(other),
+                              '--worst', '2', '--json'])
+        self.assertEqual(code, 0)
+        first, second = json.loads(stream.getvalue())['matches']
+        self.assertEqual(first['worst_samples'], [
+            {'game_seconds': 30, 'frame_ms': 80, 'fps': 12.5},
+            {'game_seconds': 0, 'frame_ms': 40, 'fps': 25},
+        ])
+        self.assertEqual(len(second['worst_samples']), 1)
+
+    def test_worst_table_distinguishes_missing_time_from_zero(self):
+        self.path.write_text('game.frametime_average,game.time\n0.05,125.8\n0.04,\n0.03,0\n')
+        lines = perf.render([perf.measure(self.path, worst=3)]).splitlines()
+        self.assertEqual([line.split()[-3] for line in lines[4:7]], ['2:05', '-', '0:00'])
+
+    def test_worst_preserves_summary_and_append_format(self):
+        result = perf.measure(self.path, measured=self.result['measured'], worst=2)
+        path = perf.append_csv([result], self.root / 'baseline.csv')
+        with path.open(newline='') as handle:
+            self.assertEqual(list(csv.DictReader(handle)), [
+                {key: str(value) for key, value in self.result.items()}
+            ])
+        del result['worst_samples']
+        self.assertEqual(result, self.result)
+
+    def test_worst_requires_positive_count(self):
+        for value in ('0', '-1'):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                perf.main(['--worst', value])
+            self.assertEqual(error.exception.code, 2)
 
     def test_last_counts_usable_matches(self):
         empty = self.root / '2026-10-24T10-00-00' / '2026-10-24T10-00-00_netstats.csv'
