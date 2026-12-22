@@ -97,6 +97,11 @@ def percentile(values, fraction):
     return ordered[index]
 
 
+def sample_fps(frame):
+    fps = 1 / frame
+    return round(fps, 1) if math.isfinite(fps) else None
+
+
 def measure(path, measured=None, worst=None):
     """Return one match's metrics, optionally including the slowest samples."""
     samples = list(read_rows(path))
@@ -129,7 +134,7 @@ def measure(path, measured=None, worst=None):
     if worst:
         result['worst_samples'] = [
             {'game_seconds': seconds, 'frame_ms': round(frame * 1000, 2),
-             'fps': round(1 / frame, 1)}
+             'fps': sample_fps(frame)}
             for seconds, frame in slowest[:worst]
         ]
     return result
@@ -185,8 +190,9 @@ def render(results):
             for sample in result['worst_samples']:
                 seconds = sample['game_seconds']
                 stamp = '%d:%02d' % divmod(int(seconds), 60) if seconds is not None else '-'
-                lines.append('%-17s %9s %9.2f %8.1f' % (
-                    result['match'], stamp, sample['frame_ms'], sample['fps']))
+                fps = '%.1f' % sample['fps'] if sample['fps'] is not None else '-'
+                lines.append('%-17s %9s %9.2f %8s' % (
+                    result['match'], stamp, sample['frame_ms'], fps))
     lines.append('')
     lines.append('avgfps = 1 / mean sampled frame time. p50/p95/p99 are percentiles of')
     lines.append('the ten-second samples, not of individual frames. slowfps/slowms cover')

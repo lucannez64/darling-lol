@@ -172,6 +172,19 @@ class OutputTests(unittest.TestCase):
         ])
         self.assertEqual(len(second['worst_samples']), 1)
 
+    def test_worst_unrepresentable_fps(self):
+        path = write_match(self.root, [0.04, 1e-309], 'mixed')
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            code = perf.main(['--csv', str(path), '--worst', '2', '--json'])
+        self.assertEqual(code, 0)
+        result = json.loads(stream.getvalue(), parse_constant=self.fail)['matches'][0]
+        self.assertEqual(result['avg_fps'], 50.0)
+        self.assertEqual(result['slowest_quarter_fps'], 25.0)
+        self.assertEqual([s['fps'] for s in result['worst_samples']], [25.0, None])
+        lines = perf.render([result]).splitlines()
+        self.assertEqual([line.split()[-1] for line in lines[4:6]], ['25.0', '-'])
+
     def test_worst_table_distinguishes_missing_time_from_zero(self):
         self.path.write_text('game.frametime_average,game.time\n0.05,125.8\n0.04,\n0.03,0\n')
         lines = perf.render([perf.measure(self.path, worst=3)]).splitlines()
