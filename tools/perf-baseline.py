@@ -97,8 +97,7 @@ def percentile(values, fraction):
     return ordered[index]
 
 
-def sample_fps(frame):
-    fps = 1 / frame
+def rounded_fps(fps):
     return round(fps, 1) if math.isfinite(fps) else None
 
 
@@ -121,12 +120,12 @@ def measure(path, measured=None, worst=None):
         'file': Path(path).name,
         'samples': len(frames),
         'seconds': round(seconds, 1),
-        'avg_fps': round(len(frames) / sum(frames), 1),
+        'avg_fps': rounded_fps(len(frames) / sum(frames)),
         'mean_ms': round(statistics.mean(frames) * 1000, 2),
         'sample_p50_ms': round(percentile(frames, 0.50) * 1000, 2),
         'sample_p95_ms': round(percentile(frames, 0.95) * 1000, 2),
         'sample_p99_ms': round(percentile(frames, 0.99) * 1000, 2),
-        'slowest_quarter_fps': round(len(focus) / sum(focus), 1),
+        'slowest_quarter_fps': rounded_fps(len(focus) / sum(focus)),
         'slowest_quarter_ms': round(statistics.mean(focus) * 1000, 2),
         'hitches': sum(1 for frametime in frames if frametime >= median * HITCH_FACTOR),
         'host': host_summary(),
@@ -134,7 +133,7 @@ def measure(path, measured=None, worst=None):
     if worst:
         result['worst_samples'] = [
             {'game_seconds': seconds, 'frame_ms': round(frame * 1000, 2),
-             'fps': sample_fps(frame)}
+             'fps': rounded_fps(1 / frame)}
             for seconds, frame in slowest[:worst]
         ]
     return result
@@ -170,6 +169,10 @@ def collect(paths, limit=None, worst=None):
     return results
 
 
+def format_fps(fps):
+    return '%.1f' % fps if fps is not None else '-'
+
+
 def render(results):
     if not results:
         return ('No netstats.csv files found. Play a match first, or pass '
@@ -179,10 +182,10 @@ def render(results):
             'match', 'avgfps', 'p50ms', 'p95ms', 'p99ms', 'slowfps', 'slowms', 'hitch'),
     ]
     for result in results:
-        lines.append('%-17s %6.1f %6.2f %6.2f %6.2f %6.1f %6.2f %5d' % (
-            result['match'], result['avg_fps'], result['sample_p50_ms'],
+        lines.append('%-17s %6s %6.2f %6.2f %6.2f %6s %6.2f %5d' % (
+            result['match'], format_fps(result['avg_fps']), result['sample_p50_ms'],
             result['sample_p95_ms'], result['sample_p99_ms'],
-            result['slowest_quarter_fps'], result['slowest_quarter_ms'],
+            format_fps(result['slowest_quarter_fps']), result['slowest_quarter_ms'],
             result['hitches']))
     if results[0].get('worst_samples'):
         lines.extend(['', '%-17s %9s %9s %8s' % ('match', 'game time', 'frame ms', 'fps')])
@@ -190,9 +193,8 @@ def render(results):
             for sample in result['worst_samples']:
                 seconds = sample['game_seconds']
                 stamp = '%d:%02d' % divmod(int(seconds), 60) if seconds is not None else '-'
-                fps = '%.1f' % sample['fps'] if sample['fps'] is not None else '-'
                 lines.append('%-17s %9s %9.2f %8s' % (
-                    result['match'], stamp, sample['frame_ms'], fps))
+                    result['match'], stamp, sample['frame_ms'], format_fps(sample['fps'])))
     lines.append('')
     lines.append('avgfps = 1 / mean sampled frame time. p50/p95/p99 are percentiles of')
     lines.append('the ten-second samples, not of individual frames. slowfps/slowms cover')

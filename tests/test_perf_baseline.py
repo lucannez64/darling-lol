@@ -172,6 +172,24 @@ class OutputTests(unittest.TestCase):
         ])
         self.assertEqual(len(second['worst_samples']), 1)
 
+    def test_unrepresentable_summary_fps(self):
+        path = write_match(self.root, [1e-309], 'tiny')
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            code = perf.main(['--csv', str(path), '--json'])
+        self.assertEqual(code, 0)
+        result = json.loads(stream.getvalue(), parse_constant=self.fail)['matches'][0]
+        self.assertIsNone(result['avg_fps'])
+        self.assertIsNone(result['slowest_quarter_fps'])
+        row = perf.render([result]).splitlines()[1].split()
+        self.assertEqual((row[1], row[5]), ('-', '-'))
+
+    def test_overflowing_average_preserves_finite_slowest_quarter(self):
+        path = write_match(self.root, [1e-308, 1e-309], 'mixed')
+        result = perf.measure(path)
+        self.assertIsNone(result['avg_fps'])
+        self.assertEqual(result['slowest_quarter_fps'], 1e308)
+
     def test_worst_unrepresentable_fps(self):
         path = write_match(self.root, [0.04, 1e-309], 'mixed')
         stream = io.StringIO()
