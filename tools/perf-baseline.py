@@ -97,10 +97,6 @@ def percentile(values, fraction):
     return ordered[index]
 
 
-def rounded_fps(fps):
-    return round(fps, 1) if math.isfinite(fps) else None
-
-
 def measure(path, measured=None, worst=None):
     """Return one match's metrics, optionally including the slowest samples."""
     samples = list(read_rows(path))
@@ -120,12 +116,12 @@ def measure(path, measured=None, worst=None):
         'file': Path(path).name,
         'samples': len(frames),
         'seconds': round(seconds, 1),
-        'avg_fps': rounded_fps(len(frames) / sum(frames)),
+        'avg_fps': round(len(frames) / sum(frames), 1),
         'mean_ms': round(statistics.mean(frames) * 1000, 2),
         'sample_p50_ms': round(percentile(frames, 0.50) * 1000, 2),
         'sample_p95_ms': round(percentile(frames, 0.95) * 1000, 2),
         'sample_p99_ms': round(percentile(frames, 0.99) * 1000, 2),
-        'slowest_quarter_fps': rounded_fps(len(focus) / sum(focus)),
+        'slowest_quarter_fps': round(len(focus) / sum(focus), 1),
         'slowest_quarter_ms': round(statistics.mean(focus) * 1000, 2),
         'hitches': sum(1 for frametime in frames if frametime >= median * HITCH_FACTOR),
         'host': host_summary(),
@@ -133,7 +129,7 @@ def measure(path, measured=None, worst=None):
     if worst:
         result['worst_samples'] = [
             {'game_seconds': seconds, 'frame_ms': round(frame * 1000, 2),
-             'fps': rounded_fps(1 / frame)}
+             'fps': round(1 / frame, 1)}
             for seconds, frame in slowest[:worst]
         ]
     return result
@@ -169,8 +165,19 @@ def collect(paths, limit=None, worst=None):
     return results
 
 
+def json_safe(value):
+    """Replace non-finite numbers without changing the measurements used by --append."""
+    if isinstance(value, dict):
+        return {key: json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [json_safe(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def format_fps(fps):
-    return '%.1f' % fps if fps is not None else '-'
+    return '%.1f' % fps if fps is not None and math.isfinite(fps) else '-'
 
 
 def render(results):
@@ -240,7 +247,8 @@ def main(argv=None):
 
     if args.json:
         print(json.dumps({'schema': 1, 'tool': 'darling-lol perf-baseline',
-                          'host': host_summary(), 'matches': results}, indent=2))
+                          'host': host_summary(), 'matches': json_safe(results)},
+                         indent=2, allow_nan=False))
     else:
         print(render(results))
     if args.append and results:

@@ -149,6 +149,20 @@ class OutputTests(unittest.TestCase):
         self.assertNotIn('p50_ms', rows[0])
         self.assertEqual(path.read_text().count('measured,match'), 1)
 
+    def test_append_preserves_infinite_fps_with_json(self):
+        path = write_match(self.root, [1e-309], 'tiny')
+        output = self.root / 'baseline.csv'
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            code = perf.main(['--csv', str(path), '--json', '--append', str(output)])
+        self.assertEqual(code, 0)
+        result = json.loads(stream.getvalue(), parse_constant=self.fail)['matches'][0]
+        with output.open(newline='') as handle:
+            row, = csv.DictReader(handle)
+        for key in ('avg_fps', 'slowest_quarter_fps'):
+            self.assertIsNone(result[key])
+            self.assertEqual(row[key], 'inf')
+
     def test_json_cli(self):
         stream = io.StringIO()
         with contextlib.redirect_stdout(stream):
@@ -181,12 +195,12 @@ class OutputTests(unittest.TestCase):
         result = json.loads(stream.getvalue(), parse_constant=self.fail)['matches'][0]
         self.assertIsNone(result['avg_fps'])
         self.assertIsNone(result['slowest_quarter_fps'])
-        row = perf.render([result]).splitlines()[1].split()
+        row = perf.render([perf.measure(path)]).splitlines()[1].split()
         self.assertEqual((row[1], row[5]), ('-', '-'))
 
     def test_overflowing_average_preserves_finite_slowest_quarter(self):
         path = write_match(self.root, [1e-308, 1e-309], 'mixed')
-        result = perf.measure(path)
+        result = perf.json_safe(perf.measure(path))
         self.assertIsNone(result['avg_fps'])
         self.assertEqual(result['slowest_quarter_fps'], 1e308)
 
@@ -200,7 +214,7 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(result['avg_fps'], 50.0)
         self.assertEqual(result['slowest_quarter_fps'], 25.0)
         self.assertEqual([s['fps'] for s in result['worst_samples']], [25.0, None])
-        lines = perf.render([result]).splitlines()
+        lines = perf.render([perf.measure(path, worst=2)]).splitlines()
         self.assertEqual([line.split()[-1] for line in lines[4:6]], ['25.0', '-'])
 
     def test_worst_table_distinguishes_missing_time_from_zero(self):
