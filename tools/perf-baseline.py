@@ -176,8 +176,10 @@ def json_safe(value):
     return value
 
 
-def format_fps(fps):
-    return '%.1f' % fps if fps is not None and math.isfinite(fps) else '-'
+def format_fps(fps, *, sample=False):
+    if fps is None or (sample and not math.isfinite(fps)):
+        return '-'
+    return '%.1f' % fps
 
 
 def render(results):
@@ -201,7 +203,8 @@ def render(results):
                 seconds = sample['game_seconds']
                 stamp = '%d:%02d' % divmod(int(seconds), 60) if seconds is not None else '-'
                 lines.append('%-17s %9s %9.2f %8s' % (
-                    result['match'], stamp, sample['frame_ms'], format_fps(sample['fps'])))
+                    result['match'], stamp, sample['frame_ms'],
+                    format_fps(sample['fps'], sample=True)))
     lines.append('')
     lines.append('avgfps = 1 / mean sampled frame time. p50/p95/p99 are percentiles of')
     lines.append('the ten-second samples, not of individual frames. slowfps/slowms cover')

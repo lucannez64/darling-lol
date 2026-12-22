@@ -195,8 +195,15 @@ class OutputTests(unittest.TestCase):
         result = json.loads(stream.getvalue(), parse_constant=self.fail)['matches'][0]
         self.assertIsNone(result['avg_fps'])
         self.assertIsNone(result['slowest_quarter_fps'])
-        row = perf.render([perf.measure(path)]).splitlines()[1].split()
-        self.assertEqual((row[1], row[5]), ('-', '-'))
+
+    def test_default_table_preserves_infinite_summary_fps(self):
+        path = write_match(self.root, [1e-309], 'tiny')
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            code = perf.main(['--csv', str(path)])
+        self.assertEqual(code, 0)
+        row = stream.getvalue().splitlines()[1].split()
+        self.assertEqual((row[1], row[5]), ('inf', 'inf'))
 
     def test_overflowing_average_preserves_finite_slowest_quarter(self):
         path = write_match(self.root, [1e-308, 1e-309], 'mixed')
