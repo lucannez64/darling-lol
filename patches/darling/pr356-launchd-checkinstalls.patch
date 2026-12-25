@@ -43,10 +43,10 @@ index 631580669cfc17b1c5d48cb532d4eb133d2b2458..e33295224a3d74f87d6ff86a89e71626
  
  #endif
 diff --git a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.m b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.m
-index e54a5a9a4ef4b5e4011b8e4c55e17e6726a8fd6b..29252372d82e3eaaeda368c81e17117cdc12ef86 100644
+index e54a5a9a..c19bc652 100644
 --- a/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.m
 +++ b/src/frameworks/CoreServices/src/LaunchServices/launchservicesd/LSBundle.m
-@@ -548,12 +548,50 @@ static FSEventStreamRef g_eventStream;
+@@ -548,12 +548,28 @@ static FSEventStreamRef g_eventStream;
  	FSEventStreamStart(g_eventStream);
  }
  
@@ -54,28 +54,6 @@ index e54a5a9a4ef4b5e4011b8e4c55e17e6726a8fd6b..29252372d82e3eaaeda368c81e17117c
 ++(BOOL)databaseIsOpen
  {
 +	return g_database != nil;
-+}
-+
-++(BOOL)registerBundleAtPath:(NSString*)path
-+{
-+	BOOL registered = NO;
-+	@autoreleasepool
-+	{
-+		NSURL* url = [NSURL fileURLWithPath:path];
-+		CFBundleRef bundle = CFBundleCreate(NULL, (CFURLRef) url);
-+		if (bundle == NULL)
-+			return NO;
-+
-+		// CFBundle also accepts plain directories; only real bundles carry an identifier.
-+		if (CFBundleGetIdentifier(bundle) != NULL)
-+		{
-+			LSBundle* b = [[[LSBundle alloc] initWithBundle: bundle] autorelease];
-+			[b process];
-+			registered = YES;
-+		}
-+		CFRelease(bundle);
-+	}
-+	return registered;
 +}
 +
 +// Returns whether the entries were deleted and committed.

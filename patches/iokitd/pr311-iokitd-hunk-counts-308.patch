@@ -21,13 +21,12 @@ diff --git a/src/IOEthernetInterface.mm b/src/IOEthernetInterface.mm
 index 7c0741399d1cdab7b12ba01304c861bd68587133..06c3331024f8006cc2e2a245dbab333b06ffc380 100644
 --- a/src/IOEthernetInterface.mm
 +++ b/src/IOEthernetInterface.mm
-@@ -113,3 +113,16 @@ NSDictionary* IOEthernetInterface::getProperties()
+@@ -113,3 +113,15 @@ NSDictionary* IOEthernetInterface::getProperties()
  
  void IOEthernetInterface::registerSelf(ServiceRegistry* targetServiceRegistry)
  {
-+	IORegistryEntry* parent = IORegistryEntry::fromPath("IOService:/Platform");
-+	if (!parent)
-+		parent = IORegistryEntry::root();
++	// Upstream dropped IORegistryEntry::fromPath(); its other devices hang off the root too.
++	IORegistryEntry* parent = IORegistryEntry::root();
 +
 +	static IOEthernetController* controller = new IOEthernetController;
 +	static IOEthernetInterface* iface = new IOEthernetInterface;

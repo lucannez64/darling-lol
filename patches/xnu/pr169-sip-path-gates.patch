@@ -140,7 +140,7 @@ index 0000000000000000000000000000000000000000..33f84e0ee4f4d7496c0a8b8c2f7bd333
 +#include <errno.h>
 +#include <stddef.h>
 +#include <string.h>
-+#define PRIVATE
++#define PRIVATE 1
 +#include <sys/csr.h>
 +#include <stdint.h>
 +

@@ -108,8 +108,8 @@ def cmake_optimized_ready(folder, source, flags_by_dir, link_dir, cmake_artifact
 def build(library, object_dirs, link_dir, output):
     """Recompile every object of object_dirs on the link line, each with its own target's flags.
 
-    libcxx links two object libraries: cxx_obj (C++11) and cxx_fs_obj
-    (std::filesystem, C++17).
+    libcxx 19 builds std::filesystem into cxx_obj, so it has one object library;
+    a library with several gets each one's flags.
     """
     folder = root / "build/darling-src/build/src/external" / library
     source = root / "build/darling-src/src/external" / library
@@ -195,4 +195,4 @@ def build(library, object_dirs, link_dir, output):
 
 if __name__ == "__main__":
     build("libcxxabi", ("cxxabi_obj.dir",), "cxxabi.dir", "riot-libc++abi.dylib")
-    build("libcxx", ("cxx_obj.dir", "cxx_fs_obj.dir"), "cxx.dir", "riot-libc++.1.dylib")
+    build("libcxx", ("cxx_obj.dir",), "cxx.dir", "riot-libc++.1.dylib")

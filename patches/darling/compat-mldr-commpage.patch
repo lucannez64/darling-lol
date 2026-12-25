@@ -57,25 +57,34 @@ index 0000000000000000000000000000000000000000..fff29a2a48a9094b4e0fcc204caec715
 +}
 +#endif
 diff --git a/src/startup/mldr/commpage.c b/src/startup/mldr/commpage.c
-index 39ef188917afc2dad424432eec17b7919389dec1..dc720a10a020986bc50a2110d0e9c39a8d673151 100644
+index 39ef1889..fa03bb88 100644
 --- a/src/startup/mldr/commpage.c
 +++ b/src/startup/mldr/commpage.c
-@@ -6,7 +6,14 @@
+@@ -6,8 +6,14 @@
  #include <string.h>
  #include <stdlib.h>
  #if defined(__x86_64__)
 +#include <cpuid.h>
  #include "cpu_caps_x86.h"
-+#include "commpage-cpu-caps.h"
-+#endif
+ #endif
 +
 +/* darling-lol: the A/B opt-out flag (host path); host checks override it. */
 +#ifndef RCLOL_FIXED_CPU_FLAG
 +#define RCLOL_FIXED_CPU_FLAG "/tmp/rclol-fixed-cpu-count"
- #endif
++#endif
  #include <unistd.h>
  #include <sys/sysinfo.h>
-@@ -130,6 +137,20 @@ void commpage_setup_arch(bool _64bit, bool emulated_x86)
+ #if defined(__aarch64__)
+@@ -21,6 +27,8 @@
+ #include <arm/cpu_capabilities.h>
+ #else
+ #include <i386/cpu_capabilities.h>
++/* After cpu_capabilities.h: it uses the kCache* bits. */
++#include "commpage-cpu-caps.h"
+ #endif
+ 
+ static const char* SIGNATURE32 = "commpage 32-bit";
+@@ -130,6 +138,20 @@ void commpage_setup_arch(bool _64bit, bool emulated_x86)
  	logcpus = (uint8_t*)CGET(_COMM_PAGE_LOGICAL_CPUS);
  	*physcpus = *logcpus = *ncpus;
  
@@ -96,7 +105,7 @@ index 39ef188917afc2dad424432eec17b7919389dec1..dc720a10a020986bc50a2110d0e9c39a
  	// I'm not sure if Linux has separate page sizes for kernel and user space.
  	// Apple's code uses left shift logical (1 << user_page_shift) to get the page size value.
  	// Since it's very unlikely that the page size won't be a power of 2, we can use __builtin_ctzl()
-@@ -167,6 +188,26 @@ void commpage_setup_arch(bool _64bit, bool emulated_x86)
+@@ -167,6 +189,26 @@ void commpage_setup_arch(bool _64bit, bool emulated_x86)
  		// The CPU count is a field of the x86 capabilities (_NumCPUs() reads it there), and the byte
  		// _COMM_PAGE_NCPUS names is part of that word, so the word must carry it.
  		my_caps |= ((uint64_t)(*ncpus) << kNumCPUsShift) & kNumCPUs;
@@ -123,7 +132,7 @@ index 39ef188917afc2dad424432eec17b7919389dec1..dc720a10a020986bc50a2110d0e9c39a
  #endif
  	}
  	if (*ncpus == 1)
-@@ -179,6 +220,28 @@ void commpage_setup_arch(bool _64bit, bool emulated_x86)
+@@ -179,6 +221,28 @@ void commpage_setup_arch(bool _64bit, bool emulated_x86)
  	{
  		uint64_t* memsize = (uint64_t*)CGET(_COMM_PAGE_MEMORY_SIZE);
  		*memsize = si.totalram * si.mem_unit;
@@ -152,7 +161,7 @@ index 39ef188917afc2dad424432eec17b7919389dec1..dc720a10a020986bc50a2110d0e9c39a
  	}
  
  	// The commpage is only written here; guest code only reads it. Darling
-@@ -233,6 +296,14 @@ uint64_t get_cpu_caps(void)
+@@ -233,6 +297,14 @@ uint64_t get_cpu_caps(void)
  		struct x86_cpu_features features;
  
  		x86_cpu_features_read(&features);

@@ -113,14 +113,6 @@
       ]
     },
     {
-      "path": "src/external/libcxx",
-      "revision": "df392543c42c6eb9e149331d1ed4c767f685d14e",
-      "repository": "https://github.com/darlinghq/darling-libcxx.git",
-      "patch": "patches/libcxx.patch",
-      "modified_files": 1,
-      "new_files": []
-    },
-    {
       "path": "src/external/libcxxabi",
       "revision": "f4921c6fb955624bbc86bf81a65e06d23198c54b",
       "repository": "https://github.com/darlinghq/darling-libcxxabi.git",

@@ -20,7 +20,7 @@ from patch_sources import combined_path, patch_file  # noqa: E402,F401
 ROOT = Path(__file__).resolve().parents[1]
 TRAPS = 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c'
 MEMORY = 'duct-tape/src/memory.c'
-SERVER_REPLY_SHA256 = 'e4a053c0c82aa64fff36d01d6592921c63a2baf16fb6bec9b838b6414722db6a'
+SERVER_REPLY_SHA256 = '30715b7c174ad760704933cb16c7aee01739fd5bb22fde96e2ebe5b1a9c8af81'
 
 
 def patched_lines(patch, path):
@@ -54,7 +54,10 @@ class LocalRegionReplyTests(unittest.TestCase):
         # lregion_fill() is a copy of this code. Any edit to it changes the digest: carry the
         # edit over to lregion_fill() (and to the cases below), then update the digest.
         server = patched_lines('darlingserver.patch', MEMORY)
-        helpers = server[server.index('static vm_prot_t dtape_prot_from_region('):]
+        # dtape_prot_from_region() is upstream's own since ecc27af9 (the bit-for-bit
+        # mapping of dtape_memory_protection_* to VM_PROT_*), so the patch only carries
+        # the helpers from dtape_max_prot_from_prot() on.
+        helpers = server[server.index('static vm_prot_t dtape_max_prot_from_prot('):]
         helpers = helpers[:helpers.index('\n}\n', helpers.index('static vm_prot_t dtape_max_prot_from_prot(')) + 3]
         reply = server[server.index('mach_msg_type_number_t requested_cnt = *infoCnt;'):]
         reply = reply[:reply.index('kr = KERN_SUCCESS;')]

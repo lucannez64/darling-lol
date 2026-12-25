@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mikicolmena <macolmena60@gmail.com>
+Date: Fri, 25 Dec 2026 21:00:00 +0100
+Subject: cmake: leave JavaNativeFoundation out of the SDK header check when OpenJDK is skipped
+
+verify_sdk_header_include() requires every framework header symlink to resolve. With
+DARLING_SKIP_OPENJDK the openjdk submodule is not checked out, so the
+JavaNativeFoundation link dangles and configure stops although nothing builds against it.
+
+Origin: other, darling-lol
+Forwarded: not-needed
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/cmake/darling_open_source_sdk.cmake b/cmake/darling_open_source_sdk.cmake
+index 396426c1..5557952d 100644
+--- a/cmake/darling_open_source_sdk.cmake
++++ b/cmake/darling_open_source_sdk.cmake
+@@ -226,6 +226,11 @@ function(verify_sdk_header_include)
+     foreach (include_dir IN ITEMS framework-include framework-private-include)
+         file(GLOB frameworks "${DARLING_TOP_DIRECTORY}/${include_dir}/*")
+         foreach (framework IN LISTS frameworks)
++            # A component the build was told to skip is not checked out either.
++            get_filename_component(framework_name "${framework}" NAME)
++            if (DARLING_SKIP_OPENJDK AND framework_name STREQUAL "JavaNativeFoundation")
++                continue()
++            endif()
+             if (NOT IS_DIRECTORY "${framework}")
+                 list(APPEND unresolved "${framework}")
+             endif()
