@@ -35,15 +35,19 @@ def git_output(args,**kwargs):
     return subprocess.check_output(args,**kwargs)
 
 def run(args,**kwargs):return git_run(args,check=True,**kwargs)
-# The pinned darling-swift .lfsconfig points at the retired git-lfs.darlinghq.org; GitHub still serves the objects.
-LFS_URL='lfs.url=https://github.com/darlinghq/darling-swift.git/info/lfs'
+# The pinned darling-swift .lfsconfig points at git-lfs.darlinghq.org, which has stalled fetches; GitHub
+# still serves its objects. Rewrite only that endpoint: a plain lfs.url override reaches every submodule
+# of a recursive update, and darling-icu keeps its LFS objects on git-lfs.darlinghq.org alone.
+LFS_URL=('url.https://github.com/darlinghq/darling-swift.git/info/lfs.insteadOf='
+         'https://git-lfs.darlinghq.org/lubos/darling-swift')
 # Without these, a checkout writes Git LFS pointer text where a real dylib belongs, which links but crashes.
 LFS_FILTERS=['-c','filter.lfs.required=true','-c','filter.lfs.smudge=git-lfs smudge -- %f',
              '-c','filter.lfs.process=git-lfs filter-process','-c','filter.lfs.clean=git-lfs clean -- %f']
 LFS_POINTER=b'version https://git-lfs.github.com/spec/v1\n'
-# Submodules no CMake target ever references (WebCore, xcbuild, OpenAL, TextEdit
-# and glut are commented out upstream): fetching them costs download time and a
-# multi-GB checkout for nothing. Component-gated submodules (gnutar,
+# Submodules no CMake target ever references (WebCore, xcbuild and glut are
+# commented out upstream): fetching them costs download time and a multi-GB
+# checkout for nothing. Since ecc27af9 TextEdit is built again, and the OpenAL
+# framework (built from openal-soft) still links its headers into OpenAL. Component-gated submodules (gnutar,
 # JavaScriptCore, bmalloc, language runtimes, legacy libressl, openjdk)
 # are skipped in fetch_pathspecs unless enabled by RCLOL_DARLING_COMPONENTS or
 # the RCLOL_SKIP_* overrides. mDNSResponder stays in the fetch because the
@@ -55,7 +59,7 @@ LFS_POINTER=b'version https://git-lfs.github.com/spec/v1\n'
 # unconditionally against src/external/vim/darling/submodules/ruby, which links
 # into src/external/ruby. Set RCLOL_FETCH_ALL_SUBMODULES=1 to restore a full fetch.
 SUBMODULE_SKIP_FETCH=('src/external/WebCore','src/external/xcbuild',
-                      'src/external/OpenAL','src/external/TextEdit','src/external/glut')
+                      'src/external/glut')
 def fetch_pathspecs(checkout):
     """Positive pathspecs limiting `submodule update --init` to used submodules."""
     result=git_run(['git','-C',str(checkout),'config','--file','.gitmodules','--get-regexp',

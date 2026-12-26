@@ -4,8 +4,9 @@ Apple's libc++ exports the std::__1::__fs::filesystem functions, and client
 libraries bind them: libVoicemodUSDK.dylib (voice skins) and the Krisp
 noise-suppression SDK. The Riot API opens the Voicemod library with
 dlopen(RTLD_NOW), so one missing symbol fails the whole load ("DynamicLibrary
-load failed ... OS error 22"). Darling's libcxx CMakeLists never built
-src/filesystem; patches/libcxx.patch adds it to the shared library, and
+load failed ... OS error 22"). darling-libcxx 19.1.7 builds src/filesystem into
+cxx_obj itself, so darling-lol no longer patches it (the old patch linked a
+second copy and the dylib failed with duplicate symbols), and
 tools/build-riot-cxx-runtime.py recompiles those objects for the -O3 overlay.
 """
 import importlib.util
@@ -18,39 +19,13 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
-PATCH = ROOT / 'patches/libcxx.patch'
 
 
-def added_lines():
-    return [line[1:].strip() for line in PATCH.read_text().splitlines()
-            if line.startswith('+') and not line.startswith('+++')]
-
-
-class LibcxxPatch(unittest.TestCase):
-    def test_filesystem_sources_build_as_cxx17(self):
-        lines = added_lines()
-        self.assertIn('src/filesystem/operations.cpp', lines)
-        self.assertIn('src/filesystem/directory_iterator.cpp', lines)
-        self.assertIn('target_compile_options(cxx_fs_obj PRIVATE -std=c++17)', lines)
-
-    def test_filesystem_objects_link_into_the_shared_library_only(self):
-        lines = added_lines()
-        self.assertIn('add_darling_library(cxx SHARED $<TARGET_OBJECTS:cxx_obj> $<TARGET_OBJECTS:cxx_fs_obj>)',
-                      lines)
-        # dyld links cxx_static from cxx_sources; it must not pick up filesystem.
-        self.assertFalse(any('add_darling_static_library' in line for line in lines))
-
-    def test_compiler_rt_keeps_muloti4(self):
-        # libcompiler_rt already exports ___muloti4; a second copy in libc++ would clash.
-        self.assertFalse(any('int128_builtins.cpp' in line for line in added_lines()))
-
-    def test_manifest_pins_the_component(self):
+class LibcxxComponent(unittest.TestCase):
+    def test_libcxx_is_not_patched(self):
         manifest = json.loads((ROOT / 'upstream/manifest.json').read_text())
-        component = next(c for c in manifest['components'] if c['path'] == 'src/external/libcxx')
-        self.assertEqual(component['patch'], 'patches/libcxx.patch')
-        self.assertEqual(component['repository'], 'https://github.com/darlinghq/darling-libcxx.git')
-        self.assertEqual(component['modified_files'], PATCH.read_text().count('diff --git '))
-        self.assertEqual(component['new_files'], [])
+        self.assertFalse(any(c['path'] == 'src/external/libcxx' for c in manifest['components']))
+        self.assertFalse((ROOT / 'patches/libcxx.patch').exists())
 
 
 def load_builder():
@@ -99,9 +74,9 @@ class OverlayBuilder(unittest.TestCase):
         self.assertIn(str(root / 'build/riot-opt-libcxx-src_vector.cpp.o'), link)
         self.assertEqual(link[link.index('-o') + 1], str(root / 'build/riot-libc++.1.dylib'))
 
-    def test_main_builds_the_filesystem_objects(self):
+    def test_main_builds_the_single_libcxx_object_library(self):
         text = (ROOT / 'tools/build-riot-cxx-runtime.py').read_text()
-        self.assertIn('build("libcxx", ("cxx_obj.dir", "cxx_fs_obj.dir"), "cxx.dir", "riot-libc++.1.dylib")', text)
+        self.assertIn('build("libcxx", ("cxx_obj.dir",), "cxx.dir", "riot-libc++.1.dylib")', text)
 
     def test_reuses_cmake_o3_artifact_when_requested_and_flags_match(self):
         builder = load_builder()

@@ -22,7 +22,7 @@ index 3795bf5b4de90914b1c9b54c314698c83e70ccdd..dd1bc18cf31cae179d90ec254a953bb7
  #include <deque>
  #include <mutex>
  #include <optional>
-@@ -47,18 +49,164 @@ namespace DarlingServer {
+@@ -47,18 +49,173 @@ namespace DarlingServer {
  		void setRawSize(size_t newRawSize);
  	};
  
@@ -146,6 +146,15 @@ index 3795bf5b4de90914b1c9b54c314698c83e70ccdd..dd1bc18cf31cae179d90ec254a953bb7
 +			_size = newSize;
 +		}
 +
++		// std::vector's form, which upstream calls; resize() already zero-fills
++		void resize(size_t newSize, uint8_t fill) {
++			const size_t oldSize = _size;
++			resize(newSize);
++			if (fill != 0 && newSize > oldSize) {
++				std::memset(data() + oldSize, fill, newSize - oldSize);
++			}
++		}
++
 +		void prepareReceive(size_t newSize) {
 +			if (newSize > _capacity) {
 +				uint8_t* newHeap = new uint8_t[newSize];
@@ -188,7 +197,7 @@ index 3795bf5b4de90914b1c9b54c314698c83e70ccdd..dd1bc18cf31cae179d90ec254a953bb7
  		void _initWithOther(Message&&);
  		void _cleanupSelf();
  
-@@ -72,6 +220,11 @@ namespace DarlingServer {
+@@ -72,6 +229,11 @@ namespace DarlingServer {
  		void _ensureDescriptorHeader(size_t descriptorSpace);
  
  	public:
@@ -200,7 +209,7 @@ index 3795bf5b4de90914b1c9b54c314698c83e70ccdd..dd1bc18cf31cae179d90ec254a953bb7
  		/**
  		 * Default-initializes a Message.
  		 *
-@@ -105,11 +258,11 @@ namespace DarlingServer {
+@@ -105,11 +267,11 @@ namespace DarlingServer {
  		struct msghdr& rawHeader();
  		const struct msghdr& rawHeader() const;
  

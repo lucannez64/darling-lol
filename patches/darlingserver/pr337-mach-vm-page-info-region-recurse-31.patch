@@ -45,32 +45,16 @@ index 06f1cd30fafb39ba678983c51e4860953a0664b0..42ea657f0863e676899aa67be2d62fbb
  	dtape_memory_flag_none = 0,
  	dtape_memory_flag_fixed = 1ULL << 0,
 diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
-index 8af2da63d45e7899e65bf83318846a25d8f157a8..e3cbace58d3d526c63af715ed49d7532f7208746 100644
+index 8af2da6..73afc57 100644
 --- a/duct-tape/src/memory.c
 +++ b/duct-tape/src/memory.c
-@@ -1411,41 +1411,193 @@ kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size
+@@ -1411,41 +1411,179 @@ kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size
  	return KERN_SUCCESS;
  };
  
 -kern_return_t mach_vm_page_info(vm_map_t map, mach_vm_address_t address, vm_page_info_flavor_t flavor, vm_page_info_t info, mach_msg_type_number_t* count) {
 -	if (map == VM_MAP_NULL) {
 -		// the port did not name a task whose memory the caller may look at
--		return KERN_INVALID_ARGUMENT;
-+static vm_prot_t dtape_prot_from_region(dtape_memory_protection_t region_prot) {
-+	vm_prot_t prot = VM_PROT_NONE;
-+	if (region_prot & dtape_memory_protection_read) {
-+		prot |= VM_PROT_READ;
- 	}
-+	if (region_prot & dtape_memory_protection_write) {
-+		prot |= VM_PROT_WRITE;
-+	}
-+	if (region_prot & dtape_memory_protection_execute) {
-+		prot |= VM_PROT_EXECUTE;
-+	}
-+	return prot;
-+}
- 
--	if (!count) {
 -		return KERN_INVALID_ARGUMENT;
 +static vm_prot_t dtape_max_prot_from_prot(vm_prot_t prot) {
 +	if ((prot & VM_PROT_EXECUTE) && !(prot & VM_PROT_WRITE)) {
@@ -81,16 +65,10 @@ index 8af2da63d45e7899e65bf83318846a25d8f157a8..e3cbace58d3d526c63af715ed49d7532
 +	}
 +	if (prot == VM_PROT_NONE) {
 +		return VM_PROT_NONE;
- 	}
++	}
 +	return VM_PROT_READ | VM_PROT_WRITE;
 +}
- 
--	// validate the request as XNU does, so unknown flavors keep their usual error
--	switch (flavor) {
--		case VM_PAGE_INFO_BASIC:
--			// XNU also accepts one int less (the structure was once unpadded)
--			if (*count != VM_PAGE_INFO_BASIC_COUNT && *count != VM_PAGE_INFO_BASIC_COUNT - 1) {
--				return KERN_INVALID_ARGUMENT;
++
 +static kern_return_t dtape_query_page_basic(
 +	vm_map_t map,
 +	mach_vm_address_t address,
@@ -118,10 +96,7 @@ index 8af2da63d45e7899e65bf83318846a25d8f157a8..e3cbace58d3d526c63af715ed49d7532
 +			pinfo.cs_valid = false;
 +			if (dtape_hooks->task_get_page_info != NULL) {
 +				(void)dtape_hooks->task_get_page_info(map->dtape_task->context, page_addr, &pinfo);
- 			}
--			break;
--		default:
--			return KERN_INVALID_ARGUMENT;
++			}
 +
 +			if (pinfo.pagemap_valid) {
 +				uint64_t entry = pinfo.pagemap_entry;
@@ -165,9 +140,6 @@ index 8af2da63d45e7899e65bf83318846a25d8f157a8..e3cbace58d3d526c63af715ed49d7532
 +		}
  	}
  
--	// Page accounting is not implemented; let the caller handle unsupported queries.
--	*count = 0;
--	return KERN_NOT_SUPPORTED;
 +	if (disposition_out) *disposition_out = disposition;
 +	if (ref_count_out) *ref_count_out = ref_count;
 +	if (object_id_out) *object_id_out = object_id;
@@ -176,15 +148,29 @@ index 8af2da63d45e7899e65bf83318846a25d8f157a8..e3cbace58d3d526c63af715ed49d7532
 +}
 +
 +kern_return_t mach_vm_page_info(vm_map_t map, mach_vm_address_t address, vm_page_info_flavor_t flavor, vm_page_info_t info, mach_msg_type_number_t* count) {
-+	if (!count) {
-+		return KERN_INVALID_ARGUMENT;
-+	}
+ 	if (!count) {
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+-
+-	// validate the request as XNU does, so unknown flavors keep their usual error
+-	switch (flavor) {
+-		case VM_PAGE_INFO_BASIC:
+-			// XNU also accepts one int less (the structure was once unpadded)
+-			if (*count != VM_PAGE_INFO_BASIC_COUNT && *count != VM_PAGE_INFO_BASIC_COUNT - 1) {
+-				return KERN_INVALID_ARGUMENT;
+-			}
+-			break;
+-		default:
+-			return KERN_INVALID_ARGUMENT;
 +	if (map == VM_MAP_NULL || !info || flavor != VM_PAGE_INFO_BASIC ||
 +	    (*count != VM_PAGE_INFO_BASIC_COUNT && *count != VM_PAGE_INFO_BASIC_COUNT - 1)) {
 +		*count = 0;
 +		return KERN_INVALID_ARGUMENT;
-+	}
-+
+ 	}
+ 
+-	// Page accounting is not implemented; let the caller handle unsupported queries.
+-	*count = 0;
+-	return KERN_NOT_SUPPORTED;
 +	vm_page_info_basic_data_t basic;
 +	memset(&basic, 0, sizeof(basic));
 +	dtape_query_page_basic(map, address, &basic.disposition, &basic.ref_count, &basic.object_id, &basic.offset);
@@ -264,7 +250,7 @@ index 8af2da63d45e7899e65bf83318846a25d8f157a8..e3cbace58d3d526c63af715ed49d7532
  };
  
  kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection) {
-@@ -1729,6 +1881,19 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
+@@ -1729,6 +1867,19 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
  	kern_return_t kr = KERN_FAILURE;
  	dtape_memory_region_info_t region_info;
  
@@ -284,7 +270,7 @@ index 8af2da63d45e7899e65bf83318846a25d8f157a8..e3cbace58d3d526c63af715ed49d7532
  	if (depth != NULL) {
  		*depth = 0;
  	}
-@@ -1741,29 +1906,49 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
+@@ -1741,29 +1892,49 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
  	*address = region_info.start_address;
  	*size = region_info.page_count * sysconf(_SC_PAGESIZE);
  
