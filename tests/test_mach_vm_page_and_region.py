@@ -83,6 +83,26 @@ def extract_function(source: str, name: str) -> str:
     return source[start:end] + '\n'
 
 
+# darlingserver aca01f82 defines this helper itself (duct-tape/src/memory.c), so the
+# patch no longer carries it. Without a checkout to rebuild the full file from, the
+# test compiles this copy of upstream's definition instead.
+UPSTREAM_PROT_FROM_REGION = r'''
+static vm_prot_t dtape_prot_from_region(int protection) {
+	vm_prot_t prot = VM_PROT_NONE;
+	if (protection & dtape_memory_protection_read) {
+		prot |= VM_PROT_READ;
+	}
+	if (protection & dtape_memory_protection_write) {
+		prot |= VM_PROT_WRITE;
+	}
+	if (protection & dtape_memory_protection_execute) {
+		prot |= VM_PROT_EXECUTE;
+	}
+	return prot;
+}
+'''
+
+
 HARNESS_PREFIX = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -512,7 +532,11 @@ class MachVmPageAndRegionTests(unittest.TestCase):
         if full_src is not None:
             funcs.append('mach_vm_region_recurse')
             cflags.append('-DTEST_REGION_RECURSE')
+        if full_src is None:
+            funcs.remove('dtape_prot_from_region')
         body = ''.join(extract_function(src, f) for f in funcs)
+        if full_src is None:
+            body = UPSTREAM_PROT_FROM_REGION + body
         code = HARNESS_PREFIX + body + HARNESS_MAIN
         with tempfile.TemporaryDirectory() as td:
             cfile = Path(td) / 'test_vm.c'
