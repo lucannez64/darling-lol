@@ -280,6 +280,27 @@ find_nvidia_library() {
  done
  return 1
 }
+# True when the container root $1 has an NVIDIA glvnd EGL vendor manifest.
+nvidia_egl_vendor_manifest() {
+ for manifest in "$1"/usr/share/glvnd/egl_vendor.d/*nvidia*.json "$1"/etc/glvnd/egl_vendor.d/*nvidia*.json; do
+  [ -r "$manifest" ] && return 0
+ done
+ return 1
+}
+# True when the NVIDIA EGL driver in the container root $2 can draw into an X11 window:
+# the container has an xcb or xlib platform manifest, or no egl-x11 platform library
+# exists in the container or on the host $1 (older drivers handle X11 inside
+# libEGL_nvidia). `distrobox create --nvidia` mounts libnvidia-egl-xcb/xlib without
+# their 20_nvidia_xcb/xlib.json manifests, and EGL then falls back to llvmpipe.
+nvidia_egl_x11_ready() {
+ for manifest in "$2"/usr/share/egl/egl_external_platform.d/*.json "$2"/etc/egl/egl_external_platform.d/*.json; do
+  case ${manifest##*/} in *xcb*|*xlib*) [ -r "$manifest" ] && return 0 ;; esac
+ done
+ for platform_library in libnvidia-egl-xcb.so.1 libnvidia-egl-xlib.so.1; do
+  find_nvidia_library "$platform_library" "$2" "$1" >/dev/null && return 1
+ done
+ return 0
+}
 # --- Toolbox NVIDIA EGL manifests (issue #361) ---
 # Inside Toolbox the NVIDIA EGL vendor library can exist only under /run/host. The
 # privileged darling executable drops LD_LIBRARY_PATH, so a manifest with a bare library
@@ -288,16 +309,16 @@ find_nvidia_library() {
 # point glvnd and the NVIDIA platform loader at them. Arguments as in
 # pin_nvidia_vulkan_icd; $5 is the private directory for the manifests.
 # Nothing changes outside Toolbox, on a host that is not all NVIDIA, when any EGL
-# manifest variable is set, or when the container has its own NVIDIA manifest and library.
+# manifest variable is set, or when the container has its own NVIDIA manifest and library
+# and can also reach X11 windows with them.
 write_nvidia_egl_manifests() {
  [ -f "$1" ] && [ -n "$5" ] || return 0
  [ -z "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" ] && [ -z "${__EGL_VENDOR_LIBRARY_DIRS:-}" ] || return 0
  [ -z "${__EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES:-}" ] && [ -z "${__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS:-}" ] || return 0
  host_gpus_all_nvidia "$4" || return 0
- if find_nvidia_library libEGL_nvidia.so.0 "$3" /nonexistent >/dev/null; then
-  for manifest in "$3"/usr/share/glvnd/egl_vendor.d/*nvidia*.json "$3"/etc/glvnd/egl_vendor.d/*nvidia*.json; do
-   [ -r "$manifest" ] && return 0
-  done
+ if find_nvidia_library libEGL_nvidia.so.0 "$3" /nonexistent >/dev/null &&
+  nvidia_egl_vendor_manifest "$3" && nvidia_egl_x11_ready "$2" "$3"; then
+  return 0
  fi
  egl_vendor=$(find_nvidia_library libEGL_nvidia.so.0 "$3" "$2") || return 0
  (umask 077; mkdir -p "$5") || return 0
