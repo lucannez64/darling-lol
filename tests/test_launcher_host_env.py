@@ -481,16 +481,49 @@ class ToolboxNvidia(HostEnvFixture):
         values = self.launch(VK_ICD_FILENAMES='/mine_icd.json')
         self.assertEqual((values['VK_ICD_FILENAMES'], values['VK_DRIVER_FILES']), ('/mine_icd.json', 'unset'))
 
-    def test_container_driver_with_its_own_manifest_is_kept(self):
-        self.host_driver()
-        self.touch(self.container / 'usr/lib64/libEGL_nvidia.so.0')
+    def container_driver(self):
+        """The NVIDIA userspace `distrobox create --nvidia` mounts into the container."""
+        for name in ('libEGL_nvidia.so.0', 'libnvidia-egl-xcb.so.1', 'libnvidia-egl-xlib.so.1'):
+            self.touch(self.container / 'usr/lib64' / name)
         self.touch(self.container / 'usr/share/glvnd/egl_vendor.d/10_nvidia.json')
         self.touch(self.container / 'usr/share/vulkan/icd.d/nvidia_icd.json')
+
+    def test_container_driver_with_its_own_manifests_is_kept(self):
+        self.host_driver()
+        self.container_driver()
+        self.touch(self.container / 'usr/share/egl/egl_external_platform.d/20_nvidia_xcb.json')
         values = self.launch()
         # Without lvp the container's own NVIDIA ICD is not pinned (issue #127 rule).
         self.assertEqual(values['VK_ICD_FILENAMES'], 'unset')
         self.assertEqual(values['__EGL_VENDOR_LIBRARY_FILENAMES'], 'unset')
+        self.assertEqual(values['__EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES'], 'unset')
         self.assertFalse(self.stage.exists())
+
+    def test_container_driver_without_an_x11_platform_library_is_kept(self):
+        # Drivers before egl-x11 draw into X11 windows from libEGL_nvidia itself.
+        self.touch(self.container / 'usr/lib64/libEGL_nvidia.so.0')
+        self.touch(self.container / 'usr/share/glvnd/egl_vendor.d/10_nvidia.json')
+        values = self.launch()
+        self.assertEqual(values['__EGL_VENDOR_LIBRARY_FILENAMES'], 'unset')
+        self.assertEqual(values['__EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES'], 'unset')
+        self.assertFalse(self.stage.exists())
+
+    def test_container_driver_missing_the_x11_platform_manifests_gets_them(self):
+        # `distrobox create --nvidia` mounts libnvidia-egl-xcb/xlib but not their
+        # 20_nvidia_xcb/xlib.json manifests: without them EGL cannot use the NVIDIA
+        # driver on the game's X11 window and OpenGL falls back to llvmpipe.
+        self.container_driver()
+        self.touch(self.container / 'usr/share/egl/egl_external_platform.d/10_nvidia_wayland.json')
+        values = self.launch()
+        vendor = self.stage / 'vendor.json'
+        self.assertEqual(values['__EGL_VENDOR_LIBRARY_FILENAMES'], str(vendor))
+        self.assertEqual(json.loads(vendor.read_text())['ICD']['library_path'],
+                         str(self.container / 'usr/lib64/libEGL_nvidia.so.0'))
+        platforms = values['__EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES'].split(':')
+        self.assertEqual(platforms, [str(self.stage / 'xcb.json'), str(self.stage / 'xlib.json')])
+        libraries = [json.loads(Path(item).read_text())['ICD']['library_path'] for item in platforms]
+        self.assertEqual(libraries, [str(self.container / 'usr/lib64/libnvidia-egl-xcb.so.1'),
+                                     str(self.container / 'usr/lib64/libnvidia-egl-xlib.so.1')])
 
     def test_container_library_without_a_manifest_is_preferred_over_the_host_copy(self):
         self.host_driver()
