@@ -1503,9 +1503,15 @@ create_desktop_entry
 class ToolboxInvocationTests(unittest.TestCase):
     def run_install_toolbox(self, *, yes=0, verbose=0, name='darling-lol', exists=False,
                             locale='pt_BR', family='', release='', toolbox_release='',
-                            backend='', manager='distrobox'):
+                            backend='', manager='distrobox', drm_vendors=()):
         with tempfile.TemporaryDirectory(prefix='install-native-toolbox ') as folder:
             log = Path(folder) / 'log'
+            drm = Path(folder) / 'drm'
+            drm.mkdir()
+            for index, vendor in enumerate(drm_vendors):
+                device = drm / f'card{index}' / 'device'
+                device.mkdir(parents=True)
+                (device / 'vendor').write_text(f'{vendor}\n')
             snippet = f'''
 source "$INSTALLER"
 run() {{ printf "run:%s\\n" "$*" >> "{log}"; }}
@@ -1527,6 +1533,7 @@ LOCALE="{locale}"
 FAMILY="{family}"
 TOOLBOX_RELEASE="{toolbox_release}"
 TOOLBOX_NAME="{name}"
+DRM_CLASS_DIR="{drm}"
 install_toolbox
 '''
             env = {'PODMAN_RC': '0' if exists else '1', 'PODMAN_MANAGER': manager}
@@ -1611,6 +1618,19 @@ install_toolbox
         self.assertIn('exec:env DBX_CONTAINER_MANAGER=podman distrobox enter --no-tty --name my-box -- ', command)
         self.assertIn('DARLING_LOL_TOOLBOX_BACKEND=distrobox', command)
         self.assertIn('DARLING_LOL_TOOLBOX_NAME=my-box', command)
+
+    def test_distrobox_create_shares_the_nvidia_driver_on_nvidia_hosts(self):
+        # Without --nvidia the container has no NVIDIA OpenGL/EGL userspace and the
+        # Riot Client aborts with CGL error 10017 on its first window.
+        for vendors in (('0x10de',), ('0x8086', '0x10de')):
+            result, lines = self.run_install_toolbox(backend='distrobox', drm_vendors=vendors)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            create = next(line for line in lines if 'distrobox create' in line)
+            self.assertIn('distrobox create --yes --nvidia --name darling-lol', create, vendors)
+        for vendors in ((), ('0x1002',), ('0x8086',)):
+            result, lines = self.run_install_toolbox(backend='distrobox', drm_vendors=vendors)
+            create = next(line for line in lines if 'distrobox create' in line)
+            self.assertNotIn('--nvidia', create, vendors)
 
     def test_distrobox_refuses_preexisting_non_distrobox_container(self):
         result, lines = self.run_install_toolbox(

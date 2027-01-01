@@ -52,6 +52,8 @@ CONTAINER_INSTALL=0
 INSIDE_TOOLBOX=0
 CONTAINER_BACKEND=''
 TOOLBOX_RELEASE=''
+# DRM device directory read by host_has_nvidia_gpu; tests point it at a fixture.
+DRM_CLASS_DIR=/sys/class/drm
 # 1 when the hidden League/Riot Client window entries were requested
 # (--window-entries or DARLING_LOL_WINDOW_ENTRIES=1); never created by default,
 # because they carry third-party product names (docs/COMPLIANCE.md).
@@ -953,6 +955,18 @@ report_ffmpeg_soname_pin() {
   fi
 }
 
+# True when any DRM card under DRM_CLASS_DIR is an NVIDIA GPU (PCI vendor 0x10de),
+# including the discrete GPU of a hybrid laptop.
+host_has_nvidia_gpu() {
+  local vendor_file vendor
+  for vendor_file in "$DRM_CLASS_DIR"/card*/device/vendor; do
+    [[ -r $vendor_file ]] || continue
+    read -r vendor <"$vendor_file" || continue
+    [[ $vendor == 0x10de ]] && return 0
+  done
+  return 1
+}
+
 install_toolbox() {
   # TOOLBOX_RELEASE is resolved in detect_distribution (override > host Fedora
   # release when it meets the minimum > minimum supported). The env override
@@ -979,8 +993,13 @@ install_toolbox() {
   if [[ $CONTAINER_BACKEND == distrobox ]]; then
     local image="registry.fedoraproject.org/fedora-toolbox:${release}"
     if ! podman container exists "$TOOLBOX_NAME"; then
+      # Distrobox shares the host's NVIDIA userspace driver only with --nvidia; without
+      # it the container has Mesa alone and the Riot Client cannot create its OpenGL
+      # context (CGL error 10017).
+      local create_flags=(--yes)
+      if host_has_nvidia_gpu; then create_flags+=(--nvidia); fi
       run "Creating Distrobox container '$TOOLBOX_NAME'" \
-        env DBX_CONTAINER_MANAGER=podman distrobox create --yes --name "$TOOLBOX_NAME" --image "$image"
+        env DBX_CONTAINER_MANAGER=podman distrobox create "${create_flags[@]}" --name "$TOOLBOX_NAME" --image "$image"
     else
       local manager=''
       manager=$(podman container inspect --format '{{index .Config.Labels "manager"}}' "$TOOLBOX_NAME" 2>/dev/null) || manager=''
