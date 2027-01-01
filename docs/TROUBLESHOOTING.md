@@ -1295,17 +1295,25 @@ the container (with or without its own manifest), only on the host side, or
 not at all. Check the result with the `presenting GL` line described in
 [Vulkan device or ICD selection](#vulkan-device-or-icd-selection).
 
-On a host with an NVIDIA GPU, `scripts/install-native.sh --toolbox` creates a
-Distrobox container with `distrobox create --nvidia`, which mounts the host's
-NVIDIA userspace libraries into the container. Without it the container has
-only Mesa and the Riot Client stops on its first window with
-`Failed to create GL context, CGL error 10017`. A container created earlier
-without `--nvidia` is reused as it is: remove it (`podman rm -f darling-lol`)
-and run the installer again, or create it yourself with
+`--toolbox` does not force Distrobox: the installer uses Toolbx when it is
+installed, even if Distrobox is available too, and falls back to Distrobox
+only when Toolbx is missing or `toolbox` is a different tool (see
+[Toolbox install fails on openSUSE or with an incompatible `toolbox` command](#toolbox-install-fails-on-opensuse-or-with-an-incompatible-toolbox-command)).
+The rest of this section applies to Distrobox-backed installs only
+(`build/toolbox-backend` contains `distrobox`).
+
+On a host with an NVIDIA GPU, a Distrobox-backed install creates its container
+with `distrobox create --nvidia`, which mounts the host's NVIDIA userspace
+libraries into the container. Without it the container has only Mesa and the
+Riot Client stops on its first window with
+`Failed to create GL context, CGL error 10017`. A Distrobox container created
+earlier without `--nvidia` is reused as it is: remove it
+(`podman rm -f darling-lol`) and run the installer again, or create it yourself
+with
 `distrobox create --nvidia --name darling-lol --image registry.fedoraproject.org/fedora-toolbox:44`
 first.
 
-`--nvidia` mounts `libnvidia-egl-xcb.so.1` and `libnvidia-egl-xlib.so.1` but
+In a Distrobox container, `--nvidia` mounts `libnvidia-egl-xcb.so.1` and `libnvidia-egl-xlib.so.1` but
 not their `20_nvidia_xcb.json` and `20_nvidia_xlib.json` platform manifests.
 EGL then cannot use the NVIDIA driver on the game's X11 window, OpenGL falls
 back to `llvmpipe`, the `presenting GL` line reports `MISMATCH`, and the game
