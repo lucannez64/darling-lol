@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cuong <kmcuong.225603@sis.hust.edu.vn>
+Date: Fri, 1 Jan 2027 13:37:19 +0700
+Subject: fix(appkit): keep a separate press location for the right mouse
+ button
+
+NSWindow sent both buttons' mouse-up and drag events to the view under a
+single _mouseDownLocationInWindow. Whichever button went up first reset it to
+NaN, so the second button's release hit-tested NaN, found no view, and was
+dropped. With two buttons held, the one released last stayed pressed in the
+game: the camera followed the cursor after the left button went up, and the
+character kept running while the right button was held.
+
+The right button now stores its own location, as the other buttons already do.
+
+Origin: other, darling-lol local change
+Forwarded: not-needed
+Signed-off-by: Cuong <kmcuong.225603@sis.hust.edu.vn>
+
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 89455895f0cd2812a427f96bc6edf44f3d847a7d..5461d3f9aca2b65cd6e916f1440c6e0e333a373c 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -2735,15 +2735,17 @@ static void traceGeometryTree(NSView *view, unsigned depth, unsigned *remaining)
+         break;
+ 
+     case NSRightMouseDown:
+-        _mouseDownLocationInWindow = [event locationInWindow];
++        // The right button keeps its own press location: a shared one was cleared by whichever
++        // button went up first, so the second release hit-tested NaN and never reached a view.
++        _rightMouseDownLocationInWindow = [event locationInWindow];
+         [[_backgroundView hitTest: [event locationInWindow]]
+                 rightMouseDown: event];
+         break;
+ 
+     case NSRightMouseUp:
+-        [[_backgroundView hitTest: _mouseDownLocationInWindow]
++        [[_backgroundView hitTest: _rightMouseDownLocationInWindow]
+                 rightMouseUp: event];
+-        _mouseDownLocationInWindow = NSMakePoint(NAN, NAN);
++        _rightMouseDownLocationInWindow = NSMakePoint(NAN, NAN);
+         break;
+ 
+     case NSOtherMouseDown: {
+@@ -2788,7 +2790,7 @@ static void traceGeometryTree(NSView *view, unsigned depth, unsigned *remaining)
+         break;
+ 
+     case NSRightMouseDragged:
+-        [[_backgroundView hitTest: _mouseDownLocationInWindow]
++        [[_backgroundView hitTest: _rightMouseDownLocationInWindow]
+                 rightMouseDragged: event];
+         break;
+ 
+diff --git a/AppKit/include/AppKit/NSWindow.h b/AppKit/include/AppKit/NSWindow.h
+index 1cadc5f4ffa8c4e09fbbb1036067e77dcbfa31e3..89b694f898356d344396b0fcd599999abba1181c 100644
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -255,6 +255,7 @@ APPKIT_EXPORT const NSNotificationName NSWindowDidExposeNotification;
+ 
+     NSRect _savedFrame;
+     NSPoint _mouseDownLocationInWindow;
++    NSPoint _rightMouseDownLocationInWindow;
+ 
+     NSUserInterfaceItemIdentifier _identifier;
+ 
